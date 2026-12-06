@@ -157,8 +157,10 @@ void PinyinCore::setupCorrection() {
 }
 
 PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
-                             const Corrector *corrector)
-    : ime_(std::move(ime)), corrector_(corrector) {
+                             const Corrector *corrector,
+                             SessionClock clock)
+    : ime_(std::move(ime)), corrector_(corrector), ranker_(clock),
+      tracker_(ranker_, std::move(clock)) {
     if (!ime_) {
         return;
     }
@@ -182,6 +184,9 @@ bool PinyinSession::type(std::string_view text) {
         return false;
     }
     keys_.append(text);
+    if (learning_) {
+        tracker_.noteActivity();
+    }
     cacheValid_ = false;
     return true;
 }
@@ -190,8 +195,12 @@ bool PinyinSession::backspace() {
     if (!context_ || !context_->backspace()) {
         return false;
     }
+    const std::string before = keys_;
     if (!keys_.empty()) {
         keys_.pop_back();
+    }
+    if (learning_) {
+        tracker_.noteBackspace(before, keys_);
     }
     cacheValid_ = false;
     return true;
@@ -234,7 +243,9 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (!context_) {
         cache_.clear();
+        base_.clear();
         originIndex_.clear();
+        ranked_.clear();
         cacheValid_ = true;
         return cache_;
     }
@@ -283,6 +294,36 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             cache_.resize(kMaxCandidates);
             originIndex_.resize(kMaxCandidates);
         }
+        base_ = cache_;
+
+        // 会话重排：只动顺序，不改解码结果。
+        std::vector<std::string_view> texts;
+        std::vector<SourceKind> sources;
+        texts.reserve(base_.size());
+        sources.reserve(base_.size());
+        for (const auto &candidate : base_) {
+            texts.push_back(candidate.text);
+            sources.push_back(classifySource(
+                candidate.source, utf8CharCount(candidate.text),
+                candidate.correction, candidate.sentence));
+        }
+        ranked_ = ranker_.rank(texts, sources);
+        if (ranked_.size() == base_.size()) {
+            std::vector<Candidate> reordered;
+            std::vector<std::size_t> reorderedOrigin;
+            std::vector<RankedIndex> reorderedScores;
+            reordered.reserve(base_.size());
+            reorderedOrigin.reserve(base_.size());
+            reorderedScores.reserve(base_.size());
+            for (const auto &row : ranked_) {
+                reordered.push_back(base_[row.baseIndex]);
+                reorderedOrigin.push_back(originIndex_[row.baseIndex]);
+                reorderedScores.push_back(row);
+            }
+            cache_ = std::move(reordered);
+            originIndex_ = std::move(reorderedOrigin);
+            ranked_ = std::move(reorderedScores);
+        }
         cacheValid_ = true;
     }
     return cache_;
@@ -293,17 +334,56 @@ bool PinyinSession::select(std::size_t idx, std::string &text) {
         return false;
     }
     const std::size_t origin = originIndex_[idx];
+    const std::string chosenKeys =
+        origin == kCorrectionItem ? cache_[idx].source : keys_;
     if (origin != kCorrectionItem) {
         context_->select(origin);
         if (!context_->selected()) {
             return false;
         }
         text = context_->selectedSentence();
-        return true;
+    } else {
+        // 修正串的候选直接上屏，原始缓冲随后由调用方清掉。
+        text = cache_[idx].text;
     }
-    // 修正串的候选直接上屏，原始缓冲随后由调用方清掉。
-    text = cache_[idx].text;
+    if (learning_ && !text.empty()) {
+        tracker_.noteCommit(text, chosenKeys,
+                            classifySource(chosenKeys,
+                                           utf8CharCount(text),
+                                           cache_[idx].correction,
+                                           cache_[idx].sentence));
+    }
     return true;
+}
+
+void PinyinSession::deleteCommitted(std::size_t count) {
+    if (!learning_) {
+        return;
+    }
+    tracker_.noteDelete(count);
+    cacheValid_ = false;
+}
+
+void PinyinSession::expireSession() {
+    tracker_.expireIfIdle();
+    cacheValid_ = false;
+}
+
+void PinyinSession::resetSession() {
+    tracker_.reset();
+    cacheValid_ = false;
+}
+
+void PinyinSession::noteApp(std::string_view app) {
+    tracker_.setApp(app);
+    cacheValid_ = false;
+}
+
+void PinyinSession::cancelCompose() {
+    if (learning_) {
+        tracker_.noteAbandon();
+    }
+    cacheValid_ = false;
 }
 
 std::string PinyinSession::preedit() const {

@@ -18,8 +18,8 @@ namespace huixin {
 
 class Engine;
 
-/// 每个输入框独立的会话状态。M1 只保存拼音缓冲；
-/// M4 起在这里挂会话证据与排序权重。
+/// 每个输入框独立的会话状态。拼音缓冲与会话证据都挂在这里，
+/// 证据只在内存，进程退出即消失。
 class State : public fcitx::InputContextProperty {
 public:
     explicit State(PinyinCore *core);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "correction.h"
+#include "session_rank.h"
 
 #include <cstddef>
 #include <memory>
@@ -47,12 +48,13 @@ private:
     Corrector corrector_;
 };
 
-/// 一个输入框一个拼音缓冲。本轮不保存会话证据，只负责解码与选词。
+/// 一个输入框一个拼音缓冲与一份会话排序器。
 class PinyinSession {
 public:
     /// corrector 可以为空，此时只出原始串的候选。
     PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
-                  const Corrector *corrector);
+                  const Corrector *corrector,
+                  SessionClock clock = {});
     ~PinyinSession();
 
     PinyinSession(const PinyinSession &) = delete;
@@ -79,6 +81,29 @@ public:
     /// 当前修正串，probe 用。
     const std::vector<CorrectionVariant> &variants() const { return variants_; }
 
+    /// 会话排序器。会话证据只在内存，随会话清空。
+    SessionRanker &ranker() { return ranker_; }
+    const SessionRanker &ranker() const { return ranker_; }
+    SessionTracker &tracker() { return tracker_; }
+    const SessionTracker &tracker() const { return tracker_; }
+
+    /// 上一次 candidates() 的逐条得分，与列表同序；probe 的 trace 用。
+    const std::vector<RankedIndex> &rankScores() const { return ranked_; }
+
+    /// 删除 n 个已上屏字符，走整句删除判定。
+    void deleteCommitted(std::size_t count);
+    /// 空闲超过 5 分钟就结束会话。
+    void expireSession();
+    /// 结束会话：证据清零。
+    void resetSession();
+    /// 会话按 app 分，换应用就重开。
+    void noteApp(std::string_view app);
+    /// 放弃当前缓冲（Esc）。退格到空的串记为拼装证据。
+    void cancelCompose();
+    /// 密码框等场景关掉学习，行为与没有会话证据时一致。
+    void setLearningEnabled(bool enabled) { learning_ = enabled; }
+    bool learningEnabled() const { return learning_; }
+
 private:
     /// 解码一个串，结果追加到 out。
     void decodeInto(const std::string &keys, bool correction,
@@ -90,10 +115,17 @@ private:
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;
     std::string keys_;
+    SessionRanker ranker_;
+    SessionTracker tracker_;
+    bool learning_ = true;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
+    /// 未重排的基础列表，select 用它还原基础名次。
+    mutable std::vector<Candidate> base_;
+    /// rank() 输出的基础下标顺序。
+    mutable std::vector<RankedIndex> ranked_;
     mutable bool cacheValid_ = false;
 };
 
