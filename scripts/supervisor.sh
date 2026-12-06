@@ -42,10 +42,11 @@ git fetch -q origin
 git switch -q main
 git pull -q --ff-only || fail "$task" "$issue" "$subject" "main 无法快进"
 
-ts=$(date +%m%d%H%M)
+ts=$(date +%m%d%H%M%S)
 branch="task/${task%.md}-${ts}"
+while git show-ref --verify --quiet "refs/heads/$branch"; do ts="${ts}x"; branch="task/${task%.md}-${ts}"; done
 git switch -q -c "$branch"
-state "coding" "$task" "$issue" "$branch" ""
+state "coding" "$task" "$issue" "$branch" "" ""
 
 log=".cc/logs/cc-${task}-${ts}.log"
 set +e
@@ -71,7 +72,7 @@ for attempt in 1 2 3; do
     tail -20 "$build_log" >&2
     fail "$task" "$issue" "$subject" "构建失败（3 轮）" "$build_log"
   fi
-  state "fixing" "$task" "$issue" "$branch" "build-attempt-${attempt}"
+  state "fixing" "$task" "$issue" "$branch" "" "build-attempt-${attempt}"
   errs=$(tail -40 "$build_log")
   set +e
   timeout 1200 claude -p "构建失败，下面是 ./scripts/build.sh 的输出。只修编译/链接问题，不要改需求、不要动允许范围之外的文件。修完确保 ./scripts/build.sh 通过。
