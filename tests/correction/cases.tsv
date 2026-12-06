@@ -1,0 +1,18 @@
+# 输入<TAB>正确串<TAB>模式。`#` 开头是注释。
+# repair：输入串的候选 0 必须等于正确串的候选 0，且带 correction=true。
+# baseline：合法串的候选列表必须与关闭纠错时逐条相同。
+
+# 六类手滑
+dogn	dong	repair
+hau	hua	repair
+tjai	tai	repair
+qun	quan	repair
+zhen	zheng	repair
+zjei	zhei	repair
+
+# 合法串不回归
+de	de	baseline
+shi	shi	baseline
+ni	ni	baseline
+hao	hao	baseline
+zhongguo	zhongguo	baseline

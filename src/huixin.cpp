@@ -102,7 +102,8 @@ private:
 } // namespace
 
 State::State(PinyinCore *core)
-    : session_(std::make_unique<PinyinSession>(core->ime())) {}
+    : session_(std::make_unique<PinyinSession>(core->ime(),
+                                               &core->corrector())) {}
 
 void State::resetLogState() {
     composing = false;
@@ -117,6 +118,8 @@ Engine::Engine(fcitx::Instance *instance)
           return new State(&core_);
       }),
       eventLog_(EventLog::enabledFromEnv()) {
+    // 敲错表、纠错档在启动时准备一次。
+    core_.setupCorrection();
     instance->inputContextManager().registerProperty("huixinState",
                                                      &factory_);
     FCITX_INFO() << "huixin " << HUIXIN_VERSION << " loaded";
@@ -159,9 +162,13 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
 
     std::string text;
-    session->select(index);
-    if (session->selected()) {
-        text = session->selectedSentence();
+    if (!session->select(index, text)) {
+        session->clear();
+        state->composing = false;
+        updateUI(inputContext);
+        return;
+    }
+    if (!text.empty()) {
         inputContext->commitString(text);
     }
     session->clear();

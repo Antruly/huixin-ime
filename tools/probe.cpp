@@ -1,0 +1,212 @@
+// huixin-probe：命令行验收工具。
+//   --keys <串>   打印该串的候选
+//   --cases <tsv> 批量跑 repair / baseline 用例
+// 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
+
+#include "../src/correction.h"
+#include "../src/pinyin_core.h"
+
+#include <fcitx-utils/log.h>
+
+#include <cstddef>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr int kExitOk = 0;
+constexpr int kExitFail = 1;
+constexpr int kExitUnavailable = 3;
+
+void printCandidates(const std::vector<huixin::Candidate> &candidates) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const auto &candidate = candidates[i];
+        std::cout << i << '\t' << candidate.text
+                  << "\tcorrection=" << (candidate.correction ? "true" : "false")
+                  << "\trule=" << (candidate.rule.empty() ? "-" : candidate.rule)
+                  << "\tsource=" << candidate.source << '\n';
+    }
+}
+
+/// 去掉行尾空白和 \r。空行、注释行返回 false。
+bool cleanLine(std::string &line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+    }
+    return !line.empty() && line.front() != '#';
+}
+
+/// 按 tab 拆列。
+std::vector<std::string> splitTabs(const std::string &line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            fields.push_back(line.substr(start));
+            return fields;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+struct Case {
+    std::string input;
+    std::string correct;
+    std::string mode;
+};
+
+/// 用例之间不共享缓冲，每条都新建会话；corrector 为空即关闭纠错。
+[[nodiscard]] std::unique_ptr<huixin::PinyinSession>
+makeSession(huixin::PinyinCore &core, bool withCorrection) {
+    return std::make_unique<huixin::PinyinSession>(
+        core.ime(), withCorrection ? &core.corrector() : nullptr);
+}
+
+/// repair 要求 top1 等于正确串的 top1，且带 correction=true。
+bool checkRepair(const std::vector<huixin::Candidate> &repairedList,
+                 const std::vector<huixin::Candidate> &baselineList) {
+    if (repairedList.empty() || baselineList.empty()) {
+        return false;
+    }
+    return repairedList.front().text == baselineList.front().text &&
+           repairedList.front().correction;
+}
+
+/// baseline 要求候选列表与关闭纠错时逐条相同。
+bool checkBaseline(const std::vector<huixin::Candidate> &list,
+                   const std::vector<huixin::Candidate> &rawList) {
+    if (list.size() != rawList.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text != rawList[i].text ||
+            list[i].correction != rawList[i].correction ||
+            list[i].rule != rawList[i].rule) {
+            return false;
+        }
+    }
+    return true;
+}
+
+int runKeys(huixin::PinyinCore &core, const std::string &keys) {
+    auto session = makeSession(core, true);
+    if (!session->available()) {
+        return kExitUnavailable;
+    }
+    if (!keys.empty() && !session->type(keys)) {
+        std::cerr << "无法输入: " << keys << '\n';
+        return kExitFail;
+    }
+    printCandidates(session->candidates());
+    return kExitOk;
+}
+
+int runCases(huixin::PinyinCore &core, const std::string &path) {
+    std::ifstream input(path);
+    if (!input) {
+        std::cerr << "打不开用例文件: " << path << '\n';
+        return kExitUnavailable;
+    }
+
+    std::size_t passed = 0;
+    std::size_t failed = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!cleanLine(line)) {
+            continue;
+        }
+        const auto fields = splitTabs(line);
+        if (fields.size() != 3) {
+            std::cout << "FAIL\t" << line << "\t列数不是 3\n";
+            ++failed;
+            continue;
+        }
+        Case test{fields[0], fields[1], fields[2]};
+        auto repaired = makeSession(core, true);
+        auto baseline = makeSession(core, false);
+
+        bool ok = false;
+        std::string detail;
+        if (test.mode == "repair") {
+            if (!repaired->type(test.input) || !baseline->type(test.correct)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const auto repairedList = repaired->candidates();
+            const auto baselineList = baseline->candidates();
+            ok = checkRepair(repairedList, baselineList);
+            const std::string got =
+                repairedList.empty() ? "(空)" : repairedList.front().text;
+            const std::string want =
+                baselineList.empty() ? "(空)" : baselineList.front().text;
+            detail = "got=" + got + " want=" + want;
+        } else if (test.mode == "baseline") {
+            // 同一串，一份开纠错一份关纠错，逐条比较。
+            if (!repaired->type(test.input) || !baseline->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            ok = checkBaseline(repaired->candidates(), baseline->candidates());
+            detail = ok ? "候选一致" : "候选不一致";
+        } else {
+            std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                      << "\t未知模式 " << test.mode << '\n';
+            ++failed;
+            continue;
+        }
+
+        std::cout << (ok ? "PASS" : "FAIL") << '\t' << test.mode << '\t'
+                  << test.input << " -> " << test.correct << '\t' << detail
+                  << '\n';
+        if (ok) {
+            ++passed;
+        } else {
+            ++failed;
+        }
+    }
+
+    std::cout << "total=" << (passed + failed) << " pass=" << passed
+              << " fail=" << failed << '\n';
+    return failed == 0 ? kExitOk : kExitFail;
+}
+
+void usage() {
+    std::cerr << "用法: huixin-probe --keys <串> | --cases <tsv>\n";
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    // 命令行输出要能直接比对，日志只留告警。
+    fcitx::Log::setLogRule("default=3");
+    if (argc != 3) {
+        usage();
+        return kExitFail;
+    }
+    const std::string mode = argv[1];
+    if (mode != "--keys" && mode != "--cases") {
+        usage();
+        return kExitFail;
+    }
+
+    // 词库/模型缺了什么都不用往下走。
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        std::cerr << "词库或语言模型不可用\n";
+        return kExitUnavailable;
+    }
+    core.setupCorrection();
+
+    const std::string arg = argv[2];
+    return mode == "--keys" ? runKeys(core, arg) : runCases(core, arg);
+}

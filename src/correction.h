@@ -1,0 +1,68 @@
+#pragma once
+
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace huixin {
+
+/// 修键规则。对应候选上的 rule 字段。
+enum class CorrectionRule {
+    None,
+    Typo,
+    Swap,
+    Delete,
+    Insert,
+    Neighbor,
+};
+
+const char *ruleName(CorrectionRule rule);
+
+struct CorrectionVariant {
+    std::string keys;
+    CorrectionRule rule = CorrectionRule::None;
+};
+
+/// 敲错表 + 编辑距离 1 的修键。启动时读一次表，之后只读内存。
+class Corrector {
+public:
+    Corrector();
+    ~Corrector();
+
+    Corrector(const Corrector &) = delete;
+    Corrector &operator=(const Corrector &) = delete;
+
+    /// 读系统表与用户表，用户表同键覆盖系统表；文件缺失不算错。
+    void load(const std::string &systemPath, const std::string &userPath);
+
+    /// 邻键表来自 libime 的 Qwerty profile；老版本没有 profile 时用内置表。
+    void setNeighborMap(const std::unordered_map<char, std::string> &map);
+
+    /// 最多 3 个修正串，按 typo → swap → delete → insert → neighbor 排。
+    /// 原串是合法拼音且未命中敲错表时返回空。
+    std::vector<CorrectionVariant> variants(std::string_view keys) const;
+
+    /// 合法串不修正；单键或空串也不修正。
+    bool shouldRepair(std::string_view keys) const;
+
+    /// 整个串能切成若干合法音节。
+    static bool isValidPinyin(std::string_view keys);
+
+    std::size_t typoCount() const { return typos_.size(); }
+
+private:
+    /// 不做缓存的切分判定。
+    static bool splitValid(std::string_view keys);
+
+    std::unordered_map<std::string, std::string> typos_;
+    std::unordered_map<char, std::string> neighbors_;
+};
+
+/// 安装路径优先，开发树兜底；都没有返回空串。
+std::string defaultSystemTyposPath();
+/// ~/.local/share/huixin/learning/typos.tsv。
+std::string defaultUserTyposPath();
+
+} // namespace huixin
