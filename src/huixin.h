@@ -1,18 +1,28 @@
 #pragma once
 
+#include "pinyin_core.h"
+
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
 
-#include <string>
+#include <cstddef>
+#include <memory>
 
 namespace huixin {
 
-/// 每个输入框独立的会话状态。M0 只保存正在敲的原始串；
-/// M1 起在这里挂拼音缓冲、证据计数与会话权重。
+class Engine;
+
+/// 每个输入框独立的会话状态。M1 只保存拼音缓冲；
+/// M4 起在这里挂会话证据与排序权重。
 class State : public fcitx::InputContextProperty {
 public:
-    std::string buffer;
+    explicit State(PinyinCore *core);
+
+    PinyinSession *session() { return session_.get(); }
+
+private:
+    std::unique_ptr<PinyinSession> session_;
 };
 
 class Engine final : public fcitx::InputMethodEngineV2 {
@@ -24,8 +34,14 @@ public:
     void reset(const fcitx::InputMethodEntry &entry,
                fcitx::InputContextEvent &event) override;
 
+    /// 候选被点选或数字键选中时统一从这里上屏。
+    void commitCandidate(fcitx::InputContext *inputContext, State *state,
+                         std::size_t index);
+
 private:
-    fcitx::Instance *instance_;
+    void updateUI(fcitx::InputContext *inputContext);
+
+    PinyinCore core_;
     fcitx::FactoryFor<State> factory_;
 };
 
