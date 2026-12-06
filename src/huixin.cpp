@@ -46,7 +46,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (state->buffer.empty()) {
             return;
         }
-        // M0：原样上屏，用来验证「按键 → 缓冲 → 提交」这条链路。
+        // M0：原样上屏（gate 测试），用来验证「按键 → 缓冲 → 提交」这条链路。
         // M1 起换成 libime 的候选与上屏。
         ic->commitString(state->buffer);
         state->buffer.clear();
