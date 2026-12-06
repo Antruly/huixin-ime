@@ -71,21 +71,31 @@ if [ -z "$(git status --porcelain)" ]; then
   fail "$task" "$issue" "$subject" "代理未产出改动" "$log"
 fi
 
-# ---- 构建门禁 + 纠错回环 ----
+# ---- 构建门禁 + 交付自检 + 纠错回环 ----
+# 构建绿了也可能是假绿：新文件没注册进 CMakeLists、VERSION 没动，都算没做完。
 build_log=""
 for attempt in 1 2 3; do
   build_log=".cc/logs/build-${task}-${ts}-${attempt}.log"
+  gate_log=".cc/logs/gate-${task}-${ts}-${attempt}.log"
   if ./scripts/build.sh >"$build_log" 2>&1; then
-    break
+    if ./scripts/check-delivery.sh origin/main >"$gate_log" 2>&1; then
+      break
+    fi
+    { echo; echo "[交付自检]"; cat "$gate_log"; } >>"$build_log"
   fi
   if [ "$attempt" -eq 3 ]; then
     tail -20 "$build_log" >&2
-    fail "$task" "$issue" "$subject" "构建失败（3 轮）" "$build_log"
+    # 把半成品留在任务分支上，工作区回干净的 main。
+    # 不这样做的话，下一个任务一开跑就撞「工作区有未提交改动」，整条队列卡死。
+    git add -A -- . ':(exclude).cc' >/dev/null 2>&1 || true
+    git commit -q -m "wip: ${task} 构建失败时的半成品（未完成，勿合）" >/dev/null 2>&1 || true
+    git switch -q main
+    fail "$task" "$issue" "$subject" "构建或交付自检未过（3 轮）" "$build_log"
   fi
   state "fixing" "$task" "$issue" "$branch" "" "build-attempt-${attempt}"
   errs=$(tail -40 "$build_log")
   set +e
-  timeout 1200 claude -p "构建失败，下面是 ./scripts/build.sh 的输出。只修编译/链接问题，不要改需求、不要动允许范围之外的文件。修完确保 ./scripts/build.sh 通过。
+  timeout 1200 claude -p "构建失败或交付自检未过，下面是 ./scripts/build.sh 的输出。只修编译/链接与自检报的问题（新文件注册进 CMakeLists、VERSION 升第三位），不要改需求、不要动允许范围之外的文件。修完确保 ./scripts/build.sh 与 ./scripts/check-delivery.sh origin/main 都通过。
 
 ${errs}" --allowedTools "Read,Write,Edit,Bash" --max-turns 60 --continue \
     --output-format stream-json --verbose >>"$log" 2>&1
