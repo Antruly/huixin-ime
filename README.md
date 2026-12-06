@@ -1,0 +1,91 @@
+<p align="center">
+  <img src="assets/icons/png/huixin-256.png" width="120" alt="会心">
+</p>
+
+<h1 align="center">会心输入法</h1>
+
+<p align="center">
+  <b>把删掉的字，捡回来。</b><br>
+  <sub>huixin IME · 一个会从你的退格里学习的 Fcitx5 拼音输入法</sub>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Antruly/huixin-ime/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Antruly/huixin-ime/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/Antruly/huixin-ime/releases"><img alt="release" src="https://img.shields.io/github/v/release/Antruly/huixin-ime?include_prereleases&label=release"></a>
+  <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-C9492F">
+  <img alt="platform" src="https://img.shields.io/badge/Ubuntu-22.04%2B-2B3442">
+</p>
+
+---
+
+## 它是什么
+
+一句话：**候选顺序跟着你这一刻想说的话走，而不是跟着词库走。**
+
+普通输入法把「你打了什么」当成全部信息。会心多看一层——**你改了什么**：
+
+| 你做的事 | 它学到的事 | 作用范围 |
+|---|---|---|
+| 打错、退格、重打 | 这个串该出什么 | 本会话，秒级生效 |
+| 上屏后又撤回改选 | 刚才那条排错了 | 本会话，强信号 |
+| 拆开打：`wai` 选「外」+ `jian` 选「检」 | `waijian` 应该出「外检」 | 本会话 → 长期 |
+| 打多了就退格 | 什么都不学（这是噪声） | — |
+| 整句删掉重写 | 什么都不学（这是改主意） | — |
+
+长期记忆只在**强信号攒够、且这个输入串本身不歧义**时才写入，30 天半衰期，可逐条撤销。
+
+## 现在到哪了
+
+**v0.1.0 · M0 完成**：Fcitx5 插件骨架可编译、可打包，按键 → 缓冲 → 上屏链路已通。
+真正的拼音候选从 M1（接入 libime）开始。
+
+## 安装
+
+只支持 **Ubuntu 22.04 及以上**，暂时只出 `.deb`（amd64）。
+
+```bash
+sudo apt install ./huixin-ime_0.1.0_amd64_ubuntu-24.04.deb
+fcitx5 -rd
+# 然后在 fcitx5 配置里添加「会心」
+```
+
+当前版本是开发骨架：输入字母会原样上屏，还没有拼音候选。别拿它日常打字。
+
+## 版本
+
+`0.1.0`：第三位是开发版本号（每次改动 +1），第二位是阶段发布号（里程碑完成 +1），第一位人工拍板。
+`0.x` 全部是 pre-release；正式可用了才会到 `1.0.0`。细则见 [`docs/VERSIONING.md`](docs/VERSIONING.md)。
+
+## 文档
+
+| 文件 | 内容 |
+|---|---|
+| [`docs/PLAN.md`](docs/PLAN.md) | 开发计划：诊断、命名、产品设计、架构、算法、里程碑、验收 |
+| [`docs/DATA-ANALYSIS.md`](docs/DATA-ANALYSIS.md) | 本机 3302 条输入日志的实测分析 |
+| [`docs/BRAND.md`](docs/BRAND.md) | 品牌与图标规范 |
+| [`docs/VERSIONING.md`](docs/VERSIONING.md) | 版本与发布规则 |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | 分支、PR、审查、合并规则 |
+
+## 三个数字
+
+实测 4 天、2652 次上屏：
+
+- 首选 **89.8%**，第 2 位 6.1%，第 3 位 2.3% —— 提升空间全在「差一位」。
+- 退格 **6.5%** + 撤回 **0.6%** —— 每 14 次上屏返工一次。
+- 9 格候选里第 4 格以后，4 天只用过 **8 次**。
+
+所以：每页 5 格、把力气押在 1→0 的跃迁、把「删完重打」当唯一可信的纠错信号。
+
+## 目录
+
+```
+src/             引擎（M0：按键 → 缓冲 → 上屏）
+data/            fcitx5 addon / inputmethod 配置
+assets/icons/    标志（SVG + 全套 PNG + 预览页）
+docs/            计划、数据、品牌、版本规则
+tools/           日志分析、图标渲染、预览生成
+```
+
+## 许可
+
+[GPL-3.0](LICENSE)。会心输入法链接 libime（LGPL-2.1）与 Fcitx5（LGPL-2.1+），运行时动态链接。

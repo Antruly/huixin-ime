@@ -1,0 +1,39 @@
+# 会心输入法 配置草案（v0.1，尚未接到代码）
+# 安装位置：~/.config/fcitx5/conf/huixin.conf
+
+[Behavior]
+PageSize=5
+DualTrack=False
+ShowSessionBadge=True
+CommitKey=space
+
+[Session]
+# 会话边界：同一 app + InputContext + 空闲 N 分钟
+IdleMinutes=5
+# 会话证据的指数衰减时间常数（秒）；180s 时 3 分钟后只剩 37%
+TauSeconds=180
+SessionBoost=0.60
+ContextWeight=0.35
+RetractPenalty=-0.50
+
+[Learning]
+SessionLearning=True
+GlobalLearning=True
+# 强信号（撤回重选 / 拆字拼装）：n_eff >= 3 且跨 >= 2 会话
+StrongThreshold=3
+StrongSessions=2
+# 弱信号：n_eff >= 8 且跨 >= 3 会话
+WeakThreshold=8
+WeakSessions=3
+# 每次加权幅度（log10）
+EtaStrong=0.30
+EtaWeak=0.08
+# 单条权重上限与半衰期
+MaxWeight=1.0
+HalfLifeDays=30
+MaxEntries=2000
+
+[Privacy]
+InputLog=False
+LogDir=~/.local/share/huixin/logs
+SkipPasswordFields=True

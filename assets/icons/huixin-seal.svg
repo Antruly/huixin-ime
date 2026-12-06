@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="会心">
+  <!-- 朱印版：README 头图 / 贴纸 / 印刷 -->
+  <rect width="1024" height="1024" rx="232" fill="#C9492F"/>
+  <rect x="46" y="46" width="932" height="932" rx="196" fill="none"
+        stroke="#F7F1E6" stroke-opacity="0.55" stroke-width="10"/>
+  <g fill="#F7F1E6">
+    <rect x="232" y="286" width="560" height="76" rx="38"/>
+    <rect x="240" y="406" width="544" height="76" rx="38"/>
+    <rect x="248" y="524" width="528" height="76" rx="38"/>
+    <rect x="344" y="638" width="336" height="278" rx="12" fill="none"
+          stroke="#F7F1E6" stroke-width="76"/>
+  </g>
+  <rect x="474" y="136" width="76" height="106" rx="38" fill="#C9492F"/>
+</svg>

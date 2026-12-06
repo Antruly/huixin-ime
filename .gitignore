@@ -1,0 +1,11 @@
+build/
+build-*/
+dist/
+*.deb
+*.tar.gz
+*.o
+*.so
+compile_commands.json
+.cache/
+.idea/
+.vscode/

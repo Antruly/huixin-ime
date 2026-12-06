@@ -1,0 +1,83 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: verify tag
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: tag 必须等于 VERSION
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          ver=$(cat VERSION)
+          echo "tag=$tag VERSION=$ver"
+          [ "$tag" = "$ver" ] || { echo "::error::tag 与 VERSION 不一致"; exit 1; }
+
+  build:
+    name: build (${{ matrix.os }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake fcitx5 libfcitx5core-dev
+      - name: 构建并打包
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+          cmake --build build --parallel "$(nproc)"
+          (cd build && cpack -G DEB)
+          mkdir -p dist
+          # 按发行版命名，避免两个包同名互相覆盖
+          for f in build/*.deb; do
+            cp "$f" "dist/huixin-ime_$(cat VERSION)_$(dpkg --print-architecture)_${{ matrix.os }}.deb"
+          done
+          ls -l dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.os }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: 生成校验和
+        run: |
+          set -euo pipefail
+          ls -l dist
+          (cd dist && sha256sum *.deb | tee SHA256SUMS)
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          args=(--title "$tag" --generate-notes)
+          case "$tag" in
+            v0.*) args+=(--prerelease);;
+          esac
+          gh release create "$tag" dist/*.deb dist/SHA256SUMS "${args[@]}"

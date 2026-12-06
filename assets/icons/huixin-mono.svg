@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="会心">
+  <!-- 单色版：托盘/面板用，颜色继承 currentColor -->
+  <g fill="currentColor">
+    <rect x="232" y="276" width="560" height="76" rx="38"/>
+    <rect x="240" y="396" width="544" height="76" rx="38"/>
+    <rect x="248" y="514" width="528" height="76" rx="38"/>
+    <rect x="344" y="618" width="336" height="288" rx="12" fill="none"
+          stroke="currentColor" stroke-width="76"/>
+    <rect x="474" y="126" width="76" height="106" rx="38"/>
+  </g>
+</svg>

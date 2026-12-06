@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake fcitx5 libfcitx5core-dev
+      - name: 配置
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+      - name: 编译
+        run: cmake --build build --parallel "$(nproc)"
+      - name: 打包 deb
+        working-directory: build
+        run: cpack -G DEB
+      - name: 校验 deb 内容与版本
+        run: |
+          set -euo pipefail
+          deb=$(ls build/*.deb)
+          echo "产物: $deb"
+          dpkg-deb -c "$deb" | grep -q 'fcitx5/libhuixin.so'
+          dpkg-deb -c "$deb" | grep -q 'fcitx5/addon/huixin-addon.conf'
+          dpkg-deb -c "$deb" | grep -q 'fcitx5/inputmethod/huixin.conf'
+          dpkg-deb -c "$deb" | grep -q 'hicolor/48x48/apps/huixin.png'
+          dpkg-deb -f "$deb" Version | grep -qx "$(cat VERSION)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: huixin-deb-${{ matrix.os }}
+          path: build/*.deb
+          if-no-files-found: error
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: VERSION 必须是 X.Y.Z
+        run: |
+          set -euo pipefail
+          v=$(cat VERSION)
+          echo "VERSION=$v"
+          [[ "$v" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            || { echo "::error::VERSION 必须形如 0.1.0"; exit 1; }
+      - name: 源码不得有行尾空白或制表符
+        run: |
+          set -euo pipefail
+          if git grep -nP '[ \t]+$' -- '*.cpp' '*.h' 'CMakeLists.txt' '*.cmake'; then
+            echo "::error::存在行尾空白"; exit 1
+          fi
+          if git grep -nP '\t' -- '*.cpp' '*.h'; then
+            echo "::error::源码使用制表符，请用 4 空格"; exit 1
+          fi
+
+  version-bump:
+    name: version-bump
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 代码改动必须带上 VERSION 变更
+        run: |
+          set -euo pipefail
+          base=$(git merge-base "origin/${{ github.base_ref }}" HEAD)
+          changed=$(git diff --name-only "$base" HEAD)
+          echo "$changed"
+          if echo "$changed" | grep -qE '^(src/|data/|assets/icons/png/|CMakeLists.txt)'; then
+            if git diff --quiet "$base" HEAD -- VERSION; then
+              echo "::error::代码有改动但 VERSION 未变更，见 docs/VERSIONING.md"
+              exit 1
+            fi
+          fi

@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.16)
+
+# 版本号唯一来源：仓库根目录的 VERSION 文件（见 docs/VERSIONING.md）
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" HUIXIN_VERSION_RAW)
+string(STRIP "${HUIXIN_VERSION_RAW}" HUIXIN_VERSION)
+project(huixin VERSION ${HUIXIN_VERSION} LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
+endif()
+
+include(GNUInstallDirs)
+
+find_package(Fcitx5Core REQUIRED)
+
+add_library(huixin MODULE
+  src/huixin.cpp
+  src/huixin.h
+)
+target_link_libraries(huixin PRIVATE Fcitx5::Core)
+target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
+target_compile_options(huixin PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
+
+configure_file(data/huixin-addon.conf.in
+               "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/addon)
+install(FILES data/huixin.conf
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
+
+foreach(size 48 128 256)
+  install(FILES assets/icons/png/huixin-${size}.png
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
+          RENAME huixin.png)
+endforeach()
+
+# ---- 打包：只出 deb ----
+execute_process(COMMAND dpkg --print-architecture
+                OUTPUT_VARIABLE HUIXIN_DEB_ARCH
+                OUTPUT_STRIP_TRAILING_WHITESPACE)
+
+set(CPACK_PACKAGE_NAME "huixin-ime")
+set(CPACK_PACKAGE_VENDOR "zhuweiye")
+set(CPACK_PACKAGE_CONTACT "zhuweiye <61441059+Antruly@users.noreply.github.com>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "会心输入法 — 会从你的退格里学习的 Fcitx5 拼音输入法")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_PACKAGE_FILE_NAME "${CPACK_PACKAGE_NAME}_${PROJECT_VERSION}_${HUIXIN_DEB_ARCH}")
+set(CPACK_GENERATOR "DEB")
+set(CPACK_DEBIAN_PACKAGE_NAME "huixin-ime")
+set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${HUIXIN_DEB_ARCH}")
+set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
+set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "zhuweiye <61441059+Antruly@users.noreply.github.com>")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "fcitx5 (>= 5.0.0)")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+
+include(CPack)
