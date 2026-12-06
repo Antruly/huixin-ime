@@ -24,15 +24,46 @@
    - 会话证据表：候选文本 → 累积权重与最近时间，`w_ev = Σ exp(-(t-t_i)/180s)`；
    - 打分 `S = s_norm + 0.20·B_src + 0.60·B_sess - 0.50·B_pen`，`B_sess = 1-exp(-w_ev/60)`；
    - 对外只暴露：`observe(信号)`、`rank(基础列表)`、`evidenceCount()`、`reset()`。
+   - **`CMakeLists.txt` 里把 `src/session_rank.cpp` 加进 `huixin-core` 的源文件列表**。
+     新文件不注册就不会被编译，构建照样「通过」——这种通过不算数，见文末检查表。
 3. `src/huixin.cpp`：采集四类信号（前缀截断只记不学、retype、retract、split），
    维护 run 与 `abandoned`，整句删除 > 8 字直接丢。时间用 `steady_clock`。
-4. `src/pinyin_core.cpp`：`PinyinSession` 拿到重排后的列表；没有证据时返回原列表，
-   **逐条与关闭学习一致**（硬条件）。同分保持原顺序。
+   `SessionRanker` 挂到每个 `InputContext` 的会话状态上，`reset` / 失焦 / 切应用 / 空闲 5 分钟清空。
+4. `src/pinyin_core.cpp`：`SessionRanker` 作为 `PinyinSession` 的成员，在 `candidates()`
+   返回前调用 `rank()`；没有证据时返回原列表，**逐条与关闭学习一致**（硬条件）。同分保持原顺序。
+   这个文件只允许动 `candidates()` 及其新增的成员，**不许改任何常量值**。
 5. `tools/session_probe.cpp` → `huixin-session-probe`，按 `.github/issues/M4.md` 第 4 条实现
    `--trace` / `--cases`，带可注入的虚拟时钟（`idle`），退出码 0/1/3。
    走插件同一套代码，不要在 probe 里另写判定。写 `tests/session/cases.tsv`：
    issue 里三条用例 + 四条 baseline（`nihao`、`zhongguo`、`de`、`shi`）。
+   **`CMakeLists.txt` 里 `add_executable(huixin-session-probe tools/session_probe.cpp)`，
+   链接 `huixin-core` 与 LibIME 的 Pinyin 目标，并随 deb 安装到 `/usr/bin`**（看现有 `huixin-probe` 怎么写的，照着来）。
 6. `VERSION` 改 `0.1.4`。
+
+## 交付检查表（缺一条就算没做完，提交前自己逐条跑）
+
+```bash
+# 1. 新代码真的进了构建：两个符号都要有输出
+grep -n 'session_rank\|session_probe' CMakeLists.txt
+# 2. 重排真的接上了：results 不能为空
+grep -rn 'SessionRanker' src/pinyin_core.cpp src/huixin.cpp
+# 3. 版本真的改了
+cat VERSION                      # 必须是 0.1.4
+# 4. 产物真的存在
+./scripts/build.sh && ls -l build/huixin-session-probe
+# 5. 用例真的跑过
+./build/huixin-session-probe --cases tests/session/cases.tsv; echo "exit=$?"   # 必须 exit=0，输出无 FAIL
+# 6. 包里有东西
+./scripts/build.sh --deb && dpkg-deb -c build/huixin-ime_0.1.4_*.deb | grep -E 'libhuixin\.so|huixin-addon\.conf|huixin\.conf|huixin-session-probe'
+```
+
+任何一条没有预期输出，就继续改，不要提交。
+
+## 明确禁止
+
+- 不要改 `kMaxCandidates`、`kMaxDecodedVariants` 这类与本任务无关的常量。
+- 不要只新增文件而不接进 `CMakeLists.txt`；没编译的代码等于没写。
+- 不要用「构建通过」当完成证据——构建通过不代表新代码被编译。
 
 ## 硬规则
 
