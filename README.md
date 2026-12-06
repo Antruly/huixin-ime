@@ -64,6 +64,8 @@ fcitx5 -rd
 | [`docs/DATA-ANALYSIS.md`](docs/DATA-ANALYSIS.md) | 本机 3302 条输入日志的实测分析 |
 | [`docs/BRAND.md`](docs/BRAND.md) | 品牌与图标规范 |
 | [`docs/VERSIONING.md`](docs/VERSIONING.md) | 版本与发布规则 |
+| [`docs/DEVELOPMENT-PROCESS.md`](docs/DEVELOPMENT-PROCESS.md) | issue → PR → 审查 → 合并 → 阶段发版 |
+| [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md) | 阶段发版检查单（含 7 条真机验收） |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | 分支、PR、审查、合并规则 |
 
 ## 三个数字

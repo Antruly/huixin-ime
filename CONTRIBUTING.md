@@ -1,6 +1,8 @@
 # 贡献指南
 
-本项目对**所有**改动走同一条路：分支 → PR → CI 全绿 → 审查 → 合并。`main` 受保护，直推会被拒绝。
+本项目对**所有**改动走同一条路：**issue → 分支 → PR → CI 全绿 → 审查 → 合并**。`main` 受保护，直推会被拒绝。
+
+先有 issue 再写代码。需求写在阶段 issue 里（`[M1]`、`[M2]`…），PR 正文用 `Closes #N` 关联；没有 issue 的功能不做。
 
 ## 1. 分支
 
@@ -59,9 +61,10 @@ git config user.email 61441059+Antruly@users.noreply.github.com
 
 「应该可以」「已修复」不算。
 
-## 6. 版本号
+## 6. 版本号与发版
 
-见 [`docs/VERSIONING.md`](docs/VERSIONING.md)。摘要：动了代码就 `Z` +1；阶段完成 `Y` +1、`Z` 归零；`X` 只能人工拍板。
+见 [`docs/VERSIONING.md`](docs/VERSIONING.md) 与 [`docs/RELEASE-CHECKLIST.md`](docs/RELEASE-CHECKLIST.md)。
+摘要：动了代码就 `Z` +1；`Y` 只在**阶段全部 issue 关闭且真机验收逐条通过**后 +1；`X` 只能人工拍板。
 
 ## 7. 单人维护期的审查
 
