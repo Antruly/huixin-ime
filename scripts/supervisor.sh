@@ -34,7 +34,8 @@ task=$(echo "$task" | xargs); issue=$(echo "$issue" | xargs); subject=$(echo "$s
 TASKFILE=".cc/${task}"
 [ -f "$TASKFILE" ] || fail "$task" "$issue" "$subject" "任务文件不存在"
 
-if [ -n "$(git status --porcelain)" ]; then
+# .cc/ 下是运行态（队列、状态、日志），不算工作区改动。
+if [ -n "$(git status --porcelain -- . ':(exclude).cc')" ]; then
   fail "$task" "$issue" "$subject" "工作区有未提交改动"
 fi
 
@@ -93,7 +94,7 @@ msg=$(mktemp)
   echo
   grep -E "Built target|Linking" "$build_log" | tail -2 || true
 } >"$msg"
-git add -A
+git add -A -- . ':(exclude).cc'
 git commit -q -F "$msg"
 sha=$(git rev-parse --short HEAD)
 

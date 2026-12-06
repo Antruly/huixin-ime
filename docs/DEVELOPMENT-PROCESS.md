@@ -33,7 +33,7 @@
 |---|---|
 | 需求全文 | GitHub issue（`.github/issues/M*.md` 是源文件，改完再 `gh issue edit --body-file`） |
 | 任务拆解 | `.cc/task-*.md`（进仓库，可 review） |
-| 队列 | `.cc/queue.txt`，一行一个任务：`任务文件|issue 号|提交标题` |
+| 队列 | `.cc/queue.txt`，一行一个任务：`任务文件|issue 号|提交标题`。本地运行态，不入库；任务内容以入库的 `.cc/task-*.md` 为准 |
 | 开发过程 | PR 的 commit 与 CI 运行记录 |
 | 失败 | `.cc/failed.txt`（任务、原因、日志路径），**不删** |
 | 阶段验收 | `docs/verification/vX.Y.Z.md`（真机原始输出） |
