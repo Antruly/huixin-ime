@@ -45,7 +45,7 @@ const char *const kModelPaths[] = {
 };
 
 /// 候选条数上限。每页仍是 5。
-constexpr std::size_t kMaxCandidates = 20;
+constexpr std::size_t kMaxCandidates = 200;
 
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
