@@ -9,9 +9,10 @@
 #include <libime/pinyin/pinyindictionary.h>
 #include <libime/pinyin/pinyinime.h>
 
-// 纠错标记从 libime 1.1.7 才有；老的 1.0.x 上候选一律不算纠错。
+// 纠错档从 libime 1.1.7 才有；老的 1.0.x 上只用内置邻键表。
 #if __has_include(<libime/pinyin/pinyincorrectionprofile.h>)
 #define HUIXIN_HAS_PINYIN_CORRECTION 1
+#include <libime/pinyin/pinyincorrectionprofile.h>
 #endif
 
 #include <exception>
@@ -19,6 +20,8 @@
 #include <iterator>
 #include <memory>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace huixin {
@@ -40,6 +43,22 @@ const char *const kModelPaths[] = {
     "/usr/share/libime/zh_CN.lm",
     "/usr/lib/x86_64-linux-gnu/libime/zh_CN.lm",
 };
+
+/// 候选条数上限。每页仍是 5。
+constexpr std::size_t kMaxCandidates = 20;
+
+/// 每次按键最多解码几个修正串。再多就是白花时间。
+constexpr std::size_t kMaxDecodedVariants = 2;
+
+/// 每个修正串最多取几条候选。留一页，其余名额给原始串，
+/// 免得修键把词库候选整个挤掉。
+constexpr std::size_t kPerVariantCandidates = 5;
+
+/// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
+constexpr std::size_t kMaxRepairableKeys = 16;
+
+/// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
+constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
@@ -101,8 +120,7 @@ PinyinCore::PinyinCore() {
 
         ime_ = std::make_shared<libime::PinyinIME>(std::move(dict),
                                                    std::move(model));
-        FCITX_INFO() << "拼音词库: " << dictPath
-                     << " 语言模型: "
+        FCITX_INFO() << "拼音词库: " << dictPath << " 语言模型: "
                      << (modelPath.empty() ? "libime 默认" : modelPath);
     } catch (const std::exception &e) {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
@@ -112,13 +130,42 @@ PinyinCore::PinyinCore() {
 
 PinyinCore::~PinyinCore() = default;
 
-PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime)
-    : ime_(std::move(ime)) {
+void PinyinCore::setupCorrection() {
+    // 敲错表启动时读一次，按键路径上只查内存。
+    corrector_.load(defaultSystemTyposPath(), defaultUserTyposPath());
+
+#ifdef HUIXIN_HAS_PINYIN_CORRECTION
+    std::unordered_map<char, std::string> neighbors;
+    if (ime_) {
+        auto profile = std::make_shared<libime::PinyinCorrectionProfile>(
+            libime::BuiltinPinyinCorrectionProfile::Qwerty);
+        // 只借邻键表，不打开 FuzzyFlag::Correction：
+        // 打开后 de / shi 这类合法串的候选集也会变，破坏不回归条件。
+        for (const auto &[from, to] : profile->correctionMap()) {
+            neighbors.emplace(from, std::string(to.begin(), to.end()));
+        }
+        ime_->setCorrectionProfile(std::move(profile));
+    }
+    corrector_.setNeighborMap(neighbors);
+    FCITX_INFO() << "纠错档: libime Qwerty, 敲错表 " << corrector_.typoCount()
+                 << " 条";
+#else
+    corrector_.setNeighborMap({});
+    FCITX_INFO() << "纠错档: 内置邻键表, 敲错表 " << corrector_.typoCount()
+                 << " 条";
+#endif
+}
+
+PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
+                             const Corrector *corrector)
+    : ime_(std::move(ime)), corrector_(corrector) {
     if (!ime_) {
         return;
     }
     context_ = std::make_unique<libime::PinyinContext>(ime_.get());
     context_->setMaxSentenceLength(35);
+    scratch_ = std::make_unique<libime::PinyinContext>(ime_.get());
+    scratch_->setMaxSentenceLength(35);
 }
 
 PinyinSession::~PinyinSession() = default;
@@ -152,6 +199,7 @@ bool PinyinSession::backspace() {
 
 void PinyinSession::clear() {
     keys_.clear();
+    variants_.clear();
     if (!context_) {
         return;
     }
@@ -159,40 +207,103 @@ void PinyinSession::clear() {
     cacheValid_ = false;
 }
 
+void PinyinSession::decodeInto(const std::string &keys, bool correction,
+                               const std::string &rule,
+                               std::vector<Candidate> &out) const {
+    if (!scratch_) {
+        return;
+    }
+    // 解码前先过一遍解析：整串切不成音节的串，解码只会给出逐字结果。
+    if (!Corrector::isValidPinyin(keys)) {
+        return;
+    }
+    scratch_->clear();
+    if (!scratch_->type(keys)) {
+        return;
+    }
+    const auto &results = scratch_->candidates();
+    const std::size_t take = std::min<std::size_t>(
+        {results.size(), kPerVariantCandidates, kMaxCandidates - out.size()});
+    for (std::size_t i = 0; i < take; ++i) {
+        out.push_back(Candidate{results[i].toString(),
+                                correction || hasCorrection(results[i]),
+                                results[i].size() > 1, rule, keys});
+    }
+}
+
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (!context_) {
         cache_.clear();
+        originIndex_.clear();
         cacheValid_ = true;
         return cache_;
     }
     if (!cacheValid_) {
-        const auto &results = context_->candidates();
         cache_.clear();
-        cache_.reserve(results.size());
-        for (const auto &result : results) {
-            cache_.push_back(Candidate{result.toString(),
-                                       hasCorrection(result),
-                                       result.size() > 1});
+        originIndex_.clear();
+        variants_.clear();
+
+        // 合法串不修；只有不合法或命中敲错表才进修键。
+        if (corrector_ && keys_.size() <= kMaxRepairableKeys &&
+            corrector_->shouldRepair(keys_)) {
+            for (const auto &variant : corrector_->variants(keys_)) {
+                variants_.push_back(variant);
+                if (variants_.size() >= kMaxDecodedVariants) {
+                    break;
+                }
+            }
+        }
+        std::unordered_set<std::string> seen;
+        for (const auto &variant : variants_) {
+            const std::size_t before = cache_.size();
+            decodeInto(variant.keys, true, ruleName(variant.rule), cache_);
+            for (std::size_t i = before; i < cache_.size(); ++i) {
+                originIndex_.push_back(kCorrectionItem);
+                seen.insert(cache_[i].text);
+            }
+        }
+
+        // 原始串候选接在后面，按文本去重。
+        const auto &results = context_->candidates();
+        const std::size_t room = kMaxCandidates - cache_.size();
+        std::size_t added = 0;
+        for (std::size_t i = 0; i < results.size() && added < room; ++i) {
+            std::string text = results[i].toString();
+            if (!seen.insert(text).second) {
+                continue;
+            }
+            cache_.push_back(Candidate{std::move(text),
+                                       hasCorrection(results[i]),
+                                       results[i].size() > 1, "", keys_});
+            originIndex_.push_back(i);
+            ++added;
+        }
+        // 修正候选本身也可能超过 20 条，截断。
+        if (cache_.size() > kMaxCandidates) {
+            cache_.resize(kMaxCandidates);
+            originIndex_.resize(kMaxCandidates);
         }
         cacheValid_ = true;
     }
     return cache_;
 }
 
-void PinyinSession::select(std::size_t idx) {
-    if (!context_ || idx >= context_->candidates().size()) {
-        return;
+bool PinyinSession::select(std::size_t idx, std::string &text) {
+    if (!context_ || idx >= candidates().size()) {
+        return false;
     }
-    context_->select(idx);
-    cacheValid_ = false;
-}
-
-bool PinyinSession::selected() const {
-    return context_ && context_->selected();
-}
-
-std::string PinyinSession::selectedSentence() const {
-    return context_ ? context_->selectedSentence() : std::string();
+    const std::size_t origin = originIndex_[idx];
+    if (origin != kCorrectionItem) {
+        context_->select(origin);
+        if (!context_->selected()) {
+            return false;
+        }
+        text = context_->selectedSentence();
+        return true;
+    }
+    // 修正串的候选直接上屏，原始缓冲随后由调用方清掉。
+    text = cache_[idx].text;
+    return true;
 }
 
 std::string PinyinSession::preedit() const {

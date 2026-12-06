@@ -33,15 +33,28 @@ if(HUIXIN_LIBIME_INCLUDE_DIR)
                         "${HUIXIN_LIBIME_INCLUDE_DIR}")
 endif()
 
+# 引擎的编解码与修键部分，插件和 probe 共用。
+add_library(huixin-core STATIC
+  src/correction.cpp
+  src/correction.h
+  src/pinyin_core.cpp
+  src/pinyin_core.h
+)
+target_link_libraries(huixin-core PUBLIC LibIME::Pinyin)
+target_compile_options(huixin-core PRIVATE -Wall -Wextra)
+set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
+target_compile_definitions(huixin-core PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_library(huixin MODULE
   src/huixin.cpp
   src/huixin.h
   src/log.cpp
   src/log.h
-  src/pinyin_core.cpp
-  src/pinyin_core.h
 )
-target_link_libraries(huixin PRIVATE Fcitx5::Core LibIME::Pinyin
+target_link_libraries(huixin PRIVATE huixin-core Fcitx5::Core LibIME::Pinyin
                       Threads::Threads)
 target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
@@ -54,12 +67,25 @@ target_compile_options(huixin-replay PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-replay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 验收工具：--keys / --cases。
+add_executable(huixin-probe tools/probe.cpp)
+target_link_libraries(huixin-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-probe PRIVATE -Wall -Wextra)
+# 构建树里直接跑 probe 时也能找到 data/typos.tsv，不依赖当前目录。
+target_compile_definitions(huixin-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/addon)
 install(FILES data/huixin.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
+install(FILES data/typos.tsv
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
 foreach(size 48 128 256)
   install(FILES assets/icons/png/huixin-${size}.png

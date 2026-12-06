@@ -1,0 +1,40 @@
+# 敲错表：敲的<TAB>要的。`#` 开头是注释。
+# 来源：docs/DATA-ANALYSIS.md §7 观测到的类别，脱敏后整理。
+# 韵母内相邻字母换位
+dogn	dong
+cogn	cong
+togn	tong
+yogn	yong
+gogn	gong
+zhogn	zhong
+laing	liang
+chaun	chuan
+hau	hua
+# 多打一个字母
+biu	bu
+enng	neng
+huiu	hui
+jiaoi	jiao
+meii	mei
+sehng	sheng
+tjai	tai
+# 少打一个字母
+be	bei
+qun	quan
+zhen	zheng
+zjei	zhei
+jaing	jing
+# 邻键 / 手滑
+jd	ji
+jh	ji
+fj	fu
+xn	xu
+ly	li
+yx	yi
+zlai	zai
+ek	ke
+ic	ci
+ux	xu
+uzo	zuo
+xeu	xue
+yoi	you
