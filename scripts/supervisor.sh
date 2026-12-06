@@ -34,6 +34,15 @@ task=$(echo "$task" | xargs); issue=$(echo "$issue" | xargs); subject=$(echo "$s
 TASKFILE=".cc/${task}"
 [ -f "$TASKFILE" ] || fail "$task" "$issue" "$subject" "任务文件不存在"
 
+# issue 已关说明这个任务已经做完了（多半是重复入队），不要再烧一轮代理。
+issue_state=$(gh issue view "$issue" -R "$GH_REPO_NAME" --json state -q .state 2>/dev/null || true)
+if [ "$issue_state" = "CLOSED" ]; then
+  sed -i '1d' "$QUEUE"
+  state "skipped" "$task" "$issue" "" "" "issue 已关闭"
+  printf '会心开发跳过：%s 对应的 issue #%s 已关闭，出队不重跑。\n' "$task" "$issue"
+  exit 0
+fi
+
 # .cc/ 下是运行态（队列、状态、日志），不算工作区改动。
 if [ -n "$(git status --porcelain -- . ':(exclude).cc')" ]; then
   fail "$task" "$issue" "$subject" "工作区有未提交改动"
