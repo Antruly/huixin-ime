@@ -9,3 +9,9 @@ compile_commands.json
 .cache/
 .idea/
 .vscode/
+
+# 调度运行时
+.cc/state.json
+.cc/logs/
+.cc/blocked/
+.cc/failed.txt
