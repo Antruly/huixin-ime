@@ -1,13 +1,18 @@
 #pragma once
 
+#include "log.h"
 #include "pinyin_core.h"
 
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
 
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 namespace huixin {
 
@@ -20,6 +25,26 @@ public:
     explicit State(PinyinCore *core);
 
     PinyinSession *session() { return session_.get(); }
+
+    /// 丢掉日志相关的状态。切换输入框、失焦时用。
+    void resetLogState();
+
+    // ---- 事件日志用，不参与排序 ----
+    /// 本次输入的起点，上屏时算 ms。
+    std::chrono::steady_clock::time_point composeStart;
+    bool composing = false;
+
+    /// 上一次上屏，用来判断退格重打 / 撤回重选。
+    std::string lastCommitText;
+    std::uint64_t lastCommitId = 0;
+    std::chrono::steady_clock::time_point lastCommitAt;
+    bool hasLastCommit = false;
+
+    /// 退格删掉上次上屏之后挂起，等下一次上屏再定性。
+    bool retractPending = false;
+    std::string retractText;
+    std::uint64_t retractOf = 0;
+    std::chrono::steady_clock::time_point retractAt;
 
 private:
     std::unique_ptr<PinyinSession> session_;
@@ -41,8 +66,17 @@ public:
 private:
     void updateUI(fcitx::InputContext *inputContext);
 
+    /// 上屏记录，以及顺带判定的 retype / retract。
+    void logCommit(fcitx::InputContext *inputContext, State *state,
+                   std::size_t index, const std::string &text,
+                   const std::string &keys, const std::string &pinyin,
+                   const std::vector<std::string> &top, bool corrected,
+                   bool sentence);
+
     PinyinCore core_;
     fcitx::FactoryFor<State> factory_;
+    EventLog eventLog_;
+    std::uint64_t nextCommitId_ = 1;
 };
 
 } // namespace huixin
