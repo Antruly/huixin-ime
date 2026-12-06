@@ -15,9 +15,20 @@
 
 **不要**动 `docs/`、`assets/`、`.github/`、`scripts/`、`tests/replay/`、`data/`。
 
+## 已知基线（本机实测，别自己另立标准）
+
+先跑 `./scripts/build.sh`，再用 `./build/huixin-probe --keys <串>` 抽验两三条。对不上就在输出里说明并停下，
+不要改验收、不要改常量。
+
+- `shijie`：0 世界、1 时节
+- `shijian`：0 时间、1 实践、2 事件
+- `sj`：0 时间、…、7 事件
+- `jian` 前 20 条里没有「检」；`waijian` 的 0/1 是 外间/外键，**没有「外检」**。
+  PLAN 里的 `waijian → 外检` 是示意，要等 M5 有用户词库才可能出现。本阶段验收用 `shijian → 事件`。
+
 ## 步骤
 
-1. 先跑 `./scripts/build.sh` 确认基线能编译。当前 `src/` 有 huixin、pinyin_core、correction、log 四组，
+1. 跑 `./scripts/build.sh` 确认基线能编译。当前 `src/` 有 huixin、pinyin_core、correction、log 四组，
    M3 的 `Corrector` 在 `PinyinCore` 里，候选合并见 `src/pinyin_core.cpp` 的 `candidates()`。
 2. `src/session_rank.{h,cpp}`：
    - 会话键 = (app_id, InputContext*, 空闲 < 5 min)，一个 InputContext 一份；
@@ -27,18 +38,94 @@
    - **`CMakeLists.txt` 里把 `src/session_rank.cpp` 加进 `huixin-core` 的源文件列表**。
      新文件不注册就不会被编译，构建照样「通过」——这种通过不算数，见文末检查表。
 3. `src/huixin.cpp`：采集四类信号（前缀截断只记不学、retype、retract、split），
-   维护 run 与 `abandoned`，整句删除 > 8 字直接丢。时间用 `steady_clock`。
+   维护 run 与 `abandoned`，整句删除 > 8 字直接丢**并结束当前会话（证据清零）**。时间用 `steady_clock`。
    `SessionRanker` 挂到每个 `InputContext` 的会话状态上，`reset` / 失焦 / 切应用 / 空闲 5 分钟清空。
 4. `src/pinyin_core.cpp`：`SessionRanker` 作为 `PinyinSession` 的成员，在 `candidates()`
    返回前调用 `rank()`；没有证据时返回原列表，**逐条与关闭学习一致**（硬条件）。同分保持原顺序。
    这个文件只允许动 `candidates()` 及其新增的成员，**不许改任何常量值**。
 5. `tools/session_probe.cpp` → `huixin-session-probe`，按 `.github/issues/M4.md` 第 4 条实现
    `--trace` / `--cases`，带可注入的虚拟时钟（`idle`），退出码 0/1/3。
-   走插件同一套代码，不要在 probe 里另写判定。写 `tests/session/cases.tsv`：
-   issue 里三条用例 + 四条 baseline（`nihao`、`zhongguo`、`de`、`shi`）。
+   走插件同一套代码，不要在 probe 里另写判定。TSV 指令在 issue 表格之外另加两条：
+
+   - `delete <n>`：模拟一次删掉 n 个已上屏字符，走与会话同一套「整句删除」判定（n > 8 结束会话、清零证据）。
+   - `expect-list <文本,...>`：按顺序断言当前整条候选列表（逗号分隔），用于回归用例。
+
+   `tests/session/cases.tsv` 就按下面这份写（制表符分隔，`#` 开头是注释）：
+
+   ```text
+   case	退格重打
+   type	shijie
+   backspace	6
+   idle	500
+   type	shijie
+   select	1
+   idle	500
+   type	shijie
+   expect-top1	时节
+
+   case	拆字全拼
+   type	shijian
+   backspace	7
+   idle	500
+   type	shi
+   select	3
+   type	jian
+   select	1
+   idle	500
+   type	shijian
+   expect-top1	事件
+
+   case	拆字简拼
+   type	sj
+   backspace	2
+   idle	500
+   type	shi
+   select	3
+   type	jian
+   select	1
+   idle	500
+   type	sj
+   expect-top1	事件
+
+   case	整句删除
+   type	shijie
+   backspace	6
+   idle	500
+   type	shijie
+   select	0
+   delete	12
+   expect-empty-evidence
+
+   case	baseline-nihao
+   type	nihao
+   expect-list	你好,拟好,你,拟,泥,逆,腻,呢,尼,倪,祢,溺,铌,伱,匿,昵,妮,睨,霓,坭
+
+   case	baseline-zhongguo
+   type	zhongguo
+   expect-list	中国,中过,种果,种过,中,种,重,终,众,钟,肿,忠,冢,盅,仲,忪,夂,衷,踵,锺
+
+   case	baseline-de
+   type	de
+   expect-list	的,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,㝵,㥁,䙸
+
+   case	baseline-shi
+   type	shi
+   expect-list	是,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始
+   ```
+
    **`CMakeLists.txt` 里 `add_executable(huixin-session-probe tools/session_probe.cpp)`，
    链接 `huixin-core` 与 LibIME 的 Pinyin 目标，并随 deb 安装到 `/usr/bin`**（看现有 `huixin-probe` 怎么写的，照着来）。
 6. `VERSION` 改 `0.1.4`。
+
+## 拆字拼装的口径（issue 里这条已改写，照这个实现）
+
+`sim` = 音节序列最长公共子序列长度 / 较长者长度。触发：`now - a.ts < 20s`、同 run、目标文本长度 ≥ 2，
+且满足下面任一条：
+
+- 全拼 `sim >= 0.85`，置信度按 `sim`（完全相等记 0.95）；
+- 放弃的串与 run 文本首字母序列全等（简拼，如 `sj` 对 `shi'jian`），置信度 0.6。
+
+一个 run 最多产出一条 split。
 
 ## 交付检查表（缺一条就算没做完，提交前自己逐条跑）
 
@@ -51,8 +138,8 @@ grep -rn 'SessionRanker' src/pinyin_core.cpp src/huixin.cpp
 cat VERSION                      # 必须是 0.1.4
 # 4. 产物真的存在
 ./scripts/build.sh && ls -l build/huixin-session-probe
-# 5. 用例真的跑过
-./build/huixin-session-probe --cases tests/session/cases.tsv; echo "exit=$?"   # 必须 exit=0，输出无 FAIL
+# 5. 用例真的跑过：8 条全 PASS，退出码 0
+./build/huixin-session-probe --cases tests/session/cases.tsv; echo "exit=$?"
 # 6. 包里有东西
 ./scripts/build.sh --deb && dpkg-deb -c build/huixin-ime_0.1.4_*.deb | grep -E 'libhuixin\.so|huixin-addon\.conf|huixin\.conf|huixin-session-probe'
 ```
@@ -61,9 +148,12 @@ cat VERSION                      # 必须是 0.1.4
 
 ## 明确禁止
 
-- 不要改 `kMaxCandidates`、`kMaxDecodedVariants` 这类与本任务无关的常量。
+- 不要改 `kMaxCandidates`、`kMaxDecodedVariants` 这类与本任务无关的常量。候选不够就换用例，
+  不许把列表撑大来凑验收。
 - 不要只新增文件而不接进 `CMakeLists.txt`；没编译的代码等于没写。
 - 不要用「构建通过」当完成证据——构建通过不代表新代码被编译。
+- **不要读 `.cc/` 下的队列、状态、日志**。那是调度器的运行态，上一轮有人翻历史日志把自己带偏了。
+  只读任务单、issue、`docs/`、源码。
 
 ## 硬规则
 
@@ -80,5 +170,5 @@ cat VERSION                      # 必须是 0.1.4
 2. `./scripts/build.sh` 最后 5 行
 3. `./build/huixin-session-probe --trace tests/session/cases.tsv` 的原始输出（可截取到每条用例的前若干步）
 4. `./build/huixin-session-probe --cases tests/session/cases.tsv` 的原始输出与 `echo $?`
-5. `./scripts/build.sh --deb` 后 `dpkg-deb -c` 里与 libhuixin.so、两个 conf、huixin-session-probe 相关的行
+5. `./scripts/build.sh --deb` 后 `dpkg-deb -c` 里与 `libhuixin.so`、两个 conf、`huixin-session-probe` 相关的行
 6. 取舍说明（20 行以内）：各信号权重怎么定、哪些信号故意不收、为什么同分不换序
