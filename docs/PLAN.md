@@ -291,7 +291,7 @@ waijian	外检	0.31	3	2	2026-12-07T01:12:03	2026-12-07T02:20:11	split
 ### 4.5 事件日志（对齐 Q，便于回放）
 
 ```json
-{"t":"2026-12-07T02:22:21+08:00","event":"commit","id":830,"app":"hermes-webapp.desktop",
+{"t":"2026-12-07T02:22:21+08:00","event":"commit","id":830,"app":"editor.desktop",
  "keys":"tubiao","pinyin":"tu'biao","ts_key":[120,231,318,402,455,510],
  "preedit":"tu'biao","text":"图标","index":0,
  "top":["图标","图表","📈","📉","土表","图表显示","图标设计","秃笔","图"],
@@ -499,9 +499,9 @@ huixin-ime/
 └── docs/
 ```
 
-### C. 交给 Claude Code 的启动提示词（M0–M2）
+### C. 编码任务提示词（M0–M2）
 
-> 按项目现有约定：代码由 Claude Code 执行，Hermes 只做验收。
+> 按项目约定：代码由编码代理执行，审查任务只做验收。
 
 ```
 仓库：~/dev/huixin-ime（C++17 / CMake / fcitx5 5.1.22 / libime 1.1.15）
