@@ -19,15 +19,20 @@
 
 这一单只有 200 轮。上一轮把 200 轮全花在读 LibIME 头文件和 `/tmp` 里写一次性原型，仓库里一行没改，整轮白跑。按下面走：
 
-- 第 1–20 轮：只读 `src/pinyin_core.{h,cpp}`、`src/huixin.{h,cpp}`、`tools/probe.cpp`、
-  `docs/PLAN.md` 的 §3.3–§3.5 与 §4.2–§4.3。不要通读 LibIME 头文件。
+- **第 1–20 轮：只读** `src/pinyin_core.{h,cpp}`、`src/huixin.{h,cpp}`、`tools/probe.cpp`、
+  `docs/PLAN.md` 的 §3.3–§3.5 与 §4.2–§4.3。不要通读 LibIME 头文件、不要读 `~/.local/opt` 下的库源码。
 - **禁止在 `/tmp` 写原型程序**。要试行为就直接写进 `src/`，用 `./scripts/build.sh`
   加 `./build/huixin-probe --keys shijian` 看结果。
-- 顺序固定：先 `session_rank` 与两个接线点编译通过，再做 probe，最后补 cases。
-- 第 25 轮前 `src/session_rank.h` 必须存在；第 60 轮前 `src/session_rank.cpp` 必须已进
-  `CMakeLists.txt` 且编译通过；第 110 轮前 `huixin-session-probe --cases` 要跑完 8 条。
-- 每 20 轮 `git status --porcelain` 自查一次。连续两轮没有任何文件改动就停下，
-  把卡点写进最后输出，不要空转。
+- 顺序固定，先接线后写逻辑：
+  1. 建 `src/session_rank.h` 与 `src/session_rank.cpp`（只放类声明 + 空实现，能编译）；
+  2. 立刻把 `src/session_rank.cpp` 加进 `CMakeLists.txt` 的 `huixin-core` 源文件列表；
+  3. 跑 `./scripts/build.sh` 变绿，`grep -n session_rank CMakeLists.txt` 有输出；
+  4. 之后才填逻辑，每加一段就重新构建一次。
+  骨架没进构建之前不要写第二块逻辑——上一轮就是全写完才链接，三个错误挤在一起，三轮修不完。
+- 每 20 轮 `git status --porcelain` 自查一次；出现 `src/session_rank.cpp` 而 `CMakeLists.txt`
+  没改，就是漏注册，立刻补上。
+- 第 150 轮起停止加功能，只跑文末「交付检查表」；第 190 轮前必须全部通过。
+  连续两轮没有任何文件改动就停下，把卡点写进最后输出，不要空转。
 
 ## 已核实的事实（本机实测，直接用，别再探）
 
@@ -161,6 +166,8 @@
 ## 交付检查表（缺一条就算没做完，提交前自己逐条跑）
 
 ```bash
+# 0. 交付自检：新文件是否注册、版本号是否升，一条命令查完（无输出且 exit=0 才算过）
+./scripts/check-delivery.sh origin/main; echo "exit=$?"
 # 1. 新代码真的进了构建：两个符号都要有输出
 grep -n 'session_rank\|session_probe' CMakeLists.txt
 # 2. 重排真的接上了：results 不能为空
