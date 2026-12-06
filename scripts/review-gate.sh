@@ -7,8 +7,9 @@ cd "$REPO" 2>/dev/null || exit 0
 R="Antruly/huixin-ime"
 export GH_REPO="$R"
 
-queue=$(wc -l < .cc/queue.txt 2>/dev/null || echo 0)
-failed=$(wc -l < .cc/failed.txt 2>/dev/null || echo 0)
+count() { if [ -f "$1" ]; then wc -l <"$1" | tr -d ' '; else echo 0; fi; }
+queue=$(count .cc/queue.txt)
+failed=$(count .cc/failed.txt)
 prs=$(gh pr list -R "$R" --state open --json number --jq '.[].number' 2>/dev/null || true)
 
 if [ -z "$prs" ]; then
