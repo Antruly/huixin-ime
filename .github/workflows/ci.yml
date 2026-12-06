@@ -27,7 +27,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake fcitx5 libfcitx5core-dev \
-            libimecore-dev libimepinyin-dev
+            libimecore-dev libimepinyin-dev libboost-dev
       - name: 配置
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
       - name: 编译
