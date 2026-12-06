@@ -16,12 +16,29 @@ endif()
 include(GNUInstallDirs)
 
 find_package(Fcitx5Core REQUIRED)
+find_package(LibIMECore REQUIRED)
+find_package(LibIMEPinyin REQUIRED)
+
+# 本地前缀里没有 fcitx5 开发包时，libime 的头文件在
+# <prefix>/include/LibIME，而导入目标写死成 /usr/include/LibIME。
+# 这里自己找一遍，找到就覆盖掉那条不存在的路径。系统包下结果不变。
+find_path(HUIXIN_LIBIME_INCLUDE_DIR
+          NAMES libime/pinyin/pinyincontext.h
+          HINTS ${CMAKE_PREFIX_PATH}
+          PATH_SUFFIXES include/LibIME LibIME)
+if(HUIXIN_LIBIME_INCLUDE_DIR)
+  set_target_properties(LibIME::Core LibIME::Pinyin PROPERTIES
+                        INTERFACE_INCLUDE_DIRECTORIES
+                        "${HUIXIN_LIBIME_INCLUDE_DIR}")
+endif()
 
 add_library(huixin MODULE
   src/huixin.cpp
   src/huixin.h
+  src/pinyin_core.cpp
+  src/pinyin_core.h
 )
-target_link_libraries(huixin PRIVATE Fcitx5::Core)
+target_link_libraries(huixin PRIVATE Fcitx5::Core LibIME::Pinyin)
 target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
 
@@ -57,7 +74,8 @@ set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "${HUIXIN_DEB_ARCH}")
 set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "zhuweiye <61441059+Antruly@users.noreply.github.com>")
-set(CPACK_DEBIAN_PACKAGE_DEPENDS "fcitx5 (>= 5.0.0)")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS
+    "fcitx5 (>= 5.0.0), libimepinyin0, libime-data, libime-data-language-model")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 
 include(CPack)
