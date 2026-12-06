@@ -11,6 +11,7 @@ compile_commands.json
 .vscode/
 
 # 调度运行时
+.cc/queue.txt
 .cc/state.json
 .cc/logs/
 .cc/blocked/
