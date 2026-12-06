@@ -11,9 +11,12 @@
 #include <fcitx-utils/log.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace huixin {
 
@@ -21,6 +24,27 @@ namespace {
 
 /// 每页 5 个，配置项留到 M6。
 constexpr int kPageSize = 5;
+
+/// 退格后多久内再上屏算「重打」。
+constexpr auto kRetypeWindow = std::chrono::seconds(3);
+
+/// 上屏后多久内退格算「可能撤回」。
+constexpr auto kRetractWindow = std::chrono::seconds(5);
+
+/// 密码框一个字段都不记；其他客户端照常。
+bool loggable(const fcitx::InputContext *inputContext) {
+    return !inputContext->capabilityFlags().test(
+        fcitx::CapabilityFlag::Password);
+}
+
+/// cap 字段：能不能读 surroundingText，决定能不能判撤回。
+std::string capabilityLabel(const fcitx::InputContext *inputContext) {
+    if (inputContext->capabilityFlags().test(
+            fcitx::CapabilityFlag::SurroundingText)) {
+        return "surrounding";
+    }
+    return "none";
+}
 
 const fcitx::KeyList &selectionKeys() {
     static const fcitx::KeyList keys = {
@@ -80,13 +104,25 @@ private:
 State::State(PinyinCore *core)
     : session_(std::make_unique<PinyinSession>(core->ime())) {}
 
+void State::resetLogState() {
+    composing = false;
+    hasLastCommit = false;
+    retractPending = false;
+    lastCommitText.clear();
+    retractText.clear();
+}
+
 Engine::Engine(fcitx::Instance *instance)
     : factory_([this](fcitx::InputContext &) {
           return new State(&core_);
-      }) {
+      }),
+      eventLog_(EventLog::enabledFromEnv()) {
     instance->inputContextManager().registerProperty("huixinState",
                                                      &factory_);
     FCITX_INFO() << "huixin " << HUIXIN_VERSION << " loaded";
+    if (eventLog_.enabled()) {
+        FCITX_INFO() << "huixin: 事件日志已开启";
+    }
 }
 
 void Engine::reset(const fcitx::InputMethodEntry &,
@@ -94,6 +130,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
     state->session()->clear();
+    state->resetLogState();
     inputContext->inputPanel().reset();
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -102,12 +139,100 @@ void Engine::reset(const fcitx::InputMethodEntry &,
 void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                              std::size_t index) {
     auto *session = state->session();
+
+    // select 之后候选缓存会失效，日志要的字段先取下来。
+    const std::string keys = session->keys();
+    const std::string pinyin = session->preedit();
+    const bool logging = eventLog_.enabled() && loggable(inputContext);
+    std::vector<std::string> top;
+    bool corrected = false;
+    bool sentence = false;
+    if (logging) {
+        const auto &candidates = session->candidates();
+        for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
+            top.push_back(candidates[i].text);
+        }
+        if (index < candidates.size()) {
+            corrected = candidates[index].correction;
+            sentence = candidates[index].sentence;
+        }
+    }
+
+    std::string text;
     session->select(index);
     if (session->selected()) {
-        inputContext->commitString(session->selectedSentence());
+        text = session->selectedSentence();
+        inputContext->commitString(text);
     }
     session->clear();
+
+    if (logging && !text.empty()) {
+        logCommit(inputContext, state, index, text, keys, pinyin, top,
+                  corrected, sentence);
+    }
+    state->composing = false;
     updateUI(inputContext);
+}
+
+void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
+                       std::size_t index, const std::string &text,
+                       const std::string &keys, const std::string &pinyin,
+                       const std::vector<std::string> &top, bool corrected,
+                       bool sentence) {
+    const auto now = std::chrono::steady_clock::now();
+    const std::string app = inputContext->program();
+
+    std::int64_t ms = 0;
+    if (state->composing) {
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 now - state->composeStart)
+                 .count();
+    }
+
+    LogEvent commit;
+    commit.kind = LogEvent::Kind::Commit;
+    commit.id = nextCommitId_++;
+    commit.app = app;
+    commit.keys = keys;
+    commit.pinyin = pinyin;
+    commit.text = text;
+    commit.index = index;
+    commit.top = top;
+    commit.source = sentence ? "sentence" : "word";
+    commit.corrected = corrected;
+    commit.ms = ms;
+    commit.cap = capabilityLabel(inputContext);
+    const std::uint64_t id = commit.id;
+    eventLog_.push(std::move(commit));
+
+    // 上次上屏后被退格删掉，这一次又上屏了。
+    if (state->retractPending && now - state->retractAt <= kRetractWindow) {
+        if (text != state->retractText &&
+            inputContext->capabilityFlags().test(
+                fcitx::CapabilityFlag::SurroundingText)) {
+            LogEvent retract;
+            retract.kind = LogEvent::Kind::Retract;
+            retract.app = app;
+            retract.text = state->retractText;
+            retract.chosen = text;
+            eventLog_.push(std::move(retract));
+        }
+        if (now - state->retractAt <= kRetypeWindow) {
+            LogEvent retype;
+            retype.kind = LogEvent::Kind::Retype;
+            retype.app = app;
+            retype.before = state->retractText;
+            retype.after = text;
+            retype.of = state->retractOf;
+            eventLog_.push(std::move(retype));
+        }
+    }
+    state->retractPending = false;
+
+    state->hasLastCommit = true;
+    state->lastCommitText = text;
+    state->lastCommitId = id;
+    state->lastCommitAt = now;
 }
 
 void Engine::updateUI(fcitx::InputContext *inputContext) {
@@ -162,11 +287,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    const auto now = std::chrono::steady_clock::now();
+    const bool logging = eventLog_.enabled() && loggable(inputContext);
+
     if (key.check(FcitxKey_Escape)) {
         if (session->empty()) {
             return;
         }
         session->clear();
+        state->composing = false;
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
@@ -174,6 +303,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     if (key.check(FcitxKey_BackSpace)) {
         if (session->empty()) {
+            // 缓冲是空的，这一下删的是上次上屏的字。先挂起，等下次上屏定性。
+            if (logging && state->hasLastCommit &&
+                now - state->lastCommitAt <= kRetractWindow) {
+                state->retractPending = true;
+                state->retractText = state->lastCommitText;
+                state->retractOf = state->lastCommitId;
+                state->retractAt = now;
+                state->hasLastCommit = false;
+            }
             return;
         }
         session->backspace();
@@ -210,11 +348,25 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     const char letter = letterOf(key);
     if (letter != 0) {
+        if (session->empty()) {
+            state->composeStart = std::chrono::steady_clock::now();
+            state->composing = true;
+        }
         if (!session->type(std::string(1, letter))) {
             return;
         }
         updateUI(inputContext);
         keyEvent.filterAndAccept();
+        return;
+    }
+
+    // 没接住的键原样交给客户端。只在上屏缓冲非空时记，免得把日常按键记满。
+    if (logging && !session->empty()) {
+        LogEvent passthrough;
+        passthrough.kind = LogEvent::Kind::Passthrough;
+        passthrough.app = inputContext->program();
+        passthrough.key = key.toString();
+        eventLog_.push(std::move(passthrough));
     }
 }
 

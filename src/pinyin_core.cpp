@@ -134,6 +134,7 @@ bool PinyinSession::type(std::string_view text) {
     if (!context_->type(text)) {
         return false;
     }
+    keys_.append(text);
     cacheValid_ = false;
     return true;
 }
@@ -142,11 +143,15 @@ bool PinyinSession::backspace() {
     if (!context_ || !context_->backspace()) {
         return false;
     }
+    if (!keys_.empty()) {
+        keys_.pop_back();
+    }
     cacheValid_ = false;
     return true;
 }
 
 void PinyinSession::clear() {
+    keys_.clear();
     if (!context_) {
         return;
     }
@@ -166,7 +171,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         cache_.reserve(results.size());
         for (const auto &result : results) {
             cache_.push_back(Candidate{result.toString(),
-                                       hasCorrection(result)});
+                                       hasCorrection(result),
+                                       result.size() > 1});
         }
         cacheValid_ = true;
     }

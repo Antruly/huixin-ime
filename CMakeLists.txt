@@ -18,6 +18,7 @@ include(GNUInstallDirs)
 find_package(Fcitx5Core REQUIRED)
 find_package(LibIMECore REQUIRED)
 find_package(LibIMEPinyin REQUIRED)
+find_package(Threads REQUIRED)
 
 # 本地前缀里没有 fcitx5 开发包时，libime 的头文件在
 # <prefix>/include/LibIME，而导入目标写死成 /usr/include/LibIME。
@@ -35,14 +36,23 @@ endif()
 add_library(huixin MODULE
   src/huixin.cpp
   src/huixin.h
+  src/log.cpp
+  src/log.h
   src/pinyin_core.cpp
   src/pinyin_core.h
 )
-target_link_libraries(huixin PRIVATE Fcitx5::Core LibIME::Pinyin)
+target_link_libraries(huixin PRIVATE Fcitx5::Core LibIME::Pinyin
+                      Threads::Threads)
 target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
+
+# 离线回放器：只读 JSONL，不依赖 fcitx5 运行时。
+add_executable(huixin-replay tools/replay.cpp)
+target_compile_options(huixin-replay PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-replay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
