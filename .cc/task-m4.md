@@ -15,6 +15,37 @@
 
 **不要**动 `docs/`、`assets/`、`.github/`、`scripts/`、`tests/replay/`、`data/`。
 
+## 执行预算（硬性）
+
+这一单只有 200 轮。上一轮把 200 轮全花在读 LibIME 头文件和 `/tmp` 里写一次性原型，仓库里一行没改，整轮白跑。按下面走：
+
+- 第 1–20 轮：只读 `src/pinyin_core.{h,cpp}`、`src/huixin.{h,cpp}`、`tools/probe.cpp`、
+  `docs/PLAN.md` 的 §3.3–§3.5 与 §4.2–§4.3。不要通读 LibIME 头文件。
+- **禁止在 `/tmp` 写原型程序**。要试行为就直接写进 `src/`，用 `./scripts/build.sh`
+  加 `./build/huixin-probe --keys shijian` 看结果。
+- 顺序固定：先 `session_rank` 与两个接线点编译通过，再做 probe，最后补 cases。
+- 第 25 轮前 `src/session_rank.h` 必须存在；第 60 轮前 `src/session_rank.cpp` 必须已进
+  `CMakeLists.txt` 且编译通过；第 110 轮前 `huixin-session-probe --cases` 要跑完 8 条。
+- 每 20 轮 `git status --porcelain` 自查一次。连续两轮没有任何文件改动就停下，
+  把卡点写进最后输出，不要空转。
+
+## 已核实的事实（本机实测，直接用，别再探）
+
+- 词库与语言模型加载已经在 `PinyinCore` 里：`src/pinyin_core.cpp:33-45` 是路径表，
+  本机命中 `/usr/share/libime/sc.dict` 与 `/usr/lib/x86_64-linux-gnu/libime/zh_CN.lm`；
+  加载写法是 `PinyinDictionary::load(PinyinDictionary::SystemDict, path, PinyinDictFormat::Binary)`
+  （同文件 106-108 行）。
+- **`tools/session_probe.cpp` 不要自己写 libime 加载代码**。照 `tools/probe.cpp:6-7`
+  引 `../src/pinyin_core.h`，用 `huixin::PinyinCore` 建 `huixin::PinyinSession`
+  （同文件 65-69 行）。上一轮在这里写了四个 `/tmp/pytest*.cpp`，纯浪费轮次。
+- `PinyinSession` 现有接口：`type` / `backspace` / `clear` / `candidates` / `select` /
+  `preedit` / `keys`，见 `src/pinyin_core.h:61-80`。`candidates()` 是 `const`，缓存成员都是
+  `mutable`；ranker 要改缓存时同样用 `mutable`，或在 `cacheValid_` 重算那段里做完。
+- 原始串候选来自 `context_->candidates()`，每条是 `libime::SentenceResult`：
+  `toString()` 取文本，`size() > 1` 判多字。合并顺序见 `src/pinyin_core.cpp:234-289`。
+- 全拼切音节可用 `libime::PinyinEncoder::parseUserPinyin`（`pinyinencoder.h:251`）；
+  它把简拼 `sj` 切成 `s`/`j` 单字母，简拼的首字母比较自己算。
+
 ## 已知基线（本机实测，别自己另立标准）
 
 先跑 `./scripts/build.sh`，再用 `./build/huixin-probe --keys <串>` 抽验两三条。对不上就在输出里说明并停下，
