@@ -6,7 +6,7 @@ type	shijie
 backspace	6
 idle	500
 type	shijie
-select	1
+select	2
 idle	500
 type	shijie
 expect-top1	时节
@@ -16,9 +16,9 @@ type	shijian
 backspace	7
 idle	500
 type	shi
-select	3
+select	4
 type	jian
-select	1
+select	2
 idle	500
 type	shijian
 expect-top1	事件
@@ -28,9 +28,9 @@ type	sj
 backspace	2
 idle	500
 type	shi
-select	3
+select	4
 type	jian
-select	1
+select	2
 idle	500
 type	sj
 expect-top1	事件
@@ -50,26 +50,26 @@ select	0
 idle	500
 backspace	1
 type	shijie
-select	1
+select	2
 idle	500
 type	shijie
 expect-top1	时节
 
 case	baseline-nihao
 type	nihao
-expect-list	你好,拟好,你,拟,泥,逆,腻,呢,尼,倪,祢,溺,铌,伱,匿,昵,妮,睨,霓,坭
+expect-list	你好,nihao,拟好,你号,你毫,泥好,逆好,腻好,你耗,呢好,拟号,尼好,你豪,泥号,倪好,祢好,你郝,逆号,溺好,伱好,你浩,铌好,妮好,鲵好,霓好,猊好,匿好,你镐,坭好,腻号,你貉,你壕,你嚎,你蚝,你,拟,泥,逆,腻,呢,尼
 
 case	baseline-zhongguo
 type	zhongguo
-expect-list	中国,中过,种果,种过,中,种,重,终,众,钟,肿,忠,冢,盅,仲,忪,夂,衷,踵,锺
+expect-list	中国,zhongguo,中过,种过,种国,种果,重过,种锅,中锅,众国,重国,中果,终过,众过,终国,钟过,种郭,中郭,种裹,中裹,钟国,重锅,肿过,忠过,肿国,忠国,冢过,种囗,盅过,中囗,种猓,仲过,众锅,种埚,中,种,重,终,众,钟,肿
 
 case	baseline-de
 type	de
-expect-list	的,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,㝵,㥁,䙸
+expect-list	的,de,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,㥁,㝵,䙸,䙷,㯖,㝶,㥀,㤫
 
 case	baseline-shi
 type	shi
-expect-list	是,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始
+expect-list	是,shi,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始,势,史,适,示,识,湿,施,似,逝,士,匙,释,拾,誓,狮,谥,尸,嗜,屎,仕
 
 case	双轨-单轨标记
 dual	0
@@ -77,7 +77,7 @@ type	shijie
 backspace	6
 idle	500
 type	shijie
-select	1
+select	2
 idle	500
 type	shijie
 expect-top1	时节
@@ -89,7 +89,7 @@ type	shijie
 backspace	6
 idle	500
 type	shijie
-select	1
+select	2
 idle	500
 type	shijie
 expect-top1	时节
@@ -101,7 +101,7 @@ type	shijie
 backspace	6
 idle	500
 type	shijie
-select	1
+select	2
 idle	240000
 type	shijie
 expect-marks	●,

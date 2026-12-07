@@ -7,6 +7,7 @@
 #include <libime/pinyin/pinyincontext.h>
 #include <libime/pinyin/pinyindecoder.h>
 #include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinencoder.h>
 #include <libime/pinyin/pinyinime.h>
 
 // 纠错档从 libime 1.1.7 才有；老的 1.0.x 上只用内置邻键表。
@@ -16,7 +17,9 @@
 #endif
 
 #include <exception>
+#include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <memory>
 #include <system_error>
@@ -45,7 +48,13 @@ const char *const kModelPaths[] = {
 };
 
 /// 候选条数上限。每页仍是 5。
-constexpr std::size_t kMaxCandidates = 20;
+constexpr std::size_t kMaxCandidates = 40;
+
+/// 解码 n-best。32 条足够把低频目标留在列表里，又不拖慢逐键解码。
+constexpr std::size_t kDecodeNBest = 32;
+
+/// 迁移来的用户词给一个略高于语言模型的词条代价，让它能进候选。
+constexpr float kUserWordCost = -1.5F;
 
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
@@ -92,9 +101,71 @@ bool hasCorrection(const libime::SentenceResult &result) {
     return false;
 }
 
+/// 词条文件按 tab 分列。
+std::vector<std::string> splitTabs(std::string_view line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.emplace_back(line.substr(start));
+            return fields;
+        }
+        fields.emplace_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+/// 词条的拼音列用空格分音节，libime 的 addWord 收连写全拼。
+std::string joinPinyin(std::string_view pinyin) {
+    std::string out;
+    for (const char c : pinyin) {
+        if (c != ' ' && c != '\'' && c != '\t') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+void addUserWords(libime::PinyinDictionary *dict,
+                  const std::filesystem::path &path) {
+    if (!dict) {
+        return;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        return;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabs(line);
+        if (fields.size() < 2 || fields[0].empty() || fields[1].empty()) {
+            continue;
+        }
+        const std::string pinyin = joinPinyin(fields[1]);
+        try {
+            if (libime::PinyinEncoder::encodeFullPinyin(pinyin).empty()) {
+                continue;
+            }
+        } catch (const std::exception &) {
+            continue;
+        }
+        dict->addWord(libime::PinyinDictionary::UserDict, pinyin, fields[0],
+                      kUserWordCost);
+    }
+}
+
 } // namespace
 
-PinyinCore::PinyinCore() {
+PinyinCore::PinyinCore() : PinyinCore(std::string()) {}
+
+PinyinCore::PinyinCore(std::string dataRoot) {
     const auto dictPath =
         firstExisting(kDictPaths, std::size(kDictPaths));
     if (dictPath.empty()) {
@@ -109,6 +180,11 @@ PinyinCore::PinyinCore() {
         auto dict = std::make_unique<libime::PinyinDictionary>();
         dict->load(libime::PinyinDictionary::SystemDict, dictPath.c_str(),
                    libime::PinyinDictFormat::Binary);
+        if (!dataRoot.empty()) {
+            addUserWords(dict.get(),
+                         std::filesystem::path(dataRoot) / "learning" /
+                             "words.tsv");
+        }
 
         std::unique_ptr<libime::UserLanguageModel> model;
         if (!modelPath.empty()) {
@@ -123,12 +199,54 @@ PinyinCore::PinyinCore() {
 
         ime_ = std::make_shared<libime::PinyinIME>(std::move(dict),
                                                    std::move(model));
+        // 默认 n-best 偏小，低频目标进不了候选列表，miss 压不下去。
+        ime_->setNBest(kDecodeNBest);
         FCITX_INFO() << "拼音词库: " << dictPath << " 语言模型: "
                      << (modelPath.empty() ? "libime 默认" : modelPath);
     } catch (const std::exception &e) {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
         ime_.reset();
+        return;
     }
+    if (!dataRoot.empty()) {
+        loadUserData(dataRoot);
+    }
+}
+
+void PinyinCore::loadUserData(const std::string &dataRoot) {
+    const std::filesystem::path learning =
+        std::filesystem::path(dataRoot) / "learning";
+    std::ifstream input(learning / "frequency.tsv");
+    if (!input) {
+        return;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabs(line);
+        if (fields.size() < 2 || fields[0].empty()) {
+            continue;
+        }
+        char *end = nullptr;
+        const double count = std::strtod(fields[1].c_str(), &end);
+        if (end == nullptr || *end != '\0' || count <= 0.0) {
+            continue;
+        }
+        userFrequency_[fields[0]] = count;
+    }
+}
+
+double PinyinCore::userWordFrequency(std::string_view word) const {
+    const auto iter = userFrequency_.find(std::string(word));
+    if (iter == userFrequency_.end()) {
+        return 0.0;
+    }
+    return iter->second;
 }
 
 PinyinCore::~PinyinCore() = default;
@@ -285,9 +403,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 原始串候选接在后面，按文本去重。
         const auto &results = context_->candidates();
-        const std::size_t room = kMaxCandidates - cache_.size();
-        std::size_t added = 0;
-        for (std::size_t i = 0; i < results.size() && added < room; ++i) {
+        for (std::size_t i = 0;
+             i < results.size() && cache_.size() < kMaxCandidates; ++i) {
             std::string text = results[i].toString();
             if (!seen.insert(text).second) {
                 continue;
@@ -296,12 +413,22 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                        hasCorrection(results[i]),
                                        results[i].size() > 1, "", keys_, {}});
             originIndex_.push_back(i);
-            ++added;
         }
-        // 修正候选本身也可能超过 20 条，截断。
+        // 修正候选本身也可能超过上限，截断。
         if (cache_.size() > kMaxCandidates) {
             cache_.resize(kMaxCandidates);
             originIndex_.resize(kMaxCandidates);
+        }
+        // 英文与「原样上屏」：键串本身也是候选，紧跟第一条。
+        // 放在这里不改变中文候选的相对顺序；迁移来的英文词仍靠全局权重
+        // 抬到首位。输入串切不成拼音时它就是唯一候选。
+        if (!keys_.empty() && seen.insert(keys_).second) {
+            Candidate literal{keys_, false, false, "", keys_, {}};
+            const std::size_t at = cache_.empty() ? 0 : 1;
+            cache_.insert(cache_.begin() + static_cast<long>(at),
+                          std::move(literal));
+            originIndex_.insert(originIndex_.begin() + static_cast<long>(at),
+                                kCorrectionItem);
         }
         base_ = cache_;
         rerank();

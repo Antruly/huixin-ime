@@ -213,8 +213,16 @@ void SessionRanker::observe(const SessionSignal &signal) {
         return;
     }
     const auto current = now();
+    // 证据按 (pattern, 词) 存：同一次改选只对同一个输入串有说服力，
+    // 否则别的串里同名词也会被顶上去。
+    auto keyOf = [&signal](std::string_view text) {
+        std::string key(signal.pattern);
+        key.push_back('\t');
+        key.append(text);
+        return key;
+    };
     if (!signal.rejected.empty()) {
-        auto &entry = evidence_[signal.rejected];
+        auto &entry = evidence_[keyOf(signal.rejected)];
         entry.negative.emplace_back(current, kEvidenceScale);
         prune(entry);
     }
@@ -223,7 +231,7 @@ void SessionRanker::observe(const SessionSignal &signal) {
             std::clamp(signal.confidence, 0.0, 1.0);
         const double weight = kEvidenceScale * confidence;
         if (weight > 0.0) {
-            auto &entry = evidence_[signal.target];
+            auto &entry = evidence_[keyOf(signal.target)];
             entry.positive.emplace_back(current, weight);
             prune(entry);
         }
@@ -265,7 +273,10 @@ std::vector<RankedIndex> SessionRanker::rank(
     }
     bool anyEvidence = false;
     for (const auto &item : items) {
-        const auto iter = evidence_.find(std::string(item.text));
+        std::string key(pattern);
+        key.push_back('\t');
+        key.append(item.text);
+        const auto iter = evidence_.find(key);
         if (iter == evidence_.end()) {
             continue;
         }
@@ -292,7 +303,10 @@ std::vector<RankedIndex> SessionRanker::rank(
                                 static_cast<double>(sourceTotal_);
             }
         }
-        const auto iter = evidence_.find(std::string(items[i].text));
+        std::string evidenceKey(pattern);
+        evidenceKey.push_back('\t');
+        evidenceKey.append(items[i].text);
+        const auto iter = evidence_.find(evidenceKey);
         if (iter != evidence_.end()) {
             const double positive = decayed(iter->second.positive);
             const double negative = decayed(iter->second.negative);

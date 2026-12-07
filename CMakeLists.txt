@@ -79,6 +79,12 @@ target_compile_definitions(huixin-replay PRIVATE
 
 install(TARGETS huixin-replay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 冷启动迁移：只读现用输入法的 learning 目录，产物写 --to 下的 learning/。
+add_executable(huixin-import tools/import.cpp)
+target_compile_options(huixin-import PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-import RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 验收工具：--keys / --cases。
 add_executable(huixin-probe tools/probe.cpp)
 target_link_libraries(huixin-probe PRIVATE huixin-core LibIME::Pinyin)

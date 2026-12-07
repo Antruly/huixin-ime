@@ -985,7 +985,9 @@ void feedEvent(huixin::PinyinSession &session, const Event &event) {
 
 int runSession(const std::vector<Event> &events, const Options &options,
                Report &report) {
-    huixin::PinyinCore core;
+    // full 才读权重目录里的用户词典与词频；base/session 只看系统词库。
+    huixin::PinyinCore core(options.mode == Mode::Full ? options.weightsDir
+                                                       : std::string());
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return 3;

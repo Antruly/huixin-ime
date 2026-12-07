@@ -132,7 +132,8 @@ void State::resetLogState() {
 }
 
 Engine::Engine(fcitx::Instance *instance)
-    : configPath_(defaultConfigPath()), envDualTrack_(envDualTrack()),
+    : core_(GlobalLearner::configFromEnv().dir),
+      configPath_(defaultConfigPath()), envDualTrack_(envDualTrack()),
       envLearning_(GlobalLearner::enabledFromEnv()),
       envLogging_(EventLog::enabledFromEnv()),
       factory_([this](fcitx::InputContext &) {

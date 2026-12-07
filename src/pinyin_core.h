@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace libime {
@@ -31,7 +32,10 @@ struct Candidate {
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:
+    /// 不读用户数据，只加载系统词库与语言模型。验收探针用。
     PinyinCore();
+    /// 读 <dataRoot>/learning/ 下的用户词典与词频；空串等于不读。
+    explicit PinyinCore(std::string dataRoot);
     ~PinyinCore();
 
     PinyinCore(const PinyinCore &) = delete;
@@ -45,9 +49,15 @@ public:
     /// 读敲错表，接 libime 的 Qwerty 纠错档。
     void setupCorrection();
 
+    /// 用户词频，没有记录返回 0。迁移来的 frequency.tsv 用。
+    double userWordFrequency(std::string_view word) const;
+
 private:
+    void loadUserData(const std::string &dataRoot);
+
     std::shared_ptr<libime::PinyinIME> ime_;
     Corrector corrector_;
+    std::unordered_map<std::string, double> userFrequency_;
 };
 
 /// 一个输入框一个拼音缓冲与一份会话排序器。
@@ -72,7 +82,8 @@ public:
     /// 原始按键串（只有 a–z），日志的 keys 字段。
     const std::string &keys() const { return keys_; }
 
-    /// 修正串候选在前，按 text 去重，总量不超过 20。
+    /// 修正串候选在前，按 text 去重，总量不超过 40；
+    /// 键串本身作为原样候补在末尾。
     const std::vector<Candidate> &candidates() const;
     /// 选中第 idx 条并取回上屏文本。修正串的候选直接返回文本。
     bool select(std::size_t idx, std::string &text);
