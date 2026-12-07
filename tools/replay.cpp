@@ -381,6 +381,17 @@ struct Event {
     std::string after;
     bool hasIndex = false;
     double index = -1;
+    /// 日志里的自增上屏号；retype 的 of 指向它。
+    bool hasId = false;
+    std::uint64_t id = 0;
+    bool hasOf = false;
+    std::uint64_t of = 0;
+    /// 这条 commit 前发生过的「打多了再删」：先打 before，再退到 after。
+    bool hasRetype = false;
+    /// 已挂到 commit 上的 retype 事件不再单独喂一遍。
+    bool consumed = false;
+    std::string retypeBefore;
+    std::string retypeAfter;
     bool hasTime = false;
     std::int64_t time = 0;
     /// 日志里的原始时间串，留出切分要打印。
@@ -396,6 +407,12 @@ struct Stats {
     std::uint64_t retype = 0;
     std::uint64_t retract = 0;
     std::uint64_t miss = 0;
+    /// miss 分桶，三者之和等于 miss。
+    std::uint64_t missParse = 0;
+    std::uint64_t missDict = 0;
+    std::uint64_t missTruncated = 0;
+    /// 诊断：解析不通过、但宽口径解码其实有目标串的条数。
+    std::uint64_t missParseDecodable = 0;
     double mrr = 0;
     double rank = 0;
     /// 按按键长度分档：1-2 / 3-4 / 5+。
@@ -575,12 +592,50 @@ bool parseLine(const std::string &line, Event &event, bool &malformed) {
         event.hasIndex = true;
         event.index = indexIt->second.number;
     }
+    const auto idIt = object.find("id");
+    if (idIt != object.end() && idIt->second.type == Value::Type::Number &&
+        idIt->second.number >= 0) {
+        event.hasId = true;
+        event.id = static_cast<std::uint64_t>(idIt->second.number);
+    }
+    const auto ofIt = object.find("of");
+    if (ofIt != object.end() && ofIt->second.type == Value::Type::Number &&
+        ofIt->second.number >= 0) {
+        event.hasOf = true;
+        event.of = static_cast<std::uint64_t>(ofIt->second.number);
+    }
     const std::string timestamp = stringField(object, "t");
     if (!timestamp.empty()) {
         event.timeText = timestamp;
         event.hasTime = parseTimestamp(timestamp, event.time);
     }
     return true;
+}
+
+/// 把 retype 事件挂回到它描述的那条 commit 上。
+/// 日志里 retype 写在上屏之后，但动作发生在上屏之前；
+/// 会话学习要按真实顺序经历「打多了再删」，所以回放前先挂好。
+void attachRetype(std::vector<Event> &events) {
+    // of 是 1 起的上屏序号，不是 id：id 在日志分段里会重排。
+    std::vector<std::size_t> commits;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == "commit") {
+            commits.push_back(i);
+        }
+    }
+    for (auto &event : events) {
+        if (event.type != "retype" || !event.hasOf) {
+            continue;
+        }
+        if (event.of == 0 || event.of > commits.size()) {
+            continue;
+        }
+        Event &commit = events[commits[event.of - 1]];
+        commit.hasRetype = true;
+        commit.retypeBefore = event.before;
+        commit.retypeAfter = event.after;
+        event.consumed = true;
+    }
 }
 
 /// 名次；-1 表示列表里没有目标文本。
@@ -602,6 +657,39 @@ std::size_t bucketOf(std::size_t keyCount) {
         return 1;
     }
     return 2;
+}
+
+/// 记一条定位不到的结果，并按原因分桶。
+/// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
+void recordMiss(Stats &stats, const huixin::PinyinSession &session,
+                const Event &event) {
+    static const bool debug = std::getenv("HUIXIN_DEBUG_MISS") != nullptr;
+    // 解析不通过（按 Corrector 的严格切分）。
+    if (!huixin::Corrector::isValidPinyin(event.keys)) {
+        ++stats.missParse;
+        // 缩写串 libime 仍能解，单独记数，避免把这类误判成解析问题。
+        if (session.decodesTarget(event.text)) {
+            ++stats.missParseDecodable;
+        }
+        if (debug) {
+            std::cerr << "miss_parse\t" << event.keys << '\t' << event.text
+                      << '\n';
+        }
+        return;
+    }
+    // 宽口径解码有目标串，说明是候选名额截断。
+    if (session.decodesTarget(event.text)) {
+        ++stats.missTruncated;
+        if (debug) {
+            std::cerr << "miss_truncated\t" << event.keys << '\t' << event.text
+                      << '\n';
+        }
+        return;
+    }
+    ++stats.missDict;
+    if (debug) {
+        std::cerr << "miss_dict\t" << event.keys << '\t' << event.text << '\n';
+    }
 }
 
 /// 记一条能定位到名次的结果。
@@ -640,6 +728,15 @@ void printStats(const Stats &stats, bool withMiss) {
         std::cout << " miss=" << stats.miss;
     }
     std::cout << '\n';
+    if (withMiss) {
+        std::cout << "miss_parse=" << stats.missParse
+                  << " miss_dict=" << stats.missDict
+                  << " miss_truncated=" << stats.missTruncated << '\n';
+        if (stats.missParseDecodable != 0) {
+            std::cout << "miss_parse_decodable=" << stats.missParseDecodable
+                      << '\n';
+        }
+    }
     std::cout << "retype=" << stats.retype << " retract=" << stats.retract
               << '\n';
 }
@@ -1072,6 +1169,9 @@ int runBase(const std::vector<Event> &events, const Options &options,
             rank = locate(session.candidates(), event.text);
         }
         recordRank(stats, rank, event.keys.size());
+        if (rank < 0) {
+            recordMiss(stats, session, event);
+        }
         report.row(event, Mode::Base, rank);
         session.clear();
     }
@@ -1092,19 +1192,7 @@ int runBase(const std::vector<Event> &events, const Options &options,
 /// 只使用 PinyinSession 已有的方法与 session-probe 的喂法。
 void feedEvent(huixin::PinyinSession &session, const Event &event) {
     if (event.type == "retype") {
-        // 打多了再删：先照原样输入，再退到 after 的长度。
-        if (typeKeys(session, event.before)) {
-            std::size_t steps = event.before.size();
-            if (event.after.size() < event.before.size()) {
-                steps = event.before.size() - event.after.size();
-            }
-            for (std::size_t i = 0; i < steps; ++i) {
-                if (!session.backspace()) {
-                    break;
-                }
-            }
-        }
-        session.clear();
+        // 退格重打在对应 commit 处记账，这里不动缓冲。
     } else if (event.type == "retract") {
         // 删掉已上屏的字，下一次上屏由会话自己定性为撤回。
         session.deleteCommitted(1);
@@ -1179,6 +1267,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
     Stats stats;
     std::uint64_t attempted = 0;
     std::uint64_t skippedKnown = 0;
+    std::uint64_t maxEvidence = 0;
     bool haveTime = false;
     std::int64_t lastTime = 0;
     for (std::size_t index = 0; index < events.size(); ++index) {
@@ -1205,13 +1294,15 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 ++stats.retract;
             }
             feedEvent(session, event);
+            maxEvidence = std::max(maxEvidence,
+                                   session.tracker().evidenceCount());
             continue;
         }
         if (event.type == "retype") {
             if (evaluating) {
                 ++stats.retype;
             }
-            feedEvent(session, event);
+            // 事件已挂到对应 commit 上，那里记证据；这里不再动缓冲。
             continue;
         }
         if (event.type != "commit") {
@@ -1237,14 +1328,30 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 // 证据记不上，但名次仍然有效。
                 std::string chosen;
                 session.select(static_cast<std::size_t>(rank), chosen);
+                // 日志的 retype 记在这次上屏之前：用户改过串才上屏。
+                // 只在上屏文本确实没变时记证据，避免名次和上屏不一致。
+                if (event.hasRetype && !chosen.empty() &&
+                    chosen == event.text) {
+                    session.tracker().noteRetype(event.keys, event.text);
+                }
             }
         }
         if (evaluating) {
             recordRank(stats, rank, event.keys.size());
+            if (rank < 0) {
+                recordMiss(stats, session, event);
+            }
             report.row(event, options.mode, rank);
         }
         session.clear();
+        maxEvidence = std::max(maxEvidence, session.tracker().evidenceCount());
     }
+
+    // 会话信号是本人这份日志里的真实产出；为 0 的通道要看事件本身是否成立。
+    std::cout << "session_signals retype=" << session.tracker().retypeSignals()
+              << " retract=" << session.tracker().retractSignals()
+              << " split=" << session.tracker().splitSignals()
+              << " evidence_peak=" << maxEvidence << '\n';
 
     if (options.excludeKnown) {
         const double total = static_cast<double>(split.holdoutCommits);
@@ -1592,6 +1699,8 @@ int main(int argc, char **argv) {
             ++malformed;
         }
     }
+
+    attachRetype(events);
 
     if (options.sample) {
         const int sampleStatus = writeSample(events, options);

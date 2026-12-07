@@ -83,6 +83,10 @@ public:
     /// 当前修正串，probe 用。
     const std::vector<CorrectionVariant> &variants() const { return variants_; }
 
+    /// 诊断用：目标是否在不设候选上限的解码结果里。
+    /// 会按配对的修键规则再解一遍，不改当前缓存。replay 的 miss 分桶用。
+    bool decodesTarget(std::string_view target) const;
+
     /// 会话信号采集与排序器。证据只在内存，随会话清空。
     SessionRanker &ranker() { return ranker_; }
     const SessionRanker &ranker() const { return ranker_; }

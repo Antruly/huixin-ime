@@ -353,6 +353,23 @@ std::chrono::steady_clock::time_point SessionTracker::now() const {
     return clock_ ? clock_() : std::chrono::steady_clock::now();
 }
 
+void SessionTracker::noteRetype(std::string_view pattern,
+                                std::string_view target, double confidence) {
+    if (pattern.empty() || target.empty()) {
+        return;
+    }
+    SessionSignal signal;
+    signal.kind = SignalKind::Retype;
+    signal.pattern = std::string(pattern);
+    signal.target = std::string(target);
+    signal.confidence =
+        confidence > 0.0 ? std::min(confidence, 1.0) : kRetypeConfidence;
+    signal.source = SourceKind::Full;
+    ranker_.observe(signal);
+    queueStrong(SignalKind::Retype, signal.pattern, signal.target);
+    ++retypeSignals_;
+}
+
 void SessionTracker::noteActivity() {
     lastActivity_ = now();
     // 新按键之后，退格串要重新算起点。
@@ -363,10 +380,12 @@ void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
     lastActivity_ = now();
     // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
-    // 只记数，不产证据。
+    // 计数是噪声指标；剩下的串记下来，紧接着上屏才算退格重打。
     if (oldKeys.size() > newKeys.size() &&
         oldKeys.substr(0, newKeys.size()) == newKeys) {
         ++prefixTruncations_;
+        truncatedKeys_.assign(newKeys);
+        truncatedAt_ = now();
     }
     // 一串退格从第一次按键算起，abandoned 记的是这一串退格前的完整串。
     if (backspaceStart_.empty()) {
@@ -464,9 +483,25 @@ void SessionTracker::noteCommit(const std::string &text,
         signal.source = kind;
         ranker_.observe(signal);
         queueStrong(SignalKind::Retract, keys, text);
+        ++retractSignals_;
     }
     retractPending_ = false;
     deleteRun_ = 0;
+
+    // 退格重打（打多了再删）：删完 3s 内用剩下的串上屏。
+    if (!truncatedKeys_.empty() && truncatedKeys_ == keys &&
+        current - truncatedAt_ <= kRetypeWindow) {
+        SessionSignal signal;
+        signal.kind = SignalKind::Retype;
+        signal.pattern = keys;
+        signal.target = text;
+        signal.confidence = kRetypeConfidence;
+        signal.source = kind;
+        ranker_.observe(signal);
+        queueStrong(SignalKind::Retype, keys, text);
+        ++retypeSignals_;
+    }
+    truncatedKeys_.clear();
 
     // 退格重打：删空后 3s 内重新打出同一串并上屏。
     if (abandoned_.valid && current - abandoned_.at <= kRetypeWindow &&
@@ -479,6 +514,7 @@ void SessionTracker::noteCommit(const std::string &text,
         signal.source = kind;
         ranker_.observe(signal);
         queueStrong(SignalKind::Retype, keys, text);
+        ++retypeSignals_;
         abandoned_.valid = false;
     }
 
@@ -552,6 +588,7 @@ bool SessionTracker::emitSplit() {
     signal.source = SourceKind::Full;
     ranker_.observe(signal);
     queueStrong(SignalKind::Split, abandoned_.keys, run_.text);
+    ++splitSignals_;
     run_.splitUsed = true;
     abandoned_.valid = false;
     return true;
@@ -588,6 +625,7 @@ void SessionTracker::reset() {
     run_ = Run{};
     abandoned_ = Abandoned{};
     backspaceStart_.clear();
+    truncatedKeys_.clear();
     prefixTruncations_ = 0;
     retractPending_ = false;
     lastCommitValid_ = false;

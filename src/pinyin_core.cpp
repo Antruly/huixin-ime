@@ -44,8 +44,13 @@ const char *const kModelPaths[] = {
     "/usr/lib/x86_64-linux-gnu/libime/zh_CN.lm",
 };
 
-/// 候选条数上限。每页仍是 5。
+/// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
+
+/// 修正串候选之外另给原始串 n-best 的名额。
+/// 修正串先占位；若总共只给 20 条，修键会把原始串的候选挤掉一半，
+/// 像 yongbul 这种本来能解出正确句子的串反而丢了目标。
+constexpr std::size_t kMaxTotalCandidates = 30;
 
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
@@ -136,6 +141,8 @@ PinyinCore::~PinyinCore() = default;
 void PinyinCore::setupCorrection() {
     // 敲错表启动时读一次，按键路径上只查内存。
     corrector_.load(defaultSystemTyposPath(), defaultUserTyposPath());
+
+
 
 #ifdef HUIXIN_HAS_PINYIN_CORRECTION
     std::unordered_map<char, std::string> neighbors;
@@ -285,7 +292,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 原始串候选接在后面，按文本去重。
         const auto &results = context_->candidates();
-        const std::size_t room = kMaxCandidates - cache_.size();
+        // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
+        const std::size_t room = kMaxCandidates;
         std::size_t added = 0;
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
             std::string text = results[i].toString();
@@ -298,10 +306,17 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.push_back(i);
             ++added;
         }
-        // 修正候选本身也可能超过 20 条，截断。
-        if (cache_.size() > kMaxCandidates) {
-            cache_.resize(kMaxCandidates);
-            originIndex_.resize(kMaxCandidates);
+        // 整串切不出音节时，把裸串原样垫在最后：用户打的可能就是英文或
+        // 自造缩写，词库给不出这个串，硬解码只会给出同音汉字。
+        if (!keys_.empty() && !Corrector::isValidPinyin(keys_) &&
+            seen.insert(keys_).second) {
+            cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
+            originIndex_.push_back(kCorrectionItem);
+        }
+        // 修正候选加上原始串可能超过总上限，截断。
+        if (cache_.size() > kMaxTotalCandidates) {
+            cache_.resize(kMaxTotalCandidates);
+            originIndex_.resize(kMaxTotalCandidates);
         }
         base_ = cache_;
         rerank();
@@ -380,8 +395,38 @@ void PinyinSession::rerank() const {
     ranked_ = std::move(reorderedScores);
 }
 
-bool PinyinSession::select(std::size_t idx, std::string &text) {
-    if (!context_ || idx >= candidates().size()) {
+bool PinyinSession::decodesTarget(std::string_view target) const {
+    if (!ime_) {
+        return false;
+    }
+    // 不复用 context_：它只保留当前上限内的结果。
+    auto decodeHas = [this, target](const std::string &keys) {
+        libime::PinyinContext probe(ime_.get());
+        probe.setMaxSentenceLength(35);
+        if (!probe.type(keys)) {
+            return false;
+        }
+        for (const auto &result : probe.candidates()) {
+            if (result.toString() == target) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (decodeHas(keys_)) {
+        return true;
+    }
+    if (corrector_ && corrector_->shouldRepair(keys_)) {
+        for (const auto &variant : corrector_->variants(keys_)) {
+            if (decodeHas(variant.keys)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool PinyinSession::select(std::size_t idx, std::string &text) {    if (!context_ || idx >= candidates().size()) {
         return false;
     }
     const std::size_t origin = originIndex_[idx];

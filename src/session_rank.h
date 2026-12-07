@@ -146,6 +146,10 @@ public:
     void noteDelete(std::size_t count);
     /// 有按键动作，刷新空闲计时。
     void noteActivity();
+    /// 重打信号：打错了再改的串上屏。pattern 是最终解码用的串，
+    /// target 是上屏文本。replay 从日志的 retype 事件重建。
+    void noteRetype(std::string_view pattern, std::string_view target,
+                    double confidence = 0.0);
     /// 切换应用：会话按 app 分，换了就重开。
     void setApp(std::string_view app);
     /// 结束当前 run（Esc、换行），拆字证据不再跨过它。
@@ -156,6 +160,11 @@ public:
 
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
     std::size_t prefixTruncations() const { return prefixTruncations_; }
+
+    /// 各类会话信号实际产出的条数，replay 打印可核对计数用。
+    std::size_t retypeSignals() const { return retypeSignals_; }
+    std::size_t retractSignals() const { return retractSignals_; }
+    std::size_t splitSignals() const { return splitSignals_; }
 
     /// 取走门控通过的强信号，取完清空。全局学习用。
     std::vector<StrongSignal> takeStrongSignals();
@@ -191,8 +200,14 @@ private:
     Run run_;
     Abandoned abandoned_;
     std::string backspaceStart_;
+    /// 打多了再删：删到最后剩下的串；下次上屏若正是它，算一次退格重打。
+    std::string truncatedKeys_;
+    std::chrono::steady_clock::time_point truncatedAt_;
     std::size_t nextRunId_ = 1;
     std::size_t prefixTruncations_ = 0;
+    std::size_t retypeSignals_ = 0;
+    std::size_t retractSignals_ = 0;
+    std::size_t splitSignals_ = 0;
     std::chrono::steady_clock::time_point lastActivity_;
 
     // 撤回判定
