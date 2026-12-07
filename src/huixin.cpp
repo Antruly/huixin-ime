@@ -24,14 +24,11 @@ namespace huixin {
 
 namespace {
 
-/// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置面板 M6-b 再接。
-bool dualTrackFromEnv() {
+/// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置打开后仍生效。
+bool envDualTrack() {
     const char *value = std::getenv("HUIXIN_DUAL");
     return value && std::strcmp(value, "1") == 0;
 }
-
-/// 每页 5 个，配置项留到 M6。
-constexpr int kPageSize = 5;
 
 /// 退格后多久内再上屏算「重打」。
 constexpr auto kRetypeWindow = std::chrono::seconds(3);
@@ -118,10 +115,11 @@ private:
 
 } // namespace
 
-State::State(PinyinCore *core, bool dualTrack)
+State::State(PinyinCore *core, bool dualTrack, int pageSize)
     : session_(std::make_unique<PinyinSession>(core->ime(),
                                                &core->corrector())) {
     session_->setDualTrack(dualTrack);
+    session_->setPageSize(pageSize);
 }
 
 void State::resetLogState() {
@@ -133,28 +131,98 @@ void State::resetLogState() {
 }
 
 Engine::Engine(fcitx::Instance *instance)
-    : dualTrack_(dualTrackFromEnv()),
+    : configPath_(defaultConfigPath()), envDualTrack_(envDualTrack()),
+      envLearning_(GlobalLearner::enabledFromEnv()),
+      envLogging_(EventLog::enabledFromEnv()),
       factory_([this](fcitx::InputContext &) {
-          return new State(&core_, dualTrack_);
+          return new State(&core_, dualTrack(), config_.PageSize.value());
       }),
-      eventLog_(EventLog::enabledFromEnv()) {
+      eventLog_(false) {
     // 敲错表、纠错档在启动时准备一次。
     core_.setupCorrection();
-    // 开关与事件日志同一套：只认 HUIXIN_LEARN=1，默认关。
-    // 关闭时不建目录、不起线程。
-    if (GlobalLearner::enabledFromEnv()) {
-        learner_ = std::make_unique<GlobalLearner>(
-            GlobalLearner::configFromEnv());
-    }
     instance->inputContextManager().registerProperty("huixinState",
                                                      &factory_);
+    // 配置缺文件就用默认值：单轨、学习关、日志关、每页 5。
+    loadConfig(config_, configPath_);
+    applyConfig();
     FCITX_INFO() << "huixin " << HUIXIN_VERSION << " loaded";
     if (eventLog_.enabled()) {
         FCITX_INFO() << "huixin: 事件日志已开启";
     }
-    if (learner_) {
+    if (learner_ && learner_->enabled()) {
         FCITX_INFO() << "huixin: 全局学习已开启 " << learner_->path();
     }
+}
+
+const fcitx::Configuration *Engine::getConfig() const { return &config_; }
+
+void Engine::reloadConfig() {
+    loadConfig(config_, configPath_);
+    applyConfig();
+}
+
+void Engine::save() {
+    if (config_.ClearLearning.value()) {
+        // 退出前才按下的清空也要执行，并把开关写回 false 落盘。
+        applyConfig();
+    }
+}
+
+void Engine::setConfig(const fcitx::RawConfig &raw) {
+    fcitx::RawConfig sanitized = raw;
+    sanitizeConfigRaw(sanitized);
+    // partial=true：raw 里没带的项保持当前值。
+    config_.load(sanitized, true);
+    applyConfig();
+    // 设置页的分组可能只改一项，落盘时写全量。
+    saveConfig(config_, configPath_);
+}
+
+bool Engine::dualTrack() const {
+    return envDualTrack_ || config_.DualTrack.value();
+}
+
+bool Engine::learning() const {
+    return envLearning_ || config_.Learning.value();
+}
+
+bool Engine::logging() const {
+    return envLogging_ || config_.EventLog.value();
+}
+
+void Engine::applyConfig() {
+    // 页大小与双轨在 keyEvent 里落到会话，下一键生效。
+    if (learning()) {
+        if (!learner_) {
+            LearnConfig learn = GlobalLearner::configFromEnv();
+            learn.enabled = true;
+            learner_ = std::make_unique<GlobalLearner>(learn);
+        } else {
+            learner_->setEnabled(true);
+        }
+    } else if (learner_) {
+        // 先 flush 再停写，已学数据保留。
+        learner_->setEnabled(false);
+    }
+
+    eventLog_.setEnabled(logging());
+
+    // 清空在开关落定之后做：正开着的话，清完继续从空表学。
+    if (config_.ClearLearning.value()) {
+        // 学习关着也可能有上次留下的 weights.tsv，照样要删。
+        std::unique_ptr<GlobalLearner> temp;
+        GlobalLearner *target = learner_.get();
+        if (!target) {
+            LearnConfig off = GlobalLearner::configFromEnv();
+            off.enabled = false;
+            temp = std::make_unique<GlobalLearner>(off);
+            target = temp.get();
+        }
+        const std::size_t removed = clearLearningData(config_, *target);
+        saveConfig(config_, configPath_);
+        FCITX_INFO() << "huixin: 已清空学习数据 " << removed << " 条";
+    }
+    // 已在用的会话在下一键时按新值切轨、改页大小，见 keyEvent。
 }
 
 void Engine::settleLearning(State *state) {
@@ -319,7 +387,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         const auto &candidates = session->candidates();
         if (!candidates.empty()) {
             auto list = std::make_unique<fcitx::CommonCandidateList>();
-            list->setPageSize(kPageSize);
+            list->setPageSize(session->pageSize());
             list->setSelectionKey(selectionKeys());
             for (std::size_t i = 0; i < candidates.size(); ++i) {
                 list->append<HuixinCandidateWord>(
@@ -362,6 +430,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     state->learnSeen = true;
     session->noteApp(program);
     session->expireSession();
+    // 配置可能刚改过，下一键按新值展示。
+    session->setDualTrack(dualTrack());
+    session->setPageSize(config_.PageSize.value());
     // 密码框什么都不记，学习也关掉。
     session->setLearningEnabled(loggable(inputContext));
 
