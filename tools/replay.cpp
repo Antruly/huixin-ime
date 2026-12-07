@@ -24,6 +24,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -381,6 +383,8 @@ struct Event {
     double index = -1;
     bool hasTime = false;
     std::int64_t time = 0;
+    /// 日志里的原始时间串，留出切分要打印。
+    std::string timeText;
 };
 
 struct Stats {
@@ -420,6 +424,11 @@ struct Options {
     std::string statsPath;
     /// 统计行的日期，默认当天。
     std::string date;
+    /// 按时间切：前 (1-ratio) 学习，后 ratio 评测。
+    bool holdout = false;
+    double holdoutRatio = 0.0;
+    /// 评测时跳过学习侧已见过的 (keys,text)。
+    bool excludeKnown = false;
 };
 
 bool isBlank(std::string_view line) {
@@ -435,6 +444,7 @@ void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
+                 " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--sample N --seed S --out <path>]\n";
 }
@@ -567,6 +577,7 @@ bool parseLine(const std::string &line, Event &event, bool &malformed) {
     }
     const std::string timestamp = stringField(object, "t");
     if (!timestamp.empty()) {
+        event.timeText = timestamp;
         event.hasTime = parseTimestamp(timestamp, event.time);
     }
     return true;
@@ -909,6 +920,110 @@ bool typeKeys(huixin::PinyinSession &session, const std::string &keys) {
     }
 }
 
+/// 留出切分：前 (1-ratio) 条 commit 学习，其余评测。
+struct HoldoutSplit {
+    std::size_t learnEnd = 0;
+    std::uint64_t learnCommits = 0;
+    std::uint64_t holdoutCommits = 0;
+    std::string from;
+};
+
+bool computeHoldoutSplit(const std::vector<Event> &events, double ratio,
+                          HoldoutSplit &split, std::string &error) {
+    std::uint64_t total = 0;
+    for (const auto &event : events) {
+        if (event.type == "commit" && !event.text.empty()) {
+            ++total;
+        }
+    }
+    if (total < 2) {
+        error = "commit 太少，切不出留出段";
+        return false;
+    }
+    const std::uint64_t holdout = static_cast<std::uint64_t>(
+        static_cast<double>(total) * ratio + 0.5);
+    if (holdout == 0 || holdout >= total) {
+        error = "--holdout 比例切不出两侧样本";
+        return false;
+    }
+    const std::uint64_t learn = total - holdout;
+    std::uint64_t seen = 0;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        if (event.type != "commit" || event.text.empty()) {
+            continue;
+        }
+        if (seen == learn) {
+            split.learnEnd = i;
+            split.learnCommits = learn;
+            split.holdoutCommits = holdout;
+            split.from = event.timeText;
+            if (split.from.empty()) {
+                error = "留出段起点没有时间戳";
+                return false;
+            }
+            return true;
+        }
+        ++seen;
+    }
+    error = "找不到留出段起点";
+    return false;
+}
+
+std::string weightsKey(std::string_view pattern, std::string_view target) {
+    std::string key(pattern);
+    key.push_back('\t');
+    key.append(target);
+    return key;
+}
+
+/// 学习侧重算的权重：键是 (keys,text)，值按同一 keys 下的最大次数归一到 1。
+struct HoldoutWeights {
+    std::unordered_map<std::string, double> weights;
+    std::unordered_set<std::string> known;
+};
+
+HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
+                                   std::size_t end) {
+    std::unordered_map<std::string, std::uint64_t> counts;
+    std::unordered_map<std::string, std::uint64_t> maxCounts;
+    for (std::size_t i = 0; i < end; ++i) {
+        const auto &event = events[i];
+        if (event.type != "commit" || event.keys.empty() ||
+            event.text.empty()) {
+            continue;
+        }
+        const std::string key = weightsKey(event.keys, event.text);
+        const std::uint64_t count = ++counts[key];
+        std::uint64_t &best = maxCounts[event.keys];
+        if (count > best) {
+            best = count;
+        }
+    }
+    HoldoutWeights built;
+    for (const auto &[key, count] : counts) {
+        const auto tab = key.find('\t');
+        const std::string pattern = key.substr(0, tab);
+        const auto best = maxCounts.find(pattern);
+        const std::uint64_t max =
+            best == maxCounts.end() ? 1 : best->second;
+        built.weights[key] = static_cast<double>(count) /
+                             static_cast<double>(std::max<std::uint64_t>(
+                                 1, max));
+        built.known.insert(key);
+    }
+    return built;
+}
+
+void printHoldoutHeader(const HoldoutSplit &split,
+                        const std::vector<Event> &events) {
+    std::cout << "holdout_from=" << split.from
+              << " learning_commits=" << split.learnCommits
+              << " holdout_commits=" << split.holdoutCommits
+              << " learning_events=" << split.learnEnd
+              << " holdout_events=" << events.size() - split.learnEnd << '\n';
+}
+
 int runBase(const std::vector<Event> &events, const Options &options,
             Report &report) {
     huixin::PinyinCore core;
@@ -918,9 +1033,22 @@ int runBase(const std::vector<Event> &events, const Options &options,
     }
     core.setupCorrection();
 
+    std::size_t begin = 0;
+    if (options.holdout) {
+        HoldoutSplit split;
+        std::string error;
+        if (!computeHoldoutSplit(events, options.holdoutRatio, split, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        printHoldoutHeader(split, events);
+        begin = split.learnEnd;
+    }
+
     Stats stats;
     std::uint64_t attempted = 0;
-    for (const auto &event : events) {
+    for (std::size_t index = begin; index < events.size(); ++index) {
+        const auto &event = events[index];
         if (event.type == "retype") {
             ++stats.retype;
             continue;
@@ -985,6 +1113,16 @@ void feedEvent(huixin::PinyinSession &session, const Event &event) {
 
 int runSession(const std::vector<Event> &events, const Options &options,
                Report &report) {
+    HoldoutSplit split;
+    if (options.holdout) {
+        std::string error;
+        if (!computeHoldoutSplit(events, options.holdoutRatio, split, error)) {
+            std::cerr << error << '\n';
+            return 2;
+        }
+        printHoldoutHeader(split, events);
+    }
+
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -993,8 +1131,15 @@ int runSession(const std::vector<Event> &events, const Options &options,
     core.setupCorrection();
 
     // full 模式在 session 之上叠全局权重。只读：不建线程、不落盘。
+    // 有 --holdout 时不用磁盘上的全量权重，只用学习侧日志重算，
+    // 否则等于拿评测段自己的选择背答案。
     std::unique_ptr<huixin::GlobalLearner> learner;
-    if (options.mode == Mode::Full && !options.weightsDir.empty()) {
+    HoldoutWeights rebuilt;
+    const bool useRebuilt = options.mode == Mode::Full && options.holdout;
+    if (useRebuilt) {
+        rebuilt = buildHoldoutWeights(events, split.learnEnd);
+        std::cout << "rebuilt_weights=" << rebuilt.weights.size() << '\n';
+    } else if (options.mode == Mode::Full && !options.weightsDir.empty()) {
         huixin::LearnConfig config;
         config.enabled = false;
         config.dir = options.weightsDir;
@@ -1016,6 +1161,16 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
             return std::min(1.0, record->w);
         });
+    } else if (useRebuilt) {
+        session.setGlobalLookup(
+            [&rebuilt](std::string_view pattern, std::string_view target) {
+                const auto iter =
+                    rebuilt.weights.find(weightsKey(pattern, target));
+                if (iter == rebuilt.weights.end()) {
+                    return 0.0;
+                }
+                return std::min(1.0, iter->second);
+            });
     }
     if (options.hasGlobalWeight) {
         session.ranker().setGlobalWeight(options.globalWeight);
@@ -1023,9 +1178,13 @@ int runSession(const std::vector<Event> &events, const Options &options,
 
     Stats stats;
     std::uint64_t attempted = 0;
+    std::uint64_t skippedKnown = 0;
     bool haveTime = false;
     std::int64_t lastTime = 0;
-    for (const auto &event : events) {
+    for (std::size_t index = 0; index < events.size(); ++index) {
+        const auto &event = events[index];
+        const bool evaluating =
+            !options.holdout || index >= split.learnEnd;
         if (event.hasTime) {
             std::int64_t delta = haveTime ? event.time - lastTime : 0;
             if (delta < 0) {
@@ -1042,12 +1201,16 @@ int runSession(const std::vector<Event> &events, const Options &options,
         }
 
         if (event.type == "retract") {
-            ++stats.retract;
+            if (evaluating) {
+                ++stats.retract;
+            }
             feedEvent(session, event);
             continue;
         }
         if (event.type == "retype") {
-            ++stats.retype;
+            if (evaluating) {
+                ++stats.retype;
+            }
             feedEvent(session, event);
             continue;
         }
@@ -1057,20 +1220,41 @@ int runSession(const std::vector<Event> &events, const Options &options,
         if (event.text.empty()) {
             continue;
         }
-        ++attempted;
+        if (evaluating && options.excludeKnown &&
+            rebuilt.known.count(weightsKey(event.keys, event.text)) != 0) {
+            ++skippedKnown;
+            continue;
+        }
+        if (evaluating) {
+            ++attempted;
+        }
         long rank = -1;
         if (typeKeys(session, event.keys)) {
             rank = locate(session.candidates(), event.text);
-            if (rank >= 0) {
+            // 学习侧照常选中；评测侧只看名次，不再把答案喂回会话。
+            if (rank >= 0 && (!options.holdout || !evaluating)) {
                 // 名次是重排后的位置。select 失败只说明这条候选盖不住整串，
                 // 证据记不上，但名次仍然有效。
                 std::string chosen;
                 session.select(static_cast<std::size_t>(rank), chosen);
             }
         }
-        recordRank(stats, rank, event.keys.size());
-        report.row(event, options.mode, rank);
+        if (evaluating) {
+            recordRank(stats, rank, event.keys.size());
+            report.row(event, options.mode, rank);
+        }
         session.clear();
+    }
+
+    if (options.excludeKnown) {
+        const double total = static_cast<double>(split.holdoutCommits);
+        const double ratio = total > 0.0
+                                 ? static_cast<double>(skippedKnown) / total
+                                 : 0.0;
+        std::cout << "skipped_known=" << skippedKnown << std::fixed
+                  << std::setprecision(3)
+                  << " skipped_known_ratio=" << ratio
+                  << " evaluated=" << attempted << '\n';
     }
 
     if (attempted == 0) {
@@ -1223,6 +1407,21 @@ int parseArgs(int argc, char **argv, Options &options) {
             }
         } else if (arg.rfind("--weights-dir=", 0) == 0) {
             options.weightsDir = arg.substr(14);
+        } else if (arg == "--holdout") {
+            std::string ratio;
+            if (!value(ratio) || !parseDouble(ratio, options.holdoutRatio)) {
+                printUsage();
+                return 2;
+            }
+            options.holdout = true;
+        } else if (arg.rfind("--holdout=", 0) == 0) {
+            if (!parseDouble(arg.substr(10), options.holdoutRatio)) {
+                printUsage();
+                return 2;
+            }
+            options.holdout = true;
+        } else if (arg == "--exclude-known") {
+            options.excludeKnown = true;
         } else if (arg == "--global-weight") {
             std::string weight;
             if (!value(weight) || !parseDouble(weight, options.globalWeight) ||
@@ -1334,6 +1533,27 @@ int parseArgs(int argc, char **argv, Options &options) {
     }
     if (!options.date.empty() && options.statsPath.empty()) {
         std::cerr << "--date 只能和 --stats 一起用\n";
+        return 2;
+    }
+    if (options.holdout &&
+        !(options.holdoutRatio > 0.0 && options.holdoutRatio < 1.0)) {
+        std::cerr << "--holdout 取值须在 (0,1)\n";
+        return 2;
+    }
+    if (options.holdout && options.mode == Mode::Logged) {
+        std::cerr << "--holdout 只用于 base/session/full\n";
+        return 2;
+    }
+    if (options.holdout && !options.statsPath.empty()) {
+        std::cerr << "--holdout 与 --stats 不能同时用\n";
+        return 2;
+    }
+    if (options.excludeKnown && !options.holdout) {
+        std::cerr << "--exclude-known 必须和 --holdout 一起用\n";
+        return 2;
+    }
+    if (options.excludeKnown && options.mode != Mode::Full) {
+        std::cerr << "--exclude-known 只用于 --mode full\n";
         return 2;
     }
     return 0;
