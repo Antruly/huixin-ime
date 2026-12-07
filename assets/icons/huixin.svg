@@ -5,26 +5,23 @@
       <stop offset="0.5" stop-color="#171E28"/>
       <stop offset="1" stop-color="#0A0E14"/>
     </linearGradient>
-    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.09"/>
-      <stop offset="0.4" stop-color="#FFFFFF" stop-opacity="0"/>
-    </linearGradient>
   </defs>
 
   <rect width="1024" height="1024" rx="232" fill="url(#ink)"/>
-  <rect width="1024" height="1024" rx="232" fill="url(#sheen)"/>
   <rect x="2" y="2" width="1020" height="1020" rx="230" fill="none"
         stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="4"/>
 
-  <!-- 言：点、三横、口 -->
+  <!-- 言：点、三横，口 换成心（言为心声） -->
   <g fill="#F4EEE2">
-    <rect x="232" y="276" width="560" height="76" rx="38"/>
-    <rect x="240" y="396" width="544" height="76" rx="38"/>
-    <rect x="248" y="514" width="528" height="76" rx="38"/>
-    <rect x="344" y="628" width="336" height="278" rx="12" fill="none"
-          stroke="#F4EEE2" stroke-width="76"/>
+    <rect x="232" y="282" width="560" height="72" rx="36"/>
+    <rect x="240" y="398" width="544" height="72" rx="36"/>
+    <rect x="248" y="514" width="528" height="72" rx="36"/>
   </g>
+  <path d="M512 920 C 396 834 352 742 352 686 C 352 640 388 612 430 612
+           C 470 612 502 640 512 664 C 522 640 554 612 594 612
+           C 636 612 672 640 672 686 C 672 742 628 834 512 920 Z"
+        fill="none" stroke="#F4EEE2" stroke-width="68" stroke-linejoin="round"/>
 
-  <!-- 朱砂点：意图 -->
+  <!-- 朱砂点：言的首笔，也是全图唯一的彩色 -->
   <rect x="474" y="126" width="76" height="106" rx="38" fill="#C9492F"/>
 </svg>

@@ -4,11 +4,13 @@
   <rect x="46" y="46" width="932" height="932" rx="196" fill="none"
         stroke="#F7F1E6" stroke-opacity="0.55" stroke-width="10"/>
   <g fill="#F7F1E6">
-    <rect x="232" y="286" width="560" height="76" rx="38"/>
-    <rect x="240" y="406" width="544" height="76" rx="38"/>
-    <rect x="248" y="524" width="528" height="76" rx="38"/>
-    <rect x="344" y="638" width="336" height="278" rx="12" fill="none"
-          stroke="#F7F1E6" stroke-width="76"/>
+    <rect x="232" y="292" width="560" height="72" rx="36"/>
+    <rect x="240" y="408" width="544" height="72" rx="36"/>
+    <rect x="248" y="524" width="528" height="72" rx="36"/>
   </g>
+  <path d="M512 930 C 396 844 352 752 352 696 C 352 650 388 622 430 622
+           C 470 622 502 650 512 674 C 522 650 554 622 594 622
+           C 636 622 672 650 672 696 C 672 752 628 844 512 930 Z"
+        fill="none" stroke="#F7F1E6" stroke-width="68" stroke-linejoin="round"/>
   <rect x="474" y="136" width="76" height="106" rx="38" fill="#C9492F"/>
 </svg>
