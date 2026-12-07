@@ -1,0 +1,72 @@
+# 会话学习用例。<TAB> 分隔，`#` 开头是注释。
+# 每条 case 独立一份会话与虚拟时钟。
+
+case	退格重打
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-top1	时节
+
+case	拆字全拼
+type	shijian
+backspace	7
+idle	500
+type	shi
+select	3
+type	jian
+select	1
+idle	500
+type	shijian
+expect-top1	事件
+
+case	拆字简拼
+type	sj
+backspace	2
+idle	500
+type	shi
+select	3
+type	jian
+select	1
+idle	500
+type	sj
+expect-top1	事件
+
+case	整句删除
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	0
+delete	12
+expect-empty-evidence
+
+case	撤回重选
+type	shijie
+select	0
+idle	500
+backspace	1
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-top1	时节
+
+case	baseline-nihao
+type	nihao
+expect-list	你好,拟好,你,拟,泥,逆,腻,呢,尼,倪,祢,溺,铌,伱,匿,昵,妮,睨,霓,坭
+
+case	baseline-zhongguo
+type	zhongguo
+expect-list	中国,中过,种果,种过,中,种,重,终,众,钟,肿,忠,冢,盅,仲,忪,夂,衷,踵,锺
+
+case	baseline-de
+type	de
+expect-list	的,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,㝵,㥁,䙸
+
+case	baseline-shi
+type	shi
+expect-list	是,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始
