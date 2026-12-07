@@ -1,7 +1,15 @@
-// huixin-replay：离线回放事件日志，算出首选率 / top3 / MRR / 平均名次。
-// 只读 JSONL 文件，不依赖 fcitx5。
+// huixin-replay：离线回放事件日志。
+//   --mode logged  只读日志里的 index，即 Q 的基线；
+//   --mode base    重新解码 keys，不启用学习，看目标文本的名次；
+//   --mode session 按日志时间推进虚拟时钟，回放 commit / retype / retract。
+// 只读 JSONL 文件，文件外不写东西。
 
-#include <cmath>
+#include "../src/pinyin_core.h"
+
+#include <fcitx-utils/log.h>
+
+#include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -9,6 +17,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -353,6 +362,23 @@ private:
     std::size_t pos_ = 0;
 };
 
+/// 一条日志记录。
+struct Event {
+    std::string raw;
+    std::string type;
+    std::string keys;
+    std::string pinyin;
+    std::string text;
+    std::string app;
+    /// retype 的按键串。
+    std::string before;
+    std::string after;
+    bool hasIndex = false;
+    double index = -1;
+    bool hasTime = false;
+    std::int64_t time = 0;
+};
+
 struct Stats {
     std::uint64_t valid = 0;
     std::uint64_t skipped = 0;
@@ -361,8 +387,26 @@ struct Stats {
     std::uint64_t top3 = 0;
     std::uint64_t retype = 0;
     std::uint64_t retract = 0;
+    std::uint64_t miss = 0;
     double mrr = 0;
     double rank = 0;
+    /// 按按键长度分档：1-2 / 3-4 / 5+。
+    std::uint64_t bucketCommits[3] = {};
+    std::uint64_t bucketTop1[3] = {};
+};
+
+enum class Mode { Logged, Base, Session };
+
+struct Options {
+    std::string logPath;
+    Mode mode = Mode::Logged;
+    std::string reportPath;
+    bool byKeys = false;
+    bool sample = false;
+    bool help = false;
+    std::uint64_t sampleCount = 0;
+    std::uint64_t seed = 0;
+    std::string outPath;
 };
 
 bool isBlank(std::string_view line) {
@@ -375,52 +419,287 @@ bool isBlank(std::string_view line) {
 }
 
 void printUsage() {
-    std::cerr << "用法: huixin-replay --log <path>\n";
+    std::cerr << "用法: huixin-replay --log <path> [--mode logged|base|session]"
+                 " [--report <tsv>] [--by-keys]"
+                 " [--sample N --seed S --out <path>]\n";
 }
 
-int run(const std::string &path) {
-    std::ifstream input(path);
-    if (!input) {
-        std::cerr << "打不开日志文件: " << path << '\n';
-        return 2;
+std::string stringField(const std::map<std::string, Value> &object,
+                        const char *key) {
+    const auto it = object.find(key);
+    if (it == object.end() || it->second.type != Value::Type::String) {
+        return {};
+    }
+    return it->second.text;
+}
+
+/// 公历日期转 Unix 纪元天数。Hinnant 的 days_from_civil。
+std::int64_t daysFromCivil(int year, unsigned month, unsigned day) {
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - era * 400);
+    const unsigned doy =
+        (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int>(doe) - 719468;
+}
+
+/// 解析 ISO8601：YYYY-MM-DDTHH:MM:SS[.mmm][Z|+HH:MM|-HH:MM]。
+/// 解析不出返回 false。
+bool parseTimestamp(std::string_view text, std::int64_t &out) {
+    if (text.size() < 19) {
+        return false;
+    }
+    auto digit = [&text](std::size_t pos) -> int {
+        const char c = text[pos];
+        if (c < '0' || c > '9') {
+            return -1;
+        }
+        return c - '0';
+    };
+    auto number = [&digit](std::size_t pos, int count, int &value) -> bool {
+        value = 0;
+        for (int i = 0; i < count; ++i) {
+            const int d = digit(pos + static_cast<std::size_t>(i));
+            if (d < 0) {
+                return false;
+            }
+            value = value * 10 + d;
+        }
+        return true;
+    };
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    if (!number(0, 4, year) || text[4] != '-' ||
+        !number(5, 2, month) || text[7] != '-' ||
+        !number(8, 2, day) || text[10] != 'T' ||
+        !number(11, 2, hour) || text[13] != ':' ||
+        !number(14, 2, minute) || text[16] != ':' ||
+        !number(17, 2, second)) {
+        return false;
+    }
+    std::size_t pos = 19;
+    if (pos < text.size() && text[pos] == '.') {
+        ++pos;
+        while (pos < text.size() && text[pos] >= '0' && text[pos] <= '9') {
+            ++pos;
+        }
+    }
+    std::int64_t offset = 0;
+    if (pos < text.size()) {
+        if (text[pos] == 'Z') {
+            ++pos;
+        } else if (text[pos] == '+' || text[pos] == '-') {
+            const int sign = text[pos] == '-' ? -1 : 1;
+            ++pos;
+            if (pos + 5 > text.size() || text[pos + 2] != ':') {
+                return false;
+            }
+            int tzHour = 0;
+            int tzMinute = 0;
+            if (!number(pos, 2, tzHour) || !number(pos + 3, 2, tzMinute)) {
+                return false;
+            }
+            pos += 5;
+            offset = sign * (tzHour * 3600 + tzMinute * 60);
+        }
+    }
+    if (pos != text.size()) {
+        return false;
+    }
+    const std::int64_t days = daysFromCivil(year, static_cast<unsigned>(month),
+                                            static_cast<unsigned>(day));
+    out = days * 86400 + hour * 3600 + minute * 60 + second - offset;
+    return true;
+}
+
+/// 解析一行；空行返回 false 且不计失败。成功时填好 Event。
+bool parseLine(const std::string &line, Event &event, bool &malformed) {
+    malformed = false;
+    if (isBlank(line)) {
+        return false;
+    }
+    std::map<std::string, Value> object;
+    Parser parser(line);
+    if (!parser.parseObject(object)) {
+        malformed = true;
+        return false;
+    }
+    const auto eventIt = object.find("event");
+    if (eventIt == object.end() ||
+        eventIt->second.type != Value::Type::String) {
+        malformed = true;
+        return false;
+    }
+    event.raw = line;
+    event.type = eventIt->second.text;
+    event.keys = stringField(object, "keys");
+    event.pinyin = stringField(object, "pinyin");
+    event.text = stringField(object, "text");
+    event.app = stringField(object, "app");
+    event.before = stringField(object, "before");
+    event.after = stringField(object, "after");
+    const auto indexIt = object.find("index");
+    if (indexIt != object.end() &&
+        indexIt->second.type == Value::Type::Number &&
+        indexIt->second.number >= 0) {
+        event.hasIndex = true;
+        event.index = indexIt->second.number;
+    }
+    const std::string timestamp = stringField(object, "t");
+    if (!timestamp.empty()) {
+        event.hasTime = parseTimestamp(timestamp, event.time);
+    }
+    return true;
+}
+
+/// 名次；-1 表示列表里没有目标文本。
+long locate(const std::vector<huixin::Candidate> &candidates,
+            const std::string &text) {
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].text == text) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+std::size_t bucketOf(std::size_t keyCount) {
+    if (keyCount <= 2) {
+        return 0;
+    }
+    if (keyCount <= 4) {
+        return 1;
+    }
+    return 2;
+}
+
+/// 记一条能定位到名次的结果。
+void recordRank(Stats &stats, long rank, std::size_t keyCount) {
+    if (rank < 0) {
+        ++stats.miss;
+        return;
+    }
+    const auto position = static_cast<std::uint64_t>(rank);
+    ++stats.commits;
+    stats.rank += static_cast<double>(position);
+    stats.mrr += 1.0 / static_cast<double>(position + 1);
+    if (position == 0) {
+        ++stats.top1;
+    }
+    if (position < 3) {
+        ++stats.top3;
+    }
+    const std::size_t bucket = bucketOf(keyCount);
+    ++stats.bucketCommits[bucket];
+    if (position == 0) {
+        ++stats.bucketTop1[bucket];
+    }
+}
+
+void printStats(const Stats &stats, bool withMiss) {
+    const double count = static_cast<double>(stats.commits);
+    const double top1 = count > 0 ? static_cast<double>(stats.top1) / count : 0;
+    const double top3 = count > 0 ? static_cast<double>(stats.top3) / count : 0;
+    const double mrr = count > 0 ? stats.mrr / count : 0;
+    const double avg = count > 0 ? stats.rank / count : 0;
+    std::cout << "commits=" << stats.commits << std::fixed
+              << std::setprecision(3) << " top1=" << top1 << " top3=" << top3
+              << " mrr=" << mrr << " avg_rank=" << avg;
+    if (withMiss) {
+        std::cout << " miss=" << stats.miss;
+    }
+    std::cout << '\n';
+    std::cout << "retype=" << stats.retype << " retract=" << stats.retract
+              << '\n';
+}
+
+void printBuckets(const Stats &stats) {
+    static const char *const names[3] = {"1-2", "3-4", "5+"};
+    for (std::size_t i = 0; i < 3; ++i) {
+        const double count = static_cast<double>(stats.bucketCommits[i]);
+        const double top1 =
+            count > 0 ? static_cast<double>(stats.bucketTop1[i]) / count : 0;
+        std::cout << "bucket=" << names[i]
+                  << " commits=" << stats.bucketCommits[i] << std::fixed
+                  << std::setprecision(3) << " top1=" << top1 << '\n';
+    }
+}
+
+/// 逐条名次报表。当前 mode 的列有值，其余留空；-1 表示没定位到。
+class Report {
+public:
+    bool open(const std::string &path) {
+        if (path.empty()) {
+            return true;
+        }
+        out_.open(path);
+        if (!out_) {
+            return false;
+        }
+        out_ << "keys\tpinyin\ttext\tlogged_rank\tbase_rank\tsession_rank\n";
+        return true;
     }
 
+    void row(const Event &event, Mode mode, long rank) {
+        if (!out_.is_open()) {
+            return;
+        }
+        out_ << event.keys << '\t' << event.pinyin << '\t' << event.text
+             << '\t';
+        if (mode == Mode::Logged) {
+            out_ << rank;
+        }
+        out_ << '\t';
+        if (mode == Mode::Base) {
+            out_ << rank;
+        }
+        out_ << '\t';
+        if (mode == Mode::Session) {
+            out_ << rank;
+        }
+        out_ << '\n';
+    }
+
+private:
+    std::ofstream out_;
+};
+
+/// 可推进的虚拟时钟，与 session-probe 一致。
+struct VirtualClock {
+    std::chrono::steady_clock::time_point now{
+        std::chrono::steady_clock::time_point{}};
+
+    void advance(std::int64_t ms) {
+        now += std::chrono::milliseconds(ms);
+    }
+};
+
+huixin::SessionClock clockOf(const std::shared_ptr<VirtualClock> &clock) {
+    return [clock]() { return clock->now; };
+}
+
+int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
+              const Options &options, Report &report) {
     Stats stats;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (isBlank(line)) {
-            continue;
-        }
-        std::map<std::string, Value> object;
-        Parser parser(line);
-        if (!parser.parseObject(object)) {
-            ++stats.skipped;
-            continue;
-        }
-
-        const auto eventIt = object.find("event");
-        if (eventIt == object.end() ||
-            eventIt->second.type != Value::Type::String) {
-            ++stats.skipped;
-            continue;
-        }
+    stats.skipped = malformed;
+    for (const auto &event : events) {
         ++stats.valid;
-
-        const std::string &event = eventIt->second.text;
-        if (event == "retype") {
+        if (event.type == "retype") {
             ++stats.retype;
-        } else if (event == "retract") {
+        } else if (event.type == "retract") {
             ++stats.retract;
-        } else if (event == "commit") {
-            const auto indexIt = object.find("index");
-            if (indexIt == object.end() ||
-                indexIt->second.type != Value::Type::Number ||
-                indexIt->second.number < 0) {
+        } else if (event.type == "commit") {
+            if (!event.hasIndex) {
                 ++stats.skipped;
+                report.row(event, Mode::Logged, -1);
                 continue;
             }
-            const auto rank =
-                static_cast<std::uint64_t>(indexIt->second.number);
+            const auto rank = static_cast<std::uint64_t>(event.index);
             ++stats.commits;
             stats.rank += static_cast<double>(rank);
             stats.mrr += 1.0 / static_cast<double>(rank + 1);
@@ -430,46 +709,351 @@ int run(const std::string &path) {
             if (rank < 3) {
                 ++stats.top3;
             }
+            if (options.byKeys) {
+                const std::size_t bucket = bucketOf(event.keys.size());
+                ++stats.bucketCommits[bucket];
+                if (rank == 0) {
+                    ++stats.bucketTop1[bucket];
+                }
+            }
+            report.row(event, Mode::Logged, static_cast<long>(rank));
         }
     }
 
     if (stats.valid == 0 || stats.commits == 0) {
-        std::cerr << "没有可用的记录: " << path << '\n';
+        std::cerr << "没有可用的记录: " << options.logPath << '\n';
         return 2;
     }
 
-    const double count = static_cast<double>(stats.commits);
-    std::cout << "commits=" << stats.commits << std::fixed
-              << std::setprecision(3) << " top1="
-              << static_cast<double>(stats.top1) / count << " top3="
-              << static_cast<double>(stats.top3) / count
-              << " mrr=" << stats.mrr / count
-              << " avg_rank=" << stats.rank / count << '\n';
-    std::cout << "retype=" << stats.retype << " retract=" << stats.retract
-              << '\n';
-
+    printStats(stats, false);
+    if (options.byKeys) {
+        printBuckets(stats);
+    }
     if (stats.skipped != 0) {
         std::cerr << "skipped=" << stats.skipped << '\n';
     }
     return 0;
 }
 
-} // namespace
+/// 日志里的按键串只该是 a–z。libime 对非 ascii 串会抛异常，先挡掉。
+bool typeKeys(huixin::PinyinSession &session, const std::string &keys) {
+    if (keys.empty()) {
+        return false;
+    }
+    for (const char c : keys) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    try {
+        return session.type(keys);
+    } catch (...) {
+        return false;
+    }
+}
 
-int main(int argc, char **argv) {
-    std::string path;
+int runBase(const std::vector<Event> &events, const Options &options,
+            Report &report) {
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        std::cerr << "词库或语言模型不可用\n";
+        return 3;
+    }
+    core.setupCorrection();
+
+    Stats stats;
+    std::uint64_t attempted = 0;
+    for (const auto &event : events) {
+        if (event.type == "retype") {
+            ++stats.retype;
+            continue;
+        }
+        if (event.type == "retract") {
+            ++stats.retract;
+            continue;
+        }
+        if (event.type != "commit") {
+            continue;
+        }
+        if (event.text.empty()) {
+            continue;
+        }
+        ++attempted;
+        long rank = -1;
+        // 每条 commit 单独建会话，学习关掉，只看词库的原始顺序。
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(false);
+        if (typeKeys(session, event.keys)) {
+            rank = locate(session.candidates(), event.text);
+        }
+        recordRank(stats, rank, event.keys.size());
+        report.row(event, Mode::Base, rank);
+        session.clear();
+    }
+
+    if (attempted == 0) {
+        std::cerr << "没有可用的记录: " << options.logPath << '\n';
+        return 2;
+    }
+
+    printStats(stats, true);
+    if (options.byKeys) {
+        printBuckets(stats);
+    }
+    return 0;
+}
+
+/// 把一条事件对应的动作喂给会话。
+/// 只使用 PinyinSession 已有的方法与 session-probe 的喂法。
+void feedEvent(huixin::PinyinSession &session, const Event &event) {
+    if (event.type == "retype") {
+        // 打多了再删：先照原样输入，再退到 after 的长度。
+        if (typeKeys(session, event.before)) {
+            std::size_t steps = event.before.size();
+            if (event.after.size() < event.before.size()) {
+                steps = event.before.size() - event.after.size();
+            }
+            for (std::size_t i = 0; i < steps; ++i) {
+                if (!session.backspace()) {
+                    break;
+                }
+            }
+        }
+        session.clear();
+    } else if (event.type == "retract") {
+        // 删掉已上屏的字，下一次上屏由会话自己定性为撤回。
+        session.deleteCommitted(1);
+    }
+}
+
+int runSession(const std::vector<Event> &events, const Options &options,
+               Report &report) {
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        std::cerr << "词库或语言模型不可用\n";
+        return 3;
+    }
+    core.setupCorrection();
+
+    auto clock = std::make_shared<VirtualClock>();
+    huixin::PinyinSession session(core.ime(), &core.corrector(),
+                                  clockOf(clock));
+    session.setLearningEnabled(true);
+
+    Stats stats;
+    std::uint64_t attempted = 0;
+    bool haveTime = false;
+    std::int64_t lastTime = 0;
+    for (const auto &event : events) {
+        if (event.hasTime) {
+            std::int64_t delta = haveTime ? event.time - lastTime : 0;
+            if (delta < 0) {
+                delta = 0;
+            }
+            clock->advance(delta * 1000);
+            lastTime = event.time;
+            haveTime = true;
+        }
+        // 和引擎一致：每个事件先按空闲判一次，隔够 5 分钟就结束旧会话。
+        session.expireSession();
+        if (!event.app.empty()) {
+            session.noteApp(event.app);
+        }
+
+        if (event.type == "retract") {
+            ++stats.retract;
+            feedEvent(session, event);
+            continue;
+        }
+        if (event.type == "retype") {
+            ++stats.retype;
+            feedEvent(session, event);
+            continue;
+        }
+        if (event.type != "commit") {
+            continue;
+        }
+        if (event.text.empty()) {
+            continue;
+        }
+        ++attempted;
+        long rank = -1;
+        if (typeKeys(session, event.keys)) {
+            rank = locate(session.candidates(), event.text);
+            if (rank >= 0) {
+                // 名次是重排后的位置。select 失败只说明这条候选盖不住整串，
+                // 证据记不上，但名次仍然有效。
+                std::string chosen;
+                session.select(static_cast<std::size_t>(rank), chosen);
+            }
+        }
+        recordRank(stats, rank, event.keys.size());
+        report.row(event, Mode::Session, rank);
+        session.clear();
+    }
+
+    if (attempted == 0) {
+        std::cerr << "没有可用的记录: " << options.logPath << '\n';
+        return 2;
+    }
+
+    printStats(stats, true);
+    if (options.byKeys) {
+        printBuckets(stats);
+    }
+    return 0;
+}
+
+/// 确定性伪随机，不依赖标准库分布实现。
+std::uint64_t nextRandom(std::uint64_t &state) {
+    state += 0x9E3779B97F4A7C15ULL;
+    std::uint64_t z = state;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    return z ^ (z >> 31);
+}
+
+int writeSample(const std::vector<Event> &events, const Options &options) {
+    std::vector<std::size_t> commits;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == "commit") {
+            commits.push_back(i);
+        }
+    }
+    if (options.sampleCount > commits.size()) {
+        std::cerr << "样本不足: 需要 " << options.sampleCount << " 条，只有 "
+                  << commits.size() << " 条\n";
+        return 2;
+    }
+    if (options.outPath.empty()) {
+        std::cerr << "--sample 需要 --out <path>\n";
+        return 2;
+    }
+
+    std::uint64_t state = options.seed;
+    const std::size_t take = static_cast<std::size_t>(options.sampleCount);
+    for (std::size_t i = 0; i < take; ++i) {
+        const std::size_t range = commits.size() - i;
+        const std::size_t offset =
+            static_cast<std::size_t>(nextRandom(state) % range);
+        std::swap(commits[i], commits[i + offset]);
+    }
+    std::sort(commits.begin(), commits.begin() + static_cast<long>(take));
+
+    std::ofstream out(options.outPath);
+    if (!out) {
+        std::cerr << "打不开输出文件: " << options.outPath << '\n';
+        return 2;
+    }
+    for (std::size_t i = 0; i < take; ++i) {
+        out << events[commits[i]].raw << '\n';
+    }
+    if (!out) {
+        std::cerr << "写输出文件失败: " << options.outPath << '\n';
+        return 2;
+    }
+    return 0;
+}
+
+bool parseUnsigned(const std::string &text, std::uint64_t &value) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    const unsigned long long parsed =
+        std::strtoull(text.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+bool parseMode(const std::string &text, Mode &mode) {
+    if (text == "logged") {
+        mode = Mode::Logged;
+    } else if (text == "base") {
+        mode = Mode::Base;
+    } else if (text == "session") {
+        mode = Mode::Session;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+/// 返回 0 继续，非 0 直接作为退出码。
+int parseArgs(int argc, char **argv, Options &options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--log") {
+        auto value = [&](std::string &out) -> bool {
             if (i + 1 >= argc) {
+                return false;
+            }
+            out = argv[++i];
+            return true;
+        };
+        if (arg == "--log") {
+            if (!value(options.logPath)) {
                 printUsage();
                 return 2;
             }
-            path = argv[++i];
         } else if (arg.rfind("--log=", 0) == 0) {
-            path = arg.substr(6);
+            options.logPath = arg.substr(6);
+        } else if (arg == "--mode") {
+            std::string mode;
+            if (!value(mode) || !parseMode(mode, options.mode)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--mode=", 0) == 0) {
+            if (!parseMode(arg.substr(7), options.mode)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg == "--report") {
+            if (!value(options.reportPath)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--report=", 0) == 0) {
+            options.reportPath = arg.substr(9);
+        } else if (arg == "--by-keys") {
+            options.byKeys = true;
+        } else if (arg == "--sample") {
+            std::string count;
+            if (!value(count) || !parseUnsigned(count, options.sampleCount)) {
+                printUsage();
+                return 2;
+            }
+            options.sample = true;
+        } else if (arg.rfind("--sample=", 0) == 0) {
+            if (!parseUnsigned(arg.substr(9), options.sampleCount)) {
+                printUsage();
+                return 2;
+            }
+            options.sample = true;
+        } else if (arg == "--seed") {
+            std::string seed;
+            if (!value(seed) || !parseUnsigned(seed, options.seed)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--seed=", 0) == 0) {
+            if (!parseUnsigned(arg.substr(7), options.seed)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg == "--out") {
+            if (!value(options.outPath)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--out=", 0) == 0) {
+            options.outPath = arg.substr(6);
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
+            options.help = true;
             return 0;
         } else {
             std::cerr << "未知参数: " << arg << '\n';
@@ -478,9 +1062,75 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (path.empty()) {
+    if (options.logPath.empty()) {
         printUsage();
         return 2;
     }
-    return run(path);
+    if (options.sample && options.outPath.empty()) {
+        std::cerr << "--sample 需要 --out <path>\n";
+        return 2;
+    }
+    if (!options.sample && !options.outPath.empty()) {
+        std::cerr << "--out 只能和 --sample 一起用\n";
+        return 2;
+    }
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    // 命令行输出要能直接比对，日志只留告警。
+    fcitx::Log::setLogRule("default=3");
+
+    Options options;
+    const int argStatus = parseArgs(argc, argv, options);
+    if (options.help) {
+        return 0;
+    }
+    if (argStatus != 0) {
+        return argStatus;
+    }
+
+    std::ifstream input(options.logPath);
+    if (!input) {
+        std::cerr << "打不开日志文件: " << options.logPath << '\n';
+        return 2;
+    }
+
+    std::vector<Event> events;
+    std::uint64_t malformed = 0;
+    std::string line;
+    while (std::getline(input, line)) {
+        Event event;
+        bool bad = false;
+        if (parseLine(line, event, bad)) {
+            events.push_back(std::move(event));
+        } else if (bad) {
+            ++malformed;
+        }
+    }
+
+    if (options.sample) {
+        const int sampleStatus = writeSample(events, options);
+        if (sampleStatus != 0) {
+            return sampleStatus;
+        }
+    }
+
+    Report report;
+    if (!report.open(options.reportPath)) {
+        std::cerr << "打不开报表文件: " << options.reportPath << '\n';
+        return 2;
+    }
+
+    switch (options.mode) {
+    case Mode::Logged:
+        return runLogged(events, malformed, options, report);
+    case Mode::Base:
+        return runBase(events, options, report);
+    case Mode::Session:
+        return runSession(events, options, report);
+    }
+    return 2;
 }
