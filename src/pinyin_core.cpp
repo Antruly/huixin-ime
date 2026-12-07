@@ -79,6 +79,10 @@ constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 /// 双轨下会话最优要压过通用最优所需的最小 B_sess。
 constexpr double kDualMinSession = 0.25;
 
+/// libime 解码的 n-best。默认值只够整句首选，简拼串（yg）的同音词
+/// 排在更深的路径里，进不了候选。v1 取 32，候选截断仍由上面两条上限管。
+constexpr std::size_t kDecodeNBest = 16;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -150,6 +154,7 @@ PinyinCore::PinyinCore() {
 
         ime_ = std::make_shared<libime::PinyinIME>(std::move(dict),
                                                    std::move(model));
+        ime_->setNBest(kDecodeNBest);
         FCITX_INFO() << "拼音词库: " << dictPath << " 语言模型: "
                      << (modelPath.empty() ? "libime 默认" : modelPath);
     } catch (const std::exception &e) {
