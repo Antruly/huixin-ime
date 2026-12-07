@@ -53,3 +53,21 @@ git diff origin/main -- tests/session/cases.tsv    # 必须为空
 C++20、4 空格、无制表符；禁止 `fcitx5` / `dpkg -i` / `apt` / `systemctl`；不要 commit/push/开 PR/关 issue。
 
 本单**不关 #53**（`closes: no`）：阶段 issue 等 M9-a/b/c 全部完成、硬指标达标后再关。
+
+## 上一轮审查打回（PR #61）
+
+实测：全量历史导入后，585 条留出样本里 **568 条（97.1%）** 的 `(keys,text)` 已在
+`weights.tsv`；`--exclude-known` 后只剩 **7 条**（top1=0.857，没有统计意义）。
+`--holdout` 只切了会话事件，权重侧仍是全量历史，等于背答案。
+
+本轮必须：
+
+1. **学习侧按时间切**：留出段之前的数据才能进权重。做法二选一：
+   - 从日志前 80% 的 commit 重建选择权重；或
+   - 给 `huixin-import` 加时间窗/选择文件参数，只导入切分点之前可推出的权重。
+   验收：留出段评到约 585 条，`skipped_known` 低于 50%，top1 可复现。
+2. **提交 `docs/verification/m9a.md`**：build / import / full / holdout /
+   holdout+exclude-known / session-probe 六条原始输出原样入库。
+3. **PR 正文写 `Refs #53`**，不要写 `Closes #53`（会提前关闭阶段 issue）。
+4. 本轮不接 `HistoryBigram` 消费就不要写 `ngram.tsv`，不许留死数据。
+5. `tests/session/cases.tsv` 保持与 `main` 一致，13/13 已通过，不用再动。
