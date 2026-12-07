@@ -41,6 +41,17 @@ assets/      标志与 PNG
 8. **不猜 API**：libime / fcitx5 的接口先读头文件
    （`~/.local/opt/huixin-deps/usr/include/LibIME`、`.../Fcitx5/Core`），确认再写。
 
+## 禁止：不要碰用户正在使用的桌面
+
+这些命令会打断用户当下的输入，**任何情况下都不许执行**：
+
+- `fcitx5`、`fcitx5 -rd`、`fcitx5-remote`、`kill`/`pkill` 任何 fcitx5 进程
+- `dpkg -i`、`apt install`、`systemctl --user restart fcitx5`
+- 修改 `~/.config/fcitx5/` 下的任何文件
+
+验收要跑的真实输入法行为，用仓库里的探针（`huixin-session-probe`、`huixin-replay`）在内存里验证，
+或者写进 issue 交给人在自己的会话里做。装包、重启、切输入法都是人的动作。
+
 ## 代码风格
 
 C++20，4 空格缩进，不用制表符，行尾不留空白（CI `lint` 会查）。
@@ -52,7 +63,7 @@ C++20，4 空格缩进，不用制表符，行尾不留空白（CI `lint` 会查
 
 - `./scripts/build.sh` 通过；
 - `./scripts/build.sh --deb` 能出包；
-- 真机 `fcitx5 -rd` 后能完成 issue 里列的验收动作，有原始输出；
+- 构建与探针输出齐全（真机打字验收由人做，见下面「禁止」）；
 - PR 里贴了这些输出。
 
 「应该可以」不算完成。
