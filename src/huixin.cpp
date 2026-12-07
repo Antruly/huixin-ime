@@ -516,12 +516,46 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 翻页：候选页由列表对象自己管，不重建。只在真能翻时吞键，
+    // 否则 - / = 照常交给应用。
+    {
+        auto candidateList = inputContext->inputPanel().candidateList();
+        if (candidateList && !candidateList->empty() && !session->empty()) {
+            auto *pageable = candidateList->toPageable();
+            if (pageable) {
+                const bool prevKey = key.check(FcitxKey_minus) ||
+                                     key.check(FcitxKey_bracketleft) ||
+                                     key.check(FcitxKey_Prior);
+                const bool nextKey = key.check(FcitxKey_equal) ||
+                                     key.check(FcitxKey_bracketright) ||
+                                     key.check(FcitxKey_Next);
+                if (prevKey && pageable->hasPrev()) {
+                    pageable->prev();
+                    inputContext->updateUserInterface(
+                        fcitx::UserInterfaceComponent::InputPanel);
+                    keyEvent.filterAndAccept();
+                    return;
+                }
+                if (nextKey && pageable->hasNext()) {
+                    pageable->next();
+                    inputContext->updateUserInterface(
+                        fcitx::UserInterfaceComponent::InputPanel);
+                    keyEvent.filterAndAccept();
+                    return;
+                }
+            }
+        }
+    }
+
     const int index = selectionIndex(key);
     if (index >= 0) {
         auto candidateList = inputContext->inputPanel().candidateList();
-        if (!candidateList || candidateList->empty() ||
-            index >= candidateList->size()) {
+        if (!candidateList || candidateList->empty() || session->empty()) {
             return; // 没候选就别吞数字键
+        }
+        // candidate() 的 i 是页内下标，翻页后自然就选当前页。
+        if (index >= candidateList->size()) {
+            return; // 越界放行
         }
         candidateList->candidate(index).select(inputContext);
         keyEvent.filterAndAccept();
@@ -536,7 +570,10 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (!candidateList || candidateList->empty()) {
             return;
         }
-        const int cursor = std::max(candidateList->cursorIndex(), 0);
+        int cursor = candidateList->cursorIndex();
+        if (cursor < 0 || cursor >= candidateList->size()) {
+            cursor = 0; // 页首没有光标，落回第一条
+        }
         candidateList->candidate(cursor).select(inputContext);
         keyEvent.filterAndAccept();
         return;
