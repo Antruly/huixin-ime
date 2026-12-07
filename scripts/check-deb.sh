@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+# 校验 deb 内容与元数据：只读产物，解包到 build/pkg-root，不碰系统路径。
+# 用法：scripts/check-deb.sh <deb 路径>
+# 退出码：0 全过，1 有 FAIL，2 参数缺失或 deb 不可读。
+set -euo pipefail
+
+if [ "$#" -ne 1 ]; then
+    echo "用法: $0 <deb 路径>" >&2
+    exit 2
+fi
+
+deb=$1
+if [ ! -f "$deb" ] || [ ! -r "$deb" ]; then
+    echo "无法读取 deb: $deb" >&2
+    exit 2
+fi
+deb=$(realpath "$deb")
+
+cd "$(dirname "$0")/.."
+
+root_dir=build/pkg-root
+list_file=build/check-deb-list.txt
+failures=0
+total=0
+
+cleanup() {
+    rm -rf "$root_dir" "$list_file"
+}
+trap cleanup EXIT
+
+pass() {
+    total=$((total + 1))
+    echo "PASS $1"
+}
+
+fail() {
+    total=$((total + 1))
+    failures=$((failures + 1))
+    echo "FAIL $1: $2"
+}
+
+# 清单里带 ./ 前缀；这里按子串查，先落盘避免 SIGPIPE 误判。
+list_has() {
+    grep -Fq "$1" "$list_file"
+}
+
+cleanup
+mkdir -p "$root_dir"
+dpkg-deb -c "$deb" > "$list_file"
+dpkg-deb -x "$deb" "$root_dir"
+
+# 1. 基本字段
+package=$(dpkg-deb -f "$deb" Package)
+if [ "$package" = "huixin-ime" ]; then
+    pass "Package=huixin-ime"
+else
+    fail "Package=huixin-ime" "实际 ${package:-<空>}"
+fi
+
+expected_version=$(cat VERSION)
+version=$(dpkg-deb -f "$deb" Version)
+if [ "$version" = "$expected_version" ]; then
+    pass "Version=$expected_version"
+else
+    fail "Version=$expected_version" "实际 ${version:-<空>}"
+fi
+
+host_arch=$(dpkg --print-architecture)
+arch=$(dpkg-deb -f "$deb" Architecture)
+if [ "$arch" = "$host_arch" ]; then
+    pass "Architecture=$host_arch"
+else
+    fail "Architecture=$host_arch" "实际 ${arch:-<空>}"
+fi
+
+# 2. 插件与数据文件
+if grep -Eq '\./usr/lib/[^/]+/fcitx5/libhuixin\.so$' "$list_file"; then
+    pass "包含 usr/lib/<multiarch>/fcitx5/libhuixin.so"
+else
+    fail "包含 usr/lib/<multiarch>/fcitx5/libhuixin.so" "清单里没有"
+fi
+for f in usr/share/fcitx5/addon/huixin-addon.conf \
+         usr/share/fcitx5/inputmethod/huixin.conf \
+         usr/share/huixin/typos.tsv; do
+    if list_has "./$f"; then
+        pass "包含 $f"
+    else
+        fail "包含 $f" "清单里没有"
+    fi
+done
+
+# 3. 五个可执行
+for f in huixin-replay huixin-probe huixin-session-probe \
+         huixin-learn-probe huixin-config-probe; do
+    if list_has "./usr/bin/$f"; then
+        pass "包含 usr/bin/$f"
+    else
+        fail "包含 usr/bin/$f" "清单里没有"
+    fi
+done
+
+# 4. 六档图标，解包后的尺寸要对得上目录名
+for size in 16 22 24 48 128 256; do
+    icon="./usr/share/icons/hicolor/${size}x${size}/apps/huixin.png"
+    if ! list_has "$icon"; then
+        fail "图标 ${size}x${size}" "清单里没有 $icon"
+        continue
+    fi
+    png="$root_dir/usr/share/icons/hicolor/${size}x${size}/apps/huixin.png"
+    dims=$(file "$png")
+    if [[ "$dims" == *" ${size} x ${size},"* ]]; then
+        pass "图标 ${size}x${size}"
+    else
+        fail "图标 ${size}x${size}" "尺寸不符: $dims"
+    fi
+done
+
+# 5. 配置文件内容
+addon_conf="$root_dir/usr/share/fcitx5/addon/huixin-addon.conf"
+if [ -f "$addon_conf" ] && grep -qx 'Configurable=True' "$addon_conf"; then
+    pass "addon conf Configurable=True"
+else
+    fail "addon conf Configurable=True" "文件缺失或没有该行"
+fi
+
+im_conf="$root_dir/usr/share/fcitx5/inputmethod/huixin.conf"
+if [ -f "$im_conf" ] && grep -qx 'Icon=huixin' "$im_conf"; then
+    pass "inputmethod conf Icon=huixin"
+else
+    fail "inputmethod conf Icon=huixin" "文件缺失或没有该行"
+fi
+
+# 6. 依赖关系
+depends=$(dpkg-deb -f "$deb" Depends 2>/dev/null || true)
+if echo "$depends" | grep -Eq '(^|, *)fcitx5( |,|$)'; then
+    pass "Depends 含 fcitx5"
+else
+    fail "Depends 含 fcitx5" "实际 ${depends:-<空>}"
+fi
+
+if echo "$depends" | grep -Eq '(^|, *)libfcitx5config6( |,|$)'; then
+    pass "Depends 含 libfcitx5config6"
+else
+    fail "Depends 含 libfcitx5config6" "实际 ${depends:-<空>}"
+fi
+
+recommends=$(dpkg-deb -f "$deb" Recommends 2>/dev/null || true)
+if echo "$recommends" | grep -Eq '(^|, *)fcitx5-config-qt( |,|$)'; then
+    pass "Recommends 含 fcitx5-config-qt"
+else
+    fail "Recommends 含 fcitx5-config-qt" "实际 ${recommends:-<空>}"
+fi
+
+# 7. 许可证
+copyright="$root_dir/usr/share/doc/huixin-ime/copyright"
+if [ -s "$copyright" ]; then
+    pass "存在 usr/share/doc/huixin-ime/copyright"
+else
+    fail "存在 usr/share/doc/huixin-ime/copyright" "文件缺失或为空"
+fi
+
+echo "total=$total pass=$((total - failures)) fail=$failures"
+
+if [ "$failures" -ne 0 ]; then
+    exit 1
+fi
+exit 0
