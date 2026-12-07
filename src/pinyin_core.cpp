@@ -15,6 +15,7 @@
 #include <libime/pinyin/pinyincorrectionprofile.h>
 #endif
 
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <iterator>
@@ -44,8 +45,18 @@ const char *const kModelPaths[] = {
     "/usr/lib/x86_64-linux-gnu/libime/zh_CN.lm",
 };
 
-/// 候选条数上限。每页仍是 5。
+/// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
+
+/// 修正串候选之外另给原始串 n-best 的名额。
+/// 修正串先占位；若总共只给 20 条，修键会把原始串的候选挤掉一半，
+/// 像 yongbul 这种本来能解出正确句子的串反而丢了目标。
+constexpr std::size_t kMaxTotalCandidates = 30;
+
+/// 修正串的候选只有在明显优于原串解码时才采用。
+/// 简拼串（dyi、wdang）按音节切不开，也会被当成敲错而生成大量单字修正，
+/// 把原串自己解出的正确整句挤到后面。差距小于这个值就按简拼处理。
+constexpr double kCorrectionMargin = 3.0;
 
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
@@ -69,6 +80,17 @@ std::string firstExisting(const char *const *paths, std::size_t count) {
         if (std::filesystem::is_regular_file(paths[i], ec)) {
             return paths[i];
         }
+    }
+    return {};
+}
+
+/// 数据根目录，与 huixin-import 的 --to 缺省一致。
+std::string dataHome() {
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        return std::string(xdg) + "/huixin";
+    }
+    if (const char *home = std::getenv("HOME"); home && *home) {
+        return std::string(home) + "/.local/share/huixin";
     }
     return {};
 }
@@ -129,9 +151,30 @@ PinyinCore::PinyinCore() {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
         ime_.reset();
     }
+    loadBigram();
 }
 
 PinyinCore::~PinyinCore() = default;
+
+void PinyinCore::loadBigram() {
+    const std::string root = dataHome();
+    if (root.empty()) {
+        bigram_.reset();
+        return;
+    }
+    const auto path = std::filesystem::path(root) / "learning" / "ngram.tsv";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        bigram_.reset();
+        return;
+    }
+    auto model = std::make_shared<BigramModel>();
+    if (!model->load(path.string()) || model->size() == 0) {
+        bigram_.reset();
+        return;
+    }
+    bigram_ = std::move(model);
+}
 
 void PinyinCore::setupCorrection() {
     // 敲错表启动时读一次，按键路径上只查内存。
@@ -225,7 +268,8 @@ void PinyinSession::clear() {
 
 void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                const std::string &rule,
-                               std::vector<Candidate> &out) const {
+                               std::vector<Candidate> &out,
+                               double *topScore) const {
     if (!scratch_) {
         return;
     }
@@ -238,6 +282,9 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
         return;
     }
     const auto &results = scratch_->candidates();
+    if (topScore && !results.empty()) {
+        *topScore = static_cast<double>(results[0].score());
+    }
     const std::size_t take = std::min<std::size_t>(
         {results.size(), kPerVariantCandidates, kMaxCandidates - out.size()});
     for (std::size_t i = 0; i < take; ++i) {
@@ -274,18 +321,41 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
         }
         std::unordered_set<std::string> seen;
+        double correctionTop = 0.0;
+        bool hasCorrectionTop = false;
         for (const auto &variant : variants_) {
             const std::size_t before = cache_.size();
-            decodeInto(variant.keys, true, ruleName(variant.rule), cache_);
-            for (std::size_t i = before; i < cache_.size(); ++i) {
-                originIndex_.push_back(kCorrectionItem);
-                seen.insert(cache_[i].text);
+            double topScore = 0.0;
+            decodeInto(variant.keys, true, ruleName(variant.rule), cache_,
+                       &topScore);
+            if (cache_.size() > before) {
+                if (!hasCorrectionTop || topScore > correctionTop) {
+                    correctionTop = topScore;
+                    hasCorrectionTop = true;
+                }
+                for (std::size_t i = before; i < cache_.size(); ++i) {
+                    originIndex_.push_back(kCorrectionItem);
+                    seen.insert(cache_[i].text);
+                }
             }
         }
 
         // 原始串候选接在后面，按文本去重。
         const auto &results = context_->candidates();
-        const std::size_t room = kMaxCandidates - cache_.size();
+        // 规则修正只是猜测。原串自己的解码离修正结果不远时，按简拼处理，
+        // 不拿修正候选把它挤下去；敲错表命中的显式修复不受此限。
+        const bool explicitTypo =
+            !variants_.empty() && variants_.front().rule == CorrectionRule::Typo;
+        if (!explicitTypo && hasCorrectionTop && !results.empty() &&
+            correctionTop < static_cast<double>(results[0].score()) +
+                                kCorrectionMargin) {
+            cache_.clear();
+            originIndex_.clear();
+            seen.clear();
+            variants_.clear();
+        }
+        // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
+        const std::size_t room = kMaxCandidates;
         std::size_t added = 0;
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
             std::string text = results[i].toString();
@@ -298,10 +368,17 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.push_back(i);
             ++added;
         }
-        // 修正候选本身也可能超过 20 条，截断。
-        if (cache_.size() > kMaxCandidates) {
-            cache_.resize(kMaxCandidates);
-            originIndex_.resize(kMaxCandidates);
+        // 整串切不出音节时，把裸串原样垫在最后：用户打的可能就是英文或
+        // 自造缩写，词库给不出这个串，硬解码只会给出同音汉字。
+        if (!keys_.empty() && !Corrector::isValidPinyin(keys_) &&
+            seen.insert(keys_).second) {
+            cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
+            originIndex_.push_back(kCorrectionItem);
+        }
+        // 修正候选加上原始串可能超过总上限，截断。
+        if (cache_.size() > kMaxTotalCandidates) {
+            cache_.resize(kMaxTotalCandidates);
+            originIndex_.resize(kMaxTotalCandidates);
         }
         base_ = cache_;
         rerank();
@@ -322,7 +399,7 @@ void PinyinSession::rerank() const {
             classifySource(candidate.source, utf8CharCount(candidate.text),
                            candidate.correction, candidate.sentence)});
     }
-    ranked_ = ranker_.rank(items, keys_);
+    ranked_ = ranker_.rank(items, keys_, tracker_.lastCommittedText());
     if (ranked_.size() != base_.size()) {
         return;
     }
@@ -378,6 +455,37 @@ void PinyinSession::rerank() const {
     cache_ = std::move(reordered);
     originIndex_ = std::move(reorderedOrigin);
     ranked_ = std::move(reorderedScores);
+}
+
+bool PinyinSession::decodesTarget(std::string_view target) const {
+    if (!ime_) {
+        return false;
+    }
+    // 不复用 context_：它只保留当前上限内的结果。
+    auto decodeHas = [this, target](const std::string &keys) {
+        libime::PinyinContext probe(ime_.get());
+        probe.setMaxSentenceLength(35);
+        if (!probe.type(keys)) {
+            return false;
+        }
+        for (const auto &result : probe.candidates()) {
+            if (result.toString() == target) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (decodeHas(keys_)) {
+        return true;
+    }
+    if (corrector_ && corrector_->shouldRepair(keys_)) {
+        for (const auto &variant : corrector_->variants(keys_)) {
+            if (decodeHas(variant.keys)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 bool PinyinSession::select(std::size_t idx, std::string &text) {

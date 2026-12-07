@@ -45,9 +45,16 @@ public:
     /// 读敲错表，接 libime 的 Qwerty 纠错档。
     void setupCorrection();
 
+    /// 加载 <数据目录>/learning/ngram.tsv（user-ngram 导入产物）。
+    /// 文件不存在时为空，重排不受影响。
+    void loadBigram();
+
+    const BigramModel *bigram() const { return bigram_.get(); }
+
 private:
     std::shared_ptr<libime::PinyinIME> ime_;
     Corrector corrector_;
+    std::shared_ptr<const BigramModel> bigram_;
 };
 
 /// 一个输入框一个拼音缓冲与一份会话排序器。
@@ -83,12 +90,20 @@ public:
     /// 当前修正串，probe 用。
     const std::vector<CorrectionVariant> &variants() const { return variants_; }
 
+    /// 诊断用：目标是否在不设候选上限的解码结果里。
+    /// 会按配对的修键规则再解一遍，不改当前缓存。replay 的 miss 分桶用。
+    bool decodesTarget(std::string_view target) const;
+
     /// 会话信号采集与排序器。证据只在内存，随会话清空。
     SessionRanker &ranker() { return ranker_; }
     const SessionRanker &ranker() const { return ranker_; }
     /// 全局权重查询，透传给排序器；默认空。
     void setGlobalLookup(GlobalLookup lookup) {
         ranker_.setGlobalLookup(std::move(lookup));
+    }
+    /// 上下文 bigram 查询，透传给排序器；默认空。
+    void setContextLookup(ContextLookup lookup) {
+        ranker_.setContextLookup(std::move(lookup));
     }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
@@ -126,10 +141,11 @@ public:
     int pageSize() const { return pageSize_; }
 
 private:
-    /// 解码一个串，结果追加到 out。
+    /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
     void decodeInto(const std::string &keys, bool correction,
                     const std::string &rule,
-                    std::vector<Candidate> &out) const;
+                    std::vector<Candidate> &out,
+                    double *topScore = nullptr) const;
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
 

@@ -195,6 +195,42 @@ int main(int argc, char **argv) {
     }
 
     const std::string now = isoNow();
+
+    // 个人 n-gram：接成重排特征，产物与源同格式。
+    // 3 列是 unigram 前文，4 列是 bigram 前文；坏行跳过。
+    std::ifstream ngramInput(std::filesystem::path(options.from) /
+                             "user-ngram.tsv");
+    std::string ngramText;
+    std::size_t ngramRows = 0;
+    std::size_t ngramBad = 0;
+    if (ngramInput) {
+        while (std::getline(ngramInput, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+            const auto fields = splitTabs(line);
+            const bool shape = fields.size() == 3 || fields.size() == 4;
+            long count = 0;
+            if (!shape || fields.front().empty() ||
+                fields[fields.size() - 2].empty() ||
+                !parseCount(fields.back(), count)) {
+                ++ngramBad;
+                continue;
+            }
+            if (fields.size() == 4 && fields[1].empty()) {
+                ++ngramBad;
+                continue;
+            }
+            // 原样保留三/四列，加载方按列数解释。
+            ngramText += line;
+            ngramText += '\n';
+            ++ngramRows;
+        }
+    }
+
     std::string text;
     for (const auto &[key, row] : rows) {
         const auto best = maxCount.find(row.pattern);
@@ -221,7 +257,9 @@ int main(int argc, char **argv) {
     }
 
     const std::filesystem::path path = learning / "weights.tsv";
+    const std::filesystem::path ngramPath = learning / "ngram.tsv";
     bool written = false;
+    bool ngramWritten = false;
     if (!rows.empty()) {
         if (options.replace || !std::filesystem::exists(path)) {
             std::ofstream out(path, std::ios::out | std::ios::trunc);
@@ -235,12 +273,30 @@ int main(int argc, char **argv) {
                 std::cerr << "写权重文件失败: " << path.string() << '\n';
                 return 2;
             }
+            if (ngramRows > 0) {
+                std::ofstream ngramOut(ngramPath,
+                                       std::ios::out | std::ios::trunc);
+                if (!ngramOut) {
+                    std::cerr << "写不了 ngram 文件: " << ngramPath.string()
+                              << '\n';
+                    return 2;
+                }
+                ngramOut << ngramText;
+                ngramWritten = static_cast<bool>(ngramOut);
+                if (!ngramWritten) {
+                    std::cerr << "写 ngram 文件失败: " << ngramPath.string()
+                              << '\n';
+                    return 2;
+                }
+            }
         }
     }
 
     std::cout << "weights=" << (written ? rows.size() : 0)
               << " weights_skipped=" << (written ? 0 : rows.size())
-              << " bad_lines=" << badLines << '\n';
+              << " bad_lines=" << badLines
+              << " ngram=" << (ngramWritten ? ngramRows : 0)
+              << " ngram_bad_lines=" << ngramBad << '\n';
     if (!written && !rows.empty()) {
         std::cerr << "已有产物未覆盖；加 --replace 重写\n";
     }
