@@ -54,12 +54,14 @@ if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
 `tests/session/cases.tsv` **只追加**，不动已有 13 条：
 
 - `waijian` → 选到「外」→ 断言缓冲剩余（现有 case 语法若不支持，就加最小字段，如 `expect-buffer jian`）；
+  再选「间」→ `expect-commit 外间`。**不要期望「外检」**：实测 `huixin-probe --keys jian` 的前 20 条
+  候选里没有「检」（`grep -c 检` 为 0），那是候选覆盖问题，不在本单。
 - `nihao` + 回车 → `expect-commit nihao`。
   语法以 `tools/session_probe.cpp` 现有解析器为准，新增字段要一起加解析与断言。
 
 ## 允许改动的文件
 
-`src/**`、`tools/session_probe.cpp`、`tests/session/cases.tsv`（仅追加）、`CMakeLists.txt`、`VERSION`（→ 0.1.14）
+`src/**`、`tools/session_probe.cpp`、`tests/session/cases.tsv`（仅追加）、`CMakeLists.txt`、`VERSION`（第三位 +1，当前 main 是 0.1.14 → 0.1.15；不要写死）
 
 ## 预算
 
