@@ -1,5 +1,6 @@
 #pragma once
 
+#include "config.h"
 #include "global_learner.h"
 #include "log.h"
 #include "pinyin_core.h"
@@ -23,7 +24,7 @@ class Engine;
 /// M4 起在这里挂会话证据与排序权重。
 class State : public fcitx::InputContextProperty {
 public:
-    State(PinyinCore *core, bool dualTrack);
+    State(PinyinCore *core, bool dualTrack, int pageSize);
 
     PinyinSession *session() { return session_.get(); }
 
@@ -65,12 +66,27 @@ public:
     void reset(const fcitx::InputMethodEntry &entry,
                fcitx::InputContextEvent &event) override;
 
+    /// 设置页用：五项配置的读写入口。
+    const fcitx::Configuration *getConfig() const override;
+    void setConfig(const fcitx::RawConfig &raw) override;
+    void reloadConfig() override;
+    void save() override;
+
     /// 候选被点选或数字键选中时统一从这里上屏。
     void commitCandidate(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
 
 private:
     void updateUI(fcitx::InputContext *inputContext);
+
+    /// 把 config_ 落到会话、学习器、日志上。运行中调用立即生效。
+    void applyConfig();
+    /// 生效的双轨：配置开或环境变量强制开。
+    bool dualTrack() const;
+    /// 生效的学习：配置开或环境变量强制开。
+    bool learning() const;
+    /// 生效的日志：配置开或环境变量强制开。
+    bool logging() const;
 
     /// 把本会话攒下的强信号交给全局学习，然后清空。
     void settleLearning(State *state);
@@ -83,8 +99,13 @@ private:
                    bool sentence);
 
     PinyinCore core_;
-    /// HUIXIN_DUAL=1 时开双轨展示，默认关。
-    bool dualTrack_ = false;
+    /// 配置文件路径，fcitx5 标准位置。
+    std::string configPath_;
+    HuixinConfig config_;
+    /// HUIXIN_DUAL / HUIXIN_LEARN / HUIXIN_LOG，只能开不能关。
+    bool envDualTrack_ = false;
+    bool envLearning_ = false;
+    bool envLogging_ = false;
     fcitx::FactoryFor<State> factory_;
     EventLog eventLog_;
     std::unique_ptr<GlobalLearner> learner_;

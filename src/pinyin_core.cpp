@@ -209,6 +209,10 @@ bool PinyinSession::backspace() {
     return true;
 }
 
+void PinyinSession::setPageSize(int size) {
+    pageSize_ = std::clamp(size, 3, 9);
+}
+
 void PinyinSession::clear() {
     keys_.clear();
     variants_.clear();

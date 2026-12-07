@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -68,7 +69,16 @@ public:
     /// 从环境拼一份配置；数据目录沿用 correction.cpp 的算法。
     static LearnConfig configFromEnv();
 
-    bool enabled() const { return enabled_; }
+    bool enabled() const { return enabled_.load(); }
+
+    /// 运行中开关。打开时建目录、读盘、起线程；关闭时先 flush 再停线程，
+    /// 内存与盘上的已学数据都保留。
+    bool setEnabled(bool enabled);
+
+    /// 停线程、删 weights.tsv、清内存，返回被删条数。
+    /// 只动权重文件，learning/ 目录与 typos.tsv 都不碰。
+    /// 原本开着学习的话，清完重新拉起线程，从零继续。
+    std::size_t clear();
 
     /// 结算本会话：每 (pattern,target) 每会话只计 1，过阈值才写。
     void endSession(const std::vector<LearnedEdge> &edges);
@@ -105,6 +115,8 @@ private:
     };
 
     std::chrono::system_clock::time_point currentTime() const;
+    void startThread();
+    void stopThread();
     void run();
     std::string snapshotLocked() const;
     bool writeFile(const std::string &text);
@@ -123,8 +135,10 @@ private:
     bool dirty_ = false;
     bool writing_ = false;
     bool stopping_ = false;
-    bool enabled_ = false;
+    std::atomic<bool> enabled_{false};
     bool running_ = false;
+    /// 是否已经读过盘；运行中重新打开时不再 reload，免得覆盖内存。
+    bool startedOnce_ = false;
     std::size_t badLines_ = 0;
     std::thread thread_;
 };

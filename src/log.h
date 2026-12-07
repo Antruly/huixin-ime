@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -56,7 +57,11 @@ public:
     /// 开关只认 HUIXIN_LOG=1。
     static bool enabledFromEnv();
 
-    bool enabled() const { return enabled_; }
+    bool enabled() const { return enabled_.load(); }
+
+    /// 运行中开关。打开时建目录、起线程；关闭时先把队列刷完再停线程。
+    /// 已写下的日志文件不动。目录不可用时返回 false。
+    bool setEnabled(bool enabled);
 
     /// 非阻塞入队。关闭时直接丢弃。
     void push(LogEvent event);
@@ -65,12 +70,14 @@ public:
     void flush();
 
 private:
+    void startThread();
+    void stopThread();
     void run();
     bool writeEvent(const LogEvent &event);
     bool openFor(const std::string &day);
     std::string line(const LogEvent &event) const;
 
-    bool enabled_ = false;
+    std::atomic<bool> enabled_{false};
     std::filesystem::path dir_;
     std::mutex mutex_;
     std::condition_variable cv_;
@@ -78,6 +85,7 @@ private:
     bool stopping_ = false;
     bool idle_ = false;
     bool broken_ = false;
+    bool running_ = false;
     std::thread thread_;
     std::ofstream file_;
     std::string currentDay_;

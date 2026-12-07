@@ -16,6 +16,7 @@ endif()
 include(GNUInstallDirs)
 
 find_package(Fcitx5Core REQUIRED)
+find_package(Fcitx5Config REQUIRED)
 find_package(LibIMECore REQUIRED)
 find_package(LibIMEPinyin REQUIRED)
 find_package(Threads REQUIRED)
@@ -35,6 +36,8 @@ endif()
 
 # 引擎的编解码与修键部分，插件和 probe 共用。
 add_library(huixin-core STATIC
+  src/config.cpp
+  src/config.h
   src/correction.cpp
   src/correction.h
   src/global_learner.cpp
@@ -44,7 +47,8 @@ add_library(huixin-core STATIC
   src/session_rank.cpp
   src/session_rank.h
 )
-target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Threads::Threads)
+target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
+                      Threads::Threads)
 target_compile_options(huixin-core PRIVATE -Wall -Wextra)
 set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
@@ -58,8 +62,8 @@ add_library(huixin MODULE
   src/log.cpp
   src/log.h
 )
-target_link_libraries(huixin PRIVATE huixin-core Fcitx5::Core LibIME::Pinyin
-                      Threads::Threads)
+target_link_libraries(huixin PRIVATE huixin-core Fcitx5::Core Fcitx5::Config
+                      LibIME::Pinyin Threads::Threads)
 target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
 
@@ -98,6 +102,13 @@ target_link_libraries(huixin-learn-probe PRIVATE huixin-core)
 target_compile_options(huixin-learn-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-learn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 设置项验收工具：--conf / --set / --get / --cases，只写 build/ 下。
+add_executable(huixin-config-probe tools/config_probe.cpp)
+target_link_libraries(huixin-config-probe PRIVATE huixin-core Fcitx5::Config)
+target_compile_options(huixin-config-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-config-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)

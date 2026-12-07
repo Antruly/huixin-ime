@@ -131,29 +131,64 @@ bool EventLog::enabledFromEnv() {
     return value && std::strcmp(value, "1") == 0;
 }
 
-EventLog::EventLog(bool enabled) : enabled_(enabled) {
-    if (!enabled_) {
-        return;
+EventLog::EventLog(bool enabled) {
+    if (enabled) {
+        setEnabled(true);
     }
-    dir_ = defaultLogDir();
-    if (dir_.empty()) {
+}
+
+bool EventLog::setEnabled(bool enabled) {
+    if (enabled == enabled_.load()) {
+        return true;
+    }
+    if (!enabled) {
+        // 先把队列刷完再停线程，已发生的事件一条不丢。
+        flush();
+        stopThread();
         enabled_ = false;
-        return;
+        if (file_.is_open()) {
+            file_.flush();
+            file_.close();
+        }
+        return true;
+    }
+    if (dir_.empty()) {
+        dir_ = defaultLogDir();
+    }
+    if (dir_.empty()) {
+        return false;
     }
     std::error_code ec;
     std::filesystem::create_directories(dir_, ec);
     if (ec) {
         FCITX_WARN() << "huixin: 日志目录建不出来 " << dir_.string() << ": "
                      << ec.message();
-        enabled_ = false;
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        broken_ = false;
+        idle_ = true;
+    }
+    enabled_ = true;
+    startThread();
+    return true;
+}
+
+void EventLog::startThread() {
+    if (running_) {
         return;
     }
-    idle_ = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
+    }
+    running_ = true;
     thread_ = std::thread(&EventLog::run, this);
 }
 
-EventLog::~EventLog() {
-    if (!enabled_) {
+void EventLog::stopThread() {
+    if (!running_) {
         return;
     }
     {
@@ -164,6 +199,19 @@ EventLog::~EventLog() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
+    }
+    running_ = false;
+}
+
+EventLog::~EventLog() {
+    if (!running_ && queue_.empty()) {
+        return;
+    }
+    flush();
+    stopThread();
     if (file_.is_open()) {
         file_.flush();
         file_.close();
