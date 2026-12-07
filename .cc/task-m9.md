@@ -10,13 +10,24 @@
 
 - 构建：`./scripts/build.sh`（无 sudo，走 `~/.local/opt/huixin-deps`）；打包 `--deb`。
 - 回放：`./build/huixin-replay --log <path> [--mode logged|base|session|full] [--weights-dir <dir>] [--global-weight <x>] [--by-keys] [--stats tsv] [--sample N --seed S --out path]`
-- 探针：`./build/huixin-session-probe --cases tests/session/cases.tsv`（现 13/13）、`./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3`
+- 真实日志（只读）：`~/.local/share/qingjian/records/input-log.jsonl`，3647 行；
+  现测 `commits=2723 top1=0.538 top3=0.669 avg_rank=3.353 miss=199`。
+  分母随日志增长，比较时以同一次命令的输出为准。
+- **`--weights-dir` 只在 `--mode full` 生效**：实测 `base` 与 `base --weights-dir <dir>` 逐项相同
+  （commits=2723 top1=0.538 top3=0.669 miss=199）。带权重的达标口径是 `full`，
+  `base` 只作无权重对照，别拿 `base --weights-dir` 的数字当证据。
+- `--weights-dir` 传**数据根目录**，权重落在 `<dir>/learning/weights.tsv`
+  （`src/global_learner.cpp:110`；夹具 `tests/replay/full-weights/learning/weights.tsv`）。
+- 探针：`./build/huixin-session-probe --cases tests/session/cases.tsv`（现 13/13）、
+  `./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3`
 - 迁移源数据（本机、只读）：`~/.local/share/qingjian/learning/`
   - `user-choices.tsv` 2099 行：输入串 \t 词 \t 次数（最直接的排序先验）
   - `user.tsv` 907 行：词 \t 次数
   - `user-ngram.tsv` 3881 行：前词 \t 后词 \t 次数
   - `user-words.tsv` 21 行：词 \t 拼音 \t 词频
-- 现有权重目录：`~/.local/share/huixin/learning/`（`weights.tsv` 格式见 docs/PLAN.md §4.4）
+- 权重目录：`~/.local/share/huixin/learning/` 本机**不存在**，程序首次写入才建。
+  回放一律用独立根目录（`build/m9-weights`），别把实验数据写进真实数据目录；
+  `~/.local/share/huixin` 只在 `--to` 缺省时才用。`weights.tsv` 格式见 docs/PLAN.md §4.4。
 
 ## 允许改动的文件
 
@@ -26,15 +37,20 @@
 
 ## 执行顺序（一步一验，别跳）
 
-1. **导入**：新增 `tools/import.cpp` → 可执行 `huixin-import --from <dir> [--replace]`，
+1. **导入**：新增 `tools/import.cpp` → 可执行 `huixin-import --from <dir> [--to <root>] [--replace]`，
+   `--to` 缺省 `~/.local/share/huixin`，产物写 `<root>/learning/`。
    把 `user-choices.tsv` 灌进 weights（pattern→target，count 当强度），
    `user.tsv` 灌进用户词频，`user-words.tsv` 补进用户词典，`user-ngram.tsv` 留给第 2 步。
    只打印计数，不打印内容；默认不覆盖已有权重。
-2. **量一量**：`huixin-replay --mode base --weights-dir <导入后的目录>`，记下 top1/top3/miss。
+2. **量一量**：
+   `./build/huixin-import --from ~/.local/share/qingjian/learning --to build/m9-weights`
+   `./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode full --weights-dir build/m9-weights`
+   记下 top1/top3/avg_rank/miss，并同跑一次 `--mode base` 作无权重对照。
    这一步通常能吃掉大半差距；先看数字再决定第 3 步怎么做。
 3. **ring/上下文**：`HistoryBigram` 接进解码；`nbest` 提到 16–32；候选不足补齐。目标是把 `miss` 压到 ≤54。
 4. **会话证据**：`--mode session` 与 `base` 在 M8 记录里完全相同，说明会话分支没生效。查 `SessionRanker` 在 replay 路径上的接线，修好后 session ≥ base。
-5. **留出集**：给 replay 加 `--holdout <ratio>`（按时间切，前 80% 学习、后 20% 评测），报告留出段 top1。
+5. **留出集**：给 replay 加 `--holdout <ratio>`（按时间切，前 80% 学习、后 20% 评测），
+   在 `--mode full --weights-dir build/m9-weights` 上报告留出段 top1。
 
 ## 硬规则
 
@@ -47,5 +63,5 @@
 ## 结束时输出
 
 1. 改动文件清单
-2. 五条验收命令的原始输出（build / import / replay base / replay holdout / session-probe / perf-probe）
+2. 七条验收命令的原始输出（build / import / replay base / replay full / replay full --holdout / session-probe / perf-probe）
 3. 每个指标相对基线的变化，以及没达标时你判断的卡点
