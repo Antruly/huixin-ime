@@ -509,14 +509,50 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 翻页：- / [ / PageUp 上一页，= / ] / PageDown 下一页。
+    // 单页或没有候选时不吞键，让 - / = 照常交给应用。
+    {
+        auto candidateList = inputContext->inputPanel().candidateList();
+        if (candidateList && !candidateList->empty() && !session->empty()) {
+            auto *pageable =
+                dynamic_cast<fcitx::PageableCandidateList *>(candidateList.get());
+            const bool prevPage = key.check(FcitxKey_minus) ||
+                                  key.check(FcitxKey_bracketleft) ||
+                                  key.check(FcitxKey_Page_Up);
+            const bool nextPage = key.check(FcitxKey_equal) ||
+                                  key.check(FcitxKey_bracketright) ||
+                                  key.check(FcitxKey_Page_Down);
+            if (pageable && (prevPage || nextPage)) {
+                const bool moved = (prevPage && pageable->hasPrev()) ||
+                                   (nextPage && pageable->hasNext());
+                if (moved) {
+                    if (prevPage && pageable->hasPrev()) {
+                        pageable->prev();
+                    } else if (nextPage && pageable->hasNext()) {
+                        pageable->next();
+                    }
+                    updateUI(inputContext);
+                    keyEvent.filterAndAccept();
+                    return;
+                }
+            }
+        }
+    }
+
     const int index = selectionIndex(key);
     if (index >= 0) {
         auto candidateList = inputContext->inputPanel().candidateList();
-        if (!candidateList || candidateList->empty() ||
-            index >= candidateList->size()) {
+        if (!candidateList || candidateList->empty() || session->empty()) {
             return; // 没候选就别吞数字键
         }
-        candidateList->candidate(index).select(inputContext);
+        // 数字键按当前页换算，翻页后 1 选的是这一页的第 1 条。
+        const int pageSize = std::max(1, session->pageSize());
+        const int cursor = std::max(candidateList->cursorIndex(), 0);
+        const int target = (cursor / pageSize) * pageSize + index;
+        if (target >= candidateList->size()) {
+            return;
+        }
+        candidateList->candidate(target).select(inputContext);
         keyEvent.filterAndAccept();
         return;
     }
