@@ -29,16 +29,14 @@ fail() { # fail <task> <issue> <subject> <reason> <log>
 
 [ -s "$QUEUE" ] || exit 0
 
-IFS='|' read -r task issue subject < <(head -1 "$QUEUE")
+queue_line=$(head -1 "$QUEUE")
+IFS='|' read -r task issue subject <<<"$queue_line"
 task=$(echo "$task" | xargs); issue=$(echo "$issue" | xargs); subject=$(echo "$subject" | xargs)
-TASKFILE=".cc/${task}"
-[ -f "$TASKFILE" ] || fail "$task" "$issue" "$subject" "任务文件不存在"
 
-# 多个任务共用一个阶段 issue 时，只有最后一个能关它。任务单写 `closes: no`
-# 就只引用不关闭；否则合并即关 issue。
-closes_word="Closes"
-if grep -qE '^[[:space:]]*closes:[[:space:]]*no[[:space:]]*$' "$TASKFILE"; then
-  closes_word="Refs"
+# 队列格式是 任务文件|issue 号|提交标题。少了分隔符会把整行当文件名，
+# 任务单永远找不到，白烧一次代理。
+if [ -z "$issue" ]; then
+  fail "$task" "$issue" "$subject" "队列行缺少 | 分隔符（应为 任务文件|issue 号|提交标题）"
 fi
 
 # issue 已关说明这个任务已经做完了（多半是重复入队），不要再烧一轮代理。
@@ -58,6 +56,18 @@ fi
 git fetch -q origin
 git switch -q main
 git pull -q --ff-only || fail "$task" "$issue" "$subject" "main 无法快进"
+
+# 任务单可能刚随某个 PR 合进 origin/main，必须先更新再判定是否存在；
+# 顺序反了会把刚合入的任务误判成「任务文件不存在」。
+TASKFILE=".cc/${task}"
+[ -f "$TASKFILE" ] || fail "$task" "$issue" "$subject" "任务文件不存在（origin/main 已更新后仍缺）"
+
+# 多个任务共用一个阶段 issue 时，只有最后一个能关它。任务单写 `closes: no`
+# 就只引用不关闭；否则合并即关 issue。
+closes_word="Closes"
+if grep -qE '^[[:space:]]*closes:[[:space:]]*no[[:space:]]*$' "$TASKFILE"; then
+  closes_word="Refs"
+fi
 
 ts=$(date +%m%d%H%M%S)
 branch="task/${task%.md}-${ts}"
