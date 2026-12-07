@@ -17,6 +17,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -435,6 +436,20 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setPageSize(config_.PageSize.value());
     // 密码框什么都不记，学习也关掉。
     session->setLearningEnabled(loggable(inputContext));
+    // 全局权重只查内存表；学习器没开时直接返回 0，不做任何 IO。
+    session->setGlobalLookup([this](std::string_view pattern,
+                                    std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return 0.0;
+        }
+        const auto record = learner_->find(std::string(pattern),
+                                           std::string(target));
+        if (!record) {
+            return 0.0;
+        }
+        // w 是 log10 量级，wMax 默认 1.0。
+        return std::min(1.0, record->w);
+    });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {

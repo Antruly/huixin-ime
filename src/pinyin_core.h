@@ -83,9 +83,13 @@ public:
     /// 当前修正串，probe 用。
     const std::vector<CorrectionVariant> &variants() const { return variants_; }
 
-    /// 会话排序器与采集器。证据只在内存，随会话清空。
+    /// 会话信号采集与排序器。证据只在内存，随会话清空。
     SessionRanker &ranker() { return ranker_; }
     const SessionRanker &ranker() const { return ranker_; }
+    /// 全局权重查询，透传给排序器；默认空。
+    void setGlobalLookup(GlobalLookup lookup) {
+        ranker_.setGlobalLookup(std::move(lookup));
+    }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
 

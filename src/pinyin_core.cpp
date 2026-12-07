@@ -322,7 +322,7 @@ void PinyinSession::rerank() const {
             classifySource(candidate.source, utf8CharCount(candidate.text),
                            candidate.correction, candidate.sentence)});
     }
-    ranked_ = ranker_.rank(items);
+    ranked_ = ranker_.rank(items, keys_);
     if (ranked_.size() != base_.size()) {
         return;
     }
