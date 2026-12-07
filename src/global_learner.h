@@ -9,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -99,6 +100,9 @@ public:
     /// 查一条，probe 断言用。
     std::optional<LearnedRecord> find(const std::string &pattern,
                                       const std::string &target) const;
+    /// 按 pattern 列目标，按 w 从大到小；只读内存索引，不读盘。
+    /// 候选组装时用来补 libime 没给出的已学词。无记录返回空。
+    std::vector<std::string> targets(std::string_view pattern) const;
 
 private:
     struct Entry {
@@ -122,6 +126,7 @@ private:
     bool writeFile(const std::string &text);
     void writeNow();
     void applyCapLocked();
+    void rebuildIndexLocked();
     void requestWriteLocked();
     bool hasRowsLocked() const;
 
@@ -131,6 +136,8 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::unordered_map<std::string, Entry> entries_;
+    /// pattern → 该 pattern 下的条目 key，按 w 降序。载入与增删后重建，查询只读。
+    std::unordered_map<std::string, std::vector<std::string>> byPattern_;
     std::size_t commits_ = 0;
     bool dirty_ = false;
     bool writing_ = false;
