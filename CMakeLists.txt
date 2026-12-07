@@ -130,6 +130,11 @@ target_compile_definitions(huixin-perf-probe PRIVATE
 
 install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 翻页语义探针：自己构造 CommonCandidateList，断言页内下标与翻页行为。
+add_executable(huixin-paging-probe tools/paging_probe.cpp)
+target_link_libraries(huixin-paging-probe PRIVATE Fcitx5::Core)
+target_compile_options(huixin-paging-probe PRIVATE -Wall -Wextra)
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 # fcitx5 用文件名当插件 ID，必须叫 huixin.conf（不能是 huixin-addon.conf）
