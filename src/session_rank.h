@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -70,11 +71,43 @@ struct RankedIndex {
     double penalty = 0.0;
     /// 全局权重查询给出的加成，已归一化到 [0,1]。
     double global = 0.0;
+    /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
+    double context = 0.0;
 };
 
 /// 全局权重查询：(pattern, target) → [0,1]。调用方保证值域，ranker 再夹一次。
 using GlobalLookup =
     std::function<double(std::string_view pattern, std::string_view target)>;
+
+/// 上下文查询：(前一段上屏文本, 候选文本) → [0,1]。
+using ContextLookup =
+    std::function<double(std::string_view previous, std::string_view candidate)>;
+
+/// 词级 bigram：前词 → 后词 → 次数。只读，加载后不再改。
+/// 前文按「另一个提交文本的后缀」匹配，后词按「候选文本的前缀」匹配。
+class BigramModel {
+public:
+    /// 读 user-ngram.tsv 格式：3 列是 unigram 前文，4 列是 bigram 前文。
+    /// 注释行与坏行跳过。已加载过则先清空。
+    bool load(const std::string &path);
+    std::size_t size() const { return rows_.size(); }
+
+    /// 前文 previous 之后接上 candidate 的最高次数归一到 [0,1]。
+    /// 没有命中返回 0。
+    double score(std::string_view previous,
+                 std::string_view candidate) const;
+
+private:
+    struct Row {
+        std::string context0;
+        std::string context1;
+        std::string next;
+        std::uint64_t count = 0;
+    };
+    std::vector<Row> rows_;
+    /// 按后词首字分桶，候选先按首字缩小范围。
+    std::unordered_map<std::string, std::vector<std::size_t>> byFirst_;
+};
 
 /// 一条待重排的候选。
 struct RankItem {
@@ -91,12 +124,16 @@ public:
     void observe(const SessionSignal &signal);
 
     /// 重排基础列表。同分保持原顺序；
-    /// 没有会话证据也没有全局权重时原样返回。
+    /// 没有会话证据、全局权重与上下文时原样返回。
+    /// previous 是上一段上屏文本，空串表示没有上下文。
     std::vector<RankedIndex> rank(const std::vector<RankItem> &items,
-                                  std::string_view pattern) const;
+                                  std::string_view pattern,
+                                  std::string_view previous = {}) const;
 
     /// 全局权重查询。空函数时全局项为 0。
     void setGlobalLookup(GlobalLookup lookup);
+    /// 上下文查询。空函数时上下文项为 0。
+    void setContextLookup(ContextLookup lookup);
     /// 全局项权重，默认 kGlobalWeight。
     void setGlobalWeight(double weight);
     double globalWeight() const { return globalWeight_; }
@@ -108,6 +145,8 @@ public:
 
     /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
     static constexpr double kGlobalWeight = 0.35;
+    /// 上下文项权重。bigram 命中精度高，权重取得比全局项略大。
+    static constexpr double kContextWeight = 0.50;
 
 private:
     using Points =
@@ -124,6 +163,7 @@ private:
 
     SessionClock clock_;
     GlobalLookup globalLookup_;
+    ContextLookup contextLookup_;
     double globalWeight_ = kGlobalWeight;
     std::unordered_map<std::string, Evidence> evidence_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
@@ -146,6 +186,10 @@ public:
     void noteDelete(std::size_t count);
     /// 有按键动作，刷新空闲计时。
     void noteActivity();
+    /// 重打信号：打错了再改的串上屏。pattern 是最终解码用的串，
+    /// target 是上屏文本。replay 从日志的 retype 事件重建。
+    void noteRetype(std::string_view pattern, std::string_view target,
+                    double confidence = 0.0);
     /// 切换应用：会话按 app 分，换了就重开。
     void setApp(std::string_view app);
     /// 结束当前 run（Esc、换行），拆字证据不再跨过它。
@@ -156,6 +200,13 @@ public:
 
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
     std::size_t prefixTruncations() const { return prefixTruncations_; }
+    /// 上一次上屏文本，上下文 bigram 的前文。没有上屏时为空。
+    const std::string &lastCommittedText() const { return lastCommitText_; }
+
+    /// 各类会话信号实际产出的条数，replay 打印可核对计数用。
+    std::size_t retypeSignals() const { return retypeSignals_; }
+    std::size_t retractSignals() const { return retractSignals_; }
+    std::size_t splitSignals() const { return splitSignals_; }
 
     /// 取走门控通过的强信号，取完清空。全局学习用。
     std::vector<StrongSignal> takeStrongSignals();
@@ -191,8 +242,14 @@ private:
     Run run_;
     Abandoned abandoned_;
     std::string backspaceStart_;
+    /// 打多了再删：删到最后剩下的串；下次上屏若正是它，算一次退格重打。
+    std::string truncatedKeys_;
+    std::chrono::steady_clock::time_point truncatedAt_;
     std::size_t nextRunId_ = 1;
     std::size_t prefixTruncations_ = 0;
+    std::size_t retypeSignals_ = 0;
+    std::size_t retractSignals_ = 0;
+    std::size_t splitSignals_ = 0;
     std::chrono::steady_clock::time_point lastActivity_;
 
     // 撤回判定

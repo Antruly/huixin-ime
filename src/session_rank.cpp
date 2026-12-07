@@ -5,7 +5,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <unordered_set>
 
 namespace huixin {
@@ -111,7 +113,127 @@ std::string initials(const std::vector<std::string> &syllables) {
     return out;
 }
 
+/// 取 UTF-8 首字。空串返回空。
+std::string_view firstUnit(std::string_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    const auto lead = static_cast<unsigned char>(text[0]);
+    std::size_t length = 1;
+    if ((lead & 0xE0) == 0xC0) {
+        length = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+        length = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+        length = 4;
+    }
+    return text.substr(0, std::min(length, text.size()));
+}
+
+/// 前文 previous 是否以 row 的上下文结尾。context0 为空表示 unigram。
+bool contextMatches(std::string_view previous, std::string_view context0,
+                    std::string_view context1) {
+    if (previous.empty() || !previous.ends_with(context1)) {
+        return false;
+    }
+    if (context0.empty()) {
+        return true;
+    }
+    const std::size_t both = context0.size() + context1.size();
+    return previous.size() >= both &&
+           previous.substr(previous.size() - both, context0.size()) ==
+               context0;
+}
+
 } // namespace
+
+bool BigramModel::load(const std::string &path) {
+    rows_.clear();
+    byFirst_.clear();
+    if (path.empty()) {
+        return false;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        return false;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        std::vector<std::string> fields;
+        std::string::size_type start = 0;
+        for (;;) {
+            const auto tab = line.find('\t', start);
+            if (tab == std::string::npos) {
+                fields.push_back(line.substr(start));
+                break;
+            }
+            fields.push_back(line.substr(start, tab - start));
+            start = tab + 1;
+        }
+        Row row;
+        const std::string *countText = nullptr;
+        if (fields.size() == 3) {
+            row.context1 = fields[0];
+            row.next = fields[1];
+            countText = &fields[2];
+        } else if (fields.size() == 4) {
+            row.context0 = fields[0];
+            row.context1 = fields[1];
+            row.next = fields[2];
+            countText = &fields[3];
+        } else {
+            continue;
+        }
+        char *end = nullptr;
+        const unsigned long long count =
+            std::strtoull(countText->c_str(), &end, 10);
+        if (end == nullptr || *end != '\0' || count == 0 || row.next.empty() ||
+            row.context1.empty()) {
+            continue;
+        }
+        row.count = count;
+        const std::size_t index = rows_.size();
+        const std::string first(firstUnit(row.next));
+        rows_.push_back(std::move(row));
+        byFirst_[first].push_back(index);
+    }
+    return true;
+}
+
+double BigramModel::score(std::string_view previous,
+                          std::string_view candidate) const {
+    if (previous.empty() || candidate.empty() || rows_.empty()) {
+        return 0.0;
+    }
+    const auto iter = byFirst_.find(std::string(firstUnit(candidate)));
+    if (iter == byFirst_.end()) {
+        return 0.0;
+    }
+    std::uint64_t best = 0;
+    for (const std::size_t index : iter->second) {
+        const Row &row = rows_[index];
+        if (!candidate.starts_with(row.next)) {
+            continue;
+        }
+        if (!contextMatches(previous, row.context0, row.context1)) {
+            continue;
+        }
+        if (row.count > best) {
+            best = row.count;
+        }
+    }
+    if (best == 0) {
+        return 0.0;
+    }
+    // 次数 2 次起就已经是真实搭配；4 次封顶，避免高频虚词一家独大。
+    return std::min(1.0, static_cast<double>(best) / 4.0);
+}
 
 SourceKind classifySource(std::string_view keys, std::size_t textChars,
                           bool correction, bool sentence) {
@@ -238,12 +360,17 @@ void SessionRanker::setGlobalLookup(GlobalLookup lookup) {
     globalLookup_ = std::move(lookup);
 }
 
+void SessionRanker::setContextLookup(ContextLookup lookup) {
+    contextLookup_ = std::move(lookup);
+}
+
 void SessionRanker::setGlobalWeight(double weight) {
     globalWeight_ = std::clamp(weight, 0.0, 1.0);
 }
 
 std::vector<RankedIndex> SessionRanker::rank(
-    const std::vector<RankItem> &items, std::string_view pattern) const {
+    const std::vector<RankItem> &items, std::string_view pattern,
+    std::string_view previous) const {
     std::vector<RankedIndex> out;
     out.reserve(items.size());
     if (items.empty()) {
@@ -275,7 +402,20 @@ std::vector<RankedIndex> SessionRanker::rank(
             break;
         }
     }
-    const bool anySignal = anyEvidence || anyGlobal;
+    // 上下文逐条算；顺带决定是否要重排。
+    std::vector<double> contexts(items.size(), 0.0);
+    bool anyContext = false;
+    if (contextLookup_ && !previous.empty()) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const double value = std::clamp(
+                contextLookup_(previous, items[i].text), 0.0, 1.0);
+            contexts[i] = value;
+            if (value > 0.0) {
+                anyContext = true;
+            }
+        }
+    }
+    const bool anySignal = anyEvidence || anyGlobal || anyContext;
 
     const double denominator =
         items.size() > 1 ? static_cast<double>(items.size() - 1) : 1.0;
@@ -300,14 +440,16 @@ std::vector<RankedIndex> SessionRanker::rank(
             ranked.penalty = 1.0 - std::exp(-kLambda * negative);
         }
         ranked.global = globals[i];
+        ranked.context = contexts[i];
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
-                       globalWeight_ * ranked.global;
+                       globalWeight_ * ranked.global +
+                       kContextWeight * ranked.context;
         out.push_back(ranked);
     }
     if (!anySignal) {
-        // 没有会话证据也没有全局权重：不排序，列表与关闭学习逐条一致。
+        // 没有会话证据、全局权重与上下文：不排序，列表与关闭学习逐条一致。
         // 得分照算，方便 trace 看来源占比。
         return out;
     }
@@ -318,10 +460,11 @@ std::vector<RankedIndex> SessionRanker::rank(
                          }
                          return a.baseIndex < b.baseIndex;
                      });
-    // 候选 0 只有在会话或全局证据为正时才允许上浮；否则保持基础顺序，
-    // 免得只靠来源占比把候选顶上去。
+    // 候选 0 只有在会话、全局或上下文证据为正时才允许上浮；
+    // 否则保持基础顺序，免得只靠来源占比把候选顶上去。
     if (!out.empty() && out.front().session <= 0.0 &&
-        out.front().global <= 0.0 && out.front().baseIndex != 0) {
+        out.front().global <= 0.0 && out.front().context <= 0.0 &&
+        out.front().baseIndex != 0) {
         std::stable_sort(out.begin(), out.end(),
                          [](const RankedIndex &a, const RankedIndex &b) {
                              return a.baseIndex < b.baseIndex;
@@ -353,6 +496,23 @@ std::chrono::steady_clock::time_point SessionTracker::now() const {
     return clock_ ? clock_() : std::chrono::steady_clock::now();
 }
 
+void SessionTracker::noteRetype(std::string_view pattern,
+                                std::string_view target, double confidence) {
+    if (pattern.empty() || target.empty()) {
+        return;
+    }
+    SessionSignal signal;
+    signal.kind = SignalKind::Retype;
+    signal.pattern = std::string(pattern);
+    signal.target = std::string(target);
+    signal.confidence =
+        confidence > 0.0 ? std::min(confidence, 1.0) : kRetypeConfidence;
+    signal.source = SourceKind::Full;
+    ranker_.observe(signal);
+    queueStrong(SignalKind::Retype, signal.pattern, signal.target);
+    ++retypeSignals_;
+}
+
 void SessionTracker::noteActivity() {
     lastActivity_ = now();
     // 新按键之后，退格串要重新算起点。
@@ -363,10 +523,12 @@ void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
     lastActivity_ = now();
     // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
-    // 只记数，不产证据。
+    // 计数是噪声指标；剩下的串记下来，紧接着上屏才算退格重打。
     if (oldKeys.size() > newKeys.size() &&
         oldKeys.substr(0, newKeys.size()) == newKeys) {
         ++prefixTruncations_;
+        truncatedKeys_.assign(newKeys);
+        truncatedAt_ = now();
     }
     // 一串退格从第一次按键算起，abandoned 记的是这一串退格前的完整串。
     if (backspaceStart_.empty()) {
@@ -464,9 +626,25 @@ void SessionTracker::noteCommit(const std::string &text,
         signal.source = kind;
         ranker_.observe(signal);
         queueStrong(SignalKind::Retract, keys, text);
+        ++retractSignals_;
     }
     retractPending_ = false;
     deleteRun_ = 0;
+
+    // 退格重打（打多了再删）：删完 3s 内用剩下的串上屏。
+    if (!truncatedKeys_.empty() && truncatedKeys_ == keys &&
+        current - truncatedAt_ <= kRetypeWindow) {
+        SessionSignal signal;
+        signal.kind = SignalKind::Retype;
+        signal.pattern = keys;
+        signal.target = text;
+        signal.confidence = kRetypeConfidence;
+        signal.source = kind;
+        ranker_.observe(signal);
+        queueStrong(SignalKind::Retype, keys, text);
+        ++retypeSignals_;
+    }
+    truncatedKeys_.clear();
 
     // 退格重打：删空后 3s 内重新打出同一串并上屏。
     if (abandoned_.valid && current - abandoned_.at <= kRetypeWindow &&
@@ -479,6 +657,7 @@ void SessionTracker::noteCommit(const std::string &text,
         signal.source = kind;
         ranker_.observe(signal);
         queueStrong(SignalKind::Retype, keys, text);
+        ++retypeSignals_;
         abandoned_.valid = false;
     }
 
@@ -552,6 +731,7 @@ bool SessionTracker::emitSplit() {
     signal.source = SourceKind::Full;
     ranker_.observe(signal);
     queueStrong(SignalKind::Split, abandoned_.keys, run_.text);
+    ++splitSignals_;
     run_.splitUsed = true;
     abandoned_.valid = false;
     return true;
@@ -588,6 +768,7 @@ void SessionTracker::reset() {
     run_ = Run{};
     abandoned_ = Abandoned{};
     backspaceStart_.clear();
+    truncatedKeys_.clear();
     prefixTruncations_ = 0;
     retractPending_ = false;
     lastCommitValid_ = false;

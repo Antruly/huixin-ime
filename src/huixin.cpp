@@ -121,6 +121,12 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
                                                &core->corrector())) {
     session_->setDualTrack(dualTrack);
     session_->setPageSize(pageSize);
+    if (const BigramModel *bigram = core->bigram()) {
+        session_->setContextLookup(
+            [bigram](std::string_view previous, std::string_view candidate) {
+                return bigram->score(previous, candidate);
+            });
+    }
 }
 
 void State::resetLogState() {
