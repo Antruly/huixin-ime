@@ -695,6 +695,17 @@ void recordMiss(Stats &stats, const huixin::PinyinSession &session,
     }
 }
 
+/// HUIXIN_DEBUG_RANK=1 时把名次落在尾部（>=5）的行导到 stderr，
+/// 供批量统计用。格式：tail_rank<TAB>名次<TAB>keys<TAB>text。
+void debugTailRank(const Event &event, long rank) {
+    static const bool debug = std::getenv("HUIXIN_DEBUG_RANK") != nullptr;
+    if (!debug || rank < 5) {
+        return;
+    }
+    std::cerr << "tail_rank\t" << rank << '\t' << event.keys << '\t'
+              << event.text << '\n';
+}
+
 /// 记一条能定位到名次的结果。
 void recordRank(Stats &stats, long rank, std::size_t keyCount) {
     if (rank < 0) {
@@ -1172,6 +1183,7 @@ int runBase(const std::vector<Event> &events, const Options &options,
             rank = locate(session.candidates(), event.text);
         }
         recordRank(stats, rank, event.keys.size());
+        debugTailRank(event, rank);
         if (rank < 0) {
             recordMiss(stats, session, event);
         }
@@ -1379,6 +1391,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
         }
         if (evaluating) {
             recordRank(stats, rank, event.keys.size());
+            debugTailRank(event, rank);
             if (rank < 0) {
                 recordMiss(stats, session, event);
             }
