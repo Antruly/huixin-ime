@@ -114,6 +114,16 @@ target_compile_options(huixin-config-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-config-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 性能探针：逐键 type + candidates 的耗时分布与首次出候选的键序号。
+add_executable(huixin-perf-probe tools/perf_probe.cpp)
+target_link_libraries(huixin-perf-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-perf-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-perf-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
