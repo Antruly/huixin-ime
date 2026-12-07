@@ -23,7 +23,7 @@ class Engine;
 /// M4 起在这里挂会话证据与排序权重。
 class State : public fcitx::InputContextProperty {
 public:
-    explicit State(PinyinCore *core);
+    State(PinyinCore *core, bool dualTrack);
 
     PinyinSession *session() { return session_.get(); }
 
@@ -83,6 +83,8 @@ private:
                    bool sentence);
 
     PinyinCore core_;
+    /// HUIXIN_DUAL=1 时开双轨展示，默认关。
+    bool dualTrack_ = false;
     fcitx::FactoryFor<State> factory_;
     EventLog eventLog_;
     std::unique_ptr<GlobalLearner> learner_;

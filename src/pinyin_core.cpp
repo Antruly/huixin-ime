@@ -60,6 +60,9 @@ constexpr std::size_t kMaxRepairableKeys = 16;
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
+/// 双轨下会话最优要压过通用最优所需的最小 B_sess。
+constexpr double kDualMinSession = 0.25;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -236,7 +239,7 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     for (std::size_t i = 0; i < take; ++i) {
         out.push_back(Candidate{results[i].toString(),
                                 correction || hasCorrection(results[i]),
-                                results[i].size() > 1, rule, keys});
+                                results[i].size() > 1, rule, keys, {}});
     }
 }
 
@@ -287,7 +290,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
             cache_.push_back(Candidate{std::move(text),
                                        hasCorrection(results[i]),
-                                       results[i].size() > 1, "", keys_});
+                                       results[i].size() > 1, "", keys_, {}});
             originIndex_.push_back(i);
             ++added;
         }
@@ -319,16 +322,58 @@ void PinyinSession::rerank() const {
     if (ranked_.size() != base_.size()) {
         return;
     }
+    // 双轨只在同一 base 列表内调序：会话最优、通用最优、其余按基础顺序。
+    // 两个最优相同或会话证据不够强时退回单轨。
+    const std::size_t sessionBest = ranked_.front().baseIndex;
+    const bool dual = dualTrack_ && sessionBest != 0 &&
+                      ranked_.front().session > kDualMinSession;
+    std::vector<std::size_t> order;
+    order.reserve(ranked_.size());
+    if (dual) {
+        order.push_back(sessionBest);
+        order.push_back(0);
+        for (std::size_t i = 1; i < base_.size(); ++i) {
+            if (i != sessionBest) {
+                order.push_back(i);
+            }
+        }
+    } else {
+        for (const auto &row : ranked_) {
+            order.push_back(row.baseIndex);
+        }
+    }
+
+    // 标记只在这里定：单轨第 1 条，双轨前两条。
+    std::vector<std::string> badges(order.size());
+    if (dual) {
+        badges[0] = "●";
+        badges[1] = "○";
+    } else if (!order.empty() && ranked_.front().session > 0.0) {
+        badges[0] = "●";
+    }
+
+    // ranked_ 跟着 cache_ 一起重排，rankScores() 保持与列表同序。
+    std::vector<RankedIndex> scores(base_.size());
+    for (const auto &row : ranked_) {
+        scores[row.baseIndex] = row;
+    }
     std::vector<Candidate> reordered;
     std::vector<std::size_t> reorderedOrigin;
+    std::vector<RankedIndex> reorderedScores;
     reordered.reserve(base_.size());
     reorderedOrigin.reserve(base_.size());
-    for (const auto &row : ranked_) {
-        reordered.push_back(base_[row.baseIndex]);
-        reorderedOrigin.push_back(originIndex_[row.baseIndex]);
+    reorderedScores.reserve(base_.size());
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        const std::size_t index = order[i];
+        Candidate candidate = base_[index];
+        candidate.badge = std::move(badges[i]);
+        reordered.push_back(std::move(candidate));
+        reorderedOrigin.push_back(originIndex_[index]);
+        reorderedScores.push_back(scores[index]);
     }
     cache_ = std::move(reordered);
     originIndex_ = std::move(reorderedOrigin);
+    ranked_ = std::move(reorderedScores);
 }
 
 bool PinyinSession::select(std::size_t idx, std::string &text) {
