@@ -1,0 +1,539 @@
+#include "session_rank.h"
+
+#include <libime/pinyin/pinyindata.h>
+#include <libime/pinyin/pinyinencoder.h>
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <unordered_set>
+
+namespace huixin {
+
+namespace {
+
+/// 打分权重，与 docs/PLAN.md §4.3 对齐。
+constexpr double kSourceWeight = 0.20;
+constexpr double kSessionWeight = 0.60;
+constexpr double kPenaltyWeight = 0.50;
+
+/// 会话证据衰减 τ = 180s；λ = 1/60。
+constexpr double kTauSeconds = 180.0;
+constexpr double kLambda = 1.0 / 60.0;
+
+/// 一次满置信度强信号折算的证据量。λ·w = 2 时 B_sess ≈ 0.86，
+/// 足以把 `sj` 里排第 8 的「事件」抬到候选 0。
+constexpr double kEvidenceScale = 120.0;
+
+/// 退格重打属中等信号。
+constexpr double kRetypeConfidence = 0.5;
+
+/// 上屏后多久内删除算撤回。
+constexpr auto kRetractWindow = std::chrono::seconds(5);
+/// 删空后多久内重新上屏算重打。
+constexpr auto kRetypeWindow = std::chrono::seconds(3);
+/// 相邻上屏间隔超过它就算新的 run。
+constexpr auto kRunGap = std::chrono::seconds(3);
+/// 放弃的串保留多久还能配到后续上屏。
+constexpr auto kAbandonWindow = std::chrono::seconds(20);
+/// 会话空闲上限。
+constexpr auto kSessionIdle = std::chrono::minutes(5);
+/// 连续删除超过这么多字就结束会话。
+constexpr std::size_t kMaxDeleteRun = 8;
+/// 拆字全拼相似度阈值。
+constexpr double kSplitThreshold = 0.85;
+/// 证据点保留 4τ，再老对 B_sess 已无影响。
+constexpr double kEvidenceKeepSeconds = 4.0 * kTauSeconds;
+
+/// 音节表，口径与 correction.cpp 一致。
+const std::unordered_set<std::string> &syllables() {
+    static const std::unordered_set<std::string> set = [] {
+        std::unordered_set<std::string> result;
+        for (const auto &entry : libime::getPinyinMap()) {
+            const std::string pinyin(entry.pinyin());
+            if (pinyin.empty() || pinyin.size() > 6) {
+                continue;
+            }
+            bool letters = true;
+            for (const char c : pinyin) {
+                if (c < 'a' || c > 'z') {
+                    letters = false;
+                    break;
+                }
+            }
+            if (!letters) {
+                continue;
+            }
+            try {
+                if (libime::PinyinEncoder::encodeFullPinyin(pinyin).empty()) {
+                    continue;
+                }
+            } catch (const std::exception &) {
+                continue;
+            }
+            result.insert(pinyin);
+        }
+        return result;
+    }();
+    return set;
+}
+
+/// 音节序列的最长公共子序列 / 较长者长度。
+double lcsRatio(const std::vector<std::string> &a,
+                const std::vector<std::string> &b) {
+    if (a.empty() || b.empty()) {
+        return 0.0;
+    }
+    const std::size_t longer = std::max(a.size(), b.size());
+    std::vector<std::size_t> prev(b.size() + 1, 0);
+    std::vector<std::size_t> cur(b.size() + 1, 0);
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            cur[j] = a[i - 1] == b[j - 1]
+                         ? prev[j - 1] + 1
+                         : std::max(prev[j], cur[j - 1]);
+        }
+        std::swap(prev, cur);
+        std::fill(cur.begin(), cur.end(), 0);
+    }
+    return static_cast<double>(prev[b.size()]) /
+           static_cast<double>(longer);
+}
+
+/// 取音节首字母串。`shi jian` → `sj`。
+std::string initials(const std::vector<std::string> &syllables) {
+    std::string out;
+    for (const auto &syllable : syllables) {
+        if (!syllable.empty()) {
+            out.push_back(syllable.front());
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+SourceKind classifySource(std::string_view keys, std::size_t textChars,
+                          bool correction, bool sentence) {
+    if (correction) {
+        return SourceKind::Correction;
+    }
+    // 音节数少于字数，说明用了简拼（或串切不出音节）。
+    const auto count = parseSyllables(keys).size();
+    if (count > 0 && textChars > count) {
+        return SourceKind::Abbreviation;
+    }
+    return sentence ? SourceKind::Sentence : SourceKind::Full;
+}
+
+std::size_t utf8CharCount(std::string_view text) {
+    std::size_t count = 0;
+    for (const char c : text) {
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::vector<std::string> parseSyllables(std::string_view keys) {
+    std::vector<std::string> out;
+    const std::size_t n = keys.size();
+    std::vector<bool> reachable(n + 1, false);
+    std::vector<std::pair<std::size_t, std::size_t>> from(n + 1);
+    reachable[0] = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!reachable[i]) {
+            continue;
+        }
+        const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+        for (std::size_t len = maxLen; len >= 1; --len) {
+            if (syllables().contains(std::string(keys.substr(i, len)))) {
+                // 只记第一次到达：i 升序、len 降序，先到的是长音节，
+                // 保证 jian 切成 jian 而不是 ji+an。
+                if (!reachable[i + len]) {
+                    reachable[i + len] = true;
+                    from[i + len] = {i, len};
+                }
+            }
+        }
+    }
+    if (!reachable[n]) {
+        return out;
+    }
+    std::size_t pos = n;
+    while (pos > 0) {
+        const auto [prev, len] = from[pos];
+        out.push_back(std::string(keys.substr(prev, len)));
+        pos = prev;
+    }
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
+SessionRanker::SessionRanker(SessionClock clock) : clock_(std::move(clock)) {}
+
+std::chrono::steady_clock::time_point SessionRanker::now() const {
+    return clock_ ? clock_() : std::chrono::steady_clock::now();
+}
+
+double SessionRanker::decayed(const Points &points) const {
+    const auto current = now();
+    double sum = 0.0;
+    for (const auto &[at, weight] : points) {
+        const double age =
+            std::chrono::duration<double>(current - at).count();
+        if (age < 0.0) {
+            continue;
+        }
+        sum += weight * std::exp(-age / kTauSeconds);
+    }
+    return sum;
+}
+
+void SessionRanker::prune(Evidence &evidence) const {
+    const auto current = now();
+    auto fresh = [&current](const Points &points) {
+        Points kept;
+        for (const auto &point : points) {
+            const double age =
+                std::chrono::duration<double>(current - point.first).count();
+            if (age <= kEvidenceKeepSeconds) {
+                kept.push_back(point);
+            }
+        }
+        return kept;
+    };
+    evidence.positive = fresh(evidence.positive);
+    evidence.negative = fresh(evidence.negative);
+}
+
+void SessionRanker::observe(const SessionSignal &signal) {
+    if (!signal.target.empty() && signal.target == signal.rejected) {
+        return;
+    }
+    const auto current = now();
+    if (!signal.rejected.empty()) {
+        auto &entry = evidence_[signal.rejected];
+        entry.negative.emplace_back(current, kEvidenceScale);
+        prune(entry);
+    }
+    if (!signal.target.empty()) {
+        const double confidence =
+            std::clamp(signal.confidence, 0.0, 1.0);
+        const double weight = kEvidenceScale * confidence;
+        if (weight > 0.0) {
+            auto &entry = evidence_[signal.target];
+            entry.positive.emplace_back(current, weight);
+            prune(entry);
+        }
+    }
+    if (signal.kind == SignalKind::Selection) {
+        ++sourceCounts_[signal.source];
+        ++sourceTotal_;
+    }
+}
+
+std::vector<RankedIndex> SessionRanker::rank(
+    const std::vector<RankItem> &items) const {
+    std::vector<RankedIndex> out;
+    out.reserve(items.size());
+    if (items.empty()) {
+        return out;
+    }
+    // 与关闭学习逐条一致的硬条件：没有任何证据时不动顺序。
+    bool anyEvidence = false;
+    for (const auto &item : items) {
+        const auto iter = evidence_.find(std::string(item.text));
+        if (iter == evidence_.end()) {
+            continue;
+        }
+        if (decayed(iter->second.positive) > 0.0 ||
+            decayed(iter->second.negative) > 0.0) {
+            anyEvidence = true;
+            break;
+        }
+    }
+
+    const double denominator =
+        items.size() > 1 ? static_cast<double>(items.size() - 1) : 1.0;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        RankedIndex ranked;
+        ranked.baseIndex = i;
+        ranked.base = items.size() > 1
+                          ? (denominator - static_cast<double>(i)) / denominator
+                          : 1.0;
+        if (sourceTotal_ > 0) {
+            const auto iter = sourceCounts_.find(items[i].source);
+            if (iter != sourceCounts_.end()) {
+                ranked.source = static_cast<double>(iter->second) /
+                                static_cast<double>(sourceTotal_);
+            }
+        }
+        const auto iter = evidence_.find(std::string(items[i].text));
+        if (iter != evidence_.end()) {
+            const double positive = decayed(iter->second.positive);
+            const double negative = decayed(iter->second.negative);
+            ranked.session = 1.0 - std::exp(-kLambda * positive);
+            ranked.penalty = 1.0 - std::exp(-kLambda * negative);
+        }
+        ranked.score = ranked.base + kSourceWeight * ranked.source +
+                       kSessionWeight * ranked.session -
+                       kPenaltyWeight * ranked.penalty;
+        out.push_back(ranked);
+    }
+    if (!anyEvidence) {
+        // 没有会话证据：不排序，列表与关闭学习逐条一致。
+        // 得分照算，方便 trace 看来源占比。
+        return out;
+    }
+    std::stable_sort(out.begin(), out.end(),
+                     [](const RankedIndex &a, const RankedIndex &b) {
+                         if (a.score != b.score) {
+                             return a.score > b.score;
+                         }
+                         return a.baseIndex < b.baseIndex;
+                     });
+    // 候选 0 只有在 B_sess > 0 时才允许上浮；否则保持基础顺序，
+    // 免得只靠来源占比把候选顶上去。
+    if (!out.empty() && out.front().session <= 0.0 &&
+        out.front().baseIndex != 0) {
+        std::stable_sort(out.begin(), out.end(),
+                         [](const RankedIndex &a, const RankedIndex &b) {
+                             return a.baseIndex < b.baseIndex;
+                         });
+    }
+    return out;
+}
+
+std::size_t SessionRanker::evidenceCount() const {
+    std::size_t count = 0;
+    for (const auto &[text, entry] : evidence_) {
+        if (!entry.positive.empty() && decayed(entry.positive) > 1e-6) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+void SessionRanker::reset() {
+    evidence_.clear();
+    sourceCounts_.clear();
+    sourceTotal_ = 0;
+}
+
+SessionTracker::SessionTracker(SessionRanker &ranker, SessionClock clock)
+    : ranker_(ranker), clock_(std::move(clock)), lastActivity_(now()) {}
+
+std::chrono::steady_clock::time_point SessionTracker::now() const {
+    return clock_ ? clock_() : std::chrono::steady_clock::now();
+}
+
+void SessionTracker::noteActivity() {
+    lastActivity_ = now();
+    // 新按键之后，退格串要重新算起点。
+    backspaceStart_.clear();
+}
+
+void SessionTracker::noteBackspace(std::string_view oldKeys,
+                                   std::string_view newKeys) {
+    lastActivity_ = now();
+    // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
+    // 只记数，不产证据。
+    if (oldKeys.size() > newKeys.size() &&
+        oldKeys.substr(0, newKeys.size()) == newKeys) {
+        ++prefixTruncations_;
+    }
+    // 一串退格从第一次按键算起，abandoned 记的是这一串退格前的完整串。
+    if (backspaceStart_.empty()) {
+        backspaceStart_.assign(oldKeys);
+    }
+    if (newKeys.empty()) {
+        // 退格到空且未上屏：记下放弃的串。
+        if (!backspaceStart_.empty()) {
+            abandoned_.valid = true;
+            abandoned_.keys = backspaceStart_;
+            abandoned_.syllables = parseSyllables(backspaceStart_);
+            abandoned_.at = now();
+            abandoned_.runId = run_.active ? run_.id : nextRunId_;
+        }
+        backspaceStart_.clear();
+    }
+    // 缓冲在动，上一笔不算撤回。
+    retractPending_ = false;
+}
+
+void SessionTracker::noteAbandon() {
+    lastActivity_ = now();
+    if (!backspaceStart_.empty()) {
+        abandoned_.valid = true;
+        abandoned_.keys = backspaceStart_;
+        abandoned_.syllables = parseSyllables(backspaceStart_);
+        abandoned_.at = now();
+        abandoned_.runId = run_.active ? run_.id : nextRunId_;
+    }
+    backspaceStart_.clear();
+    // Esc / 换行会截断 run。
+    run_ = Run{};
+    retractPending_ = false;
+}
+
+void SessionTracker::endRun() {
+    run_ = Run{};
+    retractPending_ = false;
+}
+
+void SessionTracker::setApp(std::string_view app) {
+    const std::string value(app);
+    if (value == app_) {
+        return;
+    }
+    app_ = value;
+    reset();
+}
+
+void SessionTracker::noteCommit(const std::string &text,
+                                const std::string &keys, SourceKind kind) {
+    const auto current = now();
+    backspaceStart_.clear();
+
+    // 撤回重选：上屏后 5s 内删掉并改选别的词。
+    if (retractPending_ && lastCommitValid_ &&
+        current - lastCommitAt_ <= kRetractWindow &&
+        !lastCommitText_.empty() && text != lastCommitText_) {
+        SessionSignal signal;
+        signal.kind = SignalKind::Retract;
+        signal.target = text;
+        signal.rejected = lastCommitText_;
+        signal.confidence = 1.0;
+        signal.source = kind;
+        ranker_.observe(signal);
+    }
+    retractPending_ = false;
+    deleteRun_ = 0;
+
+    // 退格重打：删空后 3s 内重新打出同一串并上屏。
+    if (abandoned_.valid && current - abandoned_.at <= kRetypeWindow &&
+        abandoned_.keys == keys) {
+        SessionSignal signal;
+        signal.kind = SignalKind::Retype;
+        signal.target = text;
+        signal.confidence = kRetypeConfidence;
+        signal.source = kind;
+        ranker_.observe(signal);
+        abandoned_.valid = false;
+    }
+
+    // run：相邻上屏间隔 < 3s 算同一段，否则另起一段。
+    if (!run_.active || current - run_.lastCommit >= kRunGap) {
+        run_ = Run{};
+        run_.active = true;
+        run_.id = nextRunId_++;
+        run_.lastCommit = current;
+    }
+    run_.lastCommit = current;
+    run_.text += text;
+    // 音节按每次上屏各自切分后追加。分两次上屏的 shi + jian
+    // 仍是 shi/jian；若把按键串硬拼成 sjan 就再也切不开。
+    const auto syllables = parseSyllables(keys);
+    if (syllables.empty()) {
+        run_.syllablesOk = false;
+    } else {
+        run_.syllables.insert(run_.syllables.end(), syllables.begin(),
+                              syllables.end());
+    }
+
+    SessionSignal selection;
+    selection.kind = SignalKind::Selection;
+    selection.source = kind;
+    ranker_.observe(selection);
+
+    emitSplit();
+
+    lastCommitValid_ = true;
+    lastCommitText_ = text;
+    lastCommitAt_ = current;
+    lastActivity_ = current;
+}
+
+bool SessionTracker::emitSplit() {
+    if (!abandoned_.valid || run_.splitUsed || run_.text.empty()) {
+        return false;
+    }
+    const auto current = now();
+    if (current - abandoned_.at >= kAbandonWindow ||
+        abandoned_.runId != run_.id) {
+        return false;
+    }
+    if (utf8CharCount(run_.text) < 2) {
+        return false;
+    }
+    if (!run_.syllablesOk || run_.syllables.empty()) {
+        return false;
+    }
+    // 全拼：音节序列相似度。简拼：放弃的串就是 run 文本的首字母序列。
+    double confidence = 0.0;
+    if (!abandoned_.syllables.empty()) {
+        const double similarity = lcsRatio(abandoned_.syllables,
+                                           run_.syllables);
+        if (similarity >= kSplitThreshold) {
+            confidence = similarity >= 1.0 ? 0.95 : similarity;
+        }
+    }
+    if (confidence == 0.0 && initials(run_.syllables) == abandoned_.keys) {
+        confidence = 0.6;
+    }
+    if (confidence == 0.0) {
+        return false;
+    }
+    SessionSignal signal;
+    signal.kind = SignalKind::Split;
+    signal.target = run_.text;
+    signal.confidence = confidence;
+    signal.source = SourceKind::Full;
+    ranker_.observe(signal);
+    run_.splitUsed = true;
+    abandoned_.valid = false;
+    return true;
+}
+
+void SessionTracker::noteDelete(std::size_t count) {
+    const auto current = now();
+    if (deleteRun_ > 0 && current - lastDeleteAt_ > kRetractWindow) {
+        deleteRun_ = 0;
+    }
+    deleteRun_ += count;
+    lastDeleteAt_ = current;
+    lastActivity_ = current;
+    // 整句删除：改主意，丢弃本次会话的全部证据。
+    if (deleteRun_ > kMaxDeleteRun) {
+        reset();
+        return;
+    }
+    // 小段删除可能是撤回，等下一次上屏定性。
+    if (lastCommitValid_ && current - lastCommitAt_ <= kRetractWindow) {
+        retractPending_ = true;
+    }
+}
+
+void SessionTracker::expireIfIdle() {
+    if (now() - lastActivity_ >= kSessionIdle) {
+        reset();
+    }
+}
+
+void SessionTracker::reset() {
+    ranker_.reset();
+    run_ = Run{};
+    abandoned_ = Abandoned{};
+    backspaceStart_.clear();
+    prefixTruncations_ = 0;
+    retractPending_ = false;
+    lastCommitValid_ = false;
+    lastCommitText_.clear();
+    deleteRun_ = 0;
+    lastDeleteAt_ = {};
+    lastActivity_ = now();
+}
+
+} // namespace huixin

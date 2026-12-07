@@ -133,6 +133,8 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
     state->session()->clear();
+    // 失焦、切换输入法都算会话结束，证据清零。
+    state->session()->resetSession();
     state->resetLogState();
     inputContext->inputPanel().reset();
     inputContext->updatePreedit();
@@ -289,6 +291,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 会话键 = (app, InputContext, 空闲 < 5 min)。换应用、空闲超时都重开。
+    session->noteApp(inputContext->program());
+    session->expireSession();
+    // 密码框什么都不记，学习也关掉。
+    session->setLearningEnabled(loggable(inputContext));
+
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
         return;
@@ -301,6 +309,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (session->empty()) {
             return;
         }
+        // 放弃缓冲：退格到空的串记为拆字证据，run 也断开。
+        session->cancelCompose();
         session->clear();
         state->composing = false;
         updateUI(inputContext);
@@ -319,6 +329,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 state->retractAt = now;
                 state->hasLastCommit = false;
             }
+            // 会话层单独记一次删除：连续删超过 8 字就整段作废。
+            session->deleteCommitted(1);
             return;
         }
         session->backspace();
