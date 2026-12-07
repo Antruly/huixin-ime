@@ -4,7 +4,8 @@
 
 closes: no
 
-M9-c 已合入，基线以 `docs/verification/m9c.md` 的最新原始输出为准，不要照抄本单里的旧数字。
+M9-c 已合入，基线以 `docs/verification/m9c.md` 的最新原始输出为准；下面「已有实测」这一节的
+分桶与覆盖数字是上一轮在 main 上重跑出来的，直接拿来用，不要再统计一遍。
 阶段 #53 的目标：`top1>=0.85`、`top3>=0.95`、`avg_rank<=0.35`、`miss<=54`、留出段 `top1>=0.80`。
 
 本单只修 miss。avg_rank 的收益是上一单的，不要为了让 miss 好看把它退回去。
@@ -25,6 +26,34 @@ perf p99=2.22ms
 另外 `commits` 只统计能定位到名次的行，miss 下降会让 `commits` 变大、top1 比例被摊薄；
 比 top1 时同时报绝对行数（总行数 = commits + miss），不要只拿比例跟上一单比。
 
+## 已有实测（已核实，直接用，别再统计）
+
+- 139 个 miss = `miss_dict` 57 + `miss_parse` 82 + `miss_truncated` 0。
+- 139 行里有 84 行（51 个不同的 `(keys,text)`）在 `~/.local/share/qingjian/learning/user-choices.tsv`
+  里有对应选择记录：`miss_dict` 21 行、`miss_parse` 63 行。涉及的 keys 只覆盖 2936 条评测行里的 90 行，
+  不会翻动头部顺序。
+- 算式（按新命中行都落在第 0 名）：`miss` 139 → 55；`commits` 2797 → 2881；
+  `avg_rank` = 672 / 2881 = 0.233（上限 0.240）；`top1` 绝对行数 2653 → 2737。
+  84 行里只要有 1 行掉到第 1 名以后，`rank_sum` 就 +1，余量只剩 19（691 − 672）。
+- 55 比 ≤54 多 1 行，最后这一行从哪来要在文档里写清楚（例如 `miss_parse_decodable` 那两行，
+  或 `user.tsv` 补一个词），不许含糊过去。
+
+## 实现路线（按这个顺序做，别重新设计）
+
+1. 在 `PinyinSession::candidates()` 组装完 libime 结果、`base_ = cache_` 之前追加「学过的目标」：
+   只追加当前生效权重表里有 `(本串 → target)`、而这一轮 libime 没给出的 target。
+2. 按 pattern 列 target：`GlobalLearner` 现在只有 `find(pattern,target)`，在
+   `src/global_learner.{h,cpp}` 加一个按 pattern 查的小索引（载入/`reload()` 时建，查询只读不落盘），
+   在 `PinyinCore::setGlobalLookup` 旁加对应枚举钩子，`src/huixin.cpp` 与 `tools/replay.cpp` 各接一处。
+   keyEvent 路径上不做 IO、不复制整张表。
+3. 追加的候选会被 `kMaxTotalCandidates` 截掉（截断就在 `base_ = cache_` 上面几行）。
+   放在截断之前，名额不够替换末位一条，不要靠调大上限。
+4. 探针没有权重表，基线候选列表不该变；`tests/session/cases.tsv` 若变了，说明第 1 条的收口条件写错了。
+5. 留出段的注入源只能是「当前生效的权重表」：非留出段=导入的 `build/m9-weights`，
+   留出段=切分点前重算的那份。不许直接读 `user-choices.tsv` 绕过切分，也不许读磁盘权重。
+6. 先验一条：改动前后各导一份 `--report` 到 `build/` 下，diff 出 `yg` 那几行，看「一股」进没进、排第几。
+   进不了就调 global 项量级，别先改排序公式。
+
 ## 要做的事
 
 1. 用 `HUIXIN_DEBUG_MISS=1` 导出三个桶（`miss_parse` / `miss_dict` / `miss_truncated`）的 keys 与 text，
@@ -36,8 +65,9 @@ perf p99=2.22ms
    ```
 
 2. 按最大一档修：
-   - `miss_dict`（词典里没有）：只允许用 `~/.local/share/qingjian/learning/user-words.tsv`（21 行）
-     与 `user.tsv` 补词，不许手写词表，不许把评测段的 `(keys,text)` 灌进词库或权重。
+   - `miss_dict`（词典里没有）：按上面「实现路线」追加候选，来源只能是当前生效的权重表
+     （`user-choices` 导入时已经进了这张表）；补词只允许用 `user-words.tsv`（21 行）与 `user.tsv`。
+     不许手写词表，不许把评测段的 `(keys,text)` 另外灌进词库或权重。
    - `miss_parse`（`Corrector::isValidPinyin` 判死的串）：先看明细，能归到纠错规则的补规则；
      归不进去的在文档里写明这档最终占多少 miss，别假装修好了。
    - `miss_truncated` 现在是 0，别再动候选上限，改了只会让 avg_rank 变差。
@@ -45,8 +75,9 @@ perf p99=2.22ms
 
 ## 硬指标
 
-- `full` 的 `miss` ≤ 54，三个桶加总等于 `miss`；
-- `top1` 的绝对行数不低于 M9-c（0.949 × 2797），`avg_rank` 不高于 0.240；
+- `full` 的 `miss` ≤ 54，其中 `miss_dict` ≤ 10，三个桶加总等于 `miss`；
+- `top1` 的绝对行数不低于 2653，`avg_rank` 不高于 0.240；
+- 新增命中的行必须落在第 0 名；拿「commits 变大把比例摊薄」解释不算达到；
 - 留出段 `--holdout 0.2` 的 top1 ≥ 0.847，`--exclude-known` ≥ 0.676；
 - 探针 15/15（`tests/session/cases.tsv` 一个字都不许改），`p99` ≤ 8ms。
 
@@ -94,7 +125,12 @@ PR 正文必须贴出这些命令的原始行（`full` 的 commits/top1/top3/avg
 
 ## 预算
 
-90 轮。不要写 `/tmp` 原型；要试就直接改 `src/` 或 `tools/` 再跑探针。连续两轮无改动就停并报卡点。
+45 轮。上一轮 96 次工具调用、84 次 Bash 全在分析、0 次改动，最后超预算，原因就是只看不动手。
+
+- 第 10 轮前必须有源码改动落到工作区，并跑通一次 `./scripts/build.sh`；没做到就先落最小改动再继续。
+- 第 20 轮前必须有一次 `full` 的 miss 数字。
+- 同一事实只查一次。导出只允许一次，写到 `build/` 下，`head -40` 看片段；不写 `/tmp` 数据文件。
+- 连续两轮无改动就停并报卡点。
 
 ## 硬规则
 
