@@ -82,7 +82,9 @@ public:
     /// 修正串候选在前，按 text 去重，总量不超过 20。
     const std::vector<Candidate> &candidates() const;
     /// 选中第 idx 条并取回上屏文本。修正串的候选直接返回文本。
-    bool select(std::size_t idx, std::string &text);
+    /// complete 非空时回传是否已整段选完；部分选择时 text 只是前缀，
+    /// 剩余拼音留在缓冲里。
+    bool select(std::size_t idx, std::string &text, bool *complete = nullptr);
 
     /// 拼音预览，日志的 pinyin 字段。
     std::string preedit() const;

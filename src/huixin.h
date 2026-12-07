@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace huixin {
@@ -92,11 +93,14 @@ private:
     void settleLearning(State *state);
 
     /// 上屏记录，以及顺带判定的 retype / retract。
+    /// index 为 -1 表示不是候选选中（回车原样上屏）；source 为空时
+    /// 按 sentence / word 自动分。
     void logCommit(fcitx::InputContext *inputContext, State *state,
-                   std::size_t index, const std::string &text,
+                   std::int64_t index, const std::string &text,
                    const std::string &keys, const std::string &pinyin,
                    const std::vector<std::string> &top, bool corrected,
-                   bool sentence);
+                   bool sentence,
+                   std::string_view source = std::string_view());
 
     PinyinCore core_;
     /// 配置文件路径，fcitx5 标准位置。

@@ -25,7 +25,7 @@ struct LogEvent {
     std::string keys;
     std::string pinyin;
     std::string text;
-    std::size_t index = 0;
+    std::int64_t index = 0;
     std::vector<std::string> top;
     std::string source;
     bool corrected = false;

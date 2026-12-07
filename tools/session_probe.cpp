@@ -5,6 +5,13 @@
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 // 虚拟时钟由 idle 指令推进，不走真实 sleep。
 // 会话判定全部走 PinyinSession 里的同一套代码，这里只做脚本驱动与断言。
+//
+// 指令：type / backspace / select / enter / delete / idle / dual /
+//       expect-top1 / expect-list / expect-marks / expect-empty-evidence /
+//       expect-buffer / expect-commit。
+// select 与引擎一致：整段选完才清缓冲，只选了一部分就保留剩余拼音。
+// enter 模拟回车原样上屏。expect-commit 比对本用例累计上屏的文本，
+// expect-buffer 比对当前原始按键缓冲。
 
 #include "../src/pinyin_core.h"
 #include "../src/session_rank.h"
@@ -197,6 +204,9 @@ CaseResult runCase(const Case &testCase, bool trace,
         result.failures.push_back(message);
     };
 
+    /// 本用例累计上屏的文本，expect-commit 比对用。
+    std::string committed;
+
     for (const auto &step : testCase.steps) {
         if (step.command == "type") {
             if (!session->type(step.argument)) {
@@ -231,15 +241,50 @@ CaseResult runCase(const Case &testCase, bool trace,
                 continue;
             }
             std::string text;
-            if (!session->select(index, text)) {
+            bool complete = false;
+            if (!session->select(index, text, &complete)) {
                 fail("select 越界或失败: " + step.argument);
             } else {
-                session->clear();
+                committed += text;
+                // 与引擎一致：只有整段选完才清缓冲。
+                if (complete) {
+                    session->clear();
+                }
             }
             if (trace) {
                 std::cout << "  select\t" << step.argument << "\t-> " << text
-                          << '\n';
+                          << "\tcomplete=" << (complete ? 1 : 0)
+                          << "\tbuffer=" << session->keys() << '\n';
                 printEvidence(*session);
+            }
+        } else if (step.command == "enter") {
+            // 回车原样上屏；与引擎一致，空缓冲不吞回车。
+            if (!session->empty()) {
+                committed += session->keys();
+                session->clear();
+                if (trace) {
+                    std::cout << "  enter\t-> " << committed << '\n';
+                }
+            } else if (trace) {
+                std::cout << "  enter\t(缓冲为空)\n";
+            }
+        } else if (step.command == "expect-buffer") {
+            const std::string got = session->keys();
+            if (got != step.argument) {
+                fail("expect-buffer got=" + got + " want=" + step.argument);
+            }
+            if (trace) {
+                std::cout << "  expect-buffer\t" << step.argument
+                          << "\tgot=" << got << '\n';
+            }
+        } else if (step.command == "expect-commit") {
+            if (committed != step.argument) {
+                fail("expect-commit got=" + committed +
+                     " want=" + step.argument);
+            }
+            if (trace) {
+                std::cout << "  expect-commit\t" << step.argument
+                          << "\tgot=" << committed << '\n';
             }
         } else if (step.command == "delete") {
             std::size_t count = 0;

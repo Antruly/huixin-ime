@@ -488,7 +488,11 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
     return false;
 }
 
-bool PinyinSession::select(std::size_t idx, std::string &text) {
+bool PinyinSession::select(std::size_t idx, std::string &text,
+                           bool *complete) {
+    if (complete) {
+        *complete = false;
+    }
     if (!context_ || idx >= candidates().size()) {
         return false;
     }
@@ -498,17 +502,38 @@ bool PinyinSession::select(std::size_t idx, std::string &text) {
         origin == kCorrectionItem ? cache_[idx].source : keys_;
     const bool corrected = cache_[idx].correction;
     const bool sentence = cache_[idx].sentence;
+    bool done = true;
     if (origin != kCorrectionItem) {
         context_->select(origin);
-        if (!context_->selected()) {
-            return false;
-        }
+        // 只选了一部分不是失败：先拿到已确定的前缀，剩下的留给下一轮。
         text = context_->selectedSentence();
+        done = context_->selected();
+        if (!done) {
+            // 前缀交给调用方上屏，缓冲里只留没选掉的拼音。
+            const std::size_t consumed = context_->selectedLength();
+            if (consumed == 0) {
+                // 一个音节都没吃掉，再选也是原地打转，按失败处理。
+                text.clear();
+                return false;
+            }
+            context_->erase(0, consumed);
+            // consumed 是已确定部分的原始按键字节数，同前缀截掉。
+            if (consumed <= keys_.size()) {
+                keys_.erase(0, consumed);
+            } else {
+                keys_.clear();
+            }
+            cacheValid_ = false;
+        }
     } else {
         // 修正串的候选直接上屏，原始缓冲随后由调用方清掉。
         text = cache_[idx].text;
     }
-    if (learning_ && !text.empty()) {
+    if (complete) {
+        *complete = done;
+    }
+    // 部分上屏不算一次选词证据，只有整段选完才记。
+    if (learning_ && done && !text.empty()) {
         tracker_.noteCommit(text, chosenKeys,
                             classifySource(chosenKeys,
                                            utf8CharCount(text), corrected,
