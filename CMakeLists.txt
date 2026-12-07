@@ -119,11 +119,17 @@ install(FILES data/huixin.conf
 install(FILES data/typos.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
-foreach(size 48 128 256)
+foreach(size 16 22 24 48 128 256)
   install(FILES assets/icons/png/huixin-${size}.png
           DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps
           RENAME huixin.png)
 endforeach()
+
+# Debian 要求版权文件在 /usr/share/doc/<包>/copyright。
+# CPACK_RESOURCE_FILE_LICENSE 只给安装器用，不会进 deb，所以这里单独装一份。
+install(FILES LICENSE
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/huixin-ime
+        RENAME copyright)
 
 # ---- 打包：只出 deb ----
 execute_process(COMMAND dpkg --print-architecture
@@ -143,7 +149,10 @@ set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "zhuweiye <61441059+Antruly@users.noreply.github.com>")
 set(CPACK_DEBIAN_PACKAGE_DEPENDS
-    "fcitx5 (>= 5.0.0), libimepinyin0, libime-data, libime-data-language-model")
+    "fcitx5 (>= 5.0.0), libfcitx5config6, libfcitx5core7, libimepinyin0, libimecore0, libime-data, libime-data-language-model")
+set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fcitx5-config-qt")
+set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/Antruly/huixin-ime")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 
 include(CPack)

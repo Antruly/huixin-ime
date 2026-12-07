@@ -40,18 +40,7 @@ jobs:
           set -euo pipefail
           deb=$(ls build/*.deb)
           echo "产物: $deb"
-          # 先落盘再 grep：dpkg-deb 被 grep -q 提前关掉 stdout 会触发 SIGPIPE，
-          # 在 pipefail 下会把整步判失败（曾真实复现）。
-          dpkg-deb -c "$deb" > /tmp/deb-list.txt
-          for f in fcitx5/libhuixin.so \
-                   fcitx5/addon/huixin-addon.conf \
-                   fcitx5/inputmethod/huixin.conf \
-                   hicolor/48x48/apps/huixin.png; do
-            grep -q "$f" /tmp/deb-list.txt || { echo "::error::deb 缺少 $f"; exit 1; }
-          done
-          dpkg-deb -f "$deb" Version > /tmp/deb-version.txt
-          grep -qx "$(cat VERSION)" /tmp/deb-version.txt
-          dpkg-deb -f "$deb" Depends | grep -q 'fcitx5'
+          scripts/check-deb.sh "$deb"
       - uses: actions/upload-artifact@v4
         with:
           name: huixin-deb-${{ matrix.os }}

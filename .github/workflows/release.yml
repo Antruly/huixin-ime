@@ -36,7 +36,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake fcitx5 libfcitx5core-dev
+            build-essential cmake fcitx5 libfcitx5core-dev libfcitx5config-dev
       - name: 构建并打包
         run: |
           set -euo pipefail
@@ -49,6 +49,13 @@ jobs:
             cp "$f" "dist/huixin-ime_$(cat VERSION)_$(dpkg --print-architecture)_${{ matrix.os }}.deb"
           done
           ls -l dist
+      - name: 校验 dist 下的 deb
+        run: |
+          set -euo pipefail
+          for f in dist/*.deb; do
+            echo "校验: $f"
+            scripts/check-deb.sh "$f"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: deb-${{ matrix.os }}
