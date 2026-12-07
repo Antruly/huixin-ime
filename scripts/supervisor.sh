@@ -34,6 +34,13 @@ task=$(echo "$task" | xargs); issue=$(echo "$issue" | xargs); subject=$(echo "$s
 TASKFILE=".cc/${task}"
 [ -f "$TASKFILE" ] || fail "$task" "$issue" "$subject" "任务文件不存在"
 
+# 多个任务共用一个阶段 issue 时，只有最后一个能关它。任务单写 `closes: no`
+# 就只引用不关闭；否则合并即关 issue。
+closes_word="Closes"
+if grep -qE '^[[:space:]]*closes:[[:space:]]*no[[:space:]]*$' "$TASKFILE"; then
+  closes_word="Refs"
+fi
+
 # issue 已关说明这个任务已经做完了（多半是重复入队），不要再烧一轮代理。
 issue_state=$(gh issue view "$issue" -R "$GH_REPO_NAME" --json state -q .state 2>/dev/null || true)
 if [ "$issue_state" = "CLOSED" ]; then
@@ -107,7 +114,7 @@ msg=$(mktemp)
 {
   echo "$subject"
   echo
-  echo "Closes #${issue}"
+  echo "${closes_word} #${issue}"
   echo
   echo "验证：./scripts/build.sh 通过。"
   echo
@@ -124,7 +131,7 @@ fi
 # ---- 开 PR ----
 body=$(mktemp)
 {
-  echo "Closes #${issue}"
+  echo "${closes_word} #${issue}"
   echo
   echo "## 改了什么"
   echo
