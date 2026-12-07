@@ -37,12 +37,14 @@ endif()
 add_library(huixin-core STATIC
   src/correction.cpp
   src/correction.h
+  src/global_learner.cpp
+  src/global_learner.h
   src/pinyin_core.cpp
   src/pinyin_core.h
   src/session_rank.cpp
   src/session_rank.h
 )
-target_link_libraries(huixin-core PUBLIC LibIME::Pinyin)
+target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Threads::Threads)
 target_compile_options(huixin-core PRIVATE -Wall -Wextra)
 set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
@@ -89,6 +91,13 @@ target_compile_definitions(huixin-session-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-session-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 全局学习验收工具：--cases，带 --dir 与 --max-entries。
+add_executable(huixin-learn-probe tools/learn_probe.cpp)
+target_link_libraries(huixin-learn-probe PRIVATE huixin-core)
+target_compile_options(huixin-learn-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-learn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)

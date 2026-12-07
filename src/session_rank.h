@@ -41,13 +41,23 @@ enum class SignalKind {
 };
 
 /// 一条会话信号。target 是学到的候选，rejected 是撤回时被否定的旧文本。
+/// pattern 是当次解码用的键串，全局学习要它。
 struct SessionSignal {
     SignalKind kind = SignalKind::Selection;
+    std::string pattern;
     std::string target;
     std::string rejected;
     /// 拆字拼装的置信度；其余信号为 1。
     double confidence = 1.0;
     SourceKind source = SourceKind::Full;
+};
+
+/// 交给全局学习的一条强信号。
+struct StrongSignal {
+    std::string pattern;
+    std::string target;
+    /// retract / split / retype；未定性的信号不放进来。
+    std::string source;
 };
 
 /// 重排结果，baseIndex 指向基础列表。
@@ -128,6 +138,9 @@ public:
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
     std::size_t prefixTruncations() const { return prefixTruncations_; }
 
+    /// 取走门控通过的强信号，取完清空。全局学习用。
+    std::vector<StrongSignal> takeStrongSignals();
+
 private:
     struct Abandoned {
         bool valid = false;
@@ -150,6 +163,9 @@ private:
 
     std::chrono::steady_clock::time_point now() const;
     bool emitSplit();
+    /// 攒一条待结算信号；没有 pattern 或 target 就不收。
+    void queueStrong(SignalKind kind, std::string_view pattern,
+                     std::string_view target);
 
     SessionRanker &ranker_;
     SessionClock clock_;
@@ -171,6 +187,7 @@ private:
     std::chrono::steady_clock::time_point lastDeleteAt_;
 
     std::string app_;
+    std::vector<StrongSignal> strongSignals_;
 };
 
 } // namespace huixin
