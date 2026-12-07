@@ -2,7 +2,7 @@
 Name=Huixin
 Category=InputMethod
 Version=@PROJECT_VERSION@
-Library=huixin
+Library=libhuixin
 Type=SharedLibrary
 OnDemand=True
 Configurable=True
