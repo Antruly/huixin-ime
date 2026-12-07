@@ -77,6 +77,25 @@ M9-a 把评测做对了。本机实测基线（同一份日志，2925 条 commit
 
 阶段硬指标（full top1≥0.85、留出段≥0.80、miss≤54）本单不要求一次到位，留给 M9-c；但**上面任何一条没达到就是没做完**。所有数字只许因算法变化上升：不许改 `--holdout` / `--exclude-known` 的语义、不许改切分比例、不许动用例、不许把评测段数据混进学习侧。
 
+## 上一轮复核结论（PR #66 / 4a07b99，已关，勿从零重写）
+
+分支 `origin/task/task-m9b-1207204241` 上的 4a07b99 能构建、部分达标，**先 cherry-pick 复用**再补缺项。
+
+已过（保留）：miss 分桶 `miss=155 miss_parse=98 miss_dict=57 miss_truncated=0`；会话信号
+`retype=155 retract=13 split=0 evidence_peak=19`，session 已区别于 base；候选名额改动让
+full 到 `top1=0.926 top3=0.961 avg_rank=0.488`；探针 13/13；p99≈2.3ms。
+
+必须补：
+1. `full --holdout 0.2 --exclude-known` 在快照（3663 行，md5 `a7bdb9aa06c2365fe7f8630c4e2e80e1`）
+   上是 `evaluated=199 top1=0.473`，低于本单门槛 0.489；同快照 main 为 0.494。这档只许升不许降，
+   且不许靠改切分比例或 `--exclude-known` 语义。
+2. 缺 `docs/verification/m9b.md`：九条命令的原始输出写进去，附日志行数、md5 与跑的时间。
+3. 工作项 3 完全没做：`grep -rn ngram src tools` 为空，`huixin-import` 不产 ngram 产物。
+   「接成重排特征」或「写明不接的理由」二选一，必须有证据。
+4. 格式：`src/pinyin_core.cpp` 里 `bool PinyinSession::select(...) {` 与后面的 `if` 挤成一行；
+   `PinyinCore::setupCorrection()` 中 `corrector_.load(...)` 之后多了两行空行。改回来。
+5. PR 正文贴指标摘要：base / session / full / holdout / holdout --exclude-known / 探针 / perf 各一行。
+
 ## 预算
 
 150 轮。不要写 `/tmp` 原型。不要重复读已经确认过的头文件。
