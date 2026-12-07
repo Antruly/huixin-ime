@@ -50,8 +50,9 @@
 
 - 上轮本机已过：`./scripts/build.sh` 绿、四组探针 13/13、13/13、7/7、10/10 全 `fail=0`、deb `0.1.7` 内容齐、`huixin-config-probe` 对用户配置路径退出码 3；CI `lint` 与 `version-bump` 绿。
 - 唯一卡点：`src/config.cpp` 用了 `<fcitx-utils/standardpaths.h>` 与 `fcitx::StandardPaths`，Ubuntu 22.04 / 24.04 没有这个头，两个 build job 分别在 31s / 33s 编译失败。
+- 上一轮的完整实现留在已关闭的 PR #38（分支 `task/task-m6b-120711`，已推到 origin）。本单从 `main` 起步要重做一遍，别从零设计：`git fetch origin` 后 `git show origin/task/task-m6b-120711:<路径>` 按文件取；`.cc/patches/m6b-round1.patch` 也有整份补丁，可 `git apply` 落到工作区（只读参考，不许 commit/push/建分支）。
 - 改法：`defaultConfigPath()` 换成单数 `#include <fcitx-utils/standardpath.h>` 与 `fcitx::StandardPath::global().userDirectory(fcitx::StandardPath::Type::Config)`（5.1 里标 deprecated，只出警告）。
-- 范围：只改这一处 include 与 `defaultConfigPath()` 的实现；其余代码上轮已审过，别重写、别顺手改需求。
+- 范围：除此之外的代码与上轮一致即可，别顺手改需求。
 - 交付前必须 22.04 / 24.04 两个 build job 真绿；本机绿不算数，本机前缀比 Ubuntu 新。
 
 ## 规则
