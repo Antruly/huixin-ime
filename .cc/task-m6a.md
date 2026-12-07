@@ -34,7 +34,10 @@
 - `SessionRanker::rank(items)` 返回 `std::vector<RankedIndex>`，每项含 `baseIndex / score / base / source / session / penalty`，`session` 就是 `B_sess`。同分保持基础顺序。
 - 重排已经生效：`PinyinSession::rerank()` 用 `ranked_` 重排 `cache_`，`candidates()` 返回的就是重排后的列表。本轮只在这之后加标记与双轨调序，不碰 libime。
 - `Candidate` 结构在 `src/pinyin_core.h`：`text / correction / sentence / rule / source`。
-- `fcitx::CandidateWord` 有 `setComment(fcitx::Text)`（`Fcitx5/Core/fcitx/candidatelist.h:99`），插件侧就用它挂标记；`updateUI()` 里 `list->append<HuixinCandidateWord>(...)` 是现有写法。
+- 标记走 `setCustomLabel(fcitx::Text)`：上游 5.0.14 与 5.1.7 的 `src/lib/fcitx/candidatelist.h` 都有它。
+  **不要用 `setComment`**：那是 5.1.9 才加的，Ubuntu 22.04（5.0.14）与 24.04（5.1.7）都编不过（第 1 轮已因此打回）。
+  本机 `~/.local/opt/huixin-deps` 是 5.1.22，本地绿不代表 CI 绿；新增接口一律先查 5.0.14 的同一头文件。
+  `updateUI()` 里 `list->append<HuixinCandidateWord>(...)` 是现有写法。
 - `HUIXIN_DUAL` 读取照 `src/log.cpp:130` 的 `getenv` 写法；未设或不是 `1` 一律单轨。
 - 现有 `tests/session/cases.tsv` 9 条全 PASS，改完必须仍全 PASS。probe 的时间用虚拟时钟，不要引入真实等待。
 
@@ -53,7 +56,7 @@
 2. `src/session_rank.h`：需要时给 `RankedIndex` 补字段（如 `isBaseBest`），不改 `rank()` 的打分公式。
 3. `src/pinyin_core.h`：`Candidate` 加 `badge`（`std::string`，默认空）；`PinyinSession` 加 `setDualTrack(bool)`（默认关）。
 4. `src/pinyin_core.cpp` 的 `rerank()`：先算出 `ranked_`，再按上面规则定顺序与 `badge`；双轨关闭时只给第 1 条挂 `●`，其余不动。
-5. `src/huixin.cpp`：构造时读 `HUIXIN_DUAL`，每次新建会话时传给 `PinyinSession`；`updateUI()` 用 `badge` 调 `setComment`（空串不设置）。
+5. `src/huixin.cpp`：构造时读 `HUIXIN_DUAL`，每次新建会话时传给 `PinyinSession`；`updateUI()` 用 `badge` 调 `setCustomLabel`（空串不设置）。
 6. `tools/session_probe.cpp`：加 `--dual 0|1`（默认 0），每步输出补 `cand0=<文本>|mark0=<badge>`、`cand1=<文本>|mark1=<badge>`；现有 `candN` 行格式不动，新字段追加在行尾或新起一行，别破坏旧断言。
 7. `tests/session/cases.tsv` 追加 4 条用例（用现有指令拼，不新增指令也行）：
    - 单轨：退格重打后候选 0 `●`、候选 1 空标记；
@@ -93,3 +96,20 @@ dpkg-deb -c build/huixin-ime_0.1.6_*.deb | grep -E 'libhuixin\.so|huixin-addon\.
 3. 上表每条命令的原始输出与 `echo $?`
 4. 双轨输出中带 `mark0=●` 与 `mark1=○` 的原始行
 5. 取舍说明（10 行以内）：为什么用 `Candidate::badge` 一处产出、双轨去重怎么保证不重复、为什么不动 `rank()`
+
+## 第 1 轮审查意见（PR #35 已关，按此重做）
+
+1. **构建阻塞**：`setComment` 是 fcitx5 5.1.9 才有的接口，CI 的 22.04（5.0.14）与 24.04（5.1.7）
+   都报 `error: 'setComment' was not declared in this scope`。本地 `~/.local/opt/huixin-deps` 是 5.1.22，
+   所以本地构建绿是假绿。改用 `setCustomLabel`（两版都有），标记显示在候选序号位置；
+   PR 描述里写明与 issue §1「走 comment」的偏差与原因。
+2. **交付证据**：上一版 PR 正文只有一句「构建通过」，交付检查表第 3、4 条没做。这次正文必须贴：
+   - `./scripts/build.sh` 末 5 行；
+   - `--cases`（不带 `--dual`）与 `--cases --dual 1` 两次的 `total=13 pass=13 fail=0`；
+   - `huixin-learn-probe --cases tests/global/cases.tsv` 的 `total=10 pass=10 fail=0`；
+   - `--trace` 或 `--dual 1` 里 `mark0=● mark1=○` 的原始行；
+   - `./scripts/build.sh --deb` 末尾与 `dpkg-deb -c build/huixin-ime_0.1.6_*.deb | grep -E ...` 的输出。
+3. 22.04 的 gcc 会报 `warning: missing initializer for member 'huixin::Candidate::badge'`
+   （`pinyin_core.cpp:244`、`:295`）。给这两处聚合初始化补 `{}`，别留新告警。
+4. 其余部分上一版已核对通过，照原样保留：范围和 VERSION（0.1.6）、双轨规则、13 条用例、
+   `badge` 单点产出、未碰 `rank()` 公式。
