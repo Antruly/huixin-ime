@@ -2,7 +2,17 @@
 
 # 任务：M8-b 全局权重进排序
 
+closes: no
+
 M5 把权重落到了 `weights.tsv`，但没有任何消费方：`SessionRanker::rank()` 只有 `base + 0.20·source + 0.60·session − 0.50·penalty`。本单把全局权重接进候选顺序，并用回放数字证明「加进去比不加好」。**证据来自 M8-a 的回放三模式。**
+
+## 上一轮打回的三条（必须先看）
+
+上一版实现（PR #48，已关）能让 `--mode full` 跑起来，但拿不出「加进去比不加好」的证据，本单按下面三条重做：
+
+1. `huixin-learn-probe --dir build/m8b-db` 是按用例写 `build/m8b-db/case-N/learning/weights.tsv` 的，根目录没有 `weights.tsv`；`full.jsonl` 里也没有 `外检` 这类目标，所以用 `build/m8b-db` 跑 `full` 与 `session` 完全相同（都是 `top1=0.667`）。**改为入库夹具** `tests/replay/full-weights/learning/weights.tsv`：给 `full.jsonl` 里那几个被压到第二位的目标（如 `shijian→实践`、`tubiao→图标`）写合成权重，`--mode full --weights-dir tests/replay/full-weights` 的 top1 必须严格高于 session，`--report` 里至少 3 条名次前移。夹具只用通用词，不抄真实用户文本。
+2. PR 正文要贴检查表每条命令的原始输出（三档 `--global-weight`、`cmp`、`check-deb`、session/full 对比），只有构建尾巴不算。
+3. 阶段 issue 由 M8-c 收口，本单的 PR 正文与 commit 正文一律写 `Refs #45`，不写 `Closes #45`。
 
 ## 允许改动的文件
 
@@ -11,6 +21,7 @@ M5 把权重落到了 `weights.tsv`，但没有任何消费方：`SessionRanker:
 - `src/huixin.cpp`（引擎里注入查询函数，只读学习器内存）
 - `tools/replay.cpp`（`--mode full`、`--weights-dir`、`--global-weight`）
 - `tests/replay/full.jsonl`（新增合成样本）
+- `tests/replay/full-weights/learning/weights.tsv`（新增：与样本配套的合成权重夹具，字段同 `weights.tsv`）
 - `CMakeLists.txt`（新样本不参与安装时可不动；确需改动就只动 replay 目标）
 - `VERSION`（改成 `0.1.10`）
 
@@ -81,19 +92,19 @@ M5 把权重落到了 `weights.tsv`，但没有任何消费方：`SessionRanker:
 mkdir -p build/empty-weights && ./build/huixin-replay --log tests/replay/full.jsonl --mode session > build/s.txt
 ./build/huixin-replay --log tests/replay/full.jsonl --mode full --weights-dir build/empty-weights > build/f.txt; echo "exit=$?"
 cmp build/s.txt build/f.txt; echo "cmp=$?"                                          # 期望 0
-./build/huixin-learn-probe --cases tests/global/cases.tsv --dir build/m8b-db; echo $?   # 造出 weights.tsv
+./build/huixin-learn-probe --cases tests/global/cases.tsv --dir build/m8b-db; echo $?   # 学习器自身 10/10（它按 case 分目录写，不是本单的回放夹具）
 ./build/huixin-replay --log tests/replay/full.jsonl --mode session
-./build/huixin-replay --log tests/replay/full.jsonl --mode full --weights-dir build/m8b-db --report build/full-rank.tsv
+./build/huixin-replay --log tests/replay/full.jsonl --mode full --weights-dir tests/replay/full-weights --report build/full-rank.tsv
 ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode session
-./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode full --weights-dir build/m8b-db
-for w in 0.20 0.35 0.50; do ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode full --weights-dir build/m8b-db --global-weight $w; done
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode full --weights-dir tests/replay/full-weights
+for w in 0.20 0.35 0.50; do ./build/huixin-replay --log tests/replay/full.jsonl --mode full --weights-dir tests/replay/full-weights --global-weight $w; done
 ./scripts/build.sh --deb
 scripts/check-deb.sh build/huixin-ime_0.1.10_amd64.deb; echo "exit=$?"
 ```
 
 - `tests/session` 与 `tests/config` 的用例全 PASS、退出码 `0`（引擎改动不回归）；
 - 空权重下 `full` 与 `session` 的 `cmp` 返回 `0`；
-- `full.jsonl` 上 `full` 的 top1 严格高于 `session`，`--report` 里能指出至少 3 条名次前移；
+- 用 `tests/replay/full-weights` 夹具时，`full.jsonl` 上 `full` 的 top1 严格高于 `session`，`--report` 里能指出至少 3 条名次前移（把两行数字和 `--report` 摘录贴出来）；
 - 真实日志上 `full` 的 top1 ≥ `session`；若低于，调 `kGlobalWeight` 并说明理由，不许靠「样本太小」搪塞；
 - 三档 `--global-weight` 的数字都贴，写清选了哪档及依据；
 - `check-deb.sh` 全 PASS、退出码 `0`。
