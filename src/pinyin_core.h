@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace libime {
@@ -88,6 +89,12 @@ public:
     const SessionRanker &ranker() const { return ranker_; }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
+
+    /// 透传全局权重查询；空函数表示不加全局项。
+    void setGlobalLookup(GlobalLookup lookup) {
+        ranker_.setGlobalLookup(std::move(lookup));
+        cacheValid_ = false;
+    }
 
     /// 上一次 candidates() 的逐条得分，与列表同序；probe 的 trace 用。
     const std::vector<RankedIndex> &rankScores() const { return ranked_; }

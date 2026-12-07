@@ -235,23 +235,30 @@ void SessionRanker::observe(const SessionSignal &signal) {
 }
 
 std::vector<RankedIndex> SessionRanker::rank(
-    const std::vector<RankItem> &items) const {
+    const std::vector<RankItem> &items, std::string_view pattern) const {
     std::vector<RankedIndex> out;
     out.reserve(items.size());
     if (items.empty()) {
         return out;
     }
-    // 与关闭学习逐条一致的硬条件：没有任何证据时不动顺序。
-    bool anyEvidence = false;
-    for (const auto &item : items) {
-        const auto iter = evidence_.find(std::string(item.text));
+    // 与关闭学习逐条一致的硬条件：会话证据与全局权重都没有时不动顺序。
+    std::vector<double> globals(items.size(), 0.0);
+    bool anySignal = false;
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (globalLookup_) {
+            globals[i] =
+                std::clamp(globalLookup_(pattern, items[i].text), 0.0, 1.0);
+            if (globals[i] > 0.0) {
+                anySignal = true;
+            }
+        }
+        const auto iter = evidence_.find(std::string(items[i].text));
         if (iter == evidence_.end()) {
             continue;
         }
         if (decayed(iter->second.positive) > 0.0 ||
             decayed(iter->second.negative) > 0.0) {
-            anyEvidence = true;
-            break;
+            anySignal = true;
         }
     }
 
@@ -277,13 +284,15 @@ std::vector<RankedIndex> SessionRanker::rank(
             ranked.session = 1.0 - std::exp(-kLambda * positive);
             ranked.penalty = 1.0 - std::exp(-kLambda * negative);
         }
+        ranked.global = globals[i];
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
-                       kPenaltyWeight * ranked.penalty;
+                       kPenaltyWeight * ranked.penalty +
+                       globalWeight_ * ranked.global;
         out.push_back(ranked);
     }
-    if (!anyEvidence) {
-        // 没有会话证据：不排序，列表与关闭学习逐条一致。
+    if (!anySignal) {
+        // 没有会话证据也没有全局权重：不排序，列表与关闭学习逐条一致。
         // 得分照算，方便 trace 看来源占比。
         return out;
     }
@@ -294,10 +303,10 @@ std::vector<RankedIndex> SessionRanker::rank(
                          }
                          return a.baseIndex < b.baseIndex;
                      });
-    // 候选 0 只有在 B_sess > 0 时才允许上浮；否则保持基础顺序，
+    // 候选 0 只有在会话或全局信号 > 0 时才允许上浮；否则保持基础顺序，
     // 免得只靠来源占比把候选顶上去。
     if (!out.empty() && out.front().session <= 0.0 &&
-        out.front().baseIndex != 0) {
+        out.front().global <= 0.0 && out.front().baseIndex != 0) {
         std::stable_sort(out.begin(), out.end(),
                          [](const RankedIndex &a, const RankedIndex &b) {
                              return a.baseIndex < b.baseIndex;

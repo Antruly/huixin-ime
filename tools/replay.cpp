@@ -1,9 +1,11 @@
 // huixin-replay：离线回放事件日志。
 //   --mode logged  只读日志里的 index，即 Q 的基线；
 //   --mode base    重新解码 keys，不启用学习，看目标文本的名次；
-//   --mode session 按日志时间推进虚拟时钟，回放 commit / retype / retract。
+//   --mode session 按日志时间推进虚拟时钟，回放 commit / retype / retract；
+//   --mode full    在 session 上叠加全局权重，可读 --weights-dir。
 // 只读 JSONL 文件，文件外不写东西。
 
+#include "../src/global_learner.h"
 #include "../src/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
@@ -13,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -395,12 +398,15 @@ struct Stats {
     std::uint64_t bucketTop1[3] = {};
 };
 
-enum class Mode { Logged, Base, Session };
+enum class Mode { Logged, Base, Session, Full };
 
 struct Options {
     std::string logPath;
     Mode mode = Mode::Logged;
     std::string reportPath;
+    std::string weightsDir;
+    double globalWeight = huixin::SessionRanker::kGlobalWeight;
+    bool globalWeightSet = false;
     bool byKeys = false;
     bool sample = false;
     bool help = false;
@@ -419,8 +425,10 @@ bool isBlank(std::string_view line) {
 }
 
 void printUsage() {
-    std::cerr << "用法: huixin-replay --log <path> [--mode logged|base|session]"
+    std::cerr << "用法: huixin-replay --log <path>"
+                 " [--mode logged|base|session|full]"
                  " [--report <tsv>] [--by-keys]"
+                 " [--weights-dir <dir>] [--global-weight <0..1>]"
                  " [--sample N --seed S --out <path>]\n";
 }
 
@@ -631,9 +639,10 @@ void printBuckets(const Stats &stats) {
 }
 
 /// 逐条名次报表。当前 mode 的列有值，其余留空；-1 表示没定位到。
+/// full 模式在末尾追加 full_rank 列。
 class Report {
 public:
-    bool open(const std::string &path) {
+    bool open(const std::string &path, bool withFull) {
         if (path.empty()) {
             return true;
         }
@@ -641,7 +650,12 @@ public:
         if (!out_) {
             return false;
         }
-        out_ << "keys\tpinyin\ttext\tlogged_rank\tbase_rank\tsession_rank\n";
+        withFull_ = withFull;
+        out_ << "keys\tpinyin\ttext\tlogged_rank\tbase_rank\tsession_rank";
+        if (withFull) {
+            out_ << "\tfull_rank";
+        }
+        out_ << '\n';
         return true;
     }
 
@@ -662,11 +676,18 @@ public:
         if (mode == Mode::Session) {
             out_ << rank;
         }
+        if (withFull_) {
+            out_ << '\t';
+            if (mode == Mode::Full) {
+                out_ << rank;
+            }
+        }
         out_ << '\n';
     }
 
 private:
     std::ofstream out_;
+    bool withFull_ = false;
 };
 
 /// 可推进的虚拟时钟，与 session-probe 一致。
@@ -827,7 +848,8 @@ void feedEvent(huixin::PinyinSession &session, const Event &event) {
 }
 
 int runSession(const std::vector<Event> &events, const Options &options,
-               Report &report) {
+               Report &report, Mode mode = Mode::Session,
+               huixin::GlobalLookup lookup = {}) {
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -839,6 +861,10 @@ int runSession(const std::vector<Event> &events, const Options &options,
     huixin::PinyinSession session(core.ime(), &core.corrector(),
                                   clockOf(clock));
     session.setLearningEnabled(true);
+    session.setGlobalLookup(std::move(lookup));
+    if (options.globalWeightSet) {
+        session.ranker().setGlobalWeight(options.globalWeight);
+    }
 
     Stats stats;
     std::uint64_t attempted = 0;
@@ -888,7 +914,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
         }
         recordRank(stats, rank, event.keys.size());
-        report.row(event, Mode::Session, rank);
+        report.row(event, mode, rank);
         session.clear();
     }
 
@@ -902,6 +928,38 @@ int runSession(const std::vector<Event> &events, const Options &options,
         printBuckets(stats);
     }
     return 0;
+}
+
+/// full：session 之上叠加全局权重。没有 --weights-dir 时查询恒为 0，
+/// 输出与 session 逐字节一致。
+int runFull(const std::vector<Event> &events, const Options &options,
+            Report &report) {
+    // 归一化用的满值，与 LearnConfig::wMax 的默认值一致。
+    constexpr double kLearnedWMax = 1.0;
+
+    std::unique_ptr<huixin::GlobalLearner> learner;
+    huixin::GlobalLookup lookup;
+    if (!options.weightsDir.empty()) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(options.weightsDir, ec)) {
+            std::cerr << "权重目录不存在: " << options.weightsDir << '\n';
+            return 2;
+        }
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = options.weightsDir;
+        learner = std::make_unique<huixin::GlobalLearner>(config);
+        huixin::GlobalLearner *store = learner.get();
+        lookup = [store](std::string_view pattern, std::string_view target) {
+            const auto record =
+                store->find(std::string(pattern), std::string(target));
+            if (!record) {
+                return 0.0;
+            }
+            return std::min(1.0, record->w / kLearnedWMax);
+        };
+    }
+    return runSession(events, options, report, Mode::Full, std::move(lookup));
 }
 
 /// 确定性伪随机，不依赖标准库分布实现。
@@ -969,6 +1027,19 @@ bool parseUnsigned(const std::string &text, std::uint64_t &value) {
     return true;
 }
 
+bool parseDouble(const std::string &text, double &value) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
 bool parseMode(const std::string &text, Mode &mode) {
     if (text == "logged") {
         mode = Mode::Logged;
@@ -976,6 +1047,8 @@ bool parseMode(const std::string &text, Mode &mode) {
         mode = Mode::Base;
     } else if (text == "session") {
         mode = Mode::Session;
+    } else if (text == "full") {
+        mode = Mode::Full;
     } else {
         return false;
     }
@@ -1020,6 +1093,28 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.reportPath = arg.substr(9);
         } else if (arg == "--by-keys") {
             options.byKeys = true;
+        } else if (arg == "--weights-dir") {
+            if (!value(options.weightsDir)) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--weights-dir=", 0) == 0) {
+            options.weightsDir = arg.substr(14);
+        } else if (arg == "--global-weight") {
+            std::string weight;
+            if (!value(weight) || !parseDouble(weight, options.globalWeight) ||
+                !(options.globalWeight >= 0.0 && options.globalWeight <= 1.0)) {
+                printUsage();
+                return 2;
+            }
+            options.globalWeightSet = true;
+        } else if (arg.rfind("--global-weight=", 0) == 0) {
+            if (!parseDouble(arg.substr(16), options.globalWeight) ||
+                !(options.globalWeight >= 0.0 && options.globalWeight <= 1.0)) {
+                printUsage();
+                return 2;
+            }
+            options.globalWeightSet = true;
         } else if (arg == "--sample") {
             std::string count;
             if (!value(count) || !parseUnsigned(count, options.sampleCount)) {
@@ -1074,6 +1169,11 @@ int parseArgs(int argc, char **argv, Options &options) {
         std::cerr << "--out 只能和 --sample 一起用\n";
         return 2;
     }
+    if (options.mode != Mode::Full &&
+        (!options.weightsDir.empty() || options.globalWeightSet)) {
+        std::cerr << "--weights-dir / --global-weight 只能和 --mode full 一起用\n";
+        return 2;
+    }
     return 0;
 }
 
@@ -1119,7 +1219,7 @@ int main(int argc, char **argv) {
     }
 
     Report report;
-    if (!report.open(options.reportPath)) {
+    if (!report.open(options.reportPath, options.mode == Mode::Full)) {
         std::cerr << "打不开报表文件: " << options.reportPath << '\n';
         return 2;
     }
@@ -1131,6 +1231,8 @@ int main(int argc, char **argv) {
         return runBase(events, options, report);
     case Mode::Session:
         return runSession(events, options, report);
+    case Mode::Full:
+        return runFull(events, options, report);
     }
     return 2;
 }

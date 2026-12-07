@@ -39,6 +39,9 @@ constexpr auto kRetractWindow = std::chrono::seconds(5);
 /// 与会话层同一个空闲上限；超了就算换会话。
 constexpr auto kLearnIdle = std::chrono::minutes(5);
 
+/// 全局权重归一化的满值，与 LearnConfig::wMax 的默认值一致。
+constexpr double kLearnedWMax = 1.0;
+
 /// 密码框一个字段都不记；其他客户端照常。
 bool loggable(const fcitx::InputContext *inputContext) {
     return !inputContext->capabilityFlags().test(
@@ -435,6 +438,19 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setPageSize(config_.PageSize.value());
     // 密码框什么都不记，学习也关掉。
     session->setLearningEnabled(loggable(inputContext));
+    // 全局权重只查学习器内存；learner_ 为空或学习关着时直接回 0，不做 IO。
+    session->setGlobalLookup(
+        [this](std::string_view pattern, std::string_view target) -> double {
+            if (!learner_ || !learner_->enabled()) {
+                return 0.0;
+            }
+            const auto record =
+                learner_->find(std::string(pattern), std::string(target));
+            if (!record) {
+                return 0.0;
+            }
+            return std::min(1.0, record->w / kLearnedWMax);
+        });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
