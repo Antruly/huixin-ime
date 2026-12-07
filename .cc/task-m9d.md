@@ -9,6 +9,22 @@ M9-c 已合入，基线以 `docs/verification/m9c.md` 的最新原始输出为�
 
 本单只修 miss。avg_rank 的收益是上一单的，不要为了让 miss 好看把它退回去。
 
+## 上一轮实测（别重复）
+
+nbest 从默认提到 16（`ime_->setNBest(16)`）单独提到 main，实测：
+
+```
+full commits=2844 top1=0.938 top3=0.962 avg_rank=0.307 miss=92
+     miss_parse=44 miss_dict=48 miss_truncated=0
+base commits=2844 top1=0.741 top3=0.913 avg_rank=1.168 miss=92
+session-probe total=15 pass=12 fail=3   FAIL 分次选字-保留剩余（got=外见 want=外间 / want=外）
+perf p99=2.22ms
+```
+
+结论：单独调 nbest 只到 92，还会打破 `tests/session/cases.tsv` 的候选列表，不能这么交。
+另外 `commits` 只统计能定位到名次的行，miss 下降会让 `commits` 变大、top1 比例被摊薄；
+比 top1 时同时报绝对行数（总行数 = commits + miss），不要只拿比例跟上一单比。
+
 ## 要做的事
 
 1. 用 `HUIXIN_DEBUG_MISS=1` 导出三个桶（`miss_parse` / `miss_dict` / `miss_truncated`）的 keys 与 text，
@@ -30,9 +46,9 @@ M9-c 已合入，基线以 `docs/verification/m9c.md` 的最新原始输出为�
 ## 硬指标
 
 - `full` 的 `miss` ≤ 54，三个桶加总等于 `miss`；
-- `top1` 不低于 M9-c 的结果，`avg_rank` 不高于 M9-c 的结果（两条都不许回退）；
+- `top1` 的绝对行数不低于 M9-c（0.949 × 2797），`avg_rank` 不高于 0.240；
 - 留出段 `--holdout 0.2` 的 top1 ≥ 0.847，`--exclude-known` ≥ 0.676；
-- 探针 15/15，`p99` ≤ 8ms。
+- 探针 15/15（`tests/session/cases.tsv` 一个字都不许改），`p99` ≤ 8ms。
 
 任何一条没达到就是没做完。阶段 issue #53 的硬指标全部达标后再关，本单不关它。
 
@@ -70,6 +86,11 @@ M9-c 已合入，基线以 `docs/verification/m9c.md` 的最新原始输出为�
 ./build/huixin-session-probe --cases tests/session/cases.tsv
 ./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3
 ```
+
+PR 正文必须贴出这些命令的原始行（`full` 的 commits/top1/top3/avg_rank/miss 与三个桶、`base` 对照、
+两档留出段、探针 `total/pass/fail`、perf 的 `p99`），并附两个文件：
+`docs/verification/m9d.md`（验收输出）与 `docs/verification/m9d-miss.md`（分桶明细）。
+缺一个文件或一行原始输出，按没做完处理。
 
 ## 预算
 
