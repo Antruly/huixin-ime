@@ -210,3 +210,28 @@ cat VERSION                      # 必须是 0.1.4
 4. `./build/huixin-session-probe --cases tests/session/cases.tsv` 的原始输出与 `echo $?`
 5. `./scripts/build.sh --deb` 后 `dpkg-deb -c` 里与 `libhuixin.so`、两个 conf、`huixin-session-probe` 相关的行
 6. 取舍说明（20 行以内）：各信号权重怎么定、哪些信号故意不收、为什么同分不换序
+
+
+## 上一轮审查打回（必须修）
+
+审查在 worktree 里跑 `./build/huixin-session-probe --cases tests/session/cases.tsv`，结果：
+
+```
+FAIL	拆字简拼	expect-top1 got=时间 want=事件
+total=8 pass=7 fail=1
+```
+
+定位：`emitSplit()` 里 `parseSyllables(run_.keys)` 拿到的音节序列不对。放弃串是 `sj`，
+run 侧算出来是 `sjan`（`shi` + `jian` 被拼成了非音节片段），首字母序列永远对不上，
+split 证据产不出来。打开 trace 能看到该用例全程 `evidence=0`。
+
+要改：`src/session_rank.cpp` 里 run 的 keys 记录方式与 `emitSplit()` 的音节来源，
+保证分两次上屏的 run 能还原成 `shi`+`jian` → 首字母 `sj`；修好后 `sj` 的候选 0 必须是「事件」。
+
+另外：`tests/session/cases.tsv` 补一条「撤回重选」用例；PR 正文要贴 probe 汇总
+（`total=8 pass=8 fail=0`、退出码 0、全文无 FAIL）与 `dpkg-deb -c` 的关键四行。
+
+## 禁止
+
+不要执行 `fcitx5`、`fcitx5 -rd`、`fcitx5-remote`、`dpkg -i`、`apt`、`systemctl` —— 会打断用户正在用的输入法。
+验收只跑探针。
