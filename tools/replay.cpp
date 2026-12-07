@@ -381,6 +381,8 @@ struct Event {
     double index = -1;
     bool hasTime = false;
     std::int64_t time = 0;
+    /// 原样的 ISO8601 时间戳，打印留出切分点用。
+    std::string stamp;
 };
 
 struct Stats {
@@ -392,6 +394,8 @@ struct Stats {
     std::uint64_t retype = 0;
     std::uint64_t retract = 0;
     std::uint64_t miss = 0;
+    /// --exclude-known 跳过的评测样本。
+    std::uint64_t skippedKnown = 0;
     double mrr = 0;
     double rank = 0;
     /// 按按键长度分档：1-2 / 3-4 / 5+。
@@ -420,6 +424,24 @@ struct Options {
     std::string statsPath;
     /// 统计行的日期，默认当天。
     std::string date;
+    /// 留出比例；没给时 hasHoldout=false。
+    bool hasHoldout = false;
+    double holdoutRatio = 0.0;
+    /// 评测时跳过 (keys,text) 已在权重表里的样本。
+    bool excludeKnown = false;
+};
+
+/// 时间切分：events[0, trainEnd) 只学习，events[trainEnd, size) 才评测。
+/// 切分点是留出段第一条 commit 之前的最近一条事件。
+struct HoldoutSplit {
+    bool active = false;
+    std::size_t trainEnd = 0;
+    /// 留出段第一条 commit 的时间戳。
+    std::string from;
+    std::uint64_t trainCommits = 0;
+    std::uint64_t evalCommits = 0;
+    std::uint64_t trainEvents = 0;
+    std::uint64_t evalEvents = 0;
 };
 
 bool isBlank(std::string_view line) {
@@ -435,6 +457,7 @@ void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
+                 " [--holdout <ratio> [--exclude-known]]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--sample N --seed S --out <path>]\n";
 }
@@ -567,8 +590,52 @@ bool parseLine(const std::string &line, Event &event, bool &malformed) {
     }
     const std::string timestamp = stringField(object, "t");
     if (!timestamp.empty()) {
+        event.stamp = timestamp;
         event.hasTime = parseTimestamp(timestamp, event.time);
     }
+    return true;
+}
+
+/// 按 commit 顺序切：前 (1-ratio) 条 commit 学习，后 ratio 条评测。
+/// 日志本身就按时间追加，所以事件下标就是时间序。
+bool computeHoldout(const std::vector<Event> &events, double ratio,
+                    HoldoutSplit &split) {
+    std::vector<std::size_t> commits;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == "commit") {
+            commits.push_back(i);
+        }
+    }
+    const std::size_t total = commits.size();
+    if (total < 2) {
+        std::cerr << "记录太少，切不出留出段: commits=" << total << '\n';
+        return false;
+    }
+    // 与日志分析脚本一致：截断取整。加个小量吃掉浮点误差。
+    auto evalCount = static_cast<std::size_t>(
+        static_cast<double>(total) * ratio + 1e-9);
+    if (evalCount == 0) {
+        std::cerr << "留出段没有样本: commits=" << total << " ratio=" << ratio
+                  << '\n';
+        return false;
+    }
+    if (evalCount >= total) {
+        std::cerr << "留出比例过大: commits=" << total
+                  << " holdout=" << evalCount << '\n';
+        return false;
+    }
+    const std::size_t boundary = commits[total - evalCount];
+    if (events[boundary].stamp.empty()) {
+        std::cerr << "切分点没有时间戳，无法按时间切\n";
+        return false;
+    }
+    split.active = true;
+    split.trainEnd = boundary;
+    split.from = events[boundary].stamp;
+    split.trainCommits = total - evalCount;
+    split.evalCommits = evalCount;
+    split.trainEvents = boundary;
+    split.evalEvents = events.size() - boundary;
     return true;
 }
 
@@ -909,8 +976,15 @@ bool typeKeys(huixin::PinyinSession &session, const std::string &keys) {
     }
 }
 
+/// --exclude-known 的跳过条数单独一行，便于直接比对。
+void printHoldoutSkipped(const Stats &stats, const Options &options) {
+    if (options.excludeKnown) {
+        std::cout << "skipped_known=" << stats.skippedKnown << '\n';
+    }
+}
+
 int runBase(const std::vector<Event> &events, const Options &options,
-            Report &report) {
+            const HoldoutSplit &split, Report &report) {
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -918,9 +992,27 @@ int runBase(const std::vector<Event> &events, const Options &options,
     }
     core.setupCorrection();
 
+    // base 不把权重灌进排序，只用来判 (keys,text) 见过没有。
+    std::unique_ptr<huixin::GlobalLearner> learner;
+    if (options.excludeKnown) {
+        huixin::LearnConfig config;
+        config.enabled = false;
+        config.dir = options.weightsDir;
+        learner = std::make_unique<huixin::GlobalLearner>(config);
+        if (!learner->reload()) {
+            std::cerr << "读不到权重目录: " << options.weightsDir << '\n';
+            return 2;
+        }
+    }
+
     Stats stats;
     std::uint64_t attempted = 0;
-    for (const auto &event : events) {
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        if (split.active && i < split.trainEnd) {
+            // 学习段：base 不学习，直接跳过。
+            continue;
+        }
         if (event.type == "retype") {
             ++stats.retype;
             continue;
@@ -933,6 +1025,11 @@ int runBase(const std::vector<Event> &events, const Options &options,
             continue;
         }
         if (event.text.empty()) {
+            continue;
+        }
+        if (options.excludeKnown && learner &&
+            learner->find(event.keys, event.text)) {
+            ++stats.skippedKnown;
             continue;
         }
         ++attempted;
@@ -948,6 +1045,7 @@ int runBase(const std::vector<Event> &events, const Options &options,
         session.clear();
     }
 
+    printHoldoutSkipped(stats, options);
     if (attempted == 0) {
         std::cerr << "没有可用的记录: " << options.logPath << '\n';
         return 2;
@@ -984,7 +1082,7 @@ void feedEvent(huixin::PinyinSession &session, const Event &event) {
 }
 
 int runSession(const std::vector<Event> &events, const Options &options,
-               Report &report) {
+               const HoldoutSplit &split, Report &report) {
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -993,13 +1091,18 @@ int runSession(const std::vector<Event> &events, const Options &options,
     core.setupCorrection();
 
     // full 模式在 session 之上叠全局权重。只读：不建线程、不落盘。
+    // --exclude-known 也读这份权重；非 full 时只用来判见过没有。
     std::unique_ptr<huixin::GlobalLearner> learner;
-    if (options.mode == Mode::Full && !options.weightsDir.empty()) {
+    if ((options.mode == Mode::Full || options.excludeKnown) &&
+        !options.weightsDir.empty()) {
         huixin::LearnConfig config;
         config.enabled = false;
         config.dir = options.weightsDir;
         learner = std::make_unique<huixin::GlobalLearner>(config);
-        learner->reload();
+        if (!learner->reload()) {
+            std::cerr << "读不到权重目录: " << options.weightsDir << '\n';
+            return 2;
+        }
     }
 
     auto clock = std::make_shared<VirtualClock>();
@@ -1025,7 +1128,10 @@ int runSession(const std::vector<Event> &events, const Options &options,
     std::uint64_t attempted = 0;
     bool haveTime = false;
     std::int64_t lastTime = 0;
-    for (const auto &event : events) {
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        const auto &event = events[i];
+        // 留出段之前的事件照常喂会话（学习），只是不计分。
+        const bool evaluate = !split.active || i >= split.trainEnd;
         if (event.hasTime) {
             std::int64_t delta = haveTime ? event.time - lastTime : 0;
             if (delta < 0) {
@@ -1042,12 +1148,16 @@ int runSession(const std::vector<Event> &events, const Options &options,
         }
 
         if (event.type == "retract") {
-            ++stats.retract;
+            if (evaluate) {
+                ++stats.retract;
+            }
             feedEvent(session, event);
             continue;
         }
         if (event.type == "retype") {
-            ++stats.retype;
+            if (evaluate) {
+                ++stats.retype;
+            }
             feedEvent(session, event);
             continue;
         }
@@ -1057,7 +1167,16 @@ int runSession(const std::vector<Event> &events, const Options &options,
         if (event.text.empty()) {
             continue;
         }
-        ++attempted;
+        if (evaluate) {
+            // 权重表里见过的 (keys,text) 等于背答案，不参与评分。
+            if (options.excludeKnown && learner &&
+                learner->find(event.keys, event.text)) {
+                ++stats.skippedKnown;
+                session.clear();
+                continue;
+            }
+            ++attempted;
+        }
         long rank = -1;
         if (typeKeys(session, event.keys)) {
             rank = locate(session.candidates(), event.text);
@@ -1068,11 +1187,14 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 session.select(static_cast<std::size_t>(rank), chosen);
             }
         }
-        recordRank(stats, rank, event.keys.size());
-        report.row(event, options.mode, rank);
+        if (evaluate) {
+            recordRank(stats, rank, event.keys.size());
+            report.row(event, options.mode, rank);
+        }
         session.clear();
     }
 
+    printHoldoutSkipped(stats, options);
     if (attempted == 0) {
         std::cerr << "没有可用的记录: " << options.logPath << '\n';
         return 2;
@@ -1240,6 +1362,25 @@ int parseArgs(int argc, char **argv, Options &options) {
                 return 2;
             }
             options.hasGlobalWeight = true;
+        } else if (arg == "--holdout") {
+            std::string ratio;
+            if (!value(ratio) || !parseDouble(ratio, options.holdoutRatio) ||
+                options.holdoutRatio <= 0.0 || options.holdoutRatio >= 1.0) {
+                std::cerr << "--holdout 取值须在 (0,1)\n";
+                printUsage();
+                return 2;
+            }
+            options.hasHoldout = true;
+        } else if (arg.rfind("--holdout=", 0) == 0) {
+            if (!parseDouble(arg.substr(10), options.holdoutRatio) ||
+                options.holdoutRatio <= 0.0 || options.holdoutRatio >= 1.0) {
+                std::cerr << "--holdout 取值须在 (0,1)\n";
+                printUsage();
+                return 2;
+            }
+            options.hasHoldout = true;
+        } else if (arg == "--exclude-known") {
+            options.excludeKnown = true;
         } else if (arg == "--stats") {
             if (!value(options.statsPath) || options.statsPath.empty()) {
                 printUsage();
@@ -1324,6 +1465,26 @@ int parseArgs(int argc, char **argv, Options &options) {
         std::cerr << "--sample 需要 --out <path>\n";
         return 2;
     }
+    if (options.excludeKnown && !options.hasHoldout) {
+        std::cerr << "--exclude-known 须与 --holdout 一起用\n";
+        return 2;
+    }
+    if (options.excludeKnown && options.weightsDir.empty()) {
+        std::cerr << "--exclude-known 需要 --weights-dir\n";
+        return 2;
+    }
+    if (options.hasHoldout && options.mode == Mode::Logged) {
+        std::cerr << "--holdout 只用于 base/session/full\n";
+        return 2;
+    }
+    if (options.hasHoldout && options.sample) {
+        std::cerr << "--holdout 与 --sample 不能同时用\n";
+        return 2;
+    }
+    if (options.hasHoldout && !options.statsPath.empty()) {
+        std::cerr << "--holdout 与 --stats 不能同时用\n";
+        return 2;
+    }
     if (!options.sample && !options.outPath.empty()) {
         std::cerr << "--out 只能和 --sample 一起用\n";
         return 2;
@@ -1390,14 +1551,26 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    HoldoutSplit split;
+    if (options.hasHoldout) {
+        if (!computeHoldout(events, options.holdoutRatio, split)) {
+            return 2;
+        }
+        std::cout << "holdout_from=" << split.from
+                  << " train_commits=" << split.trainCommits
+                  << " holdout_commits=" << split.evalCommits
+                  << " train_events=" << split.trainEvents
+                  << " holdout_events=" << split.evalEvents << '\n';
+    }
+
     switch (options.mode) {
     case Mode::Logged:
         return runLogged(events, malformed, options, report);
     case Mode::Base:
-        return runBase(events, options, report);
+        return runBase(events, options, split, report);
     case Mode::Session:
     case Mode::Full:
-        return runSession(events, options, report);
+        return runSession(events, options, split, report);
     }
     return 2;
 }
