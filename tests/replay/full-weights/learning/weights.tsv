@@ -1,0 +1,9 @@
+# 合成权重夹具：pattern	target	w	nEff	sessions	first	last	source
+# 只配 tests/replay/full.jsonl 里「稳定目标」的条目，干扰项不配。
+tubiao	图标	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	retract
+shijian	实践	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	retract
+huifang	回放	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	split
+huihua	会话	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	split
+zujian	组件	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	retract
+zihao	字号	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	retract
+benji	本机	0.8000	6	4	2026-11-01T09:00:00	2026-12-05T09:00:00	retype

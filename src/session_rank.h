@@ -68,7 +68,13 @@ struct RankedIndex {
     double source = 0.0;
     double session = 0.0;
     double penalty = 0.0;
+    /// 全局权重查询给出的加成，已归一化到 [0,1]。
+    double global = 0.0;
 };
+
+/// 全局权重查询：(pattern, target) → [0,1]。调用方保证值域，ranker 再夹一次。
+using GlobalLookup =
+    std::function<double(std::string_view pattern, std::string_view target)>;
 
 /// 一条待重排的候选。
 struct RankItem {
@@ -84,13 +90,24 @@ public:
     /// 收一条信号。Selection 只更新来源占比，不产证据。
     void observe(const SessionSignal &signal);
 
-    /// 重排基础列表。同分保持原顺序；没有候选带会话证据时原样返回。
-    std::vector<RankedIndex> rank(const std::vector<RankItem> &items) const;
+    /// 重排基础列表。同分保持原顺序；
+    /// 没有会话证据也没有全局权重时原样返回。
+    std::vector<RankedIndex> rank(const std::vector<RankItem> &items,
+                                  std::string_view pattern) const;
+
+    /// 全局权重查询。空函数时全局项为 0。
+    void setGlobalLookup(GlobalLookup lookup);
+    /// 全局项权重，默认 kGlobalWeight。
+    void setGlobalWeight(double weight);
+    double globalWeight() const { return globalWeight_; }
 
     /// 有正向证据的候选条数。
     std::size_t evidenceCount() const;
 
     void reset();
+
+    /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
+    static constexpr double kGlobalWeight = 0.35;
 
 private:
     using Points =
@@ -106,6 +123,8 @@ private:
     void prune(Evidence &evidence) const;
 
     SessionClock clock_;
+    GlobalLookup globalLookup_;
+    double globalWeight_ = kGlobalWeight;
     std::unordered_map<std::string, Evidence> evidence_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
     std::size_t sourceTotal_ = 0;
