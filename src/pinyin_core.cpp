@@ -15,6 +15,7 @@
 #include <libime/pinyin/pinyincorrectionprofile.h>
 #endif
 
+#include <algorithm>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -64,6 +65,10 @@ constexpr std::size_t kMaxDecodedVariants = 2;
 /// 每个修正串最多取几条候选。留一页，其余名额给原始串，
 /// 免得修键把词库候选整个挤掉。
 constexpr std::size_t kPerVariantCandidates = 5;
+
+/// 整串切不出音节时，裸串（英文/缩写）在尾部时的目标位置。
+/// 前三名不动，头部顺序不受影响。
+constexpr std::size_t kLiteralPosition = 3;
 
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
@@ -370,6 +375,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         // 整串切不出音节时，把裸串原样垫在最后：用户打的可能就是英文或
         // 自造缩写，词库给不出这个串，硬解码只会给出同音汉字。
+        // 尾部提升在 rerank() 里做，不在这里改基础顺序。
         if (!keys_.empty() && !Corrector::isValidPinyin(keys_) &&
             seen.insert(keys_).second) {
             cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
@@ -421,6 +427,37 @@ void PinyinSession::rerank() const {
     } else {
         for (const auto &row : ranked_) {
             order.push_back(row.baseIndex);
+        }
+    }
+
+    // 裸串原本垫在候选末尾，英文/缩写要翻几页才看得到。
+    // 整串切不成音节、且这个串没有任何中文选择记录（全局项全为 0）时，
+    // 把它提到第 4 位；前三名不动，头部顺序与名次都不受影响。
+    if (!Corrector::isValidPinyin(keys_)) {
+        bool anyGlobal = false;
+        for (const auto &row : ranked_) {
+            if (row.global > 0.0) {
+                anyGlobal = true;
+                break;
+            }
+        }
+        if (!anyGlobal) {
+            std::size_t literal = base_.size();
+            for (std::size_t i = 0; i < base_.size(); ++i) {
+                if (base_[i].text == keys_) {
+                    literal = i;
+                    break;
+                }
+            }
+            const auto found = std::find(order.begin(), order.end(), literal);
+            if (literal < base_.size() && found != order.end()) {
+                const std::size_t at =
+                    static_cast<std::size_t>(found - order.begin());
+                if (at > kLiteralPosition) {
+                    order.erase(found);
+                    order.insert(order.begin() + kLiteralPosition, literal);
+                }
+            }
         }
     }
 
