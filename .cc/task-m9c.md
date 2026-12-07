@@ -1,10 +1,11 @@
-你在仓库 ~/dev/huixin-ime 里工作。先读 AGENTS.md、`.github/issues/M9.md`（阶段 issue #53 全文）、`docs/verification/m9b.md`（本轮基线）、`docs/PLAN.md` 的 3.5 节。
+你在仓库 ~/dev/huixin-ime 里工作。先读 AGENTS.md、`.github/issues/M9.md`（阶段 issue #53 全文）、
+`docs/verification/m9b.md`（本轮基线）、`docs/PLAN.md` 的 3.5 节。
 
-# 任务：M9-c 收口阶段硬指标（miss 139 → ≤54、avg_rank 0.494 → ≤0.35）
+# 任务：M9-c 收口 avg_rank（0.494 → ≤0.35）
 
 closes: no
 
-M9-b 已合入（0.1.14），B1 缺陷也修了（0.1.15）。本机实测基线（`scripts/build.sh` 后，同一份日志
+M9-b 已合入（`VERSION=0.1.15`）。本机实测基线（`./scripts/build.sh` 后，同一份日志
 `~/.local/share/qingjian/records/input-log.jsonl`，3663 行，md5 `a7bdb9aa06c2365fe7f8630c4e2e80e1`）：
 
 | 口径 | 结果 |
@@ -19,31 +20,26 @@ M9-b 已合入（0.1.14），B1 缺陷也修了（0.1.15）。本机实测基线
 阶段 #53 的目标：`top1>=0.85`（已过）、`top3>=0.95`（已过）、`avg_rank<=0.35`（**0.494，差**）、
 `miss<=54`（**139，差**）、留出段 `top1>=0.80`（0.847，已过）。
 
+**本单只修 `avg_rank`**。miss 单独一单（M9-d），这里不要动候选上限、不要补词、不要改留出段语义。
+
 ## 要交付的
 
-1. **先出 miss 明细，再动手**。`tools/replay.cpp` 已有 `HUIXIN_DEBUG_MISS` 环境变量，会按桶打印
-   `miss_parse / miss_dict / miss_truncated` 的 `keys` 与 `text`。跑一次：
+1. **先看 rank≥5 的尾部，再动手**。top1 0.949 而 avg_rank 0.494，说明名次总量集中在少数排到十几名的目标上。
+   `tools/replay.cpp` 已有 `HUIXIN_DEBUG_MISS` 环境变量；照同样的做法加一个尾部样本的调试开关
+   （或扩展现有 `--report`），把 full 口径下 rank≥5 的行导出来：
 
    ```bash
-   HUIXIN_DEBUG_MISS=1 ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-       --mode full --weights-dir build/m9-weights 2> /tmp/miss.tsv
+   HUIXIN_DEBUG_RANK=1 ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+       --mode full --weights-dir build/m9-weights 2> /tmp/m9c-tail.tsv
    ```
 
-   把 139 条按「串长 / 是否全拼 / 目标是不是自造词 / 目标在不在 `~/.local/share/qingjian/learning/user-words.tsv`」
-   分组计数，写进 `docs/verification/m9c-miss.md`（只贴原始输出与计数，不写结论式感想）。
+   每行至少带 keys、text、名次；按「原文=输入串 / 串长 / 名次」计数，写进
+   `docs/verification/m9c.md`（原始输出与计数，不写结论式感想）。
 
-2. **按最大一档修**。
-   - `miss_dict`（57）：目标词词典里没有。只允许用 `user-words.tsv`（21 行）与 `user.tsv` 补词，
-     不许手写词表、不许把评测段的 `(keys,text)` 灌进词库或权重。
-   - `miss_parse`（82）：`Corrector::isValidPinyin` 判死的串。其中只有 2 条宽口径解码有目标，
-     说明绝大多数是真的切不出音节（简拼、英文、误触）。先看明细再决定是补纠错规则还是接受
-     （接受就在文档里写明这档要占多少 miss，别假装修好了）。
-   - `miss_truncated` 现在是 0，别再动候选上限，改了只会让 `avg_rank` 变差。
+2. **只改尾部**。按最大一档修候选追加或排序，头部顺序不要动（top1 已经很稳）。
+   改动要能单独回放：前后同一条命令的输出差异贴进文档。
 
-3. **`avg_rank` 0.494 → ≤0.35**。top1 0.949 而 avg_rank 0.494，说明有少量目标排得很靠后（十几名）。
-   先把 full 口径下 rank≥5 的样本导出（同样用明细或加一个计数），看是长句、自造词还是简拼，
-   再决定改解码还是改权重。**不许对着留出段调参**，也不许改 `--holdout` / `--exclude-known` 的语义
-   或切分比例。
+3. **不许对着留出段调参**，也不许改 `--holdout` / `--exclude-known` 的语义或切分比例。
 
 ## 允许改动的文件
 
@@ -63,6 +59,15 @@ M9-b 已合入（0.1.14），B1 缺陷也修了（0.1.15）。本机实测基线
 - 单字候选上限 20：`huixin-probe --keys jian` 的前 20 条里没有「检」。这是候选覆盖问题，
   别拿它当 M9-c 的验收用例。
 
+## 做法约束（上一单在这里翻车）
+
+上一单整个运行期都在读头文件和算数据，工作区一次改动都没有，最后什么都没交。这一单按下面的顺序做：
+
+- 前 20 轮内必须有一次源码改动落到工作区，并跑一次 `./scripts/build.sh`。
+- 不整份读头文件、不整份读日志：先 `grep -n` 定位，再只读相关 40 行。
+- 单条命令输出超过 100 行就重定向到文件，再看片段；不要把整份数据读进上下文。
+- 每 20 轮做一次 `git status` + 构建；可编译的改动不要攒到最后。
+
 ## 验收（原始输出写进 `docs/verification/m9c.md`，PR 正文贴摘要）
 
 ```bash
@@ -78,8 +83,8 @@ M9-b 已合入（0.1.14），B1 缺陷也修了（0.1.15）。本机实测基线
 
 本单硬指标：
 
-- `miss` ≤ 54，三个桶加总等于 `miss`；
-- `full` 的 `avg_rank` ≤ 0.35，`top1` 不低于 0.949，`top3` 不低于 0.971；
+- `full` 的 `avg_rank` ≤ 0.35；
+- `top1` ≥ 0.949、`top3` ≥ 0.971、`miss` ≤ 139（三条都不许回退）；
 - 留出段 `top1` ≥ 0.847（`--exclude-known` 的那一档 ≥ 0.676），只许升不许降；
 - 探针 15/15，`p99` ≤ 8ms。
 
@@ -87,7 +92,7 @@ M9-b 已合入（0.1.14），B1 缺陷也修了（0.1.15）。本机实测基线
 
 ## 预算
 
-150 轮。不要写 `/tmp` 原型；要试就直接改 `src/` 或 `tools/` 再跑探针。连续两轮无改动就停并报卡点。
+90 轮。不要写 `/tmp` 原型；要试就直接改 `src/` 或 `tools/` 再跑探针。连续两轮无改动就停并报卡点。
 
 ## 硬规则
 
