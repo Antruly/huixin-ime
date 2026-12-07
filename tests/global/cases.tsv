@@ -1,0 +1,237 @@
+# 全局学习用例。<TAB> 分隔，`#` 开头是注释。
+# 每条 case 独立一份数据目录与虚拟时钟，数据落在 --dir 下的 case-N/。
+
+case	默认关不写盘
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+expect-count	0
+expect-file	0
+
+case	未达阈值不写
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+expect-count	0
+expect-file	0
+expect-missing	waijian	外检
+
+case	三会话强信号
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+expect-entry	waijian	外检	0.30	3	3
+expect-count	1
+
+case	熵门控
+enable
+session-begin	editor
+signal	retract	de	的
+session-end
+session-begin	editor
+signal	retract	de	的
+session-end
+session-begin	editor
+signal	retract	de	的
+session-end
+session-begin	editor
+signal	retract	de	得
+session-end
+session-begin	editor
+signal	retract	de	得
+session-end
+session-begin	editor
+signal	retract	de	得
+session-end
+session-begin	editor
+signal	retract	de	地
+session-end
+session-begin	editor
+signal	retract	de	地
+session-end
+session-begin	editor
+signal	retract	de	地
+session-end
+expect-count	0
+expect-missing	de	的
+
+case	弱信号
+enable
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+session-begin	editor
+signal	retype	waijian	外检
+session-end
+expect-entry	waijian	外检	0.08	8	8
+expect-count	1
+
+case	半衰期
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+expect-entry	waijian	外检	0.30	3	3
+decay	30
+expect-entry	waijian	外检	0.15	3	3
+decay	30
+expect-entry	waijian	外检	0.075	3	3
+
+case	上限淘汰最早
+enable
+max-entries	5
+clock	2026-12-07T00:00:01
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+clock	2026-12-07T00:00:02
+session-begin	editor
+signal	retract	waimao	外贸
+session-end
+session-begin	editor
+signal	retract	waimao	外贸
+session-end
+session-begin	editor
+signal	retract	waimao	外贸
+session-end
+clock	2026-12-07T00:00:03
+session-begin	editor
+signal	retract	waibu	外部
+session-end
+session-begin	editor
+signal	retract	waibu	外部
+session-end
+session-begin	editor
+signal	retract	waibu	外部
+session-end
+clock	2026-12-07T00:00:04
+session-begin	editor
+signal	retract	neibu	内部
+session-end
+session-begin	editor
+signal	retract	neibu	内部
+session-end
+session-begin	editor
+signal	retract	neibu	内部
+session-end
+clock	2026-12-07T00:00:05
+session-begin	editor
+signal	retract	duiwai	对外
+session-end
+session-begin	editor
+signal	retract	duiwai	对外
+session-end
+session-begin	editor
+signal	retract	duiwai	对外
+session-end
+clock	2026-12-07T00:00:06
+session-begin	editor
+signal	retract	duinei	对内
+session-end
+session-begin	editor
+signal	retract	duinei	对内
+session-end
+session-begin	editor
+signal	retract	duinei	对内
+session-end
+expect-count	5
+expect-missing	waijian	外检
+expect-entry	duinei	对内	0.30	3	3
+
+case	撤销
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+flush
+expect-file	1
+undo	waijian	外检
+expect-missing	waijian	外检
+expect-count	0
+reload
+expect-missing	waijian	外检
+
+case	重启仍在
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+flush
+reload
+expect-entry	waijian	外检	0.30	3	3
+expect-file	1
+
+case	原子写
+enable
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+session-begin	editor
+signal	retract	waijian	外检
+session-end
+commits	50
+flush
+expect-no-tmp
+expect-file	1

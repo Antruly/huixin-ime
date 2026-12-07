@@ -31,6 +31,9 @@ constexpr auto kRetypeWindow = std::chrono::seconds(3);
 /// 上屏后多久内退格算「可能撤回」。
 constexpr auto kRetractWindow = std::chrono::seconds(5);
 
+/// 与会话层同一个空闲上限；超了就算换会话。
+constexpr auto kLearnIdle = std::chrono::minutes(5);
+
 /// 密码框一个字段都不记；其他客户端照常。
 bool loggable(const fcitx::InputContext *inputContext) {
     return !inputContext->capabilityFlags().test(
@@ -120,20 +123,55 @@ Engine::Engine(fcitx::Instance *instance)
       eventLog_(EventLog::enabledFromEnv()) {
     // 敲错表、纠错档在启动时准备一次。
     core_.setupCorrection();
+    // 开关与事件日志同一套：只认 HUIXIN_LEARN=1，默认关。
+    // 关闭时不建目录、不起线程。
+    if (GlobalLearner::enabledFromEnv()) {
+        learner_ = std::make_unique<GlobalLearner>(
+            GlobalLearner::configFromEnv());
+    }
     instance->inputContextManager().registerProperty("huixinState",
                                                      &factory_);
     FCITX_INFO() << "huixin " << HUIXIN_VERSION << " loaded";
     if (eventLog_.enabled()) {
         FCITX_INFO() << "huixin: 事件日志已开启";
     }
+    if (learner_) {
+        FCITX_INFO() << "huixin: 全局学习已开启 " << learner_->path();
+    }
+}
+
+void Engine::settleLearning(State *state) {
+    if (!learner_) {
+        return;
+    }
+    auto signals = state->session()->tracker().takeStrongSignals();
+    if (signals.empty()) {
+        return;
+    }
+    std::vector<LearnedEdge> edges;
+    edges.reserve(signals.size());
+    for (const auto &signal : signals) {
+        LearnedEdge edge;
+        edge.pattern = signal.pattern;
+        edge.target = signal.target;
+        edge.source = signal.source;
+        edges.push_back(std::move(edge));
+    }
+    learner_->endSession(edges);
 }
 
 void Engine::reset(const fcitx::InputMethodEntry &,
                    fcitx::InputContextEvent &event) {
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
+    // 失焦、切换输入法都算会话结束：信号先交给学习，再清证据。
+    if (loggable(inputContext)) {
+        settleLearning(state);
+    } else {
+        state->session()->tracker().takeStrongSignals();
+    }
+    state->learnSeen = false;
     state->session()->clear();
-    // 失焦、切换输入法都算会话结束，证据清零。
     state->session()->resetSession();
     state->resetLogState();
     inputContext->inputPanel().reset();
@@ -178,6 +216,9 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     if (logging && !text.empty()) {
         logCommit(inputContext, state, index, text, keys, pinyin, top,
                   corrected, sentence);
+    }
+    if (learner_ && loggable(inputContext)) {
+        learner_->noteCommit();
     }
     state->composing = false;
     updateUI(inputContext);
@@ -292,7 +333,17 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     // 会话键 = (app, InputContext, 空闲 < 5 min)。换应用、空闲超时都重开。
-    session->noteApp(inputContext->program());
+    // 重开之前把上一段会话的强信号交给学习。
+    const auto now = std::chrono::steady_clock::now();
+    const std::string program = inputContext->program();
+    if (learner_ && loggable(inputContext) && state->learnSeen &&
+        (program != state->learnApp || now - state->learnLastKey >= kLearnIdle)) {
+        settleLearning(state);
+    }
+    state->learnApp = program;
+    state->learnLastKey = now;
+    state->learnSeen = true;
+    session->noteApp(program);
     session->expireSession();
     // 密码框什么都不记，学习也关掉。
     session->setLearningEnabled(loggable(inputContext));
@@ -302,7 +353,6 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
-    const auto now = std::chrono::steady_clock::now();
     const bool logging = eventLog_.enabled() && loggable(inputContext);
 
     if (key.check(FcitxKey_Escape)) {

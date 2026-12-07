@@ -1,5 +1,6 @@
 #pragma once
 
+#include "global_learner.h"
 #include "log.h"
 #include "pinyin_core.h"
 
@@ -46,6 +47,11 @@ public:
     std::uint64_t retractOf = 0;
     std::chrono::steady_clock::time_point retractAt;
 
+    // ---- 全局学习用的会话边界 ----
+    std::string learnApp;
+    std::chrono::steady_clock::time_point learnLastKey;
+    bool learnSeen = false;
+
 private:
     std::unique_ptr<PinyinSession> session_;
 };
@@ -66,6 +72,9 @@ public:
 private:
     void updateUI(fcitx::InputContext *inputContext);
 
+    /// 把本会话攒下的强信号交给全局学习，然后清空。
+    void settleLearning(State *state);
+
     /// 上屏记录，以及顺带判定的 retype / retract。
     void logCommit(fcitx::InputContext *inputContext, State *state,
                    std::size_t index, const std::string &text,
@@ -76,6 +85,7 @@ private:
     PinyinCore core_;
     fcitx::FactoryFor<State> factory_;
     EventLog eventLog_;
+    std::unique_ptr<GlobalLearner> learner_;
     std::uint64_t nextCommitId_ = 1;
 };
 

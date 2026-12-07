@@ -1,0 +1,602 @@
+#include "global_learner.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <string_view>
+#include <system_error>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace huixin {
+
+namespace {
+
+constexpr std::size_t kFlushCommits = 50;
+
+/// 列固定八个。
+constexpr std::size_t kColumns = 8;
+
+std::string formatIso(std::chrono::system_clock::time_point tp) {
+    const std::time_t secs = std::chrono::system_clock::to_time_t(tp);
+    std::tm tm{};
+    localtime_r(&secs, &tm);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+    return stamp;
+}
+
+std::chrono::system_clock::time_point parseIso(std::string_view text) {
+    int year = 0;
+    int month = 0;
+    int day = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    const std::string copy(text);
+    if (std::sscanf(copy.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &year, &month,
+                    &day, &hour, &minute, &second) != 6) {
+        return {};
+    }
+    std::tm tm{};
+    tm.tm_year = year - 1900;
+    tm.tm_mon = month - 1;
+    tm.tm_mday = day;
+    tm.tm_hour = hour;
+    tm.tm_min = minute;
+    tm.tm_sec = second;
+    tm.tm_isdst = -1;
+    const std::time_t secs = std::mktime(&tm);
+    if (secs == static_cast<std::time_t>(-1)) {
+        return {};
+    }
+    return std::chrono::system_clock::from_time_t(secs);
+}
+
+std::vector<std::string> splitTabs(std::string_view line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.emplace_back(line.substr(start));
+            return fields;
+        }
+        fields.emplace_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+/// 强信号给 0.30 档，弱信号给 0.08 档。
+bool isWeakSource(std::string_view source) {
+    return source == "retype";
+}
+
+std::string entryKey(std::string_view pattern, std::string_view target) {
+    std::string key(pattern);
+    key.push_back('\t');
+    key.append(target);
+    return key;
+}
+
+} // namespace
+
+bool GlobalLearner::enabledFromEnv() {
+    const char *value = std::getenv("HUIXIN_LEARN");
+    return value && std::strcmp(value, "1") == 0;
+}
+
+LearnConfig GlobalLearner::configFromEnv() {
+    LearnConfig config;
+    config.enabled = enabledFromEnv();
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        config.dir = std::string(xdg) + "/huixin";
+    } else if (const char *home = std::getenv("HOME"); home && *home) {
+        config.dir = std::string(home) + "/.local/share/huixin";
+    }
+    return config;
+}
+
+GlobalLearner::GlobalLearner(LearnConfig config, SystemClock now)
+    : config_(std::move(config)), now_(std::move(now)) {
+    if (config_.dir.empty()) {
+        return;
+    }
+    path_ = std::filesystem::path(config_.dir) / "learning" / "weights.tsv";
+    if (!config_.enabled) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path_.parent_path(), ec);
+    if (ec) {
+        std::fprintf(stderr, "huixin: 学习目录建不出来 %s: %s\n",
+                     path_.parent_path().string().c_str(),
+                     ec.message().c_str());
+        return;
+    }
+    enabled_ = true;
+    reload();
+    running_ = true;
+    thread_ = std::thread(&GlobalLearner::run, this);
+}
+
+GlobalLearner::~GlobalLearner() {
+    if (!running_) {
+        return;
+    }
+    flush();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    cv_.notify_all();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+std::chrono::system_clock::time_point GlobalLearner::currentTime() const {
+    return now_ ? now_() : std::chrono::system_clock::now();
+}
+
+void GlobalLearner::noteCommit() {
+    if (!enabled_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (++commits_ < kFlushCommits) {
+            return;
+        }
+        commits_ = 0;
+        if (entries_.empty()) {
+            return;
+        }
+        dirty_ = true;
+    }
+    cv_.notify_one();
+}
+
+void GlobalLearner::flush() {
+    if (!enabled_) {
+        return;
+    }
+    if (!running_) {
+        writeNow();
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!hasRowsLocked() && !std::filesystem::exists(path_)) {
+        // 一条都没学到，也没落过盘：不建文件。
+        return;
+    }
+    dirty_ = true;
+    cv_.notify_one();
+    cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+}
+
+bool GlobalLearner::undo(const std::string &pattern,
+                         const std::string &target) {
+    if (!enabled_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    const auto iter = entries_.find(entryKey(pattern, target));
+    if (iter == entries_.end()) {
+        return false;
+    }
+    entries_.erase(iter);
+    if (!running_) {
+        dirty_ = false;
+        lock.unlock();
+        writeNow();
+        return true;
+    }
+    dirty_ = true;
+    cv_.notify_one();
+    // 撤销立即落盘，等这一次写完再返回。
+    cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+    return true;
+}
+
+void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
+    if (!enabled_ || edges.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::unordered_set<std::string> seen;
+    std::unordered_set<std::string> touchedPatterns;
+    std::vector<std::string> touched;
+    for (const auto &edge : edges) {
+        if (edge.pattern.empty() || edge.target.empty()) {
+            continue;
+        }
+        const std::string key = entryKey(edge.pattern, edge.target);
+        // 本会话每 (pattern,target) 只计一次。
+        if (!seen.insert(key).second) {
+            continue;
+        }
+        auto [iter, fresh] = entries_.try_emplace(key);
+        Entry &entry = iter->second;
+        if (fresh) {
+            entry.pattern = edge.pattern;
+            entry.target = edge.target;
+            entry.first = now;
+            entry.decayedAt = now;
+        } else {
+            // 先把上次结算以来的衰减补上，再累计本次。
+            const double days =
+                std::chrono::duration<double>(now - entry.decayedAt).count() /
+                86400.0;
+            if (entry.w > 0.0 && days > 0.0) {
+                entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+            }
+            entry.decayedAt = now;
+        }
+        ++entry.nEff;
+        ++entry.sessions;
+        entry.last = now;
+        if (isWeakSource(entry.source) && !isWeakSource(edge.source)) {
+            entry.source = edge.source;
+        } else if (entry.source.empty()) {
+            entry.source = edge.source;
+        }
+        touched.push_back(key);
+        touchedPatterns.insert(edge.pattern);
+    }
+    if (touched.empty()) {
+        return;
+    }
+
+    // 熵按 pattern 下各 target 的会话数分布算，含未达阈值的条目。
+    std::unordered_map<std::string, std::vector<const Entry *>> groups;
+    for (const auto &[key, entry] : entries_) {
+        groups[entry.pattern].push_back(&entry);
+    }
+    std::unordered_map<std::string, double> confidence;
+    for (const auto &pattern : touchedPatterns) {
+        const auto iter = groups.find(pattern);
+        if (iter == groups.end()) {
+            continue;
+        }
+        std::size_t total = 0;
+        for (const Entry *entry : iter->second) {
+            total += entry->sessions;
+        }
+        if (total == 0) {
+            continue;
+        }
+        double entropy = 0.0;
+        for (const Entry *entry : iter->second) {
+            if (entry->sessions == 0) {
+                continue;
+            }
+            const double p = static_cast<double>(entry->sessions) /
+                             static_cast<double>(total);
+            entropy -= p * std::log2(p);
+        }
+        confidence[pattern] = 1.0 / (1.0 + entropy);
+    }
+
+    bool wrote = false;
+    // 熵门控一旦不过，这个 pattern 之前学过的也不算：歧义变大就整串作废，
+    // 否则先写的目标会一直留着，门控形同虚设。
+    for (const auto &pattern : touchedPatterns) {
+        const auto conf = confidence.find(pattern);
+        if (conf != confidence.end() &&
+            conf->second >= config_.minConfidence) {
+            continue;
+        }
+        std::vector<std::string> doomed;
+        for (const auto &[key, entry] : entries_) {
+            if (entry.pattern == pattern) {
+                doomed.push_back(key);
+            }
+        }
+        for (const auto &key : doomed) {
+            entries_.erase(key);
+            wrote = true;
+        }
+    }
+
+    for (const auto &key : touched) {
+        const auto iter = entries_.find(key);
+        if (iter == entries_.end()) {
+            continue;
+        }
+        Entry &entry = iter->second;
+        const auto conf = confidence.find(entry.pattern);
+        if (conf == confidence.end()) {
+            continue;
+        }
+        const bool weak = isWeakSource(entry.source);
+        const std::size_t needN = weak ? config_.weakN : config_.strongN;
+        const std::size_t needSessions =
+            weak ? config_.weakSessions : config_.strongSessions;
+        if (entry.nEff < needN || entry.sessions < needSessions) {
+            continue;
+        }
+        if (conf->second < config_.minConfidence) {
+            continue;
+        }
+        const double eta = weak ? config_.etaWeak : config_.etaStrong;
+        const double delta =
+            eta * conf->second * (1.0 - entry.w / config_.wMax);
+        if (delta <= 0.0) {
+            continue;
+        }
+        entry.w = std::min(config_.wMax, entry.w + delta);
+        wrote = true;
+    }
+    applyCapLocked();
+    if (wrote) {
+        requestWriteLocked();
+    }
+}
+
+void GlobalLearner::decay(std::chrono::system_clock::time_point now) {
+    if (!enabled_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool changed = false;
+    for (auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (days <= 0.0) {
+            continue;
+        }
+        entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        entry.decayedAt = now;
+        changed = true;
+    }
+    if (changed) {
+        requestWriteLocked();
+    }
+}
+
+std::size_t GlobalLearner::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t count = 0;
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string GlobalLearner::path() const { return path_.string(); }
+
+std::optional<LearnedRecord>
+GlobalLearner::find(const std::string &pattern,
+                    const std::string &target) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto iter = entries_.find(entryKey(pattern, target));
+    if (iter == entries_.end() || iter->second.w <= 0.0) {
+        return std::nullopt;
+    }
+    const Entry &entry = iter->second;
+    LearnedRecord record;
+    record.pattern = entry.pattern;
+    record.target = entry.target;
+    record.w = entry.w;
+    record.nEff = entry.nEff;
+    record.sessions = entry.sessions;
+    record.first = formatIso(entry.first);
+    record.last = formatIso(entry.last);
+    record.source = entry.source;
+    return record;
+}
+
+bool GlobalLearner::reload() {
+    if (path_.empty()) {
+        return true;
+    }
+    std::ifstream input(path_);
+    std::string line;
+    std::size_t bad = 0;
+    std::unordered_map<std::string, Entry> loaded;
+    if (input) {
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+            const auto fields = splitTabs(line);
+            if (fields.size() != kColumns) {
+                ++bad;
+                continue;
+            }
+            Entry entry;
+            entry.pattern = fields[0];
+            entry.target = fields[1];
+            try {
+                entry.w = std::stod(fields[2]);
+                entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
+                entry.sessions =
+                    static_cast<std::size_t>(std::stoull(fields[4]));
+            } catch (...) {
+                ++bad;
+                continue;
+            }
+            entry.first = parseIso(fields[5]);
+            entry.last = parseIso(fields[6]);
+            entry.decayedAt = entry.last;
+            entry.source = fields[7];
+            if (entry.pattern.empty() || entry.target.empty() ||
+                entry.w <= 0.0) {
+                ++bad;
+                continue;
+            }
+            loaded[entryKey(entry.pattern, entry.target)] = std::move(entry);
+        }
+        if (!input.eof() && input.bad()) {
+            return false;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_ = std::move(loaded);
+        badLines_ = bad;
+        commits_ = 0;
+    }
+    return true;
+}
+
+void GlobalLearner::run() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    for (;;) {
+        cv_.wait(lock, [this] { return stopping_ || dirty_; });
+        if (!dirty_) {
+            if (stopping_) {
+                break;
+            }
+            continue;
+        }
+        dirty_ = false;
+        writing_ = true;
+        std::string text = snapshotLocked();
+        lock.unlock();
+        writeFile(text);
+        lock.lock();
+        writing_ = false;
+        cv_.notify_all();
+        if (stopping_) {
+            break;
+        }
+    }
+}
+
+std::string GlobalLearner::snapshotLocked() const {
+    std::vector<const Entry *> rows;
+    rows.reserve(entries_.size());
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            rows.push_back(&entry);
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const Entry *a, const Entry *b) {
+        if (a->pattern != b->pattern) {
+            return a->pattern < b->pattern;
+        }
+        return a->target < b->target;
+    });
+    std::string out;
+    char number[32];
+    for (const Entry *entry : rows) {
+        std::snprintf(number, sizeof(number), "%.4f", entry->w);
+        out += entry->pattern;
+        out += '\t';
+        out += entry->target;
+        out += '\t';
+        out += number;
+        out += '\t';
+        out += std::to_string(entry->nEff);
+        out += '\t';
+        out += std::to_string(entry->sessions);
+        out += '\t';
+        out += formatIso(entry->first);
+        out += '\t';
+        out += formatIso(entry->last);
+        out += '\t';
+        out += entry->source;
+        out += '\n';
+    }
+    return out;
+}
+
+bool GlobalLearner::writeFile(const std::string &text) {
+    if (path_.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path_.parent_path(), ec);
+    if (ec) {
+        return false;
+    }
+    const std::string tmp = path_.string() + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::out | std::ios::trunc |
+                                   std::ios::binary);
+        if (!out) {
+            return false;
+        }
+        out << text;
+        out.flush();
+        if (!out) {
+            out.close();
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+        out.close();
+    }
+    std::filesystem::rename(tmp, path_, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        return false;
+    }
+    return true;
+}
+
+void GlobalLearner::writeNow() {
+    std::string text;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        text = snapshotLocked();
+        dirty_ = false;
+    }
+    writeFile(text);
+}
+
+void GlobalLearner::applyCapLocked() {
+    std::vector<std::pair<std::chrono::system_clock::time_point, std::string>>
+        live;
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            live.emplace_back(entry.last, key);
+        }
+    }
+    if (live.size() <= config_.maxEntries) {
+        return;
+    }
+    std::sort(live.begin(), live.end(),
+              [](const auto &a, const auto &b) { return a.first < b.first; });
+    const std::size_t excess = live.size() - config_.maxEntries;
+    for (std::size_t i = 0; i < excess; ++i) {
+        entries_.erase(live[i].second);
+    }
+}
+
+void GlobalLearner::requestWriteLocked() {
+    dirty_ = true;
+    if (!running_) {
+        return;
+    }
+    cv_.notify_one();
+}
+
+bool GlobalLearner::hasRowsLocked() const {
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace huixin

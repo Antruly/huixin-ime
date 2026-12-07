@@ -392,6 +392,36 @@ void SessionTracker::setApp(std::string_view app) {
     reset();
 }
 
+void SessionTracker::queueStrong(SignalKind kind, std::string_view pattern,
+                                 std::string_view target) {
+    if (pattern.empty() || target.empty()) {
+        return;
+    }
+    StrongSignal signal;
+    switch (kind) {
+    case SignalKind::Retract:
+        signal.source = "retract";
+        break;
+    case SignalKind::Split:
+        signal.source = "split";
+        break;
+    case SignalKind::Retype:
+        signal.source = "retype";
+        break;
+    case SignalKind::Selection:
+        return;
+    }
+    signal.pattern = std::string(pattern);
+    signal.target = std::string(target);
+    strongSignals_.push_back(std::move(signal));
+}
+
+std::vector<StrongSignal> SessionTracker::takeStrongSignals() {
+    std::vector<StrongSignal> out;
+    out.swap(strongSignals_);
+    return out;
+}
+
 void SessionTracker::noteCommit(const std::string &text,
                                 const std::string &keys, SourceKind kind) {
     const auto current = now();
@@ -403,11 +433,13 @@ void SessionTracker::noteCommit(const std::string &text,
         !lastCommitText_.empty() && text != lastCommitText_) {
         SessionSignal signal;
         signal.kind = SignalKind::Retract;
+        signal.pattern = keys;
         signal.target = text;
         signal.rejected = lastCommitText_;
         signal.confidence = 1.0;
         signal.source = kind;
         ranker_.observe(signal);
+        queueStrong(SignalKind::Retract, keys, text);
     }
     retractPending_ = false;
     deleteRun_ = 0;
@@ -417,10 +449,12 @@ void SessionTracker::noteCommit(const std::string &text,
         abandoned_.keys == keys) {
         SessionSignal signal;
         signal.kind = SignalKind::Retype;
+        signal.pattern = keys;
         signal.target = text;
         signal.confidence = kRetypeConfidence;
         signal.source = kind;
         ranker_.observe(signal);
+        queueStrong(SignalKind::Retype, keys, text);
         abandoned_.valid = false;
     }
 
@@ -488,10 +522,12 @@ bool SessionTracker::emitSplit() {
     }
     SessionSignal signal;
     signal.kind = SignalKind::Split;
+    signal.pattern = abandoned_.keys;
     signal.target = run_.text;
     signal.confidence = confidence;
     signal.source = SourceKind::Full;
     ranker_.observe(signal);
+    queueStrong(SignalKind::Split, abandoned_.keys, run_.text);
     run_.splitUsed = true;
     abandoned_.valid = false;
     return true;
@@ -524,6 +560,7 @@ void SessionTracker::expireIfIdle() {
 
 void SessionTracker::reset() {
     ranker_.reset();
+    strongSignals_.clear();
     run_ = Run{};
     abandoned_ = Abandoned{};
     backspaceStart_.clear();
