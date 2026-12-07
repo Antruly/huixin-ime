@@ -381,6 +381,25 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
             originIndex_.push_back(kCorrectionItem);
         }
+        // 权重表里学过、这一轮 libime 没给出的目标，补到最前面。
+        // 来源只认当前生效的权重表；没有钩子或表里没有就什么都不加。
+        if (globalTargets_ && !keys_.empty()) {
+            std::vector<Candidate> learned;
+            std::vector<std::size_t> learnedOrigin;
+            for (const auto &target : globalTargets_(keys_)) {
+                if (target.empty() || !seen.insert(target).second) {
+                    continue;
+                }
+                learned.push_back(
+                    Candidate{target, false, false, "", keys_, {}});
+                learnedOrigin.push_back(kCorrectionItem);
+            }
+            if (!learned.empty()) {
+                cache_.insert(cache_.begin(), learned.begin(), learned.end());
+                originIndex_.insert(originIndex_.begin(), learnedOrigin.begin(),
+                                    learnedOrigin.end());
+            }
+        }
         // 修正候选加上原始串可能超过总上限，截断。
         if (cache_.size() > kMaxTotalCandidates) {
             cache_.resize(kMaxTotalCandidates);

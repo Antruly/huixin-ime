@@ -467,6 +467,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         // w 是 log10 量级，wMax 默认 1.0。
         return std::min(1.0, record->w);
     });
+    // 候选补齐：只查内存索引，不读盘、不复制整张表。
+    session->setGlobalTargets([this](std::string_view pattern) {
+        if (!learner_ || !learner_->enabled()) {
+            return std::vector<std::string>();
+        }
+        return learner_->targets(pattern);
+    });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
