@@ -2,6 +2,8 @@
 
 # 任务：M9-a 先把评测口径做对（本轮不追求达标）
 
+closes: no
+
 上一轮 PR #57 被审查打回，根因不是算法，是**评测假**：
 
 1. `--holdout` 没实现（传了直接 exit=2）。
@@ -18,9 +20,9 @@
 
 ## 允许改动的文件
 
-`src/**`、`tools/**`、`tests/replay/**`、`CMakeLists.txt`、`VERSION`（→ `0.1.12`）
+`src/**`、`tools/**`、`tests/replay/**`、`docs/verification/m9a.md`（只写验收原始输出）、`CMakeLists.txt`、`VERSION`（→ `0.1.12`）
 
-**不要**动 `tests/session/cases.tsv`（除还原）、`docs/`、`scripts/`、`.cc/`、`.github/`、`data/`。
+**不要**动 `tests/session/cases.tsv`（除还原）、`docs/`（除 `docs/verification/m9a.md`）、`scripts/`、`.cc/`、`.github/`、`data/`。
 
 ## 已核实事实（别重新探）
 
@@ -44,8 +46,10 @@
 git diff origin/main -- tests/session/cases.tsv    # 必须为空
 ```
 
-PR 正文贴这五条输出，并写清楚：剔除已知项后 top1 是多少（这是后续阶段的基准）。
+五条命令的原始输出原样写进 `docs/verification/m9a.md` 并随改动提交（调度器生成 PR 正文时只带构建日志，贴不了长输出）；写清楚：剔除已知项后 top1 是多少（这是后续阶段的基准）。
 
 ## 硬规则
 
 C++20、4 空格、无制表符；禁止 `fcitx5` / `dpkg -i` / `apt` / `systemctl`；不要 commit/push/开 PR/关 issue。
+
+本单**不关 #53**（`closes: no`）：阶段 issue 等 M9-a/b/c 全部完成、硬指标达标后再关。
