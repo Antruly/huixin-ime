@@ -132,8 +132,10 @@ install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
+# fcitx5 用文件名当插件 ID，必须叫 huixin.conf（不能是 huixin-addon.conf）
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
-        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/addon)
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/addon
+        RENAME huixin.conf)
 install(FILES data/huixin.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
 install(FILES data/typos.tsv

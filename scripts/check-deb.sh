@@ -79,7 +79,7 @@ if grep -Eq '\./usr/lib/[^/]+/fcitx5/libhuixin\.so$' "$list_file"; then
 else
     fail "包含 usr/lib/<multiarch>/fcitx5/libhuixin.so" "清单里没有"
 fi
-for f in usr/share/fcitx5/addon/huixin-addon.conf \
+for f in usr/share/fcitx5/addon/huixin.conf \
          usr/share/fcitx5/inputmethod/huixin.conf \
          usr/share/huixin/typos.tsv; do
     if list_has "./$f"; then
@@ -116,7 +116,12 @@ for size in 16 22 24 48 128 256; do
 done
 
 # 5. 配置文件内容
-addon_conf="$root_dir/usr/share/fcitx5/addon/huixin-addon.conf"
+addon_conf="$root_dir/usr/share/fcitx5/addon/huixin.conf"
+if [ -f "$addon_conf" ] && grep -qx 'Library=libhuixin' "$addon_conf"; then
+    pass "addon Library=libhuixin"
+else
+    fail "addon Library=libhuixin" "插件会按 <值>.so 找库，写成 huixin 会加载失败"
+fi
 if [ -f "$addon_conf" ] && grep -qx 'Configurable=True' "$addon_conf"; then
     pass "addon conf Configurable=True"
 else
