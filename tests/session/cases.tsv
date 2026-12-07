@@ -116,3 +116,17 @@ select	0
 idle	500
 type	shijie
 expect-marks	●,
+
+case	分次选字-保留剩余
+type	waijian
+select	2
+expect-buffer	jian
+expect-commit	外
+select	2
+expect-commit	外间
+
+case	回车原样上屏
+type	nihao
+enter
+expect-commit	nihao
+expect-buffer

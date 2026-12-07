@@ -273,6 +273,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
 
 void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                              std::size_t index) {
+    // 数字键、候选点击都走这里。回车原样上屏在 keyEvent 里单独处理。
     auto *session = state->session();
 
     // select 之后候选缓存会失效，日志要的字段先取下来。
@@ -294,7 +295,8 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
 
     std::string text;
-    if (!session->select(index, text)) {
+    bool complete = false;
+    if (!session->select(index, text, &complete)) {
         session->clear();
         state->composing = false;
         updateUI(inputContext);
@@ -302,6 +304,12 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
     if (!text.empty()) {
         inputContext->commitString(text);
+    }
+    if (!complete) {
+        // 只上屏了前缀，剩余拼音留在缓冲里接着选。
+        // 不写 commit 日志：这次组句还没结束，等整段上屏时一起记。
+        updateUI(inputContext);
+        return;
     }
     session->clear();
 
@@ -317,10 +325,10 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
 }
 
 void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
-                       std::size_t index, const std::string &text,
+                       std::int64_t index, const std::string &text,
                        const std::string &keys, const std::string &pinyin,
                        const std::vector<std::string> &top, bool corrected,
-                       bool sentence) {
+                       bool sentence, std::string_view source) {
     const auto now = std::chrono::steady_clock::now();
     const std::string app = inputContext->program();
 
@@ -340,7 +348,10 @@ void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
     commit.text = text;
     commit.index = index;
     commit.top = top;
-    commit.source = sentence ? "sentence" : "word";
+    // 回车原样上屏传 source=raw；其余按候选类型分。
+    commit.source = source.empty()
+                        ? (sentence ? "sentence" : "word")
+                        : std::string(source);
     commit.corrected = corrected;
     commit.ms = ms;
     commit.cap = capabilityLabel(inputContext);
@@ -520,6 +531,26 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
         const int cursor = std::max(candidateList->cursorIndex(), 0);
         candidateList->candidate(cursor).select(inputContext);
+        keyEvent.filterAndAccept();
+        return;
+    }
+
+    if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
+        if (session->empty()) {
+            return; // 空缓冲不吞回车
+        }
+        // 回车原样上屏：把原始按键串交给应用，不走候选。
+        const std::string raw = session->keys();
+        const std::string pinyin = session->preedit();
+        inputContext->commitString(raw);
+        session->clear();
+        updateUI(inputContext);
+        // 先记日志再结束组句，ms 才按这次输入的起点算。
+        if (logging && !raw.empty()) {
+            logCommit(inputContext, state, -1, raw, raw, pinyin, {}, false,
+                      false, "raw");
+        }
+        state->composing = false;
         keyEvent.filterAndAccept();
         return;
     }
