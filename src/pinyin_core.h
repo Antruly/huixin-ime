@@ -103,6 +103,11 @@ public:
     void setGlobalLookup(GlobalLookup lookup) {
         ranker_.setGlobalLookup(std::move(lookup));
     }
+    /// 按 pattern 列已学目标，按权重降序；默认空。
+    /// 候选组装时把 libime 没给出的目标补进来，缺这个钩子就不补。
+    void setGlobalTargets(GlobalTargets lookup) {
+        globalTargets_ = std::move(lookup);
+    }
     /// 上下文 bigram 查询，透传给排序器；默认空。
     void setContextLookup(ContextLookup lookup) {
         ranker_.setContextLookup(std::move(lookup));
@@ -157,6 +162,7 @@ private:
     std::unique_ptr<libime::PinyinContext> scratch_;
     std::string keys_;
     SessionRanker ranker_;
+    GlobalTargets globalTargets_;
     SessionTracker tracker_;
     bool learning_ = true;
     bool dualTrack_ = false;

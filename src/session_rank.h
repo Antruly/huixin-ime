@@ -79,6 +79,10 @@ struct RankedIndex {
 using GlobalLookup =
     std::function<double(std::string_view pattern, std::string_view target)>;
 
+/// 按 pattern 列已学目标，按权重从大到小；只读内存。
+using GlobalTargets =
+    std::function<std::vector<std::string>(std::string_view pattern)>;
+
 /// 上下文查询：(前一段上屏文本, 候选文本) → [0,1]。
 using ContextLookup =
     std::function<double(std::string_view previous, std::string_view candidate)>;

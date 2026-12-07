@@ -376,6 +376,8 @@ struct Event {
     std::string pinyin;
     std::string text;
     std::string app;
+    /// 上屏来源：raw / english / emoji / sentence / word，老行可能没有。
+    std::string source;
     /// retype 的按键串。
     std::string before;
     std::string after;
@@ -411,6 +413,13 @@ struct Stats {
     std::uint64_t missParse = 0;
     std::uint64_t missDict = 0;
     std::uint64_t missTruncated = 0;
+    /// 回车原样上屏的行数，以及其中 text 与 keys 相等的条数。
+    /// 这条路径不经过候选列表，不进 commits，也不计 miss。
+    std::uint64_t raw = 0;
+    std::uint64_t rawHit = 0;
+    /// english / emoji：另一套候选通道，回放不模拟，同样不进 commits 与 miss。
+    std::uint64_t other = 0;
+    std::uint64_t otherHit = 0;
     /// 诊断：解析不通过、但宽口径解码其实有目标串的条数。
     std::uint64_t missParseDecodable = 0;
     /// 上下文 bigram：重排时至少有一条候选命中 / 目标候选命中。
@@ -586,6 +595,7 @@ bool parseLine(const std::string &line, Event &event, bool &malformed) {
     event.pinyin = stringField(object, "pinyin");
     event.text = stringField(object, "text");
     event.app = stringField(object, "app");
+    event.source = stringField(object, "source");
     event.before = stringField(object, "before");
     event.after = stringField(object, "after");
     const auto indexIt = object.find("index");
@@ -662,7 +672,31 @@ std::size_t bucketOf(std::size_t keyCount) {
     return 2;
 }
 
-/// 记一条定位不到的结果，并按原因分桶。
+/// 上屏不走拼音候选列表的来源。回放不模拟这两条通道，
+/// 单列计数：不进 commits 分母，也不计 miss。
+bool isOtherSource(std::string_view source) {
+    return source == "english" || source == "emoji";
+}
+
+/// 回车原样上屏：日志 source=raw，引擎直接 commitString(keys)。
+bool isRawSource(std::string_view source) {
+    return source == "raw";
+}
+
+/// 上屏走的通道。候选通道进 commits / miss；回车原样上屏与英文/表情
+/// 候选不经过拼音候选列表，单独计数。
+enum class Path { Candidate, Raw, Other };
+
+Path pathOf(const Event &event) {
+    if (isRawSource(event.source)) {
+        return Path::Raw;
+    }
+    if (isOtherSource(event.source)) {
+        return Path::Other;
+    }
+    return Path::Candidate;
+}
+
 /// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
                 const Event &event) {
@@ -729,6 +763,32 @@ void recordRank(Stats &stats, long rank, std::size_t keyCount) {
     }
 }
 
+/// 记一条候选通道的结果：定位到就记名次，定位不到记 miss 并分桶。
+void recordCandidate(Stats &stats, const huixin::PinyinSession &session,
+                     const Event &event, long rank) {
+    recordRank(stats, rank, event.keys.size());
+    debugTailRank(event, rank);
+    if (rank < 0) {
+        recordMiss(stats, session, event);
+    }
+}
+
+/// 记一条不走候选列表的上屏。raw 判 text 与 keys 是否相等；
+/// other（english / emoji）只记能否在回放候选里找到，不参与 miss。
+void recordOffList(Stats &stats, Path path, const Event &event, long rank) {
+    if (path == Path::Raw) {
+        ++stats.raw;
+        if (event.text == event.keys) {
+            ++stats.rawHit;
+        }
+        return;
+    }
+    ++stats.other;
+    if (rank >= 0) {
+        ++stats.otherHit;
+    }
+}
+
 void printStats(const Stats &stats, bool withMiss) {
     const double count = static_cast<double>(stats.commits);
     const double top1 = count > 0 ? static_cast<double>(stats.top1) / count : 0;
@@ -750,6 +810,13 @@ void printStats(const Stats &stats, bool withMiss) {
             std::cout << "miss_parse_decodable=" << stats.missParseDecodable
                       << '\n';
         }
+    }
+    if (stats.raw != 0) {
+        std::cout << "raw=" << stats.raw << " hit=" << stats.rawHit << '\n';
+    }
+    if (stats.other != 0) {
+        std::cout << "other=" << stats.other << " hit=" << stats.otherHit
+                  << '\n';
     }
     std::cout << "retype=" << stats.retype << " retract=" << stats.retract
               << '\n';
@@ -1092,6 +1159,8 @@ std::string weightsKey(std::string_view pattern, std::string_view target) {
 struct HoldoutWeights {
     std::unordered_map<std::string, double> weights;
     std::unordered_set<std::string> known;
+    /// keys → 目标，按权重降序；候选补齐用。
+    std::unordered_map<std::string, std::vector<std::string>> targets;
 };
 
 HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
@@ -1122,6 +1191,22 @@ HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
                              static_cast<double>(std::max<std::uint64_t>(
                                  1, max));
         built.known.insert(key);
+    }
+    for (const auto &[key, weight] : built.weights) {
+        const auto tab = key.find('\t');
+        built.targets[key.substr(0, tab)].push_back(key.substr(tab + 1));
+    }
+    for (auto &[pattern, list] : built.targets) {
+        std::sort(list.begin(), list.end(),
+                  [&built, &pattern](const std::string &a,
+                                     const std::string &b) {
+                      const double wa = built.weights.at(weightsKey(pattern, a));
+                      const double wb = built.weights.at(weightsKey(pattern, b));
+                      if (wa != wb) {
+                          return wa > wb;
+                      }
+                      return a < b;
+                  });
     }
     return built;
 }
@@ -1182,10 +1267,11 @@ int runBase(const std::vector<Event> &events, const Options &options,
         if (typeKeys(session, event.keys)) {
             rank = locate(session.candidates(), event.text);
         }
-        recordRank(stats, rank, event.keys.size());
-        debugTailRank(event, rank);
-        if (rank < 0) {
-            recordMiss(stats, session, event);
+        const Path path = pathOf(event);
+        if (path == Path::Candidate) {
+            recordCandidate(stats, session, event, rank);
+        } else {
+            recordOffList(stats, path, event, rank);
         }
         report.row(event, Mode::Base, rank);
         session.clear();
@@ -1264,6 +1350,10 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
             return std::min(1.0, record->w);
         });
+        session.setGlobalTargets(
+            [&learner](std::string_view pattern) {
+                return learner->targets(pattern);
+            });
     } else if (useRebuilt) {
         session.setGlobalLookup(
             [&rebuilt](std::string_view pattern, std::string_view target) {
@@ -1274,6 +1364,13 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 }
                 return std::min(1.0, iter->second);
             });
+        session.setGlobalTargets([&rebuilt](std::string_view pattern) {
+            const auto iter = rebuilt.targets.find(std::string(pattern));
+            if (iter == rebuilt.targets.end()) {
+                return std::vector<std::string>();
+            }
+            return iter->second;
+        });
     }
     if (options.hasGlobalWeight) {
         session.ranker().setGlobalWeight(options.globalWeight);
@@ -1390,10 +1487,11 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
         }
         if (evaluating) {
-            recordRank(stats, rank, event.keys.size());
-            debugTailRank(event, rank);
-            if (rank < 0) {
-                recordMiss(stats, session, event);
+            const Path path = pathOf(event);
+            if (path == Path::Candidate) {
+                recordCandidate(stats, session, event, rank);
+            } else {
+                recordOffList(stats, path, event, rank);
             }
             report.row(event, options.mode, rank);
         }
