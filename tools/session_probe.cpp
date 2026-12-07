@@ -124,6 +124,21 @@ std::vector<Case> loadCases(const std::string &path, bool &ok) {
     return cases;
 }
 
+/// 候选文本；没有这一条时用 `-`。
+std::string textAt(const std::vector<huixin::Candidate> &candidates,
+                   std::size_t index) {
+    return index < candidates.size() ? candidates[index].text : "-";
+}
+
+/// 候选标记；空标记显示为 `-`，与用例里的写法一致。
+std::string markAt(const std::vector<huixin::Candidate> &candidates,
+                   std::size_t index) {
+    if (index >= candidates.size() || candidates[index].badge.empty()) {
+        return "-";
+    }
+    return candidates[index].badge;
+}
+
 /// 候选前 5 条的得分细节。
 void printTop(const huixin::PinyinSession &session) {
     const auto &candidates = session.candidates();
@@ -131,7 +146,6 @@ void printTop(const huixin::PinyinSession &session) {
     const std::size_t count = std::min<std::size_t>(5, candidates.size());
     if (count == 0) {
         std::cout << "    (无候选)\n";
-        return;
     }
     for (std::size_t i = 0; i < count; ++i) {
         const auto &candidate = candidates[i];
@@ -147,6 +161,10 @@ void printTop(const huixin::PinyinSession &session) {
         }
         std::cout << '\n';
     }
+    std::cout << "    cand0=" << textAt(candidates, 0)
+              << "|mark0=" << markAt(candidates, 0)
+              << " cand1=" << textAt(candidates, 1)
+              << "|mark1=" << markAt(candidates, 1) << '\n';
 }
 
 void printEvidence(const huixin::PinyinSession &session) {
@@ -165,7 +183,7 @@ bool parseNumber(const std::string &text, std::size_t &value) {
 }
 
 /// 跑完一个用例；trace 为 true 时逐步打印。
-CaseResult runCase(const Case &testCase, bool trace,
+CaseResult runCase(const Case &testCase, bool trace, bool dual,
                    huixin::PinyinCore &core) {
     CaseResult result;
     result.name = testCase.name;
@@ -174,6 +192,7 @@ CaseResult runCase(const Case &testCase, bool trace,
     auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
+    session->setDualTrack(dual);
     if (!session->available()) {
         result.failures.push_back("会话不可用");
         return result;
@@ -255,6 +274,15 @@ CaseResult runCase(const Case &testCase, bool trace,
                 std::cout << "  idle\t" << ms << '\n';
                 printEvidence(*session);
             }
+        } else if (step.command == "dual") {
+            if (step.argument == "0" || step.argument == "1") {
+                session->setDualTrack(step.argument == "1");
+            } else {
+                fail("dual 参数只能是 0 或 1: " + step.argument);
+            }
+            if (trace) {
+                std::cout << "  dual\t" << step.argument << '\n';
+            }
         } else if (step.command == "expect-top1") {
             const auto &candidates = session->candidates();
             const std::string got =
@@ -290,6 +318,23 @@ CaseResult runCase(const Case &testCase, bool trace,
                 std::cout << "  expect-list\t" << (same ? "PASS" : "FAIL")
                           << '\n';
             }
+        } else if (step.command == "expect-marks") {
+            const auto &candidates = session->candidates();
+            const auto want = splitComma(step.argument);
+            if (want.size() < 2) {
+                fail("expect-marks 需要两个标记: " + step.argument);
+                continue;
+            }
+            const std::string got = markAt(candidates, 0) + "," +
+                                    markAt(candidates, 1);
+            const std::string expected = want[0] + "," + want[1];
+            if (got != expected) {
+                fail("expect-marks got=" + got + " want=" + expected);
+            }
+            if (trace) {
+                std::cout << "  expect-marks\t" << expected << "\tgot=" << got
+                          << '\n';
+            }
         } else if (step.command == "expect-empty-evidence") {
             const auto count = session->tracker().evidenceCount();
             if (count != 0) {
@@ -306,12 +351,12 @@ CaseResult runCase(const Case &testCase, bool trace,
     return result;
 }
 
-int runAll(const std::vector<Case> &cases, bool trace,
+int runAll(const std::vector<Case> &cases, bool trace, bool dual,
            huixin::PinyinCore &core) {
     std::size_t passed = 0;
     std::size_t failed = 0;
     for (const auto &testCase : cases) {
-        const auto result = runCase(testCase, trace, core);
+        const auto result = runCase(testCase, trace, dual, core);
         if (result.failures.empty()) {
             if (!trace) {
                 std::cout << "PASS\t" << result.name << '\n';
@@ -334,7 +379,8 @@ int runAll(const std::vector<Case> &cases, bool trace,
 }
 
 void usage() {
-    std::cerr << "用法: huixin-session-probe --trace <tsv> | --cases <tsv>\n";
+    std::cerr << "用法: huixin-session-probe --trace <tsv> [--dual 0|1]\n"
+                 "      huixin-session-probe --cases <tsv> [--dual 0|1]\n";
 }
 
 } // namespace
@@ -342,18 +388,38 @@ void usage() {
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
-    if (argc != 3) {
-        usage();
-        return kExitFail;
+    std::string mode;
+    std::string path;
+    bool dual = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--dual") {
+            if (i + 1 >= argc) {
+                usage();
+                return kExitFail;
+            }
+            const std::string value = argv[++i];
+            if (value != "0" && value != "1") {
+                usage();
+                return kExitFail;
+            }
+            dual = value == "1";
+        } else if ((arg == "--trace" || arg == "--cases") && mode.empty() &&
+                   i + 1 < argc) {
+            mode = arg;
+            path = argv[++i];
+        } else {
+            usage();
+            return kExitFail;
+        }
     }
-    const std::string mode = argv[1];
-    if (mode != "--trace" && mode != "--cases") {
+    if (mode.empty()) {
         usage();
         return kExitFail;
     }
 
     bool ok = false;
-    const auto cases = loadCases(argv[2], ok);
+    const auto cases = loadCases(path, ok);
     if (!ok) {
         return kExitUnavailable;
     }
@@ -365,5 +431,5 @@ int main(int argc, char **argv) {
     }
     core.setupCorrection();
 
-    return runAll(cases, mode == "--trace", core);
+    return runAll(cases, mode == "--trace", dual, core);
 }

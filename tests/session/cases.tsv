@@ -70,3 +70,48 @@ expect-list	的,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,
 case	baseline-shi
 type	shi
 expect-list	是,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始
+
+# M6 候选标记。dual 指令在用例内固定轨道，两组 --dual 跑法结果一致。
+case	标记单轨
+dual	0
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-marks	●,-
+
+case	标记双轨
+dual	1
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-marks	●,○
+
+case	标记双轨低置信
+dual	1
+type	nihao
+backspace	5
+idle	500
+type	nihao
+select	0
+idle	240000
+type	nihao
+expect-marks	●,-
+
+case	标记双轨同项
+dual	1
+type	nihao
+backspace	5
+idle	500
+type	nihao
+select	0
+idle	500
+type	nihao
+expect-marks	●,-

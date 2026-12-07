@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -33,6 +35,12 @@ constexpr auto kRetractWindow = std::chrono::seconds(5);
 
 /// 与会话层同一个空闲上限；超了就算换会话。
 constexpr auto kLearnIdle = std::chrono::minutes(5);
+
+/// 双轨只认 HUIXIN_DUAL=1，未设或其他值一律单轨。
+bool dualTrackFromEnv() {
+    const char *value = std::getenv("HUIXIN_DUAL");
+    return value && std::strcmp(value, "1") == 0;
+}
 
 /// 密码框一个字段都不记；其他客户端照常。
 bool loggable(const fcitx::InputContext *inputContext) {
@@ -84,9 +92,15 @@ char letterOf(const fcitx::Key &key) {
 class HuixinCandidateWord final : public fcitx::CandidateWord {
 public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
-                        fcitx::Text text, bool correction)
+                        fcitx::Text text, bool correction,
+                        const std::string &badge)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
-          state_(state), index_(index), correction_(correction) {}
+          state_(state), index_(index), correction_(correction) {
+        // 标记由 PinyinSession 产出，这里只负责显示。
+        if (!badge.empty()) {
+            setComment(fcitx::Text(badge));
+        }
+    }
 
     void select(fcitx::InputContext *inputContext) const override {
         engine_->commitCandidate(inputContext, state_, index_);
@@ -104,9 +118,11 @@ private:
 
 } // namespace
 
-State::State(PinyinCore *core)
+State::State(PinyinCore *core, bool dualTrack)
     : session_(std::make_unique<PinyinSession>(core->ime(),
-                                               &core->corrector())) {}
+                                               &core->corrector())) {
+    session_->setDualTrack(dualTrack);
+}
 
 void State::resetLogState() {
     composing = false;
@@ -117,8 +133,9 @@ void State::resetLogState() {
 }
 
 Engine::Engine(fcitx::Instance *instance)
-    : factory_([this](fcitx::InputContext &) {
-          return new State(&core_);
+    : dualTrack_(dualTrackFromEnv()),
+      factory_([this](fcitx::InputContext &) {
+          return new State(&core_, dualTrack_);
       }),
       eventLog_(EventLog::enabledFromEnv()) {
     // 敲错表、纠错档在启动时准备一次。
@@ -137,6 +154,9 @@ Engine::Engine(fcitx::Instance *instance)
     }
     if (learner_) {
         FCITX_INFO() << "huixin: 全局学习已开启 " << learner_->path();
+    }
+    if (dualTrack_) {
+        FCITX_INFO() << "huixin: 双轨已开启";
     }
 }
 
@@ -307,7 +327,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
             for (std::size_t i = 0; i < candidates.size(); ++i) {
                 list->append<HuixinCandidateWord>(
                     this, state, i, fcitx::Text(candidates[i].text),
-                    candidates[i].correction);
+                    candidates[i].correction, candidates[i].badge);
             }
             list->setGlobalCursorIndex(0);
             panel.setCandidateList(std::move(list));

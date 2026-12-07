@@ -24,6 +24,9 @@ struct Candidate {
     bool sentence = false;
     std::string rule;
     std::string source;
+    /// 候选标记：空串、`●`（本会话最优）、`○`（通用最优）。
+    /// 由 rerank() 一处产出，插件与探针只读不改。
+    std::string badge;
 };
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
@@ -104,6 +107,10 @@ public:
     void setLearningEnabled(bool enabled) { learning_ = enabled; }
     bool learningEnabled() const { return learning_; }
 
+    /// 双轨开关，默认关。关闭时与 M4 顺序一致，只给候选 0 挂 ●。
+    void setDualTrack(bool enabled);
+    bool dualTrack() const { return dualTrack_; }
+
 private:
     /// 解码一个串，结果追加到 out。
     void decodeInto(const std::string &keys, bool correction,
@@ -120,13 +127,14 @@ private:
     SessionRanker ranker_;
     SessionTracker tracker_;
     bool learning_ = true;
+    bool dualTrack_ = false;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
     /// 未重排的基础列表。
     mutable std::vector<Candidate> base_;
-    /// rank() 输出的基础下标顺序，与 cache_ 同序。
+    /// rank() 的输出，按最终展示顺序排列，与 cache_ 同序；probe 的 trace 用。
     mutable std::vector<RankedIndex> ranked_;
     mutable bool cacheValid_ = false;
 };

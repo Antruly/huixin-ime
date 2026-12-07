@@ -60,6 +60,11 @@ constexpr std::size_t kMaxRepairableKeys = 16;
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
+/// 候选标记。双轨打开且会话置信度超过它才出 ○。
+constexpr double kDualSessionThreshold = 0.25;
+constexpr const char *kSessionBadge = "●";
+constexpr const char *kGeneralBadge = "○";
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -319,16 +324,71 @@ void PinyinSession::rerank() const {
     if (ranked_.size() != base_.size()) {
         return;
     }
+
+    // 会话最优是重排后第 1 条；通用最优是基础列表第 1 条。
+    // 两者相同或置信度不够时退回单轨。
+    const RankedIndex &sessionBest = ranked_.front();
+    const bool dual = dualTrack_ && sessionBest.baseIndex != 0 &&
+                      sessionBest.session > kDualSessionThreshold;
+
+    // 每个 baseIndex 在 ranked_ 里的位置。
+    std::vector<std::size_t> slotOfBase(ranked_.size());
+    for (std::size_t i = 0; i < ranked_.size(); ++i) {
+        slotOfBase[ranked_[i].baseIndex] = i;
+    }
+    const std::size_t generalSlot = slotOfBase[0];
+
+    // 顺序用 ranked_ 的下标表示，保证同一候选只出现一次。
+    std::vector<std::size_t> order;
+    order.reserve(ranked_.size());
+    if (dual) {
+        order.push_back(0);
+        order.push_back(generalSlot);
+        // 其余按基础顺序；跳过已排的两条。
+        for (std::size_t base = 0; base < ranked_.size(); ++base) {
+            const std::size_t slot = slotOfBase[base];
+            if (slot == 0 || slot == generalSlot) {
+                continue;
+            }
+            order.push_back(slot);
+        }
+    } else {
+        // 单轨：保持 rank() 的顺序，与 M4 一致。
+        for (std::size_t i = 0; i < ranked_.size(); ++i) {
+            order.push_back(i);
+        }
+    }
+
     std::vector<Candidate> reordered;
     std::vector<std::size_t> reorderedOrigin;
+    std::vector<RankedIndex> reorderedRanked;
     reordered.reserve(base_.size());
     reorderedOrigin.reserve(base_.size());
-    for (const auto &row : ranked_) {
-        reordered.push_back(base_[row.baseIndex]);
+    reorderedRanked.reserve(base_.size());
+    for (std::size_t k = 0; k < order.size(); ++k) {
+        const auto &row = ranked_[order[k]];
+        Candidate candidate = base_[row.baseIndex];
+        if (k == 0 && row.session > 0.0) {
+            candidate.badge = kSessionBadge;
+        }
+        if (dual && k == 1) {
+            candidate.badge = kGeneralBadge;
+        }
+        reordered.push_back(std::move(candidate));
         reorderedOrigin.push_back(originIndex_[row.baseIndex]);
+        reorderedRanked.push_back(row);
     }
     cache_ = std::move(reordered);
     originIndex_ = std::move(reorderedOrigin);
+    ranked_ = std::move(reorderedRanked);
+}
+
+void PinyinSession::setDualTrack(bool enabled) {
+    if (dualTrack_ == enabled) {
+        return;
+    }
+    dualTrack_ = enabled;
+    cacheValid_ = false;
 }
 
 bool PinyinSession::select(std::size_t idx, std::string &text) {
