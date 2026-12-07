@@ -14,12 +14,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -414,6 +416,10 @@ struct Options {
     /// --global-weight 是否给了；没给时用 SessionRanker 的默认常量。
     bool hasGlobalWeight = false;
     double globalWeight = 0.0;
+    /// --stats 的目标 TSV；非空时只按 logged 口径统计并追加一行。
+    std::string statsPath;
+    /// 统计行的日期，默认当天。
+    std::string date;
 };
 
 bool isBlank(std::string_view line) {
@@ -429,6 +435,7 @@ void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
+                 " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--sample N --seed S --out <path>]\n";
 }
 
@@ -703,8 +710,10 @@ huixin::SessionClock clockOf(const std::shared_ptr<VirtualClock> &clock) {
     return [clock]() { return clock->now; };
 }
 
-int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
-              const Options &options, Report &report) {
+/// 按 logged 口径统计：只读日志里的 index。
+/// --mode logged 与 --stats 共用，保证两处数字出自同一份循环。
+Stats collectLogged(const std::vector<Event> &events, std::uint64_t malformed,
+                    bool byKeys, Report *report) {
     Stats stats;
     stats.skipped = malformed;
     for (const auto &event : events) {
@@ -716,7 +725,9 @@ int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
         } else if (event.type == "commit") {
             if (!event.hasIndex) {
                 ++stats.skipped;
-                report.row(event, Mode::Logged, -1);
+                if (report) {
+                    report->row(event, Mode::Logged, -1);
+                }
                 continue;
             }
             const auto rank = static_cast<std::uint64_t>(event.index);
@@ -729,16 +740,25 @@ int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
             if (rank < 3) {
                 ++stats.top3;
             }
-            if (options.byKeys) {
+            if (byKeys) {
                 const std::size_t bucket = bucketOf(event.keys.size());
                 ++stats.bucketCommits[bucket];
                 if (rank == 0) {
                     ++stats.bucketTop1[bucket];
                 }
             }
-            report.row(event, Mode::Logged, static_cast<long>(rank));
+            if (report) {
+                report->row(event, Mode::Logged, static_cast<long>(rank));
+            }
         }
     }
+    return stats;
+}
+
+int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
+              const Options &options, Report &report) {
+    const Stats stats = collectLogged(events, malformed, options.byKeys,
+                                      &report);
 
     if (stats.valid == 0 || stats.commits == 0) {
         std::cerr << "没有可用的记录: " << options.logPath << '\n';
@@ -755,7 +775,124 @@ int runLogged(const std::vector<Event> &events, std::uint64_t malformed,
     return 0;
 }
 
-/// 日志里的按键串只该是 a–z。libime 对非 ascii 串会抛异常，先挡掉。
+/// 本地日期 YYYY-MM-DD。
+std::string todayLocal() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_r(&now, &local);
+    char buffer[16] = {};
+    std::strftime(buffer, sizeof(buffer), "%Y-%m-%d", &local);
+    return buffer;
+}
+
+/// UTF-8 字符数：不以 10xxxxxx 开头的字节算一个。
+std::size_t utf8Length(const std::string &text) {
+    std::size_t count = 0;
+    for (const unsigned char byte : text) {
+        if ((byte & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string fixed(double value, int digits) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(digits) << value;
+    return out.str();
+}
+
+bool isValidDate(const std::string &date) {
+    if (date.size() != 10) {
+        return false;
+    }
+    for (std::size_t i = 0; i < date.size(); ++i) {
+        const char c = date[i];
+        if (i == 4 || i == 7) {
+            if (c != '-') {
+                return false;
+            }
+        } else if (c < '0' || c > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// --stats：把一次运行写成一行 TSV。口径与 --mode logged 共用 collectLogged。
+int runStats(const std::vector<Event> &events, std::uint64_t malformed,
+             const Options &options) {
+    const Stats stats = collectLogged(events, malformed, false, nullptr);
+    if (stats.valid == 0 || stats.commits == 0) {
+        std::cerr << "没有可用的记录: " << options.logPath << '\n';
+        return 2;
+    }
+
+    std::uint64_t keyCount = 0;
+    std::uint64_t charCount = 0;
+    for (const auto &event : events) {
+        if (event.type != "commit") {
+            continue;
+        }
+        keyCount += event.keys.size();
+        if (!event.text.empty()) {
+            charCount += utf8Length(event.text);
+        }
+    }
+    const double keysPer100 =
+        charCount > 0 ? static_cast<double>(keyCount) * 100.0 /
+                            static_cast<double>(charCount)
+                      : 0.0;
+
+    const std::string header =
+        "date\tcommits\ttop1\ttop3\tretype\tretract\tkeys_per_100_chars";
+    const std::string date =
+        options.date.empty() ? todayLocal() : options.date;
+    std::string row = date;
+    row += '\t';
+    row += std::to_string(stats.commits);
+    row += '\t';
+    row += fixed(static_cast<double>(stats.top1) /
+                     static_cast<double>(stats.commits),
+                 3);
+    row += '\t';
+    row += fixed(static_cast<double>(stats.top3) /
+                     static_cast<double>(stats.commits),
+                 3);
+    row += '\t';
+    row += std::to_string(stats.retype);
+    row += '\t';
+    row += std::to_string(stats.retract);
+    row += '\t';
+    row += fixed(keysPer100, 2);
+
+    bool needHeader = true;
+    std::error_code ec;
+    if (std::filesystem::exists(options.statsPath, ec) && !ec) {
+        const auto size = std::filesystem::file_size(options.statsPath, ec);
+        if (!ec && size > 0) {
+            needHeader = false;
+        }
+    }
+
+    std::ofstream out(options.statsPath, std::ios::app);
+    if (!out) {
+        std::cerr << "打不开统计文件: " << options.statsPath << '\n';
+        return 2;
+    }
+    if (needHeader) {
+        out << header << '\n';
+    }
+    out << row << '\n';
+    if (!out) {
+        std::cerr << "写统计文件失败: " << options.statsPath << '\n';
+        return 2;
+    }
+
+    std::cout << header << '\n' << row << '\n';
+    return 0;
+}
+
 bool typeKeys(huixin::PinyinSession &session, const std::string &keys) {
     if (keys.empty()) {
         return false;
@@ -1103,6 +1240,30 @@ int parseArgs(int argc, char **argv, Options &options) {
                 return 2;
             }
             options.hasGlobalWeight = true;
+        } else if (arg == "--stats") {
+            if (!value(options.statsPath) || options.statsPath.empty()) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--stats=", 0) == 0) {
+            options.statsPath = arg.substr(8);
+            if (options.statsPath.empty()) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg == "--date") {
+            if (!value(options.date) || !isValidDate(options.date)) {
+                std::cerr << "--date 须为 YYYY-MM-DD\n";
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--date=", 0) == 0) {
+            options.date = arg.substr(7);
+            if (!isValidDate(options.date)) {
+                std::cerr << "--date 须为 YYYY-MM-DD\n";
+                printUsage();
+                return 2;
+            }
         } else if (arg == "--sample") {
             std::string count;
             if (!value(count) || !parseUnsigned(count, options.sampleCount)) {
@@ -1167,6 +1328,14 @@ int parseArgs(int argc, char **argv, Options &options) {
         std::cerr << "--out 只能和 --sample 一起用\n";
         return 2;
     }
+    if (!options.statsPath.empty() && options.sample) {
+        std::cerr << "--stats 与 --sample 不能同时用\n";
+        return 2;
+    }
+    if (!options.date.empty() && options.statsPath.empty()) {
+        std::cerr << "--date 只能和 --stats 一起用\n";
+        return 2;
+    }
     return 0;
 }
 
@@ -1209,6 +1378,10 @@ int main(int argc, char **argv) {
         if (sampleStatus != 0) {
             return sampleStatus;
         }
+    }
+
+    if (!options.statsPath.empty()) {
+        return runStats(events, malformed, options);
     }
 
     Report report;
