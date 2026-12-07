@@ -1,0 +1,88 @@
+# 设置项与清空用例。<TAB> 分隔，`#` 开头是注释。
+# 每条 case 独立一份 conf 与学习目录，数据落在 --conf/--learn-dir 指定的 build/ 下。
+
+case	默认值
+set	PageSize=5
+expect	PageSize=5
+expect	DualTrack=false
+expect	Learning=false
+expect	EventLog=false
+expect	ClearLearning=false
+missing
+expect	PageSize=5
+expect	DualTrack=false
+expect	Learning=false
+expect	EventLog=false
+
+case	页大小夹取
+set	PageSize=2
+expect	PageSize=3
+set	PageSize=10
+expect	PageSize=9
+set	PageSize=7
+expect	PageSize=7
+set	PageSize=-4
+expect	PageSize=3
+
+case	学习开关
+set	Learning=true
+expect	Learning=true
+session	waijian:外检:retract
+session	waijian:外检:retract
+session	waijian:外检:retract
+expect-count	1
+set	Learning=false
+expect	Learning=false
+session	waibao:外包:retract
+session	waibao:外包:retract
+session	waibao:外包:retract
+expect-count	1
+set	Learning=true
+expect	Learning=true
+
+case	清空学习
+set	Learning=true
+session	waijian:外检:retract
+session	waijian:外检:retract
+session	waijian:外检:retract
+flush
+expect-file	1
+expect-count	1
+clear
+expect-file	0
+expect-count	0
+expect	ClearLearning=false
+
+case	坏行与未知键
+badline
+expect	PageSize=5
+expect	DualTrack=false
+expect	Learning=false
+expect	EventLog=false
+unknown
+expect	PageSize=7
+expect	DualTrack=false
+
+case	学习数据保留
+set	Learning=true
+session	waijian:外检:retract
+session	waijian:外检:retract
+session	waijian:外检:retract
+flush
+set	DualTrack=true
+expect	DualTrack=true
+expect-count	1
+
+case	学习关着也能清
+set	Learning=true
+session	waijian:外检:retract
+session	waijian:外检:retract
+session	waijian:外检:retract
+flush
+set	Learning=false
+expect-file	1
+expect-count	1
+clear
+expect-file	0
+expect-count	0
+expect	ClearLearning=false

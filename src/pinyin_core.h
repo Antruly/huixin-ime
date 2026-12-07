@@ -108,11 +108,18 @@ public:
 
     /// 双轨展示：本会话最优与通用最优各占一条。默认关。
     void setDualTrack(bool enabled) {
+        if (dualTrack_ == enabled) {
+            return;
+        }
         dualTrack_ = enabled;
         // 会话可能在候选缓存建好之后才切轨，标记与顺序要重算。
         cacheValid_ = false;
     }
     bool dualTrack() const { return dualTrack_; }
+
+    /// 每页候选数，3–9。只影响展示，下一键起生效。
+    void setPageSize(int size);
+    int pageSize() const { return pageSize_; }
 
 private:
     /// 解码一个串，结果追加到 out。
@@ -131,6 +138,7 @@ private:
     SessionTracker tracker_;
     bool learning_ = true;
     bool dualTrack_ = false;
+    int pageSize_ = 5;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;

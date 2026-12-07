@@ -111,25 +111,90 @@ GlobalLearner::GlobalLearner(LearnConfig config, SystemClock now)
     if (!config_.enabled) {
         return;
     }
+    setEnabled(true);
+}
+
+bool GlobalLearner::setEnabled(bool enabled) {
+    if (enabled == enabled_.load()) {
+        return true;
+    }
+    if (!enabled) {
+        // 先把队列里的数据写完，再停线程。已学数据一条不丢。
+        flush();
+        stopThread();
+        enabled_ = false;
+        return true;
+    }
+    if (path_.empty()) {
+        return false;
+    }
     std::error_code ec;
     std::filesystem::create_directories(path_.parent_path(), ec);
     if (ec) {
         std::fprintf(stderr, "huixin: 学习目录建不出来 %s: %s\n",
                      path_.parent_path().string().c_str(),
                      ec.message().c_str());
-        return;
+        return false;
+    }
+    // 第一次打开才读盘；之后再打开沿用内存，免得把运行中的改动读回去。
+    if (!startedOnce_) {
+        reload();
+        startedOnce_ = true;
     }
     enabled_ = true;
-    reload();
+    startThread();
+    return true;
+}
+
+std::size_t GlobalLearner::clear() {
+    // 先停线程，避免删文件之后后台又把旧快照写回来。
+    stopThread();
+    // 从没启动过的实例内存是空的，先读盘才能报准被删条数。
+    if (!startedOnce_ && !path_.empty() &&
+        std::filesystem::exists(path_)) {
+        reload();
+        startedOnce_ = true;
+    }
+    std::size_t removed = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &[key, entry] : entries_) {
+            if (entry.w > 0.0) {
+                ++removed;
+            }
+        }
+        entries_.clear();
+        commits_ = 0;
+        dirty_ = false;
+    }
+    if (!path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+        std::filesystem::remove(path_.string() + ".tmp", ec);
+    }
+    // 原本开着就继续开着，只是从空表重新开始。
+    if (enabled_.load()) {
+        startThread();
+    }
+    return removed;
+}
+
+void GlobalLearner::startThread() {
+    if (running_) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
+    }
     running_ = true;
     thread_ = std::thread(&GlobalLearner::run, this);
 }
 
-GlobalLearner::~GlobalLearner() {
+void GlobalLearner::stopThread() {
     if (!running_) {
         return;
     }
-    flush();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
@@ -138,6 +203,19 @@ GlobalLearner::~GlobalLearner() {
     if (thread_.joinable()) {
         thread_.join();
     }
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = false;
+    }
+    running_ = false;
+}
+
+GlobalLearner::~GlobalLearner() {
+    if (!running_) {
+        return;
+    }
+    flush();
+    stopThread();
 }
 
 std::chrono::system_clock::time_point GlobalLearner::currentTime() const {
