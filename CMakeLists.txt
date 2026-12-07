@@ -69,9 +69,13 @@ target_compile_options(huixin PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
 
-# 离线回放器：只读 JSONL，不依赖 fcitx5 运行时。
+# 离线回放器：读 JSONL，base / session 模式要重新解码。
 add_executable(huixin-replay tools/replay.cpp)
+target_link_libraries(huixin-replay PRIVATE huixin-core LibIME::Pinyin)
 target_compile_options(huixin-replay PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-replay PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-replay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
