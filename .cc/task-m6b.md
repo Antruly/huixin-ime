@@ -39,12 +39,20 @@
 - `Engine` 继承 `fcitx::InputMethodEngineV2`，本身就是 `AddonInstance`，直接覆写 `const Configuration *getConfig() const` 与 `void setConfig(const RawConfig &)` 即可（`addoninstance.h:88-91`）。
 - 配置宏在 `fcitx-config/configuration.h`：`FCITX_CONFIGURATION(NAME, ...)`；选项类型看同目录 `option.h`。范围限制优先用现成注解，找不到就在 `setConfig` 里 `std::clamp`，别自己发明接口。
 - 配置库 CMake 目标叫 `Fcitx5::Config`，本机前缀与 Ubuntu 都提供（`find_package(Fcitx5Config REQUIRED)`）。
-- 配置文件路径走 `fcitx::StandardPath::Type::Config` 下的 `fcitx5/conf/huixin.conf`（`standardpath.h:259` 有 `userDirectory`）。
+- 配置文件路径走 `fcitx::StandardPath::global().userDirectory(fcitx::StandardPath::Type::Config)` 下的 `fcitx5/conf/huixin.conf`，头文件是单数 `fcitx-utils/standardpath.h`。**不要**用 `StandardPaths` / `standardpaths.h`：Ubuntu 22.04 / 24.04 的 `libfcitx5utils-dev` 只有单数那份（24.04 包清单已核实），本机 deps 前缀 5.1.22 两份都有，按本机写会在 CI 挂。
 - `data/huixin-addon.conf.in` 现在是 `Configurable=False`，要改成 `True`；`data/huixin.conf` 是输入法条目，不用动。
 - CI 的 apt 行在 `.github/workflows/ci.yml:28-30`，现在装 `fcitx5 libfcitx5core-dev libimecore-dev libimepinyin-dev libboost-dev`，加 `libfcitx5config-dev` 一处即可（22.04 / 24.04 都有这个包）。
 - `EventLog` 只有构造时 `enabled_`，没有运行时开关；`GlobalLearner` 用 `enabled_` + 后台线程，需要能开能关。
 - M6-a 已给 `Candidate` 加了 `badge`、给 `PinyinSession` 加了 `setDualTrack(bool)`；页大小同理，加 `setPageSize(int)`，`updateUI()` 每次刷新都取当前值。
 - `HUIXIN_LEARN` / `HUIXIN_LOG` 语义保持不变：值 `1` 强制打开；配置为关 + 环境为开 = 开；环境不能把配置打开的东西关掉。
+
+## 审查打回（PR #38，第一轮）
+
+- 上轮本机已过：`./scripts/build.sh` 绿、四组探针 13/13、13/13、7/7、10/10 全 `fail=0`、deb `0.1.7` 内容齐、`huixin-config-probe` 对用户配置路径退出码 3；CI `lint` 与 `version-bump` 绿。
+- 唯一卡点：`src/config.cpp` 用了 `<fcitx-utils/standardpaths.h>` 与 `fcitx::StandardPaths`，Ubuntu 22.04 / 24.04 没有这个头，两个 build job 分别在 31s / 33s 编译失败。
+- 改法：`defaultConfigPath()` 换成单数 `#include <fcitx-utils/standardpath.h>` 与 `fcitx::StandardPath::global().userDirectory(fcitx::StandardPath::Type::Config)`（5.1 里标 deprecated，只出警告）。
+- 范围：只改这一处 include 与 `defaultConfigPath()` 的实现；其余代码上轮已审过，别重写、别顺手改需求。
+- 交付前必须 22.04 / 24.04 两个 build job 真绿；本机绿不算数，本机前缀比 Ubuntu 新。
 
 ## 规则
 
@@ -105,7 +113,7 @@ dpkg-deb -c build/huixin-ime_0.1.7_*.deb | grep -E 'libhuixin\.so|huixin-addon\.
 - 不写 `~/.config/fcitx5/`、不写 `~/.local/share/huixin/`（probe 一律 `build/` 下）。
 - 不执行 `fcitx5`、`fcitx5 -rd`、`fcitx5-remote`、`dpkg -i`、`apt`、`systemctl`、`fcitx5-configtool`。
 - 不改候选打分公式、不把全局权重注入排序。
-- 不 `git commit`、不 `git push`、不开 PR、不关 issue。
+- 不 `git commit`、不 `git push`、不开 PR、不关 issue，也不建/切分支：改动只留在工作区交给 supervisor。上轮有人在 `main` 上直接 commit，PR 建不出来，返工一整轮。
 - 代码、注释、提交信息里不出现任何 AI/工具的名字。
 
 ## 结束时输出
