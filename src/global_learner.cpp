@@ -166,6 +166,7 @@ std::size_t GlobalLearner::clear() {
         entries_.clear();
         commits_ = 0;
         dirty_ = false;
+        rebuildIndexLocked();
     }
     if (!path_.empty()) {
         std::error_code ec;
@@ -269,6 +270,7 @@ bool GlobalLearner::undo(const std::string &pattern,
         return false;
     }
     entries_.erase(iter);
+    rebuildIndexLocked();
     if (!running_) {
         dirty_ = false;
         lock.unlock();
@@ -414,6 +416,7 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
         wrote = true;
     }
     applyCapLocked();
+    rebuildIndexLocked();
     if (wrote) {
         requestWriteLocked();
     }
@@ -440,6 +443,7 @@ void GlobalLearner::decay(std::chrono::system_clock::time_point now) {
         changed = true;
     }
     if (changed) {
+        rebuildIndexLocked();
         requestWriteLocked();
     }
 }
@@ -531,8 +535,50 @@ bool GlobalLearner::reload() {
         entries_ = std::move(loaded);
         badLines_ = bad;
         commits_ = 0;
+        rebuildIndexLocked();
     }
     return true;
+}
+
+std::vector<std::string>
+GlobalLearner::targets(std::string_view pattern) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    const auto iter = byPattern_.find(std::string(pattern));
+    if (iter == byPattern_.end()) {
+        return out;
+    }
+    out.reserve(iter->second.size());
+    for (const auto &key : iter->second) {
+        const auto entry = entries_.find(key);
+        if (entry == entries_.end() || entry->second.w <= 0.0) {
+            continue;
+        }
+        out.push_back(entry->second.target);
+    }
+    return out;
+}
+
+/// 按 pattern 归组，组内按 w 降序；w 相同的按 target 排，保证结果稳定。
+void GlobalLearner::rebuildIndexLocked() {
+    byPattern_.clear();
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        byPattern_[entry.pattern].push_back(key);
+    }
+    for (auto &[pattern, keys] : byPattern_) {
+        std::sort(keys.begin(), keys.end(), [this](const std::string &a,
+                                                   const std::string &b) {
+            const Entry &ea = entries_.at(a);
+            const Entry &eb = entries_.at(b);
+            if (ea.w != eb.w) {
+                return ea.w > eb.w;
+            }
+            return ea.target < eb.target;
+        });
+    }
 }
 
 void GlobalLearner::run() {

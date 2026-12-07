@@ -1092,6 +1092,8 @@ std::string weightsKey(std::string_view pattern, std::string_view target) {
 struct HoldoutWeights {
     std::unordered_map<std::string, double> weights;
     std::unordered_set<std::string> known;
+    /// keys → 目标，按权重降序；候选补齐用。
+    std::unordered_map<std::string, std::vector<std::string>> targets;
 };
 
 HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
@@ -1122,6 +1124,22 @@ HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
                              static_cast<double>(std::max<std::uint64_t>(
                                  1, max));
         built.known.insert(key);
+    }
+    for (const auto &[key, weight] : built.weights) {
+        const auto tab = key.find('\t');
+        built.targets[key.substr(0, tab)].push_back(key.substr(tab + 1));
+    }
+    for (auto &[pattern, list] : built.targets) {
+        std::sort(list.begin(), list.end(),
+                  [&built, &pattern](const std::string &a,
+                                     const std::string &b) {
+                      const double wa = built.weights.at(weightsKey(pattern, a));
+                      const double wb = built.weights.at(weightsKey(pattern, b));
+                      if (wa != wb) {
+                          return wa > wb;
+                      }
+                      return a < b;
+                  });
     }
     return built;
 }
@@ -1264,6 +1282,10 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
             return std::min(1.0, record->w);
         });
+        session.setGlobalTargets(
+            [&learner](std::string_view pattern) {
+                return learner->targets(pattern);
+            });
     } else if (useRebuilt) {
         session.setGlobalLookup(
             [&rebuilt](std::string_view pattern, std::string_view target) {
@@ -1274,6 +1296,13 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 }
                 return std::min(1.0, iter->second);
             });
+        session.setGlobalTargets([&rebuilt](std::string_view pattern) {
+            const auto iter = rebuilt.targets.find(std::string(pattern));
+            if (iter == rebuilt.targets.end()) {
+                return std::vector<std::string>();
+            }
+            return iter->second;
+        });
     }
     if (options.hasGlobalWeight) {
         session.ranker().setGlobalWeight(options.globalWeight);
