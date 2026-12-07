@@ -70,3 +70,49 @@ expect-list	的,得,地,德,底,旳,嘚,锝,徳,鍀,悳,淂,惪,恴,蚮,脦,棏,
 case	baseline-shi
 type	shi
 expect-list	是,时,使,事,市,十,诗,饰,世,食,师,试,石,氏,实,视,失,式,室,始
+
+case	双轨-单轨标记
+dual	0
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-top1	时节
+expect-marks	●,
+
+case	双轨-两轨
+dual	1
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-top1	时节
+expect-marks	●,○
+
+case	双轨-证据弱
+dual	1
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	240000
+type	shijie
+expect-marks	●,
+
+case	双轨-同最优
+dual	1
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	0
+idle	500
+type	shijie
+expect-marks	●,

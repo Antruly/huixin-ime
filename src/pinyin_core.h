@@ -17,13 +17,15 @@ class PinyinIME;
 namespace huixin {
 
 /// 一条候选。correction 标记这条候选走了敲错纠正，M3 排序要用；
-/// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身。
+/// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身；
+/// badge 是候选标记，空串、`●`、`○` 三种，由 rerank() 一处产出。
 struct Candidate {
     std::string text;
     bool correction = false;
     bool sentence = false;
     std::string rule;
     std::string source;
+    std::string badge;
 };
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
@@ -104,6 +106,14 @@ public:
     void setLearningEnabled(bool enabled) { learning_ = enabled; }
     bool learningEnabled() const { return learning_; }
 
+    /// 双轨展示：本会话最优与通用最优各占一条。默认关。
+    void setDualTrack(bool enabled) {
+        dualTrack_ = enabled;
+        // 会话可能在候选缓存建好之后才切轨，标记与顺序要重算。
+        cacheValid_ = false;
+    }
+    bool dualTrack() const { return dualTrack_; }
+
 private:
     /// 解码一个串，结果追加到 out。
     void decodeInto(const std::string &keys, bool correction,
@@ -120,6 +130,7 @@ private:
     SessionRanker ranker_;
     SessionTracker tracker_;
     bool learning_ = true;
+    bool dualTrack_ = false;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;

@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -21,6 +23,12 @@
 namespace huixin {
 
 namespace {
+
+/// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置面板 M6-b 再接。
+bool dualTrackFromEnv() {
+    const char *value = std::getenv("HUIXIN_DUAL");
+    return value && std::strcmp(value, "1") == 0;
+}
 
 /// 每页 5 个，配置项留到 M6。
 constexpr int kPageSize = 5;
@@ -84,9 +92,15 @@ char letterOf(const fcitx::Key &key) {
 class HuixinCandidateWord final : public fcitx::CandidateWord {
 public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
-                        fcitx::Text text, bool correction)
+                        fcitx::Text text, bool correction,
+                        const std::string &badge)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
-          state_(state), index_(index), correction_(correction) {}
+          state_(state), index_(index), correction_(correction) {
+        // 标记显示在候选序号位置。空串保持默认，不设。
+        if (!badge.empty()) {
+            setCustomLabel(fcitx::Text(badge));
+        }
+    }
 
     void select(fcitx::InputContext *inputContext) const override {
         engine_->commitCandidate(inputContext, state_, index_);
@@ -104,9 +118,11 @@ private:
 
 } // namespace
 
-State::State(PinyinCore *core)
+State::State(PinyinCore *core, bool dualTrack)
     : session_(std::make_unique<PinyinSession>(core->ime(),
-                                               &core->corrector())) {}
+                                               &core->corrector())) {
+    session_->setDualTrack(dualTrack);
+}
 
 void State::resetLogState() {
     composing = false;
@@ -117,8 +133,9 @@ void State::resetLogState() {
 }
 
 Engine::Engine(fcitx::Instance *instance)
-    : factory_([this](fcitx::InputContext &) {
-          return new State(&core_);
+    : dualTrack_(dualTrackFromEnv()),
+      factory_([this](fcitx::InputContext &) {
+          return new State(&core_, dualTrack_);
       }),
       eventLog_(EventLog::enabledFromEnv()) {
     // 敲错表、纠错档在启动时准备一次。
@@ -307,7 +324,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
             for (std::size_t i = 0; i < candidates.size(); ++i) {
                 list->append<HuixinCandidateWord>(
                     this, state, i, fcitx::Text(candidates[i].text),
-                    candidates[i].correction);
+                    candidates[i].correction, candidates[i].badge);
             }
             list->setGlobalCursorIndex(0);
             panel.setCandidateList(std::move(list));

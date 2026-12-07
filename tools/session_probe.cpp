@@ -1,6 +1,7 @@
 // huixin-session-probe：会话学习的脚本化验收工具。
 //   --trace <tsv> 逐步执行脚本，打印每步候选前 5 条与会话证据条数
 //   --cases <tsv> 批量跑，逐条 PASS / FAIL，末行汇总
+//   --dual 0|1    默认单轨；用例里的 dual 指令可单独覆盖
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 // 虚拟时钟由 idle 指令推进，不走真实 sleep。
 // 会话判定全部走 PinyinSession 里的同一套代码，这里只做脚本驱动与断言。
@@ -147,6 +148,13 @@ void printTop(const huixin::PinyinSession &session) {
         }
         std::cout << '\n';
     }
+    // 前两条的标记单独成行，给验收直接比对。
+    const std::string mark0 = candidates.size() > 0 ? candidates[0].badge : "";
+    const std::string mark1 = candidates.size() > 1 ? candidates[1].badge : "";
+    std::cout << "    cand0=" << (candidates.size() > 0 ? candidates[0].text : "")
+              << "|mark0=" << mark0
+              << " cand1=" << (candidates.size() > 1 ? candidates[1].text : "")
+              << "|mark1=" << mark1 << '\n';
 }
 
 void printEvidence(const huixin::PinyinSession &session) {
@@ -164,9 +172,10 @@ bool parseNumber(const std::string &text, std::size_t &value) {
     }
 }
 
-/// 跑完一个用例；trace 为 true 时逐步打印。
+/// 跑完一个用例；trace 为 true 时逐步打印。defaultDual 是命令行给的初值，
+/// 用例里的 dual 指令可以覆盖。
 CaseResult runCase(const Case &testCase, bool trace,
-                   huixin::PinyinCore &core) {
+                   huixin::PinyinCore &core, bool defaultDual) {
     CaseResult result;
     result.name = testCase.name;
 
@@ -174,6 +183,7 @@ CaseResult runCase(const Case &testCase, bool trace,
     auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
+    session->setDualTrack(defaultDual);
     if (!session->available()) {
         result.failures.push_back("会话不可用");
         return result;
@@ -290,6 +300,40 @@ CaseResult runCase(const Case &testCase, bool trace,
                 std::cout << "  expect-list\t" << (same ? "PASS" : "FAIL")
                           << '\n';
             }
+        } else if (step.command == "dual") {
+            std::size_t value = 0;
+            if (!parseNumber(step.argument, value)) {
+                fail("dual 参数不是数字: " + step.argument);
+                continue;
+            }
+            session->setDualTrack(value != 0);
+            if (trace) {
+                std::cout << "  dual\t" << value << '\n';
+            }
+        } else if (step.command == "expect-marks") {
+            // 只比较候选 0、1 的标记，空串表示没有。
+            const auto &candidates = session->candidates();
+            const auto want = splitComma(step.argument);
+            std::vector<std::string> got;
+            got.push_back(candidates.size() > 0 ? candidates[0].badge : "");
+            got.push_back(candidates.size() > 1 ? candidates[1].badge : "");
+            std::string gotText;
+            std::string wantText;
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                if (i > 0) {
+                    gotText.push_back(',');
+                    wantText.push_back(',');
+                }
+                gotText += got[i];
+                wantText += i < want.size() ? want[i] : "";
+            }
+            if (gotText != wantText) {
+                fail("expect-marks got=" + gotText + " want=" + wantText);
+            }
+            if (trace) {
+                std::cout << "  expect-marks\t" << wantText << "\tgot="
+                          << gotText << '\n';
+            }
         } else if (step.command == "expect-empty-evidence") {
             const auto count = session->tracker().evidenceCount();
             if (count != 0) {
@@ -307,11 +351,11 @@ CaseResult runCase(const Case &testCase, bool trace,
 }
 
 int runAll(const std::vector<Case> &cases, bool trace,
-           huixin::PinyinCore &core) {
+           huixin::PinyinCore &core, bool defaultDual) {
     std::size_t passed = 0;
     std::size_t failed = 0;
     for (const auto &testCase : cases) {
-        const auto result = runCase(testCase, trace, core);
+        const auto result = runCase(testCase, trace, core, defaultDual);
         if (result.failures.empty()) {
             if (!trace) {
                 std::cout << "PASS\t" << result.name << '\n';
@@ -334,7 +378,8 @@ int runAll(const std::vector<Case> &cases, bool trace,
 }
 
 void usage() {
-    std::cerr << "用法: huixin-session-probe --trace <tsv> | --cases <tsv>\n";
+    std::cerr << "用法: huixin-session-probe --trace <tsv> | --cases <tsv>"
+                 " [--dual 0|1]\n";
 }
 
 } // namespace
@@ -342,7 +387,7 @@ void usage() {
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
-    if (argc != 3) {
+    if (argc != 3 && argc != 5) {
         usage();
         return kExitFail;
     }
@@ -350,6 +395,19 @@ int main(int argc, char **argv) {
     if (mode != "--trace" && mode != "--cases") {
         usage();
         return kExitFail;
+    }
+    bool defaultDual = false;
+    if (argc == 5) {
+        if (std::string(argv[3]) != "--dual") {
+            usage();
+            return kExitFail;
+        }
+        const std::string value = argv[4];
+        if (value != "0" && value != "1") {
+            usage();
+            return kExitFail;
+        }
+        defaultDual = value == "1";
     }
 
     bool ok = false;
@@ -365,5 +423,5 @@ int main(int argc, char **argv) {
     }
     core.setupCorrection();
 
-    return runAll(cases, mode == "--trace", core);
+    return runAll(cases, mode == "--trace", core, defaultDual);
 }
