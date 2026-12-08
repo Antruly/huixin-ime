@@ -77,3 +77,17 @@ huixin-phrase-probe --file <path>
 4. `./scripts/check-deb.sh` 25/25
 5. `VERSION` 第三位已 +1
 6. PR 正文有上述四项的原始输出，`docs/verification/b3.md` 存在
+
+## 审查记录（2026-12-08）
+
+PR #105（`ce356bf`）功能与探针全过：短语探针 10/10、session 15/15、纠错 11/11、
+learn 10/10、config 7/7、paging 8/8、p99 2.04ms、deb 25/25、回放 full
+`top1=0.967 top3=0.995 avg_rank=0.053 miss=20`，与 `docs/verification/m9d.md` 逐项相同
+（回放不挂短语表，可证无回退）。
+
+按第 3 条判**未达标**：留出段 `top1=0.881` < 0.945，PR 已关。
+
+口径冲突待人工定：issue #53 对同一留出集的门槛是 `top1 ≥ 0.80`（M9-d 按它通过），
+0.945 在本仓库历史记录里从未出现。定下来之后不用重写代码——把 `ce356bf` 解掉
+`VERSION` 冲突（主分支已 `0.1.25`，本单 `0.1.26` 正好第三位 +1）重开 PR 即可。
+在此之前不入队。
