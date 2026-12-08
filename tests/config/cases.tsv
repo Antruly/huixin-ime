@@ -12,6 +12,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
+expect	Assoc=false
 missing
 expect	PageSize=5
 expect	DualTrack=false
@@ -21,6 +22,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
+expect	Assoc=false
 
 case	中文标点开关
 expect	Punctuation=true
@@ -30,6 +32,12 @@ set	Punctuation=maybe
 expect	Punctuation=true
 set	Punctuation=no
 expect	Punctuation=false
+
+case	联想开关
+set	Assoc=true
+expect	Assoc=true
+set	Assoc=maybe
+expect	Assoc=false
 
 case	模糊音开关
 set	FuzzyZhiChiShi=true

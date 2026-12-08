@@ -51,6 +51,21 @@ public:
     std::uint64_t retractOf = 0;
     std::chrono::steady_clock::time_point retractAt;
 
+    // ---- 联想：上屏后给下一词 ----
+    /// 面板里现在放的是联想候选。
+    bool assocActive = false;
+    /// 本次联想用的上下文，词级查询只看它的结尾。
+    std::string assocCtx;
+    /// 当前联想候选，按顺序；数字键与点击都从这里取。
+    std::vector<std::string> assocWords;
+    /// 会话内前后词对，进会话历史，不落盘。
+    std::vector<SessionBigram> assocHistory;
+    /// 上一次上屏的文本，用来攒会话词对。
+    std::string assocPrev;
+    std::uint64_t assocSeq = 0;
+    /// 本次上屏已经链式联想了几跳。
+    std::size_t assocHops = 0;
+
     // ---- 全局学习用的会话边界 ----
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;
@@ -79,8 +94,17 @@ public:
     void commitCandidate(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
 
+    /// 点选联想候选：追加到刚才上屏的文本后面，继续链式联想。
+    void commitAssoc(fcitx::InputContext *inputContext, State *state,
+                     std::size_t index);
+
 private:
     void updateUI(fcitx::InputContext *inputContext);
+
+    /// 上屏完成后查联想，有候选就把它设成当前面板并返回 true。
+    /// 配置关、密码框、表里没有候选都返回 false。
+    bool startAssoc(fcitx::InputContext *inputContext, State *state,
+                    const std::string &text);
 
     /// 把短语表按当前配置接到会话上；密码框传 allowed=false 关掉。
     /// 返回会话的短语表是否刚换过（候选缓存因此失效）。

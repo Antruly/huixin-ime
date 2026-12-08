@@ -24,7 +24,9 @@ namespace huixin {
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:
-    PinyinCore();
+    /// dataRoot 非空时用它当数据根目录，probe 用临时夹具；
+    /// 为空时按 XDG_DATA_HOME / HOME 取的用户数据目录。
+    explicit PinyinCore(const std::string &dataRoot = {});
     ~PinyinCore();
 
     PinyinCore(const PinyinCore &) = delete;
@@ -48,6 +50,8 @@ public:
     const EmojiTable *emoji() const { return &emoji_; }
 
 private:
+    /// 数据根目录；空表示按环境变量现取。
+    std::string dataRoot_;
     std::shared_ptr<libime::PinyinIME> ime_;
     Corrector corrector_;
     std::shared_ptr<const BigramModel> bigram_;

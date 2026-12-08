@@ -169,6 +169,13 @@ target_compile_options(huixin-phrase-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-phrase-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 联想探针：自造 build/ 下的临时 ngram，断言上屏后的下一词与链式查询。
+add_executable(huixin-assoc-probe tools/assoc_probe.cpp)
+target_link_libraries(huixin-assoc-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-assoc-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-assoc-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 表情/符号探针：读仓库 data/ 下的两张表，逐项断言命中、隔离与坏行。
 add_executable(huixin-emoji-probe tools/emoji_probe.cpp)
 target_link_libraries(huixin-emoji-probe PRIVATE huixin-core LibIME::Pinyin)

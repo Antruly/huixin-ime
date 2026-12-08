@@ -101,6 +101,11 @@ public:
     double score(std::string_view previous,
                  std::string_view candidate) const;
 
+    /// 前文 ctx 之后次数 ≥2 的后词，按次数从大到小。
+    /// 词级只匹配 ctx 的结尾；次数相同的按表中靠后的行优先。
+    std::vector<std::pair<std::string, std::uint64_t>>
+    next(std::string_view ctx, std::size_t limit) const;
+
 private:
     struct Row {
         std::string context0;
@@ -111,7 +116,28 @@ private:
     std::vector<Row> rows_;
     /// 按后词首字分桶，候选先按首字缩小范围。
     std::unordered_map<std::string, std::vector<std::size_t>> byFirst_;
+    /// 按前文末字分桶，联想反查先看同一个末字。
+    std::unordered_map<std::string, std::vector<std::size_t>> byContextLast_;
 };
+
+/// 一次上屏留下的前后词对。只在本次会话里攒，不落盘。
+struct SessionBigram {
+    std::string previous;
+    std::string next;
+    /// 会话内的先后序号，越大越近。
+    std::uint64_t sequence = 0;
+};
+
+/// 联想候选上限。与设置页页大小无关，候选一条一行。
+constexpr std::size_t kAssocLimit = 5;
+
+/// 上屏后按上文给下一词。先查最后一个字，命中不足再退到两个字；
+/// 全局表与会话历史合并，同词取最大次数，次数不足 2 的不出。
+/// context 为空或表为空时返回空。
+std::vector<std::string>
+suggestAssoc(const BigramModel *model,
+             const std::vector<SessionBigram> &history,
+             std::string_view context, std::size_t limit = kAssocLimit);
 
 /// 一条待重排的候选。
 struct RankItem {
