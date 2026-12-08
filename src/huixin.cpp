@@ -934,6 +934,16 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 大写字母（Caps Lock 或 Shift）：当英文直通，不进拼音缓冲。
+    // 组句没结束时先把首选上屏，再让客户端收到这个大写字母。
+    if (key.isUAZ() && !key.check(FcitxKey_Control_L) &&
+        !key.check(FcitxKey_Control_R)) {
+        if (!session->empty()) {
+            commitCandidate(inputContext, state, 0);
+        }
+        return;
+    }
+
     const char letter = letterOf(key);
     if (letter != 0) {
         // 字母键收起联想，缓冲从空开始。
