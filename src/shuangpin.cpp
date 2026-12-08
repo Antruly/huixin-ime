@@ -250,4 +250,13 @@ bool decodeSingle(Scheme scheme, char key, std::string &syllable) {
     return true;
 }
 
+bool decodeInitial(Scheme scheme, char key, std::string &initial) {
+    initial.clear();
+    if (scheme == Scheme::None) {
+        return false;
+    }
+    initial = initialOf(tableOf(scheme), key);
+    return !initial.empty();
+}
+
 } // namespace huixin

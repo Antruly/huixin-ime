@@ -693,6 +693,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setDualTrack(dualTrack());
     session->setPageSize(config_.PageSize.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
+    session->setShuangpin(schemeOf(config_.Shuangpin.value()));
+    session->setShowFullPinyin(config_.ShowFullPinyin.value());
     // 密码框什么都不记，学习也关掉。
     const bool canLog = loggable(inputContext);
     session->setLearningEnabled(canLog);
@@ -790,6 +792,17 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
+    }
+
+    // 微软双拼的 ing 在分号上。缓冲非空时这个键先试拼音缓冲，
+    // 成功就归拼音；拼不进缓冲就照旧走中文标点。
+    if (key.check(FcitxKey_semicolon) &&
+        session->shuangpin() == Scheme::Ms && !session->empty()) {
+        if (session->type(";")) {
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
     }
 
     // 中文标点：缓冲非空先把首选上屏，再输全角。

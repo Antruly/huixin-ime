@@ -129,6 +129,12 @@ std::string canonicalKey(const std::string &key) {
     if (name == "assoc") {
         return "Assoc";
     }
+    if (name == "shuangpin") {
+        return "Shuangpin";
+    }
+    if (name == "showfullpinyin") {
+        return "ShowFullPinyin";
+    }
     return {};
 }
 
@@ -202,6 +208,27 @@ bool readKey(const huixin::HuixinConfig &config, const std::string &key,
     }
     if (name == "assoc") {
         out = config.Assoc.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "shuangpin") {
+        switch (config.Shuangpin.value()) {
+        case huixin::ShuangpinScheme::flypy:
+            out = "flypy";
+            return true;
+        case huixin::ShuangpinScheme::ms:
+            out = "ms";
+            return true;
+        case huixin::ShuangpinScheme::abc:
+            out = "abc";
+            return true;
+        case huixin::ShuangpinScheme::none:
+            out = "none";
+            return true;
+        }
+        return false;
+    }
+    if (name == "showfullpinyin") {
+        out = config.ShowFullPinyin.value() ? "true" : "false";
         return true;
     }
     return false;
