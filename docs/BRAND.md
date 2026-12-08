@@ -135,3 +135,12 @@ gtk-update-icon-cache ~/.local/share/icons/hicolor 2>/dev/null || true
 ```
 
 渲染用无头 Chrome（`--default-background-color=00000000` 保留透明），不依赖 ImageMagick / Inkscape。
+
+### 2.4 备选：提示符标记（未采用）
+
+`docs/brand/alt-prompt.svg` —— 一个 `>` + 一颗心 + 一条 J 形笔画 + 右弧，按 `>_` 的思路构图。
+
+- 优点：三笔一色，24px 极稳；和终端提示符的关系直白
+- 不采用的原因：它第一眼读作「命令行 / AI 助手」，没有「中文」信号；而 `心` 字第一眼就是中文输入
+- 用法：只作次级标记（启动图、设置页页眉、空状态），不进桌面和输入法列表
+
