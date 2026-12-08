@@ -114,6 +114,15 @@ std::string canonicalKey(const std::string &key) {
     if (name == "clearlearning") {
         return "ClearLearning";
     }
+    if (name == "fuzzyzhichishi") {
+        return "FuzzyZhiChiShi";
+    }
+    if (name == "fuzzynl") {
+        return "FuzzyNL";
+    }
+    if (name == "fuzzynasal") {
+        return "FuzzyNasal";
+    }
     return {};
 }
 
@@ -167,6 +176,18 @@ bool readKey(const huixin::HuixinConfig &config, const std::string &key,
     }
     if (name == "clearlearning") {
         out = config.ClearLearning.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "fuzzyzhichishi") {
+        out = config.FuzzyZhiChiShi.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "fuzzynl") {
+        out = config.FuzzyNL.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "fuzzynasal") {
+        out = config.FuzzyNasal.value() ? "true" : "false";
         return true;
     }
     return false;

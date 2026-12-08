@@ -40,6 +40,8 @@ add_library(huixin-core STATIC
   src/config.h
   src/correction.cpp
   src/correction.h
+  src/fuzzy.cpp
+  src/fuzzy.h
   src/global_learner.cpp
   src/global_learner.h
   src/phrase_table.cpp
@@ -131,6 +133,16 @@ target_compile_definitions(huixin-perf-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 模糊音探针：三条规则的开与关、合并顺序与展开耗时。
+add_executable(huixin-fuzzy-probe tools/fuzzy_probe.cpp)
+target_link_libraries(huixin-fuzzy-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-fuzzy-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-fuzzy-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-fuzzy-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 翻页语义探针：自己构造 CommonCandidateList，断言页内下标与翻页行为。
 add_executable(huixin-paging-probe tools/paging_probe.cpp)

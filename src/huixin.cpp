@@ -474,6 +474,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 配置可能刚改过，下一键按新值展示。
     session->setDualTrack(dualTrack());
     session->setPageSize(config_.PageSize.value());
+    session->setFuzzy(fuzzyOptionsOf(config_));
     // 密码框什么都不记，学习也关掉。
     const bool canLog = loggable(inputContext);
     session->setLearningEnabled(canLog);

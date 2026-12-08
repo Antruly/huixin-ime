@@ -204,6 +204,13 @@ bool Corrector::splitValid(std::string_view keys) {
     return reachable[n];
 }
 
+bool Corrector::isPinyinSyllable(std::string_view syllable) {
+    if (syllable.empty() || syllable.size() > 6) {
+        return false;
+    }
+    return syllables().contains(std::string(syllable));
+}
+
 bool Corrector::shouldRepair(std::string_view keys) const {
     if (!isLetters(keys) || keys.size() < 2) {
         return false;

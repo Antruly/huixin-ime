@@ -1,6 +1,7 @@
 #pragma once
 
 #include "correction.h"
+#include "fuzzy.h"
 #include "phrase_table.h"
 #include "session_rank.h"
 
@@ -8,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace libime {
@@ -19,8 +21,9 @@ namespace huixin {
 
 /// 一条候选。correction 标记这条候选走了敲错纠正，M3 排序要用；
 /// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身；
-/// badge 是候选标记，空串、`●`、`○`、`短语`，由 rerank() 与短语插入产出。
+/// badge 是候选标记，空串、`●`、`○`、`短语`、`模糊`，由 rerank() 与短语插入产出。
 /// phrase 标记这条来自用户短语表，不参与拼音打分与学习。
+/// fuzzy 标记这条来自模糊音展开，永远排在精确候选之后。
 struct Candidate {
     std::string text;
     bool correction = false;
@@ -29,6 +32,7 @@ struct Candidate {
     std::string source;
     std::string badge;
     bool phrase = false;
+    bool fuzzy = false;
 };
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
@@ -160,6 +164,10 @@ public:
     }
     bool dualTrack() const { return dualTrack_; }
 
+    /// 模糊音开关。变了就重算候选；全关时与原行为完全一致。
+    void setFuzzy(const FuzzyOptions &options);
+    const FuzzyOptions &fuzzyOptions() const { return fuzzy_; }
+
     /// 每页候选数，3–9。只影响展示，下一键起生效。
     void setPageSize(int size);
     int pageSize() const { return pageSize_; }
@@ -170,6 +178,12 @@ private:
                     const std::string &rule,
                     std::vector<Candidate> &out,
                     double *topScore = nullptr) const;
+    /// 解码一个模糊写法，结果追加到 out。textSeen 是已有候选文本，
+    /// keySeen 是「文本 + 音节位置」，两处命中都跳过。
+    void decodeFuzzy(const std::string &variant,
+                     std::unordered_set<std::string> &textSeen,
+                     std::unordered_set<std::string> &keySeen,
+                     std::vector<Candidate> &out) const;
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
     /// 把短语候选按顺序插到最前；与已有同文本候选去重。
@@ -187,6 +201,7 @@ private:
     std::uint64_t phraseGeneration_ = 0;
     bool learning_ = true;
     bool dualTrack_ = false;
+    FuzzyOptions fuzzy_;
     int pageSize_ = 5;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
