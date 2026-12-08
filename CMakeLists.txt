@@ -55,6 +55,8 @@ add_library(huixin-core STATIC
   src/punctuation.h
   src/session_rank.cpp
   src/session_rank.h
+  src/shuangpin.cpp
+  src/shuangpin.h
 )
 target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
                       Threads::Threads)
