@@ -21,23 +21,52 @@ using ToolTipBool =
     fcitx::Option<bool, fcitx::NoConstrain<bool>, fcitx::DefaultMarshaller<bool>,
                    fcitx::ToolTipAnnotation>;
 
+/// 带悬停说明的整数项，约束与页大小共用。
+using ToolTipInt =
+    fcitx::Option<int, fcitx::IntConstrain, fcitx::DefaultMarshaller<int>,
+                   fcitx::ToolTipAnnotation>;
+
 /// 双拼方案。写进 conf 的字符串与值一一对应，见下面的表。
 /// 设置页会按 dumpDescription 里的 Enum 列表列出来。
 FCITX_CONFIG_ENUM(ShuangpinScheme, none, flypy, ms, abc);
+
+using ToolTipShuangpin =
+    fcitx::Option<ShuangpinScheme, fcitx::NoConstrain<ShuangpinScheme>,
+                   fcitx::DefaultMarshaller<ShuangpinScheme>,
+                   fcitx::ToolTipAnnotation>;
+
+/// 页大小的边界。配置、probe、会话三处共用。
+constexpr int kPageSizeMin = 3;
+constexpr int kPageSizeMax = 9;
 
 /// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
 /// 三个模糊音开关默认全关，展开成 FuzzyOptions 交给会话。
 FCITX_CONFIGURATION(
     HuixinConfig,
-    fcitx::Option<int, fcitx::IntConstrain> PageSize{
-        this, "PageSize", "每页候选数", 5, fcitx::IntConstrain(3, 9)};
-    fcitx::Option<bool> DualTrack{this, "DualTrack", "双轨展示", false};
-    fcitx::Option<bool> Learning{this, "Learning", "全局学习", false};
-    fcitx::Option<bool> EventLog{this, "EventLog", "事件日志", false};
-    fcitx::Option<bool> ClearLearning{this, "ClearLearning", "清空学习数据",
-                                      false};
-    fcitx::Option<ShuangpinScheme> Shuangpin{
-        this, "Shuangpin", "双拼方案", ShuangpinScheme::none};
+    ToolTipInt PageSize{
+        this, "PageSize", "每页候选数", 5,
+        fcitx::IntConstrain(kPageSizeMin, kPageSizeMax), {},
+        fcitx::ToolTipAnnotation("每页候选数，取值 3–9，默认 5。")};
+    ToolTipBool DualTrack{
+        this, "DualTrack", "双轨展示", false, {}, {},
+        fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
+                                 "出学习排序与原始顺序两条轨，默认 false。")};
+    ToolTipBool Learning{
+        this, "Learning", "全局学习", false, {}, {},
+        fcitx::ToolTipAnnotation("全局学习，取值 true/false；打开后按你的"
+                                 "退格、重选与撤回调整候选顺序，默认 false。")};
+    ToolTipBool EventLog{
+        this, "EventLog", "事件日志", false, {}, {},
+        fcitx::ToolTipAnnotation("事件日志，取值 true/false；打开后把按键"
+                                 "与选择写成 JSONL 便于回放，默认 false。")};
+    ToolTipBool ClearLearning{
+        this, "ClearLearning", "清空学习数据", false, {}, {},
+        fcitx::ToolTipAnnotation("清空学习数据，取值 true/false；置 true 后"
+                                 "下次退出时清空并写回 false，默认 false。")};
+    ToolTipShuangpin Shuangpin{
+        this, "Shuangpin", "双拼方案", ShuangpinScheme::none, {}, {},
+        fcitx::ToolTipAnnotation(
+            "双拼方案，取值 none / flypy / ms / abc，默认 none（全拼）。")};
     ToolTipBool ShowFullPinyin{
         this, "ShowFullPinyin", "显示全拼", false, {}, {},
         fcitx::ToolTipAnnotation("双拼时 preedit 同时显示还原后的全拼音节，"
@@ -64,10 +93,6 @@ FCITX_CONFIGURATION(
         this, "FuzzyNasal", "模糊音前后鼻音", false, {}, {},
         fcitx::ToolTipAnnotation("打开后 en/eng、in/ing、an/ang 互通，模糊"
                                  "出来的候选排在精确候选之后。默认关。")};);
-
-/// 页大小的边界。配置、probe、会话三处共用。
-constexpr int kPageSizeMin = 3;
-constexpr int kPageSizeMax = 9;
 
 /// 三个开关合成会话要的那一组。
 inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {
