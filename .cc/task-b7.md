@@ -85,3 +85,23 @@ instance->userInterfaceManager().registerAction("huixin-symbols", action.get());
 4. `./scripts/check-deb.sh <deb>` 25/25
 5. `VERSION` 第三位已 +1
 6. PR 正文含上述原始输出与 `docs/verification/b7.md`
+
+## 本轮补充（审查打回 PR #130）
+
+上一轮（分支 `task/task-b7-1208190916`，commit `c650e44`）代码与探针是过的：
+`huixin-actions-probe` 28/28，`huixin-replay --mode base` 与 `docs/verification/m9d.md`
+逐项相同（`commits=2727 top1=0.772 top3=0.948 mrr=0.861 avg_rank=0.530 miss=104`），
+但交付不齐被关。重跑照原任务单，另补四条：
+
+1. **基于 origin/main 重做**。`c650e44` 的基线是 b6（#127），之后 b9（#126）在
+   `src/huixin.h` 同一处加了联想成员与 `commitAssoc()`。把 `actions()`、`toggleFuzzy()`
+   接在 b9 那些成员之后，别删别人的实现；不要让 PR 出现冲突。
+2. **`VERSION` 写 0.1.32**。main 已经是 0.1.31（b9 提的），第三位要相对 main +1，
+   写 0.1.31 等于没动。
+3. **必须写 `docs/verification/b7.md`**，贴 `./scripts/build.sh`、`huixin-actions-probe`
+   的 `total=` 行、`huixin-replay --mode base` 的 `commits=` 行、`check-deb` 的 `total=` 行。
+   上一轮这份文件完全没写。
+4. **PR 正文贴原始输出**，不能只贴 `Built target` 行。
+
+可复用 `c650e44` 的 `src/actions.h`、`src/actions.cpp`、`tools/actions_probe.cpp`，以及
+`src/huixin.{h,cpp}` 里 b7 那部分改动。该分支已关闭，只搬代码，不要往那个分支 push。
