@@ -140,6 +140,9 @@ if ! git push -q -u origin "$branch" 2>/dev/null; then
 fi
 
 # ---- 开 PR ----
+# 正文必须能独立看懂：审查打回 PR #138 就是因为正文只有 Built target 行。
+# 验收文档里的「原始输出」整段搬进正文，命令、探针逐行结果、回放与 check-deb 都带上。
+vdoc="docs/verification/${task%.md}.md"
 body=$(mktemp)
 {
   echo "${closes_word} #${issue}"
@@ -150,9 +153,27 @@ body=$(mktemp)
   echo
   echo "## 验证"
   echo
+  echo '### 构建日志末尾'
+  echo
   echo '```'
   tail -8 "$build_log"
   echo '```'
+  if [ -f "$vdoc" ]; then
+    echo
+    echo "### \`$vdoc\` 的原始输出"
+    echo
+    awk '
+      /^## 3[. ]/ { show = 1 }
+      /^## 4[. ]/ { show = 0 }
+      show {
+        # 整段嵌进「## 验证」下，标题降一级。
+        if ($0 ~ /^#+ /) print "#" $0; else print
+      }
+    ' "$vdoc"
+  else
+    echo
+    echo "缺 \`$vdoc\`：没有验收记录，交付不完整。"
+  fi
   echo
   echo "## 调度信息"
   echo
