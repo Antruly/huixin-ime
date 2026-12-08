@@ -348,6 +348,29 @@ void Engine::activate(const fcitx::InputMethodEntry &,
     if (actions_) {
         actions_->attachTo(event.inputContext());
     }
+    maybeHintMigration();
+}
+
+void Engine::maybeHintMigration() {
+    if (migrationHintShown_) {
+        return;
+    }
+    migrationHintShown_ = true;
+    if (config_.Migration.value()) {
+        return;
+    }
+    const std::string dir = defaultDataDir();
+    if (dir.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path weights =
+        std::filesystem::path(dir) / "learning" / "weights.tsv";
+    if (std::filesystem::exists(weights, ec) && !ec) {
+        return;
+    }
+    FCITX_INFO() << "可从现用输入法迁移学习数据：huixin-settings migrate "
+                    "--from <目录>";
 }
 
 void Engine::deactivate(const fcitx::InputMethodEntry &entry,

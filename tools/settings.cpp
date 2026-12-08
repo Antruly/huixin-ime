@@ -6,6 +6,7 @@
 #include "../src/config.h"
 #include "../src/phrase_table.h"
 #include "config_keys.h"
+#include "import_core.h"
 
 #include <fcitx-config/rawconfig.h>
 
@@ -122,6 +123,8 @@ bool applyBool(huixin::HuixinConfig &config, const std::string &key,
         config.DualTrack.setValue(value);
     } else if (key == "Learning") {
         config.Learning.setValue(value);
+    } else if (key == "Migration") {
+        config.Migration.setValue(value);
     } else if (key == "EventLog") {
         config.EventLog.setValue(value);
     } else if (key == "ClearLearning") {
@@ -517,6 +520,110 @@ int reloadConfig(std::ostream &out, std::ostream &err) {
     return kExitOk;
 }
 
+// ---- migrate ----
+
+void migrateGuide(std::ostream &out) {
+    out << "从现用输入法迁移学习数据。\n"
+           "来源目录只读；默认只做演练，只打印计数，不打印内容。\n"
+           "写盘前先在设置面板打开 Migration，"
+           "或运行 huixin-settings set Migration true。\n"
+           "用法: huixin-settings migrate --from <目录> [--to <数据根>] [--apply]\n"
+           "  --from <目录>  现用输入法的 learning 目录\n"
+           "  --to <数据根>  缺省 ~/.local/share/huixin\n"
+           "  --apply        真正写入 <数据根>/learning/\n";
+}
+
+struct MigrateOptions {
+    std::string from;
+    std::string to;
+    bool apply = false;
+    bool help = false;
+};
+
+int runMigrate(const MigrateOptions &options, std::ostream &out,
+               std::ostream &err) {
+    std::string to = options.to;
+    if (to.empty()) {
+        to = huixin::importer::defaultDataHome();
+    }
+    if (to.empty()) {
+        err << "找不到数据目录：给 --to\n";
+        return kExitUsage;
+    }
+
+    if (options.apply) {
+        const std::string confPath = huixin::defaultConfigPath();
+        huixin::HuixinConfig config;
+        if (!confPath.empty()) {
+            huixin::loadConfig(config, confPath);
+        }
+        if (!config.Migration.value()) {
+            err << "迁移开关未开；先运行 huixin-settings set Migration true\n";
+            return kExitFail;
+        }
+    }
+
+    huixin::importer::ImportOptions import;
+    import.from = options.from;
+    import.to = to;
+    import.dryRun = !options.apply;
+    huixin::importer::ImportResult result;
+    std::string reason;
+    if (!huixin::importer::runImport(import, result, reason)) {
+        err << reason << '\n';
+        return kExitUsage;
+    }
+    out << "choices=" << result.choices << " ngram=" << result.ngram
+        << " words=" << result.words << '\n';
+    return kExitOk;
+}
+
+int runMigrateArgs(int argc, char **argv) {
+    MigrateOptions options;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto value = [&](std::string &out) -> bool {
+            if (i + 1 >= argc) {
+                return false;
+            }
+            out = argv[++i];
+            return true;
+        };
+        if (arg == "--from") {
+            if (!value(options.from)) {
+                migrateGuide(std::cerr);
+                return kExitUsage;
+            }
+        } else if (arg.rfind("--from=", 0) == 0) {
+            options.from = arg.substr(7);
+        } else if (arg == "--to") {
+            if (!value(options.to)) {
+                migrateGuide(std::cerr);
+                return kExitUsage;
+            }
+        } else if (arg.rfind("--to=", 0) == 0) {
+            options.to = arg.substr(5);
+        } else if (arg == "--apply") {
+            options.apply = true;
+        } else if (arg == "--help" || arg == "-h") {
+            options.help = true;
+        } else {
+            std::cerr << "未知参数: " << arg << '\n';
+            migrateGuide(std::cerr);
+            return kExitUsage;
+        }
+    }
+    if (options.help) {
+        migrateGuide(std::cout);
+        return kExitUsage;
+    }
+    if (options.from.empty()) {
+        migrateGuide(std::cerr);
+        return kExitUsage;
+    }
+    return runMigrate(options, std::cout, std::cerr);
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -564,6 +671,15 @@ bool setOk(const std::string &path, const std::string &name,
            const std::string &value) {
     std::ostringstream err;
     return setConfig(path, name, value, err) == kExitOk;
+}
+
+/// 自检用的导入夹具目录；构建时注入源码根。
+std::string tinyImportDir() {
+#ifdef HUIXIN_SOURCE_DIR
+    return std::string(HUIXIN_SOURCE_DIR) + "/tests/import/tiny";
+#else
+    return "tests/import/tiny";
+#endif
 }
 
 std::string getValue(const std::string &path, const std::string &name,
@@ -686,7 +802,7 @@ int selftest() {
         harness.check("Shuangpin 非法值", badScheme && badCase && goodScheme);
     }
 
-    // 5. list 含 12 项
+    // 5. list 含 13 项
     {
         std::ostringstream out;
         const int code = listConfig(conf, out);
@@ -723,8 +839,8 @@ int selftest() {
                 keysMatch = false;
             }
         }
-        harness.check("list 含 12 项",
-                      code == kExitOk && lines.size() == 13 && keysMatch &&
+        harness.check("list 含 13 项",
+                      code == kExitOk && lines.size() == 14 && keysMatch &&
                           complete && tips);
     }
 
@@ -866,6 +982,71 @@ int selftest() {
                                              !scanEc);
     }
 
+    // 13. 迁移开关默认关，可写可读
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(conf, removeEc);
+        const bool defaults = getEquals(conf, "Migration", "false");
+        const bool wrote = setOk(conf, "Migration", "true") &&
+                           getEquals(conf, "Migration", "true");
+        harness.check("迁移开关默认关", defaults && wrote);
+    }
+
+    // 14. migrate 干跑不写盘
+    {
+        const std::string root = home + "/dry-root";
+        MigrateOptions options;
+        options.from = tinyImportDir();
+        options.to = root;
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runMigrate(options, out, err);
+        const bool counts = out.str() == "choices=3 ngram=2 words=3\n";
+        const bool untouched = !std::filesystem::exists(root);
+        harness.check("migrate 干跑不写盘", code == kExitOk && counts &&
+                                               untouched);
+    }
+
+    // 15. migrate 未开开关拒绝
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(conf, removeEc);
+        const std::string root = home + "/deny-root";
+        MigrateOptions options;
+        options.from = tinyImportDir();
+        options.to = root;
+        options.apply = true;
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runMigrate(options, out, err);
+        harness.check("migrate 未开开关拒绝",
+                      code == kExitFail && out.str().empty() &&
+                          err.str().find("set Migration true") !=
+                              std::string::npos &&
+                          !std::filesystem::exists(root));
+    }
+
+    // 16. migrate 开开关后写盘
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(conf, removeEc);
+        const std::string root = home + "/apply-root";
+        const bool enabled = setOk(conf, "Migration", "true");
+        MigrateOptions options;
+        options.from = tinyImportDir();
+        options.to = root;
+        options.apply = true;
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runMigrate(options, out, err);
+        const auto learning = std::filesystem::path(root) / "learning";
+        const bool wrote = std::filesystem::exists(learning / "weights.tsv") &&
+                           std::filesystem::exists(learning / "ngram.tsv");
+        const bool counts = out.str() == "choices=3 ngram=2 words=3\n";
+        harness.check("migrate 开开关后写盘",
+                      enabled && code == kExitOk && wrote && counts);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -878,6 +1059,7 @@ void usage(std::ostream &out) {
            "  get <名称>\n"
            "  set <名称> <值>\n"
            "  reload\n"
+           "  migrate --from <目录> [--to <数据根>] [--apply]\n"
            "  phrase list\n"
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
@@ -969,6 +1151,9 @@ int main(int argc, char **argv) {
     }
     if (command == "phrase") {
         return runPhrase(argc, argv);
+    }
+    if (command == "migrate") {
+        return runMigrateArgs(argc, argv);
     }
     usage(std::cerr);
     return kExitUsage;

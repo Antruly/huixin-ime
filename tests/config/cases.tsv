@@ -6,6 +6,7 @@ set	PageSize=5
 expect	PageSize=5
 expect	DualTrack=false
 expect	Learning=false
+expect	Migration=false
 expect	EventLog=false
 expect	ClearLearning=false
 expect	FuzzyZhiChiShi=false
@@ -19,6 +20,7 @@ missing
 expect	PageSize=5
 expect	DualTrack=false
 expect	Learning=false
+expect	Migration=false
 expect	EventLog=false
 expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
@@ -101,6 +103,7 @@ badline
 expect	PageSize=5
 expect	DualTrack=false
 expect	Learning=false
+expect	Migration=false
 expect	EventLog=false
 unknown
 expect	PageSize=7
@@ -151,3 +154,9 @@ set	ShowFullPinyin=true
 expect	ShowFullPinyin=true
 set	ShowFullPinyin=no
 expect	ShowFullPinyin=false
+
+case	迁移开关
+set	Migration=true
+expect	Migration=true
+set	Migration=maybe
+expect	Migration=false

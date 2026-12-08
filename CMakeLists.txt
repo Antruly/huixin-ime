@@ -93,8 +93,16 @@ target_compile_definitions(huixin-replay PRIVATE
 
 install(TARGETS huixin-replay RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 冷启动迁移的解析与写入，huixin-import 与 huixin-settings 共用。
+add_library(huixin-import-core STATIC
+  tools/import_core.cpp
+  tools/import_core.h
+)
+target_compile_options(huixin-import-core PRIVATE -Wall -Wextra)
+
 # 冷启动迁移：只读现用输入法的选择史，产物写 --to 下的 learning/。
 add_executable(huixin-import tools/import.cpp)
+target_link_libraries(huixin-import PRIVATE huixin-import-core)
 target_compile_options(huixin-import PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-import RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -134,10 +142,14 @@ target_compile_options(huixin-config-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-config-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-# 设置命令行：list / get / set / reload / phrase / --selftest。
+# 设置命令行：list / get / set / reload / migrate / phrase / --selftest。
 add_executable(huixin-settings tools/settings.cpp tools/config_keys.cpp)
-target_link_libraries(huixin-settings PRIVATE huixin-core Fcitx5::Config)
+target_link_libraries(huixin-settings PRIVATE huixin-core Fcitx5::Config
+                      huixin-import-core)
 target_compile_options(huixin-settings PRIVATE -Wall -Wextra)
+# 自检要读仓库里的导入夹具。
+target_compile_definitions(huixin-settings PRIVATE
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

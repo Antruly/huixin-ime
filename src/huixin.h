@@ -132,6 +132,10 @@ private:
     /// 把本会话攒下的强信号交给全局学习，然后清空。
     void settleLearning(State *state);
 
+    /// 首启提示：迁移开关关着且还没有学习数据时，日志里给一条入口。
+    /// 只在 activate 里调，进程内最多一次。
+    void maybeHintMigration();
+
     /// 上屏记录，以及顺带判定的 retype / retract。
     /// index 为 -1 表示不是候选选中（回车原样上屏）；source 为空时
     /// 按 sentence / word 自动分。
@@ -164,6 +168,8 @@ private:
     std::uint64_t nextCommitId_ = 1;
     /// 状态栏动作。析构前要从 userInterfaceManager 注销，所以自己拿着。
     std::unique_ptr<Actions> actions_;
+    /// 首启迁移提示是否已经写过，保证一次。
+    bool migrationHintShown_ = false;
 };
 
 } // namespace huixin
