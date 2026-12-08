@@ -1,0 +1,26 @@
+#pragma once
+
+#include <string>
+
+namespace huixin {
+
+/// 一条候选。correction 标记这条候选走了敲错纠正，M3 排序要用；
+/// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身；
+/// badge 是候选标记，空串、`●`、`○`、`短语`、`模糊`、`表情`、`符号`，
+/// 由 rerank()、短语插入与表情表产出。
+/// phrase 标记这条来自用户短语表，不参与拼音打分与学习。
+/// emoji 标记这条来自表情/符号表，同样不参与拼音打分与学习。
+/// fuzzy 标记这条来自模糊音展开，永远排在精确候选之后。
+struct Candidate {
+    std::string text;
+    bool correction = false;
+    bool sentence = false;
+    std::string rule;
+    std::string source;
+    std::string badge;
+    bool phrase = false;
+    bool fuzzy = false;
+    bool emoji = false;
+};
+
+} // namespace huixin

@@ -145,11 +145,46 @@ bool contextMatches(std::string_view previous, std::string_view context0,
                context0;
 }
 
+/// 词级前文是否以 ctx 结尾。ctx 可以跨 context0 / context1 的边界。
+bool nextContextMatches(std::string_view ctx, std::string_view context0,
+                        std::string_view context1) {
+    if (ctx.empty()) {
+        return false;
+    }
+    if (context1.size() >= ctx.size()) {
+        return context1.ends_with(ctx);
+    }
+    const std::size_t rest = ctx.size() - context1.size();
+    if (context0.size() < rest) {
+        return false;
+    }
+    return context0.substr(context0.size() - rest) == ctx.substr(0, rest) &&
+           context1 == ctx.substr(rest);
+}
+
+/// 取末尾 count 个 UTF-8 码点。不足 count 时返回整段。
+std::string lastUnits(std::string_view text, std::size_t count) {
+    if (text.empty() || count == 0) {
+        return {};
+    }
+    std::size_t start = text.size();
+    for (std::size_t taken = 0; taken < count && start > 0; ++taken) {
+        std::size_t pos = start - 1;
+        while (pos > 0 &&
+               (static_cast<unsigned char>(text[pos]) & 0xC0) == 0x80) {
+            --pos;
+        }
+        start = pos;
+    }
+    return std::string(text.substr(start));
+}
+
 } // namespace
 
 bool BigramModel::load(const std::string &path) {
     rows_.clear();
     byFirst_.clear();
+    byContextLast_.clear();
     if (path.empty()) {
         return false;
     }
@@ -200,8 +235,10 @@ bool BigramModel::load(const std::string &path) {
         row.count = count;
         const std::size_t index = rows_.size();
         const std::string first(firstUnit(row.next));
+        const std::string last(lastUnits(row.context1, 1));
         rows_.push_back(std::move(row));
         byFirst_[first].push_back(index);
+        byContextLast_[last].push_back(index);
     }
     return true;
 }
@@ -233,6 +270,149 @@ double BigramModel::score(std::string_view previous,
     }
     // 次数 2 次起就已经是真实搭配；4 次封顶，避免高频虚词一家独大。
     return std::min(1.0, static_cast<double>(best) / 4.0);
+}
+
+std::vector<std::pair<std::string, std::uint64_t>>
+BigramModel::next(std::string_view ctx, std::size_t limit) const {
+    std::vector<std::pair<std::string, std::uint64_t>> result;
+    if (ctx.empty() || limit == 0 || rows_.empty()) {
+        return result;
+    }
+    struct Hit {
+        std::uint64_t count = 0;
+        /// 命中的最后一行，靠后的行新一些，同分用。
+        std::size_t order = 0;
+    };
+    // 任何命中的前文末尾都与 ctx 的末字相同，先按末字缩范围。
+    const auto bucket = byContextLast_.find(lastUnits(ctx, 1));
+    if (bucket == byContextLast_.end()) {
+        return result;
+    }
+    std::unordered_map<std::string, std::size_t> index;
+    std::vector<Hit> hits;
+    // 同一后词可能来自 3 列与 4 列两种前文，次数相加。
+    for (const std::size_t i : bucket->second) {
+        const Row &row = rows_[i];
+        if (row.count < 2 ||
+            !nextContextMatches(ctx, row.context0, row.context1)) {
+            continue;
+        }
+        const auto iter = index.find(row.next);
+        if (iter == index.end()) {
+            index.emplace(row.next, hits.size());
+            hits.push_back(Hit{row.count, i});
+        } else {
+            Hit &hit = hits[iter->second];
+            hit.count += row.count;
+            hit.order = i;
+        }
+    }
+    result.reserve(hits.size());
+    for (const auto &[word, slot] : index) {
+        result.emplace_back(word, hits[slot].count);
+    }
+    // 次数从大到小；同分按表中靠后的行优先，即最近导入的在前。
+    std::stable_sort(result.begin(), result.end(), [&](const auto &a,
+                                                       const auto &b) {
+        if (a.second != b.second) {
+            return a.second > b.second;
+        }
+        return hits[index.at(a.first)].order > hits[index.at(b.first)].order;
+    });
+    if (result.size() > limit) {
+        result.resize(limit);
+    }
+    return result;
+}
+
+namespace {
+
+struct AssocCandidate {
+    std::string text;
+    std::uint64_t count = 0;
+    /// 会话内最近使用序号；全局表为 0。
+    std::uint64_t recency = 0;
+};
+
+/// 单个上下文取候选：全局表与会话历史合并，同词取最大次数。
+std::vector<AssocCandidate>
+collectAssoc(const BigramModel *model,
+             const std::vector<SessionBigram> &history,
+             std::string_view ctx) {
+    std::vector<AssocCandidate> merged;
+    std::unordered_map<std::string, std::size_t> index;
+    const auto put = [&](const std::string &word, std::uint64_t count,
+                         std::uint64_t recency) {
+        if (word.empty() || count < 2) {
+            return;
+        }
+        const auto iter = index.find(word);
+        if (iter == index.end()) {
+            index.emplace(word, merged.size());
+            merged.push_back(AssocCandidate{word, count, recency});
+            return;
+        }
+        AssocCandidate &slot = merged[iter->second];
+        slot.count = std::max(slot.count, count);
+        slot.recency = std::max(slot.recency, recency);
+    };
+    if (model) {
+        for (const auto &[word, count] : model->next(ctx, kAssocLimit * 4)) {
+            put(word, count, 0);
+        }
+    }
+    std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>>
+        session;
+    for (const auto &pair : history) {
+        if (pair.previous.empty() || !pair.previous.ends_with(ctx)) {
+            continue;
+        }
+        auto &slot = session[pair.next];
+        ++slot.first;
+        slot.second = std::max(slot.second, pair.sequence);
+    }
+    for (const auto &[word, slot] : session) {
+        put(word, slot.first, slot.second);
+    }
+    std::stable_sort(merged.begin(), merged.end(),
+                     [](const AssocCandidate &a, const AssocCandidate &b) {
+                         if (a.count != b.count) {
+                             return a.count > b.count;
+                         }
+                         return a.recency > b.recency;
+                     });
+    return merged;
+}
+
+} // namespace
+
+std::vector<std::string>
+suggestAssoc(const BigramModel *model,
+             const std::vector<SessionBigram> &history,
+             std::string_view context, std::size_t limit) {
+    std::vector<std::string> out;
+    if (context.empty() || limit == 0) {
+        return out;
+    }
+    std::vector<std::string> seen;
+    const auto take = [&](std::string_view ctx) {
+        for (auto &item : collectAssoc(model, history, ctx)) {
+            if (out.size() >= limit) {
+                return;
+            }
+            if (std::find(seen.begin(), seen.end(), item.text) != seen.end()) {
+                continue;
+            }
+            seen.push_back(item.text);
+            out.push_back(std::move(item.text));
+        }
+    };
+    // 最后一个字优先，命中不足再退到两个字。
+    take(lastUnits(context, 1));
+    if (out.size() < limit) {
+        take(lastUnits(context, 2));
+    }
+    return out;
 }
 
 SourceKind classifySource(std::string_view keys, std::size_t textChars,
