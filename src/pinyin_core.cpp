@@ -143,7 +143,7 @@ bool hasCorrection(const libime::SentenceResult &result) {
 
 } // namespace
 
-PinyinCore::PinyinCore() {
+PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     const auto dictPath =
         firstExisting(kDictPaths, std::size(kDictPaths));
     if (dictPath.empty()) {
@@ -184,7 +184,7 @@ PinyinCore::PinyinCore() {
 PinyinCore::~PinyinCore() = default;
 
 void PinyinCore::loadBigram() {
-    const std::string root = dataHome();
+    const std::string root = dataRoot_.empty() ? dataHome() : dataRoot_;
     if (root.empty()) {
         bigram_.reset();
         return;

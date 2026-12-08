@@ -126,6 +126,9 @@ std::string canonicalKey(const std::string &key) {
     if (name == "punctuation") {
         return "Punctuation";
     }
+    if (name == "assoc") {
+        return "Assoc";
+    }
     return {};
 }
 
@@ -195,6 +198,10 @@ bool readKey(const huixin::HuixinConfig &config, const std::string &key,
     }
     if (name == "punctuation") {
         out = config.Punctuation.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "assoc") {
+        out = config.Assoc.value() ? "true" : "false";
         return true;
     }
     return false;

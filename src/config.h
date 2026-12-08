@@ -34,6 +34,11 @@ FCITX_CONFIGURATION(
         this, "Punctuation", "中文标点", true, {}, {},
         fcitx::ToolTipAnnotation("打开后中文状态下打 , . ? ! ; : ( ) [ ] "
                                  "输出全角标点；Shift + 同键仍输出半角。默认开。")};
+    ToolTipBool Assoc{
+        this, "Assoc", "联想下一词", false, {}, {},
+        fcitx::ToolTipAnnotation(
+            "上屏后按上文列出几条下一词，带「联想」标记；按字母、退格、"
+            "Esc、空格、回车或失焦即收起。词对来自学习数据，默认关。")};
     ToolTipBool FuzzyZhiChiShi{
         this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
         fcitx::ToolTipAnnotation(

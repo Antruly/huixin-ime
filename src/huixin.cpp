@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -42,6 +43,24 @@ constexpr auto kRetractWindow = std::chrono::seconds(5);
 
 /// 与会话层同一个空闲上限；超了就算换会话。
 constexpr auto kLearnIdle = std::chrono::minutes(5);
+
+/// 一次上屏后最多链式联想两跳。
+constexpr std::size_t kAssocMaxHops = 2;
+
+/// 会话内词对最多留这么多条，长会话不无限涨。
+constexpr std::size_t kAssocHistoryMax = 256;
+
+/// 记一条会话词对，超上限从最旧的开始丢。
+void pushAssocPair(State *state, const std::string &next) {
+    if (!state->assocPrev.empty()) {
+        state->assocHistory.push_back(
+            SessionBigram{state->assocPrev, next, ++state->assocSeq});
+        if (state->assocHistory.size() > kAssocHistoryMax) {
+            state->assocHistory.erase(state->assocHistory.begin());
+        }
+    }
+    state->assocPrev = next;
+}
 
 /// 密码框一个字段都不记；其他客户端照常。
 bool loggable(const fcitx::InputContext *inputContext) {
@@ -94,9 +113,10 @@ class HuixinCandidateWord final : public fcitx::CandidateWord {
 public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
                         fcitx::Text text, bool correction,
-                        const std::string &badge)
+                        const std::string &badge, bool assoc = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
-          state_(state), index_(index), correction_(correction) {
+          state_(state), index_(index), correction_(correction),
+          assoc_(assoc) {
         // 标记显示在候选序号位置。空串保持默认，不设。
         if (!badge.empty()) {
             setCustomLabel(fcitx::Text(badge));
@@ -104,6 +124,10 @@ public:
     }
 
     void select(fcitx::InputContext *inputContext) const override {
+        if (assoc_) {
+            engine_->commitAssoc(inputContext, state_, index_);
+            return;
+        }
         engine_->commitCandidate(inputContext, state_, index_);
     }
 
@@ -115,6 +139,7 @@ private:
     State *state_;
     std::size_t index_;
     bool correction_;
+    bool assoc_;
 };
 
 } // namespace
@@ -274,6 +299,14 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     state->session()->clear();
     state->session()->resetSession();
     state->resetLogState();
+    // 联想随失焦收起，会话内词对也一并清掉。
+    state->assocActive = false;
+    state->assocCtx.clear();
+    state->assocWords.clear();
+    state->assocHistory.clear();
+    state->assocPrev.clear();
+    state->assocSeq = 0;
+    state->assocHops = 0;
     inputContext->inputPanel().reset();
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -297,6 +330,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                              std::size_t index) {
     // 数字键、候选点击都走这里。回车原样上屏在 keyEvent 里单独处理。
     auto *session = state->session();
+    state->assocActive = false;
 
     // select 之后候选缓存会失效，日志要的字段先取下来。
     const std::string keys = session->keys();
@@ -346,7 +380,76 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         learner_->noteCommit();
     }
     state->composing = false;
+    // 会话词对：上一次上屏按词级追加，供会话内联想用。
+    if (!text.empty()) {
+        pushAssocPair(state, text);
+    }
+    state->assocHops = 0;
+    if (startAssoc(inputContext, state, text)) {
+        return;
+    }
     updateUI(inputContext);
+}
+
+void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
+                         std::size_t index) {
+    // 数字键、候选点击走同一条路；越界当没点。
+    if (!state->assocActive || index >= state->assocWords.size()) {
+        return;
+    }
+    const std::string word = state->assocWords[index];
+    const std::string ctx = state->assocCtx;
+    const bool logging = eventLog_.enabled() && loggable(inputContext);
+    if (!word.empty()) {
+        inputContext->commitString(word);
+    }
+    if (logging && !word.empty()) {
+        // 联想选择只记日志，不产学习信号。
+        LogEvent commit;
+        commit.kind = LogEvent::Kind::Commit;
+        commit.id = nextCommitId_++;
+        commit.app = inputContext->program();
+        commit.pinyin = ctx;
+        commit.text = word;
+        commit.index = static_cast<std::int64_t>(index);
+        commit.source = "assoc";
+        commit.cap = capabilityLabel(inputContext);
+        eventLog_.push(std::move(commit));
+    }
+    state->assocActive = false;
+    if (word.empty()) {
+        updateUI(inputContext);
+        return;
+    }
+    // 联想上屏不算一次选词：不让后面的退格误判成撤回。
+    state->hasLastCommit = false;
+    state->retractPending = false;
+    // 词对进会话历史，链式联想从这里查。
+    pushAssocPair(state, word);
+    ++state->assocHops;
+    if (state->assocHops < kAssocMaxHops &&
+        startAssoc(inputContext, state, word)) {
+        return;
+    }
+    updateUI(inputContext);
+}
+
+bool Engine::startAssoc(fcitx::InputContext *inputContext, State *state,
+                        const std::string &text) {
+    // 联想只在明文框、缓冲为空、开关打开时出现。
+    if (!config_.Assoc.value() || !loggable(inputContext) || text.empty()) {
+        return false;
+    }
+    const auto words = suggestAssoc(core_.bigram(), state->assocHistory,
+                                    text);
+    if (words.empty()) {
+        return false;
+    }
+    state->assocWords = words;
+    state->assocCtx = text;
+    state->assocActive = true;
+    updateUI(inputContext);
+    return true;
 }
 
 void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
@@ -419,6 +522,25 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
     auto &panel = inputContext->inputPanel();
     panel.reset();
 
+    // 联想：缓冲为空，只放候选，不设 preedit。选择走 commitAssoc。
+    if (state->assocActive && session->empty() && !state->assocWords.empty()) {
+        auto list = std::make_unique<fcitx::CommonCandidateList>();
+        // 联想一行一条，不按设置页的页大小拆页。
+        list->setPageSize(static_cast<int>(state->assocWords.size()));
+        list->setSelectionKey(selectionKeys());
+        for (std::size_t i = 0; i < state->assocWords.size(); ++i) {
+            list->append<HuixinCandidateWord>(
+                this, state, i, fcitx::Text(state->assocWords[i]), false,
+                std::string("联想"), true);
+        }
+        list->setGlobalCursorIndex(0);
+        panel.setCandidateList(std::move(list));
+        inputContext->updatePreedit();
+        inputContext->updateUserInterface(
+            fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
+
     if (!session->empty()) {
         const auto preedit = session->preedit();
         if (!preedit.empty()) {
@@ -464,9 +586,21 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 重开之前把上一段会话的强信号交给学习。
     const auto now = std::chrono::steady_clock::now();
     const std::string program = inputContext->program();
-    if (learner_ && loggable(inputContext) && state->learnSeen &&
-        (program != state->learnApp || now - state->learnLastKey >= kLearnIdle)) {
+    const bool newSession =
+        state->learnSeen &&
+        (program != state->learnApp || now - state->learnLastKey >= kLearnIdle);
+    if (learner_ && loggable(inputContext) && newSession) {
         settleLearning(state);
+    }
+    if (newSession) {
+        // 联想词对按会话攒：换应用或空闲超时也一并清掉。
+        state->assocHistory.clear();
+        state->assocPrev.clear();
+        state->assocSeq = 0;
+        state->assocActive = false;
+        state->assocWords.clear();
+        // 面板若还挂着上一会话的联想，立刻收掉。
+        updateUI(inputContext);
     }
     state->learnApp = program;
     state->learnLastKey = now;
@@ -531,6 +665,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     const bool logging = eventLog_.enabled() && loggable(inputContext);
 
     if (key.check(FcitxKey_Escape)) {
+        // 联想开着时，Esc 先收起候选，键照原样交给应用。
+        if (state->assocActive) {
+            state->assocActive = false;
+            state->assocWords.clear();
+            updateUI(inputContext);
+        }
         if (session->empty()) {
             return;
         }
@@ -545,6 +685,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     if (key.check(FcitxKey_BackSpace)) {
         if (session->empty()) {
+            // 联想开着时，退格先收起候选；键照原样交给应用删字。
+            if (state->assocActive) {
+                state->assocActive = false;
+                state->assocWords.clear();
+                updateUI(inputContext);
+            }
             // 缓冲是空的，这一下删的是上次上屏的字。先挂起，等下次上屏定性。
             if (logging && state->hasLastCommit &&
                 now - state->lastCommitAt <= kRetractWindow) {
@@ -572,6 +718,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 // 复用候选上屏，日志与学习信号照常记。
                 commitCandidate(inputContext, state, 0);
             }
+            if (state->assocActive) {
+                state->assocActive = false;
+                state->assocWords.clear();
+                updateUI(inputContext);
+            }
             inputContext->commitString(hit->text);
             keyEvent.filterAndAccept();
             return;
@@ -582,7 +733,10 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 否则 - / = 照常交给应用。[ ] 只在标点开关关着时走到这里。
     {
         auto candidateList = inputContext->inputPanel().candidateList();
-        if (candidateList && !candidateList->empty() && !session->empty()) {
+        const bool pageableList =
+            candidateList && !candidateList->empty() &&
+            (!session->empty() || state->assocActive);
+        if (pageableList) {
             auto *pageable = candidateList->toPageable();
             if (pageable) {
                 const bool prevKey = key.check(FcitxKey_minus) ||
@@ -612,7 +766,10 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     const int index = selectionIndex(key);
     if (index >= 0) {
         auto candidateList = inputContext->inputPanel().candidateList();
-        if (!candidateList || candidateList->empty() || session->empty()) {
+        const bool selectable =
+            candidateList && !candidateList->empty() &&
+            (!session->empty() || state->assocActive);
+        if (!selectable) {
             return; // 没候选就别吞数字键
         }
         // candidate() 的 i 是页内下标，翻页后自然就选当前页。
@@ -625,6 +782,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     if (key.check(FcitxKey_space)) {
+        // 空格收起联想，照常交给应用。
+        if (state->assocActive) {
+            state->assocActive = false;
+            state->assocWords.clear();
+            updateUI(inputContext);
+            return;
+        }
         if (session->empty()) {
             return;
         }
@@ -642,6 +806,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     if (key.check(FcitxKey_Return) || key.check(FcitxKey_KP_Enter)) {
+        // 回车也不选联想：收起候选，原样交给应用。
+        if (state->assocActive) {
+            state->assocActive = false;
+            state->assocWords.clear();
+            updateUI(inputContext);
+            return;
+        }
         if (session->empty()) {
             return; // 空缓冲不吞回车
         }
@@ -663,6 +834,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     const char letter = letterOf(key);
     if (letter != 0) {
+        // 字母键收起联想，缓冲从空开始。
+        if (state->assocActive) {
+            state->assocActive = false;
+            state->assocWords.clear();
+            updateUI(inputContext);
+        }
         if (session->empty()) {
             state->composeStart = std::chrono::steady_clock::now();
             state->composing = true;

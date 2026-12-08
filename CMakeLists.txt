@@ -165,6 +165,13 @@ target_compile_options(huixin-phrase-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-phrase-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 联想探针：自造 build/ 下的临时 ngram，断言上屏后的下一词与链式查询。
+add_executable(huixin-assoc-probe tools/assoc_probe.cpp)
+target_link_libraries(huixin-assoc-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-assoc-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-assoc-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 # fcitx5 用文件名当插件 ID，必须叫 huixin.conf（不能是 huixin-addon.conf）
