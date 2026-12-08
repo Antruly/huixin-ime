@@ -15,6 +15,17 @@
 
 ## 实现要点
 
+### 0. 构建依赖（先做，否则后面全白搭）
+
+- `CMakeLists.txt`：`find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets DBus)`，
+  `huixin-panel` 目标开 `CMAKE_AUTOMOC ON`、链 `Qt5::Widgets` `Qt5::DBus`，`install()` 到 `/usr/bin`。
+  主 addon、探针都不许链 Qt；Qt 缺了只在 configure 阶段报错，不许静默跳过 panel。
+- CI（`.github/workflows/ci.yml`）：`apt-get install` 那行加 `qtbase5-dev`（22.04/24.04 都有）。
+- 本机已把 Qt 5.15 的头文件、cmake 配置、qmake/moc/uic 放进
+  `~/.local/opt/huixin-deps/usr`，`scripts/build.sh` 的本地前缀会自动带上；
+  **不要** `apt install`，不要改 `/usr`。
+- CPack：deb 的 `Depends` 补 `libqt5widgets5`、`libqt5dbus5`（22.04/24.04 包名一致）。
+
 ### 1. 新程序 `tools/panel/` → 安装为 `/usr/bin/huixin-panel`
 
 - `main.cpp`：解析 `--toggle` / `--show` / `--hide` / `--selftest` / `--reset-position`
@@ -65,3 +76,4 @@ autostart、两个 tsv）、`check-deb` 的 `total=` 行；`docs/PLAN.md` 与 `R
 4. `./scripts/check-deb.sh <deb>` 25/25，且 deb 内含 panel 与 autostart
 5. `VERSION` 第三位已 +1
 6. PR 正文含上述原始输出与 `docs/verification/b8.md`
+7. CI 四项绿（22.04/24.04 都要装 `qtbase5-dev` 后编过、deb 里有 panel）
