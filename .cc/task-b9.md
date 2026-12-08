@@ -14,16 +14,21 @@
 
 ## 实现要点
 
-### 1. 数据 `src/assoc.{h,cpp}`
+### 1. 数据：复用 `BigramModel`，不另建读盘的表
+
+`src/session_rank.h` 里的 `BigramModel` 已经加载 `~/.local/share/huixin/learning/ngram.tsv`
+（`huixin-import` 从 `user-ngram.tsv` 生成的产物，3 列 unigram 前文 / 4 列 bigram 前文），引擎里已有实例。
+**不要新建 `AssocTable` 再读一遍盘**，直接给它加反查：
 
 ```cpp
-class AssocTable {
-public:
-    bool load(const std::string &ngramPath);   // user-ngram.tsv，缺文件即关闭
-    std::vector<std::pair<std::string,int>> next(std::string_view ctx, int limit) const;
-    void note(std::string_view ctx, std::string_view word);  // 会话内 bigram
-};
+// src/session_rank.h，BigramModel 内
+/// 前文 ctx 之后次数 ≥2 的后词，按次数从大到小。
+std::vector<std::pair<std::string, std::uint64_t>>
+next(std::string_view ctx, std::size_t limit) const;
 ```
+
+- 运行时只有 `learning/ngram.tsv`，没有 `user-ngram.tsv`；缺文件 / 空表即联想关闭，不报错
+- 会话内 bigram（本次上屏历史）在 `State` 里单独攒，不进这张表、不落盘
 
 - 上下文取上屏文本的**最后 1–2 个字**（1 字优先，命中不足再退到 2 字）
 - 只保留出现次数 ≥2 的组合；同分按最近使用优先
