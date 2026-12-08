@@ -1,6 +1,8 @@
 #pragma once
 
+#include "candidate.h"
 #include "correction.h"
+#include "emoji_table.h"
 #include "fuzzy.h"
 #include "phrase_table.h"
 #include "session_rank.h"
@@ -18,22 +20,6 @@ class PinyinIME;
 } // namespace libime
 
 namespace huixin {
-
-/// 一条候选。correction 标记这条候选走了敲错纠正，M3 排序要用；
-/// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身；
-/// badge 是候选标记，空串、`●`、`○`、`短语`、`模糊`，由 rerank() 与短语插入产出。
-/// phrase 标记这条来自用户短语表，不参与拼音打分与学习。
-/// fuzzy 标记这条来自模糊音展开，永远排在精确候选之后。
-struct Candidate {
-    std::string text;
-    bool correction = false;
-    bool sentence = false;
-    std::string rule;
-    std::string source;
-    std::string badge;
-    bool phrase = false;
-    bool fuzzy = false;
-};
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
@@ -58,10 +44,14 @@ public:
 
     const BigramModel *bigram() const { return bigram_.get(); }
 
+    /// 表情/符号表，启动时读一次；文件缺失时表为空。
+    const EmojiTable *emoji() const { return &emoji_; }
+
 private:
     std::shared_ptr<libime::PinyinIME> ime_;
     Corrector corrector_;
     std::shared_ptr<const BigramModel> bigram_;
+    EmojiTable emoji_;
 };
 
 /// 一个输入框一个拼音缓冲与一份会话排序器。
@@ -153,6 +143,18 @@ public:
     const PhraseTable *phrases() const { return phrases_; }
     std::uint64_t phraseGeneration() const { return phraseGeneration_; }
 
+    /// 表情/符号表；空指针表示功能关闭。
+    /// 与短语同层，排在拼音候选之前；短语又排在表情之前。
+    /// 只在按键串以 `v` 开头时查一次，不参与 session_rank 的加权与学习。
+    void setEmoji(const EmojiTable *table) {
+        if (emoji_ == table) {
+            return;
+        }
+        emoji_ = table;
+        cacheValid_ = false;
+    }
+    const EmojiTable *emojiTable() const { return emoji_; }
+
     /// 双轨展示：本会话最优与通用最优各占一条。默认关。
     void setDualTrack(bool enabled) {
         if (dualTrack_ == enabled) {
@@ -186,8 +188,9 @@ private:
                      std::vector<Candidate> &out) const;
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
-    /// 把短语候选按顺序插到最前；与已有同文本候选去重。
-    void insertPhrases(const std::vector<std::string> &texts) const;
+    /// 把短语与表情/符号候选按给定顺序插到最前；与已有同文本候选去重。
+    /// 传入顺序决定展示顺序，调用方保证短语在表情之前。
+    void insertWhole(const std::vector<Candidate> &whole) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;
@@ -199,6 +202,7 @@ private:
     SessionTracker tracker_;
     const PhraseTable *phrases_ = nullptr;
     std::uint64_t phraseGeneration_ = 0;
+    const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
     bool dualTrack_ = false;
     FuzzyOptions fuzzy_;

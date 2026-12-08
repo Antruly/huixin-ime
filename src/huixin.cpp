@@ -124,6 +124,8 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
                                                &core->corrector())) {
     session_->setDualTrack(dualTrack);
     session_->setPageSize(pageSize);
+    // 表情/符号表全进程一份，只在启动时读盘。
+    session_->setEmoji(core->emoji());
     if (const BigramModel *bigram = core->bigram()) {
         session_->setContextLookup(
             [bigram](std::string_view previous, std::string_view candidate) {
@@ -306,6 +308,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     bool corrected = false;
     bool sentence = false;
     bool phrase = false;
+    bool emoji = false;
     if (logging) {
         const auto &candidates = session->candidates();
         for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
@@ -315,6 +318,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
             corrected = candidates[index].correction;
             sentence = candidates[index].sentence;
             phrase = candidates[index].phrase;
+            emoji = candidates[index].emoji;
         }
     }
 
@@ -338,9 +342,15 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     session->clear();
 
     if (logging && !text.empty()) {
+        // 表情/符号走另一套候选通道，日志记 emoji，回放按 other 单列。
+        std::string_view origin;
+        if (phrase) {
+            origin = "phrase";
+        } else if (emoji) {
+            origin = "emoji";
+        }
         logCommit(inputContext, state, index, text, keys, pinyin, top,
-                  corrected, sentence,
-                  phrase ? std::string_view("phrase") : std::string_view());
+                  corrected, sentence, origin);
     }
     if (learner_ && loggable(inputContext)) {
         learner_->noteCommit();

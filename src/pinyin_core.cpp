@@ -82,13 +82,22 @@ constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 /// originIndex_ 里表示「这条来自用户短语表」。
 constexpr std::size_t kPhraseItem = static_cast<std::size_t>(-2);
 
+/// originIndex_ 里表示「这条来自表情/符号表」。
+constexpr std::size_t kEmojiItem = static_cast<std::size_t>(-3);
+
 /// 一次按键最多展示几条短语候选。同缩写多行一般只有几条，
 /// 上限只防文件被写坏时候选列表无限长。
 constexpr std::size_t kMaxPhraseCandidates = 20;
 
+/// 一次按键最多展示几条表情/符号候选。符号组一行几十个，留够。
+constexpr std::size_t kMaxEmojiCandidates = 64;
+
 /// 短语候选的固定分。高于拼音候选的任何可能得分，只用来标记，
 /// 不参与排序器对所有拼音候选的相对顺序。
 constexpr double kPhraseScore = 1000.0;
+
+/// 表情/符号候选的固定分，略低于短语，仍高于任何拼音候选。
+constexpr double kEmojiScore = 900.0;
 
 /// 双轨下会话最优要压过通用最优所需的最小 B_sess。
 constexpr double kDualMinSession = 0.25;
@@ -179,6 +188,14 @@ PinyinCore::PinyinCore() {
         ime_.reset();
     }
     loadBigram();
+    // 表情/符号表只在启动时读一次，按键路径上不碰文件。
+    emoji_.load(defaultEmojiPath());
+    emoji_.load(defaultSymbolsPath());
+    if (emoji_.enabled()) {
+        FCITX_INFO() << "huixin: 表情 " << emoji_.size() << " 条，符号 "
+                     << emoji_.symbolCount() << " 条，坏行 "
+                     << emoji_.badLines();
+    }
 }
 
 PinyinCore::~PinyinCore() = default;
@@ -500,12 +517,52 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         base_ = cache_;
         rerank();
         cacheValid_ = true;
-        // 短语在重排之后插：拼音候选之间的相对顺序完全不受影响。
+        // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
+        // 两者同一层，短语在前、表情在后。
+        std::vector<Candidate> whole;
         if (phrases_ && !keys_.empty()) {
             const auto texts = phrases_->match(keys_);
-            if (!texts.empty()) {
-                insertPhrases(texts);
+            for (const auto &text : texts) {
+                if (whole.size() >= kMaxPhraseCandidates) {
+                    break;
+                }
+                if (text.empty() ||
+                    std::find_if(whole.begin(), whole.end(),
+                                 [&text](const Candidate &candidate) {
+                                     return candidate.text == text;
+                                 }) != whole.end()) {
+                    continue;
+                }
+                Candidate candidate;
+                candidate.text = text;
+                candidate.source = keys_;
+                candidate.badge = "短语";
+                candidate.phrase = true;
+                whole.push_back(std::move(candidate));
             }
+        }
+        if (emoji_ && keys_.size() > 1 && keys_[0] == 'v') {
+            // 符号别名优先于表情别名；同一文本只留第一条。
+            std::size_t emojiCount = 0;
+            for (const bool symbolsOnly : {true, false}) {
+                for (auto &candidate : emoji_->lookup(keys_, symbolsOnly)) {
+                    if (emojiCount >= kMaxEmojiCandidates) {
+                        break;
+                    }
+                    const bool duplicate =
+                        std::find_if(whole.begin(), whole.end(),
+                                     [&candidate](const Candidate &other) {
+                                         return other.text == candidate.text;
+                                     }) != whole.end();
+                    if (!duplicate) {
+                        whole.push_back(std::move(candidate));
+                        ++emojiCount;
+                    }
+                }
+            }
+        }
+        if (!whole.empty()) {
+            insertWhole(whole);
         }
     }
     return cache_;
@@ -632,23 +689,11 @@ void PinyinSession::rerank() const {
     ranked_ = std::move(reorderedScores);
 }
 
-void PinyinSession::insertPhrases(const std::vector<std::string> &texts) const {
+void PinyinSession::insertWhole(const std::vector<Candidate> &whole) const {
     // rerank() 会整体重建 cache_ / originIndex_ / ranked_，
     // 所以这里只做「重排后再插」的最后一步。学习关闭时 rerank() 直接返回，
-    // 缓存还是基础顺序，这时同样安全：短语永远在最前。
-    std::vector<std::string> unique;
-    unique.reserve(texts.size());
-    for (const auto &text : texts) {
-        if (unique.size() >= kMaxPhraseCandidates) {
-            break;
-        }
-        if (text.empty() ||
-            std::find(unique.begin(), unique.end(), text) != unique.end()) {
-            continue;
-        }
-        unique.push_back(text);
-    }
-    if (unique.empty()) {
+    // 缓存还是基础顺序，这时同样安全：整段候选永远在最前。
+    if (whole.empty()) {
         return;
     }
 
@@ -661,8 +706,12 @@ void PinyinSession::insertPhrases(const std::vector<std::string> &texts) const {
     keptOrigin.reserve(cache_.size());
     keptScores.reserve(cache_.size());
     for (std::size_t i = 0; i < cache_.size(); ++i) {
-        if (std::find(unique.begin(), unique.end(), cache_[i].text) !=
-            unique.end()) {
+        const bool duplicate =
+            std::find_if(whole.begin(), whole.end(),
+                         [this, i](const Candidate &candidate) {
+                             return candidate.text == cache_[i].text;
+                         }) != whole.end();
+        if (duplicate) {
             continue;
         }
         kept.push_back(cache_[i]);
@@ -670,37 +719,34 @@ void PinyinSession::insertPhrases(const std::vector<std::string> &texts) const {
         keptScores.push_back(i < ranked_.size() ? ranked_[i] : RankedIndex{});
     }
 
-    std::vector<Candidate> phrases;
-    std::vector<std::size_t> phraseOrigin;
-    std::vector<RankedIndex> phraseScores;
-    phrases.reserve(unique.size());
-    phraseOrigin.reserve(unique.size());
-    phraseScores.reserve(unique.size());
-    for (const auto &text : unique) {
-        Candidate candidate;
-        candidate.text = text;
-        candidate.source = keys_;
-        candidate.badge = "短语";
-        candidate.phrase = true;
-        phrases.push_back(std::move(candidate));
-        phraseOrigin.push_back(kPhraseItem);
+    std::vector<Candidate> front = whole;
+    std::vector<std::size_t> frontOrigin;
+    std::vector<RankedIndex> frontScores;
+    frontOrigin.reserve(front.size());
+    frontScores.reserve(front.size());
+    for (const auto &candidate : front) {
+        frontOrigin.push_back(candidate.emoji ? kEmojiItem : kPhraseItem);
 
         RankedIndex score;
-        score.baseIndex = kPhraseItem;
-        score.score = kPhraseScore;
-        score.base = kPhraseScore;
-        phraseScores.push_back(score);
+        score.baseIndex = frontOrigin.back();
+        score.score = candidate.emoji ? kEmojiScore : kPhraseScore;
+        score.base = score.score;
+        frontScores.push_back(score);
     }
 
-    phraseCount_ = phrases.size();
-    phrases.insert(phrases.end(), kept.begin(), kept.end());
-    phraseOrigin.insert(phraseOrigin.end(), keptOrigin.begin(),
-                        keptOrigin.end());
-    phraseScores.insert(phraseScores.end(), keptScores.begin(),
-                        keptScores.end());
-    cache_ = std::move(phrases);
-    originIndex_ = std::move(phraseOrigin);
-    ranked_ = std::move(phraseScores);
+    phraseCount_ = static_cast<std::size_t>(
+        std::count_if(front.begin(), front.end(),
+                      [](const Candidate &candidate) {
+                          return candidate.phrase;
+                      }));
+    front.insert(front.end(), kept.begin(), kept.end());
+    frontOrigin.insert(frontOrigin.end(), keptOrigin.begin(),
+                       keptOrigin.end());
+    frontScores.insert(frontScores.end(), keptScores.begin(),
+                       keptScores.end());
+    cache_ = std::move(front);
+    originIndex_ = std::move(frontOrigin);
+    ranked_ = std::move(frontScores);
 }
 
 bool PinyinSession::decodesTarget(std::string_view target) const {
@@ -749,9 +795,10 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     const bool corrected = cache_[idx].correction;
     const bool sentence = cache_[idx].sentence;
     const bool phrase = cache_[idx].phrase;
+    const bool emoji = cache_[idx].emoji;
     bool done = true;
-    if (origin == kPhraseItem) {
-        // 短语整段上屏，不改拼音缓冲；由调用方在整段结束后清掉。
+    if (origin == kPhraseItem || origin == kEmojiItem) {
+        // 短语、表情、符号整段上屏，不改拼音缓冲；由调用方在整段结束后清掉。
         text = cache_[idx].text;
     } else if (origin != kCorrectionItem) {
         context_->select(origin);
@@ -782,8 +829,8 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (complete) {
         *complete = done;
     }
-    // 部分上屏不算一次选词证据，只有整段选完才记。短语不进学习。
-    if (learning_ && done && !text.empty() && !phrase) {
+    // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习。
+    if (learning_ && done && !text.empty() && !phrase && !emoji) {
         tracker_.noteCommit(text, chosenKeys,
                             classifySource(chosenKeys,
                                            utf8CharCount(text), corrected,
