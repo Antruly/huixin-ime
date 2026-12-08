@@ -30,6 +30,10 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> EventLog{this, "EventLog", "事件日志", false};
     fcitx::Option<bool> ClearLearning{this, "ClearLearning", "清空学习数据",
                                       false};
+    ToolTipBool Punctuation{
+        this, "Punctuation", "中文标点", true, {}, {},
+        fcitx::ToolTipAnnotation("打开后中文状态下打 , . ? ! ; : ( ) [ ] "
+                                 "输出全角标点；Shift + 同键仍输出半角。默认开。")};
     ToolTipBool FuzzyZhiChiShi{
         this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
         fcitx::ToolTipAnnotation(

@@ -48,6 +48,8 @@ add_library(huixin-core STATIC
   src/phrase_table.h
   src/pinyin_core.cpp
   src/pinyin_core.h
+  src/punctuation.cpp
+  src/punctuation.h
   src/session_rank.cpp
   src/session_rank.h
 )
@@ -148,6 +150,13 @@ install(TARGETS huixin-fuzzy-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_executable(huixin-paging-probe tools/paging_probe.cpp)
 target_link_libraries(huixin-paging-probe PRIVATE Fcitx5::Core)
 target_compile_options(huixin-paging-probe PRIVATE -Wall -Wextra)
+
+# 中文标点探针：逐键断言激活 / 未激活、缓冲空 / 非空、Shift 与修饰键。
+add_executable(huixin-punct-probe tools/punct_probe.cpp)
+target_link_libraries(huixin-punct-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-punct-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-punct-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 用户短语探针：--file，自造临时表，断言解析、命中、热重载与候选插入。
 add_executable(huixin-phrase-probe tools/phrase_probe.cpp)
