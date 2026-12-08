@@ -55,6 +55,8 @@ add_library(huixin-core STATIC
   src/punctuation.h
   src/session_rank.cpp
   src/session_rank.h
+  src/shuangpin.cpp
+  src/shuangpin.h
 )
 target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
                       Threads::Threads)
@@ -185,6 +187,13 @@ target_compile_definitions(huixin-emoji-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-emoji-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 双拼解码探针：三套方案各验 20+ 个音节，含零声母、zh/ch/sh、er。
+add_executable(huixin-shuangpin-probe tools/shuangpin_probe.cpp)
+target_link_libraries(huixin-shuangpin-probe PRIVATE huixin-core)
+target_compile_options(huixin-shuangpin-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-shuangpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
