@@ -9,41 +9,73 @@
 - **不许碰用户桌面**：不要执行 `fcitx5` / `fcitx5 -rd` / `fcitx5-remote` / `dpkg -i` / `apt` / `systemctl`，
   不要改 `~/.config/fcitx5/`。
 - **不许 git commit / push / 开 PR / 合 PR**。
-- 动作回调里不许阻塞：`xdg-open` 之类用 `fork` + `exec`，不 `system()`，不等待。
+- 动作回调里不许阻塞：`xdg-open` 之类用 `fork` + `exec`，不 `system()`，不等待子进程。
+- `keyEvent` 里不做文件 IO、不做大分配。
 - 动 `src/`、`data/`、`CMakeLists.txt` 必须把 `VERSION` 第三位 +1。
+- 只用两个 CI 发行版都有的接口：22.04 是 fcitx5 **5.0.14**，24.04 是 **5.1.7**，本机头文件是 5.1.22。
+  头文件里带 `@since 5.1.x` 的接口一律不许用（`grep -rn "@since 5.1" 头文件目录` 自查）。
 
-## 实现要点
-
-### 1. 动作注册
-
-`Engine` 继承 `fcitx::AddonInstance` 的部分已存在；在 `actions()` 里返回 `std::vector<fcitx::Action>`：
+## 已核实的接口（本机 5.1.22 头文件，已用 `g++ -fsyntax-only` 编过）
 
 ```cpp
-fcitx::Action{ "huixin-settings", "会心：设置", [this]{ openConfigTool(); } }
+#include <fcitx/action.h>
+#include <fcitx/instance.h>
+#include <fcitx/inputcontext.h>
+#include <fcitx/userinterfacemanager.h>
+
+auto action = std::make_unique<fcitx::SimpleAction>();
+action->setShortText("符号");
+action->setLongText("插入常用符号");
+action->connect<fcitx::SimpleAction::Activated>(
+    [](fcitx::InputContext *ic) {
+        if (!ic) return;
+        ic->commitString("，。？！");
+    });
+instance->userInterfaceManager().registerAction("huixin-symbols", action.get());
 ```
 
-- 名字统一 `huixin-` 前缀
-- 表情/符号动作要在当前输入上下文里**直接上屏**（不弹新窗口）：取 `instance_->mostRecentInputContext()`，为空则忽略
+- **没有** `AddonInstance::actions()`；**没有** `fcitx::Action{名字, 标签, 回调}` 这种构造
+  （`Action` 只有默认构造，`setName` 是私有）。注册只有一条路：`SimpleAction` + `registerAction(name, ptr)`。
+- 析构前 `instance->userInterfaceManager().unregisterAction(action)`。
+- 取上下文：`instance->mostRecentInputContext()`（可能为空）；上屏：`ic->commitString(text)`。
+- 判键：`key.check(FcitxKey_semicolon, fcitx::KeyStates(fcitx::KeyState::Ctrl))`，
+  `Ctrl+.` 用 `FcitxKey_period`；写在 `keyEvent` 里，只在缓冲为空时判，别抢正常输入。
+- **不许用** `fcitx::Action::setHotkey`：头文件写的是 `@since 5.1.11`，22.04 / 24.04 都没有。
+- `data/huixin.conf` 是输入法条目（Name/Icon/Label/LangCode/Addon/Configurable），不是插件配置，
+  快捷键不写在这里。
+- 模糊音开关用现成的 `HuixinConfig`：`FuzzyZhiChiShi` / `FuzzyNL` / `FuzzyNasal` 三项一起翻，
+  改完调引擎的 `applyConfig()`，再 `save()`。
 
-### 2. 快捷键
+## 要注册的 8 个动作（名字固定，不许改）
 
-用 `fcitx::Key("Control+semicolon")` 形式在 `data/huixin.conf` 里声明，或代码里注册；
-默认只在有输入上下文时生效。Shift+Space 交给 `fullwidth` 附加组件，不重复抢。
+| 名字 | 行为 |
+|---|---|
+| `huixin-settings` | `fork` + `exec` `fcitx5-configtool` |
+| `huixin-phrases` | `fork` + `exec` `xdg-open ~/.config/huixin/phrases.txt`；文件不存在先建空文件 |
+| `huixin-symbols` | `commitString` 常用符号 `，。？！：；（）【】「」…—`；`Ctrl+;` |
+| `huixin-emoji` | 复用 B6 已合入的 `src/emoji_table.h` 与 `data/emoji.tsv`，取常用表情上屏；表缺失时静默不动；`Ctrl+.` |
+| `huixin-fullwidth` | 全角/半角沿用系统 `Shift+Space`：动作只做提示，**不改任何配置** |
+| `huixin-vkeyboard` | 软键盘同理：只登记动作，切换交给 `virtualkeyboard` 自己的快捷键，不改配置 |
+| `huixin-fuzzy` | 三组模糊音一起开关（见上） |
+| `huixin-logdir` | `fork` + `exec` `xdg-open ~/.local/share/huixin/` |
 
-### 3. 全角/半角
+- 动作对象由引擎持有（`std::vector<std::unique_ptr<fcitx::SimpleAction>>`）。
+- 每个回调先判空、先判密码框；任何失败静默返回，不许让异常跑到 fcitx 主循环。
+- 全角/软键盘两条若最终只能做提示，在 `docs/verification/b7.md` 里写明“未找到公开接口，只登记提示”，
+  不许改用户配置去硬凑。
 
-不要自己实现：调用 `instance_->addonManager().addon("fullwidth")` 的 toggle API（没有公开 API 时，
-用 `instance_->setCurrentInputMethod` 之外的方式：读 `fullwidth` 配置并翻转，再 `save()`）。
+## 探针 `tools/actions_probe.cpp` → `huixin-actions-probe`
 
-### 4. 探针 `tools/actions_probe.cpp` → `huixin-actions-probe`
-
-- `action: name=<n> label=<l> key=<k|->`
-- 校验：8 个动作齐全、名字无重复、名字都以 `huixin-` 开头
+- 逐行 `action: name=<n> label=<l> key=<k|->`
+- 校验：8 个名字齐全、无重复、都以 `huixin-` 开头
+- 回调在无 GUI 下直接调用不崩
 - `total=<n> pass=<n> fail=<n>`，不通过即退出码非零
+- CMake 照 `huixin-punct-probe` / `huixin-config-probe` 的写法加 target 与 install
 
-### 5. 文档
+## 文档
 
-`docs/verification/b7.md`：命令 + 原始输出 + `check-deb` 的 `total=` 行；`docs/PLAN.md` 功能表加一行。
+`docs/verification/b7.md`：上面每条命令 + 原始输出 + `check-deb` 的 `total=` 行；
+`docs/PLAN.md` 功能表加一行。
 
 ## 做完了的标准
 
