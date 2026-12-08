@@ -36,10 +36,13 @@ endif()
 
 # 引擎的编解码与修键部分，插件和 probe 共用。
 add_library(huixin-core STATIC
+  src/candidate.h
   src/config.cpp
   src/config.h
   src/correction.cpp
   src/correction.h
+  src/emoji_table.cpp
+  src/emoji_table.h
   src/fuzzy.cpp
   src/fuzzy.h
   src/global_learner.cpp
@@ -60,6 +63,7 @@ set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
 target_compile_definitions(huixin-core PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_library(huixin MODULE
@@ -165,6 +169,16 @@ target_compile_options(huixin-phrase-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-phrase-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 表情/符号探针：读仓库 data/ 下的两张表，逐项断言命中、隔离与坏行。
+add_executable(huixin-emoji-probe tools/emoji_probe.cpp)
+target_link_libraries(huixin-emoji-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-emoji-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-emoji-probe PRIVATE
+  HUIXIN_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-emoji-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 # fcitx5 用文件名当插件 ID，必须叫 huixin.conf（不能是 huixin-addon.conf）
@@ -174,6 +188,8 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
 install(FILES data/huixin.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
 install(FILES data/typos.tsv
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
+install(FILES data/emoji.tsv data/symbols.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
 foreach(size 16 22 24 48 128 256)
