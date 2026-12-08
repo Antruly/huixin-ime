@@ -142,7 +142,10 @@ fi
 # ---- 开 PR ----
 # 正文必须能独立看懂：审查打回 PR #138 就是因为正文只有 Built target 行。
 # 验收文档里的「原始输出」整段搬进正文，命令、探针逐行结果、回放与 check-deb 都带上。
-vdoc="docs/verification/${task%.md}.md"
+# 任务单是 task-b7.md，验收文档是 docs/verification/b7.md：去掉 task- 前缀再拼。
+vdoc_name="${task##*/}"
+vdoc_name="${vdoc_name#task-}"
+vdoc="docs/verification/${vdoc_name%.md}.md"
 body=$(mktemp)
 {
   echo "${closes_word} #${issue}"
