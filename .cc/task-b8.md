@@ -36,7 +36,7 @@
 - 调 `QDBusInterface("org.fcitx.Fcitx5", "/controller", "org.fcitx.Fcitx5.Controller1")`
   的 `SetCurrentIM` / 或直接 `QProcess::startDetached("fcitx5-remote", {"-s","huixin"})` 兜底
 - 动作名与 B7 一致：`huixin-settings`、`huixin-symbols`、`huixin-emoji`、`huixin-fullwidth`、
-  `huixin-vk`、`huixin-phrases`、`huixin-hide`
+  `huixin-vkeyboard`、`huixin-phrases`（`huixin-hide` 是面板自己的，不注册到引擎）
 
 ### 4. 自动显隐
 
