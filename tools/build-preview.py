@@ -70,7 +70,7 @@ def main() -> None:
     <div>
       <h1>会心</h1>
       <p class="sub">huixin IME　·　把删掉的字，捡回来。</p>
-      <p class="sub">楷体的一个「心」字，只把中间那一点写成心。</p>
+      <p class="sub">楷体的一个「心」字，上点是一颗心；字下面一条输入行——在这儿打字。</p>
     </div>
   </header>
 
