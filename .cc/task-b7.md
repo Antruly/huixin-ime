@@ -105,3 +105,23 @@ instance->userInterfaceManager().registerAction("huixin-symbols", action.get());
 
 可复用 `c650e44` 的 `src/actions.h`、`src/actions.cpp`、`tools/actions_probe.cpp`，以及
 `src/huixin.{h,cpp}` 里 b7 那部分改动。该分支已关闭，只搬代码，不要往那个分支 push。
+
+## 本轮补充二（审查打回 PR #138）
+
+代码与指标审查已全过（审查侧复跑：`./scripts/build.sh` 通过、`huixin-actions-probe` 28/28、
+`huixin-replay --mode base` 与 `docs/verification/m9d.md` 逐行相同、deb 0.1.33、
+`check-deb` 25/25、CI 四项绿）。只差交付记录，按下面两条补；代码整份复用
+commit `4381174`，不要重新设计、不要换实现。
+
+1. **PR 正文必须贴原始输出**。只贴 `Built target` 行等于没贴（PR #138 正是因此被打回）。
+   至少贴这些：
+   - `huixin-actions-probe` 逐行 `PASS` / `action:` 与末行 `total=28 pass=28 fail=0`；
+   - `huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode base` 的 6 行；
+   - `check-deb.sh` 末段 `PASS` 与 `total=25 pass=25 fail=0`；
+   - `./scripts/build.sh` 的最后一行 `[100%] Built target huixin-replay`。
+2. **`docs/verification/b7.md` 第 192–194 行的临时路径不合格**：那三行落在当前会话的
+   一次性缓存目录里，路径带代理工具名（违反 AGENTS 硬规则 4），而且该目录会被清理，
+   证据无法复核。重跑探针时把临时目录固定到别处，例如
+   `TMPDIR=/tmp/huixin-actions-probe ./build/huixin-actions-probe`，再把 `/tmp/...` 的真实路径贴进去。
+
+其余不变；`VERSION` 已是 0.1.33，不用再动。
