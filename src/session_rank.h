@@ -7,6 +7,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -171,6 +172,18 @@ public:
     /// 有正向证据的候选条数。
     std::size_t evidenceCount() const;
 
+    /// 记下被重打过的目标文本。正向证据只对它生效，惩罚不受影响。
+    /// pattern 非空时按「串 + 目标」记，同一目标换了输入串不算重打。
+    void markRetyped(const std::string &text);
+    void markRetyped(const std::string &pattern, const std::string &text);
+    bool wasRetyped(const std::string &text) const;
+    bool wasRetyped(const std::string &pattern,
+                    const std::string &text) const;
+
+    /// 全局权重钩子是否接上。没接时全局项恒为 0，
+    /// 「没有中文选择记录」就无从判断，调用方据此决定要不要用裸串提位。
+    bool hasGlobalLookup() const { return static_cast<bool>(globalLookup_); }
+
     void reset();
 
     /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
@@ -196,6 +209,11 @@ private:
     ContextLookup contextLookup_;
     double globalWeight_ = kGlobalWeight;
     std::unordered_map<std::string, Evidence> evidence_;
+    /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。
+    std::unordered_set<std::string> retyped_;
+    /// 目标 → 重打它用的输入串。同文本换了串就不算重打。
+    std::unordered_map<std::string, std::unordered_set<std::string>>
+        retypedPatterns_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
     std::size_t sourceTotal_ = 0;
 };

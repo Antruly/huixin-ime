@@ -774,7 +774,10 @@ void PinyinSession::rerank() const {
     // 整串切不成音节、且这个串没有任何中文选择记录（全局项全为 0）时，
     // 把它提到第 4 位；前三名不动，头部顺序与名次都不受影响。
     // 双拼看还原后的音节串：原始的 vsgo 切不出音节，但还原的 zhongguo 能。
-    if (!Corrector::isValidPinyin(converts() ? converted_ : keys_)) {
+    // 没接全局钩子时全局项恒为 0，「没有记录」无从判断，不能提位，
+    // 否则裸串一律上前，压掉别的候选。
+    if (ranker_.hasGlobalLookup() &&
+        !Corrector::isValidPinyin(converts() ? converted_ : keys_)) {
         bool anyGlobal = false;
         for (const auto &row : ranked_) {
             if (row.global > 0.0) {
