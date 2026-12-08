@@ -576,8 +576,11 @@ std::vector<RankedIndex> SessionRanker::rank(
         if (iter == evidence_.end()) {
             continue;
         }
-        if (decayed(iter->second.positive) > 0.0 ||
-            decayed(iter->second.negative) > 0.0) {
+        // 正向证据要过重打门，惩罚不看门。
+        const bool positive =
+            wasRetyped(std::string(pattern), std::string(item.text)) &&
+            decayed(iter->second.positive) > 0.0;
+        if (positive || decayed(iter->second.negative) > 0.0) {
             anyEvidence = true;
             break;
         }
@@ -614,9 +617,12 @@ std::vector<RankedIndex> SessionRanker::rank(
         }
         const auto iter = evidence_.find(std::string(items[i].text));
         if (iter != evidence_.end()) {
-            const double positive = decayed(iter->second.positive);
             const double negative = decayed(iter->second.negative);
-            ranked.session = 1.0 - std::exp(-kLambda * positive);
+            // 会话加成只给被重打过的目标；其余目标的证据只是噪声。
+            if (wasRetyped(std::string(pattern), std::string(items[i].text))) {
+                const double positive = decayed(iter->second.positive);
+                ranked.session = 1.0 - std::exp(-kLambda * positive);
+            }
             ranked.penalty = 1.0 - std::exp(-kLambda * negative);
         }
         ranked.global = globals[i];
@@ -653,9 +659,49 @@ std::vector<RankedIndex> SessionRanker::rank(
     return out;
 }
 
+void SessionRanker::markRetyped(const std::string &text) {
+    if (text.empty()) {
+        return;
+    }
+    retyped_.insert(text);
+}
+
+void SessionRanker::markRetyped(const std::string &pattern,
+                                const std::string &text) {
+    if (text.empty()) {
+        return;
+    }
+    if (pattern.empty()) {
+        markRetyped(text);
+        return;
+    }
+    retypedPatterns_[text].insert(pattern);
+}
+
+bool SessionRanker::wasRetyped(const std::string &text) const {
+    return !text.empty() &&
+           (retyped_.contains(text) || retypedPatterns_.contains(text));
+}
+
+bool SessionRanker::wasRetyped(const std::string &pattern,
+                               const std::string &text) const {
+    if (text.empty()) {
+        return false;
+    }
+    if (retyped_.contains(text)) {
+        return true;
+    }
+    const auto iter = retypedPatterns_.find(text);
+    return iter != retypedPatterns_.end() &&
+           (pattern.empty() || iter->second.contains(pattern));
+}
+
 std::size_t SessionRanker::evidenceCount() const {
     std::size_t count = 0;
     for (const auto &[text, entry] : evidence_) {
+        if (!wasRetyped(text)) {
+            continue;
+        }
         if (!entry.positive.empty() && decayed(entry.positive) > 1e-6) {
             ++count;
         }
@@ -665,6 +711,8 @@ std::size_t SessionRanker::evidenceCount() const {
 
 void SessionRanker::reset() {
     evidence_.clear();
+    retyped_.clear();
+    retypedPatterns_.clear();
     sourceCounts_.clear();
     sourceTotal_ = 0;
 }
@@ -689,6 +737,7 @@ void SessionTracker::noteRetype(std::string_view pattern,
         confidence > 0.0 ? std::min(confidence, 1.0) : kRetypeConfidence;
     signal.source = SourceKind::Full;
     ranker_.observe(signal);
+    ranker_.markRetyped(signal.pattern, signal.target);
     queueStrong(SignalKind::Retype, signal.pattern, signal.target);
     ++retypeSignals_;
 }
@@ -779,6 +828,13 @@ void SessionTracker::queueStrong(SignalKind kind, std::string_view pattern,
     }
     signal.pattern = std::string(pattern);
     signal.target = std::string(target);
+    // 带目标的强信号说明这条确实被重打过，正向加成只对它们开。
+    // 拆字没有单一输入串，按文本记；撤回与重打按「串 + 目标」记。
+    if (kind == SignalKind::Split) {
+        ranker_.markRetyped(signal.target);
+    } else {
+        ranker_.markRetyped(signal.pattern, signal.target);
+    }
     strongSignals_.push_back(std::move(signal));
 }
 
