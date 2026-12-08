@@ -13,6 +13,8 @@ expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
 expect	Assoc=false
+expect	Shuangpin=none
+expect	ShowFullPinyin=false
 missing
 expect	PageSize=5
 expect	DualTrack=false
@@ -23,6 +25,8 @@ expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
 expect	Assoc=false
+expect	Shuangpin=none
+expect	ShowFullPinyin=false
 
 case	中文标点开关
 expect	Punctuation=true
@@ -125,3 +129,25 @@ clear
 expect-file	0
 expect-count	0
 expect	ClearLearning=false
+
+case	双拼方案
+expect	Shuangpin=none
+set	Shuangpin=flypy
+expect	Shuangpin=flypy
+set	Shuangpin=ms
+expect	Shuangpin=ms
+set	Shuangpin=abc
+expect	Shuangpin=abc
+set	Shuangpin=ziranma
+expect	Shuangpin=none
+set	Shuangpin=FLYPY
+expect	Shuangpin=none
+reload
+expect	Shuangpin=none
+expect	ShowFullPinyin=false
+
+case	显示全拼
+set	ShowFullPinyin=true
+expect	ShowFullPinyin=true
+set	ShowFullPinyin=no
+expect	ShowFullPinyin=false

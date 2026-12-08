@@ -270,6 +270,29 @@ bool PinyinSession::type(std::string_view text) {
     if (!context_) {
         return false;
     }
+    // 双拼：缓冲存原始键，context_ 里是还原过的音节串。
+    // 还原不了就按全拼走，旧路径不变。
+    if (shuangpin_ != Scheme::None) {
+        const std::string before = keys_;
+        keys_.append(text);
+        if (refillContext(keys_)) {
+            if (learning_) {
+                tracker_.noteActivity();
+            }
+            cacheValid_ = false;
+            return true;
+        }
+        // 退不回旧状态就没法继续拼，整段作废。
+        keys_ = before;
+        if (!refillContext(before)) {
+            keys_.clear();
+            context_->clear();
+            converted_.clear();
+            hasConverted_ = false;
+            spans_.clear();
+        }
+        return false;
+    }
     if (!context_->type(text)) {
         return false;
     }
@@ -282,11 +305,22 @@ bool PinyinSession::type(std::string_view text) {
 }
 
 bool PinyinSession::backspace() {
-    if (!context_ || !context_->backspace()) {
+    if (!context_) {
         return false;
     }
     const std::string before = keys_;
-    if (!keys_.empty()) {
+    if (shuangpin_ != Scheme::None && !keys_.empty()) {
+        const std::string next = keys_.substr(0, keys_.size() - 1);
+        if (!refillContext(next)) {
+            // 删完这一键还原不了，就停在原处；缓冲要放回删之前的样子。
+            keys_ = before;
+            refillContext(before);
+            return false;
+        }
+        keys_ = next;
+    } else if (!context_->backspace()) {
+        return false;
+    } else if (!keys_.empty()) {
         keys_.pop_back();
     }
     if (learning_) {
@@ -298,6 +332,106 @@ bool PinyinSession::backspace() {
 
 void PinyinSession::setPageSize(int size) {
     pageSize_ = std::clamp(size, 3, 9);
+}
+
+void PinyinSession::setShuangpin(Scheme scheme) {
+    if (shuangpin_ == scheme) {
+        return;
+    }
+    // 旧缓冲的键在新方案下的还原不一样，干脆作废。
+    clear();
+    shuangpin_ = scheme;
+    converted_.clear();
+    hasConverted_ = false;
+    spans_.clear();
+}
+
+std::string PinyinSession::analyzeKeys() const {
+    converted_.clear();
+    hasConverted_ = false;
+    spans_.clear();
+    if (shuangpin_ == Scheme::None || keys_.empty()) {
+        return {};
+    }
+    std::string out;
+    std::size_t i = 0;
+    // 末尾单独的声母只给候选用，判断整串像不像拼音时要摘掉。
+    std::size_t coreLen = 0;
+    while (i < keys_.size()) {
+        std::size_t rawLen = 0;
+        bool trailingInitial = false;
+        std::string piece;
+        if (i + 1 < keys_.size() &&
+            decode(shuangpin_, keys_[i], keys_[i + 1], piece)) {
+            rawLen = 2;
+        } else if (decodeSingle(shuangpin_, keys_[i], piece)) {
+            // a / o / e 这类零声母音节。
+            rawLen = 1;
+        } else if (i + 1 == keys_.size() &&
+                   decodeInitial(shuangpin_, keys_[i], piece)) {
+            // 最后一个键还差韵母，按声母先给候选。
+            rawLen = 1;
+            trailingInitial = true;
+        }
+        if (rawLen == 0) {
+            // 不是合法双拼：整串按全拼处理，不再猜。
+            spans_.clear();
+            return {};
+        }
+        out += piece;
+        i += rawLen;
+        if (!trailingInitial) {
+            coreLen = out.size();
+        }
+        spans_.emplace_back(out.size(), i);
+    }
+    // 还原串与原始键一样（两端都按全拼解），按全拼处理。
+    if (out == keys_) {
+        spans_.clear();
+        return {};
+    }
+    // 还原出的整串不像拼音、原始键反而像全拼时，按全拼处理。
+    // 例如小鹤下把 xianzai 逐对切成 xianzach，对用户没有意义。
+    if (coreLen > 0 &&
+        !Corrector::isValidPinyin(std::string_view(out).substr(0, coreLen)) &&
+        Corrector::isValidPinyin(keys_)) {
+        spans_.clear();
+        return {};
+    }
+    converted_ = out;
+    hasConverted_ = true;
+    return out;
+}
+
+bool PinyinSession::refillContext(const std::string &raw) {
+    if (!context_) {
+        return false;
+    }
+    const std::string saved = keys_;
+    keys_ = raw;
+    const std::string converted = analyzeKeys();
+    keys_ = saved;
+    if (raw.empty()) {
+        context_->clear();
+        return true;
+    }
+    // 完整还原出音节串才清掉旧缓冲重灌；还原失败就按全拼灌原始键。
+    context_->clear();
+    if (!context_->type(hasConverted_ ? converted : raw)) {
+        return false;
+    }
+    return true;
+}
+
+std::size_t
+PinyinSession::rawOffsetForConverted(std::size_t convertedOffset) const {
+    // 落不到音节边界时按原样截，宁可多删一个键也不留错位。
+    for (const auto &[converted, raw] : spans_) {
+        if (converted == convertedOffset) {
+            return raw;
+        }
+    }
+    return convertedOffset;
 }
 
 void PinyinSession::setFuzzy(const FuzzyOptions &options) {
@@ -312,6 +446,9 @@ void PinyinSession::setFuzzy(const FuzzyOptions &options) {
 void PinyinSession::clear() {
     keys_.clear();
     variants_.clear();
+    converted_.clear();
+    hasConverted_ = false;
+    spans_.clear();
     if (!context_) {
         return;
     }
@@ -322,12 +459,14 @@ void PinyinSession::clear() {
 void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                const std::string &rule,
                                std::vector<Candidate> &out,
-                               double *topScore) const {
+                               double *topScore,
+                               bool requireSyllables) const {
     if (!scratch_) {
         return;
     }
     // 解码前先过一遍解析：整串切不成音节的串，解码只会给出逐字结果。
-    if (!Corrector::isValidPinyin(keys)) {
+    // 简拼补充候选不看这一条：wj 这类串本来就切不出音节。
+    if (requireSyllables && !Corrector::isValidPinyin(keys)) {
         return;
     }
     scratch_->clear();
@@ -399,10 +538,14 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         phraseCount_ = 0;
         // 这里往下到 rerank() 之前都按新缓冲重建，见 cacheValid_ 的置位。
 
+        // 双拼时原始键要还原成音节串再交给 libime；未配置双拼时
+        // decodeKeys 就是 keys_，下面每一处都退化成旧行为。
+        const std::string decodeKeys = converts() ? converted_ : keys_;
+
         // 合法串不修；只有不合法或命中敲错表才进修键。
-        if (corrector_ && keys_.size() <= kMaxRepairableKeys &&
-            corrector_->shouldRepair(keys_)) {
-            for (const auto &variant : corrector_->variants(keys_)) {
+        if (corrector_ && decodeKeys.size() <= kMaxRepairableKeys &&
+            corrector_->shouldRepair(decodeKeys)) {
+            for (const auto &variant : corrector_->variants(decodeKeys)) {
                 variants_.push_back(variant);
                 if (variants_.size() >= kMaxDecodedVariants) {
                     break;
@@ -457,30 +600,52 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.push_back(i);
             ++added;
         }
+        // 双拼还原成功、且原始键本身切不出音节时，另按全拼再解一遍：
+        // 简拼 wj、bjdx 这类首字母串只有在全拼缓冲区里才有候选。
+        // 原始键是合法全拼的不补，免得两套解读混在一起。
+        if (decodeKeys != keys_ && !keys_.empty() &&
+            !Corrector::isValidPinyin(keys_)) {
+            // 单独解到临时表：decodeInto 的名额是给原始串的，原始串已经占满。
+            std::vector<Candidate> decoded;
+            decodeInto(keys_, false, "", decoded, nullptr, false);
+            std::vector<Candidate> abbrev;
+            std::vector<std::size_t> abbrevOrigin;
+            for (auto &candidate : decoded) {
+                if (!seen.insert(candidate.text).second) {
+                    continue;
+                }
+                abbrev.push_back(std::move(candidate));
+                abbrevOrigin.push_back(kCorrectionItem);
+            }
+            cache_.insert(cache_.end(), abbrev.begin(), abbrev.end());
+            originIndex_.insert(originIndex_.end(), abbrevOrigin.begin(),
+                                abbrevOrigin.end());
+        }
         // 整串切不出音节时，把裸串原样垫在最后：用户打的可能就是英文或
         // 自造缩写，词库给不出这个串，硬解码只会给出同音汉字。
         // 尾部提升在 rerank() 里做，不在这里改基础顺序。
-        if (!keys_.empty() && !Corrector::isValidPinyin(keys_) &&
+        if (!decodeKeys.empty() && !Corrector::isValidPinyin(decodeKeys) &&
             seen.insert(keys_).second) {
             cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
             originIndex_.push_back(kCorrectionItem);
         }
 
-        // 模糊音：对 keys_ 逐个展开等价写法，模糊组整组接在精确组之后。
+        // 模糊音：对 decodeKeys 逐个展开等价写法，模糊组整组接在精确组之后。
+        // 双拼时 decodeKeys 是还原串，模糊展开因此落在音节上。
         // 精确组已经占满原上限时也要让模糊组进来，上限按 1.5 倍放宽。
         std::unordered_set<std::string> positionSeen;
         for (std::size_t i = 0; i < cache_.size(); ++i) {
             const std::size_t origin = originIndex_[i];
             const std::size_t position =
                 origin < results.size() ? sentenceEnd(results[origin])
-                                        : keys_.size();
+                                        : decodeKeys.size();
             positionSeen.insert(cache_[i].text + "\x1f" +
                                 std::to_string(position));
         }
         if (fuzzy_.any()) {
-            const auto variants = expand(keys_, fuzzy_);
+            const auto variants = expand(decodeKeys, fuzzy_);
             for (const auto &variant : variants) {
-                if (variant == keys_) {
+                if (variant == decodeKeys) {
                     continue;
                 }
                 decodeFuzzy(variant, seen, positionSeen, cache_);
@@ -608,7 +773,8 @@ void PinyinSession::rerank() const {
     // 裸串原本垫在候选末尾，英文/缩写要翻几页才看得到。
     // 整串切不成音节、且这个串没有任何中文选择记录（全局项全为 0）时，
     // 把它提到第 4 位；前三名不动，头部顺序与名次都不受影响。
-    if (!Corrector::isValidPinyin(keys_)) {
+    // 双拼看还原后的音节串：原始的 vsgo 切不出音节，但还原的 zhongguo 能。
+    if (!Corrector::isValidPinyin(converts() ? converted_ : keys_)) {
         bool anyGlobal = false;
         for (const auto &row : ranked_) {
             if (row.global > 0.0) {
@@ -767,8 +933,15 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
         }
         return false;
     };
-    if (decodeHas(keys_)) {
+    if (decodeHas(converts() ? converted_ : keys_)) {
         return true;
+    }
+    if (converts()) {
+        // 双拼原始键也当简拼试一遍，与候选列表的补充路径一致。
+        if (decodeHas(keys_)) {
+            return true;
+        }
+        return false;
     }
     if (corrector_ && corrector_->shouldRepair(keys_)) {
         for (const auto &variant : corrector_->variants(keys_)) {
@@ -814,11 +987,19 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                 return false;
             }
             context_->erase(0, consumed);
-            // consumed 是已确定部分的原始按键字节数，同前缀截掉。
-            if (consumed <= keys_.size()) {
-                keys_.erase(0, consumed);
+            // consumed 是已确定部分在还原串里的字节数。双拼要按音节
+            // 边界折算回原始键，否则会多删或少删一个键。
+            const std::size_t drop =
+                converts() ? rawOffsetForConverted(consumed) : consumed;
+            if (drop <= keys_.size()) {
+                keys_.erase(0, drop);
             } else {
                 keys_.clear();
+            }
+            // 剩下的键按当前方案重新还原，再灌回缓冲。
+            if (shuangpin_ != Scheme::None && !refillContext(keys_)) {
+                keys_.clear();
+                context_->clear();
             }
             cacheValid_ = false;
         }
@@ -870,7 +1051,21 @@ void PinyinSession::cancelCompose() {
 }
 
 std::string PinyinSession::preedit() const {
-    return context_ ? context_->preedit() : std::string();
+    if (!context_) {
+        return {};
+    }
+    // 双拼默认显示用户敲的原始键；ShowFullPinyin 打开时显示还原后的音节。
+    // 已选上的汉字始终在前。
+    if (shuangpin_ != Scheme::None) {
+        const std::string selected = context_->selectedSentence();
+        const std::string rest =
+            (showFullPinyin_ && converts()) ? converted_ : keys_;
+        if (selected.empty()) {
+            return rest;
+        }
+        return rest.empty() ? selected : selected + " " + rest;
+    }
+    return context_->preedit();
 }
 
 } // namespace huixin

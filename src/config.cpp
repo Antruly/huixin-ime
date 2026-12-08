@@ -79,6 +79,19 @@ void sanitizeBool(fcitx::RawConfig &raw, const char *key) {
     node->setValue(value ? "True" : "False");
 }
 
+/// 双拼方案：只认四个值，其余（含大小写不对的）删掉走默认 none。
+void sanitizeShuangpin(fcitx::RawConfig &raw) {
+    auto node = raw.get("Shuangpin");
+    if (!node) {
+        return;
+    }
+    const std::string &value = node->value();
+    if (value == "none" || value == "flypy" || value == "ms" || value == "abc") {
+        return;
+    }
+    raw.remove("Shuangpin");
+}
+
 } // namespace
 
 bool loadConfig(HuixinConfig &config, const std::string &path) {
@@ -153,6 +166,8 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "FuzzyNasal");
     sanitizeBool(raw, "Punctuation");
     sanitizeBool(raw, "Assoc");
+    sanitizeShuangpin(raw);
+    sanitizeBool(raw, "ShowFullPinyin");
 }
 
 std::size_t clearLearningData(HuixinConfig &config, GlobalLearner &learner) {
