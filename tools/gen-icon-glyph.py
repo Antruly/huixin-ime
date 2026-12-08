@@ -1,3 +1,6 @@
+# 生成标志用的「心」字形轮廓（仅开发用）
+# 依赖 fonttools：python3 -m pip install fonttools
+# 输出 JSON 供设计时使用；最终 SVG 已提交在 assets/icons/，构建不依赖字体
 import json, sys
 from fontTools.ttLib import TTCollection
 from fontTools.pens.recordingPen import RecordingPen
@@ -10,7 +13,7 @@ def pick(path, want):
         if want in f['name'].getDebugName(4) or want in f['name'].getDebugName(1):
             return f
 
-face = pick('/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc', 'CJK SC')
+face = pick('/usr/share/fonts/truetype/arphic/ukai.ttc', 'AR PL UKai CN')
 gname = face.getBestCmap()[ord('心')]
 rp = RecordingPen(); face.getGlyphSet()[gname].draw(rp)
 cs, cur = [], []
@@ -60,8 +63,6 @@ while i + 2 < len(P):
     seg.append("C " + " ".join(f(P[j]) for j in (i, i+1, i+2))); i += 3
 heart = " ".join(seg) + " Z"
 
-# 需要 fontTools（仅开发用）：python3 -m pip install fonttools
-# 输出的是轮廓 JSON，SVG 已提交到 assets/icons，构建不依赖字体
 json.dump({'paths': paths, 'heart': heart, 'cx': round(cx), 'cy': round(cy), 'w': round(hw), 'h': round(hh)},
-          open('/tmp/icon6/glyph.json','w'))
+          open('/tmp/icon6/ukai.json','w'))
 print('paths', len(paths), 'heart at', round(cx), round(cy), round(hw), round(hh))
