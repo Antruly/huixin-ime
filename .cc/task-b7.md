@@ -125,3 +125,19 @@ commit `4381174`，不要重新设计、不要换实现。
    `TMPDIR=/tmp/huixin-actions-probe ./build/huixin-actions-probe`，再把 `/tmp/...` 的真实路径贴进去。
 
 其余不变；`VERSION` 已是 0.1.33，不用再动。
+
+## 本轮补充三（审查打回 PR #140）
+
+代码与指标审查全过（审查侧复跑：`./scripts/build.sh` 通过、`huixin-actions-probe` 28/28、
+`huixin-replay --mode base` 与 `docs/verification/m9d.md` 逐行相同、deb 0.1.33 共 2646886 字节、
+`check-deb` 25/25、`docs/verification/b7.md` 里的 `/tmp` 路径已合格）。只差一条：
+
+1. **不许改 `scripts/` 下的任何文件**，包括 `scripts/supervisor.sh`。本单可以动的只有
+   `src/`、`tools/`、`CMakeLists.txt`、`data/`、`docs/`、`VERSION`。调度器要改就写进交付说明，
+   由人另开 `chore(cc)` 单，不要顺手提交——那个改动本身也没生效（路径拼成
+   `docs/verification/task-b7.md`，真实文件是 `docs/verification/b7.md`）。
+2. 代码整份复用 commit `5c183ad`，只把 `scripts/supervisor.sh` 的改动去掉，其余文件逐字相同；
+   不要重新设计、不要换实现。
+3. PR 正文仍按「本轮补充二」第 1 条贴原始输出；正文自己写，不要去改生成正文的脚本。
+
+其余不变。
