@@ -9,6 +9,8 @@
 
 ## 硬规则
 
+closes: no
+
 - 不许碰用户桌面（`fcitx5`/`fcitx5 -rd`/`fcitx5-remote`/`dpkg -i`/`apt`/`systemctl`/`~/.config/fcitx5/`）。
 - 不许 git commit / push / 开 PR / 合 PR。
 - `VERSION` 第三位 +1。
