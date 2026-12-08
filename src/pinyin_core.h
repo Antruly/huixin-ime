@@ -1,6 +1,7 @@
 #pragma once
 
 #include "correction.h"
+#include "phrase_table.h"
 #include "session_rank.h"
 
 #include <cstddef>
@@ -18,7 +19,8 @@ namespace huixin {
 
 /// 一条候选。correction 标记这条候选走了敲错纠正，M3 排序要用；
 /// rule 是修正规则，没修正时为空串；source 是 origin 或修正串本身；
-/// badge 是候选标记，空串、`●`、`○` 三种，由 rerank() 一处产出。
+/// badge 是候选标记，空串、`●`、`○`、`短语`，由 rerank() 与短语插入产出。
+/// phrase 标记这条来自用户短语表，不参与拼音打分与学习。
 struct Candidate {
     std::string text;
     bool correction = false;
@@ -26,6 +28,7 @@ struct Candidate {
     std::string rule;
     std::string source;
     std::string badge;
+    bool phrase = false;
 };
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
@@ -132,6 +135,20 @@ public:
     void setLearningEnabled(bool enabled) { learning_ = enabled; }
     bool learningEnabled() const { return learning_; }
 
+    /// 用户短语表；空指针表示功能关闭。
+    /// generation 变化（文件重载）时丢掉候选缓存；其余情况不动。
+    /// 短语只在候选缓存失效后查一次，不参与 session_rank 的加权。
+    void setPhrases(const PhraseTable *table, std::uint64_t generation = 0) {
+        if (phrases_ == table && phraseGeneration_ == generation) {
+            return;
+        }
+        phrases_ = table;
+        phraseGeneration_ = generation;
+        cacheValid_ = false;
+    }
+    const PhraseTable *phrases() const { return phrases_; }
+    std::uint64_t phraseGeneration() const { return phraseGeneration_; }
+
     /// 双轨展示：本会话最优与通用最优各占一条。默认关。
     void setDualTrack(bool enabled) {
         if (dualTrack_ == enabled) {
@@ -155,6 +172,8 @@ private:
                     double *topScore = nullptr) const;
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
+    /// 把短语候选按顺序插到最前；与已有同文本候选去重。
+    void insertPhrases(const std::vector<std::string> &texts) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;
@@ -164,6 +183,8 @@ private:
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
     SessionTracker tracker_;
+    const PhraseTable *phrases_ = nullptr;
+    std::uint64_t phraseGeneration_ = 0;
     bool learning_ = true;
     bool dualTrack_ = false;
     int pageSize_ = 5;
@@ -175,6 +196,8 @@ private:
     mutable std::vector<Candidate> base_;
     /// rank() 输出的基础下标顺序，与 cache_ 同序。
     mutable std::vector<RankedIndex> ranked_;
+    /// cache_ 里短语候选的条数，都在最前面。
+    mutable std::size_t phraseCount_ = 0;
     mutable bool cacheValid_ = false;
 };
 

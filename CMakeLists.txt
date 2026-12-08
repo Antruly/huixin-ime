@@ -42,6 +42,8 @@ add_library(huixin-core STATIC
   src/correction.h
   src/global_learner.cpp
   src/global_learner.h
+  src/phrase_table.cpp
+  src/phrase_table.h
   src/pinyin_core.cpp
   src/pinyin_core.h
   src/session_rank.cpp
@@ -134,6 +136,13 @@ install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_executable(huixin-paging-probe tools/paging_probe.cpp)
 target_link_libraries(huixin-paging-probe PRIVATE Fcitx5::Core)
 target_compile_options(huixin-paging-probe PRIVATE -Wall -Wextra)
+
+# 用户短语探针：--file，自造临时表，断言解析、命中、热重载与候选插入。
+add_executable(huixin-phrase-probe tools/phrase_probe.cpp)
+target_link_libraries(huixin-phrase-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-phrase-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-phrase-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
