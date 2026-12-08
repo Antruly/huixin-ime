@@ -1,11 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="会心">
   <defs><linearGradient id="ink" x1="0" y1="0" x2="0.3" y2="1"><stop offset="0" stop-color="#2B3442"/><stop offset="1" stop-color="#0A0E14"/></linearGradient></defs>
   <rect width="1024" height="1024" rx="232" fill="url(#ink)"/>
-  <!-- 小尺寸：心填实，光标加粗，24px 仍能读出「心 + 光标」 -->
-  <path d="M512 872 C 380 772 320 664 320 588 C 320 512 372 462 440 462 C 484 462 506 486 512 502 C 518 486 540 462 584 462 C 652 462 704 512 704 588 C 704 664 644 772 512 872 Z" fill="#F4EEE2"/>
-  <g fill="#C9492F">
-    <rect x="470" y="276" width="84" height="150" rx="42"/>
-    <rect x="428" y="276" width="168" height="64" rx="32"/>
-    <rect x="428" y="382" width="168" height="64" rx="32"/>
+  <g transform="translate(512 512) scale(1.06) translate(-512 -512)">
+    <g transform="translate(0,-190) translate(512,512) scale(1.12) translate(-512,-512)"><path d="M512 940 C 350 826 280 700 280 606 C 280 514 344 456 426 456 C 476 456 504 486 512 506 C 520 486 548 456 598 456 C 680 456 744 514 744 606 C 744 700 674 826 512 940 Z" fill="#F4EEE2"/>
+    <g fill="#C9492F"><rect x="478" y="560" width="68" height="210" rx="34"/><rect x="438" y="560" width="148" height="62" rx="31"/><rect x="438" y="708" width="148" height="62" rx="31"/></g>
   </g>
-</svg>
+</g></svg>

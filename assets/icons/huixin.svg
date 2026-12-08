@@ -6,12 +6,7 @@
   </defs>
   <rect width="1024" height="1024" rx="232" fill="url(#ink)"/>
   <rect x="2" y="2" width="1020" height="1020" rx="230" fill="none" stroke="#FFFFFF" stroke-opacity="0.07" stroke-width="4"/>
-  <!-- 心 -->
-  <path d="M512 872 C 380 772 320 664 320 588 C 320 512 372 462 440 462 C 484 462 506 486 512 502 C 518 486 540 462 584 462 C 652 462 704 512 704 588 C 704 664 644 772 512 872 Z" fill="none" stroke="#F4EEE2" stroke-width="88" stroke-linejoin="round"/>
-  <!-- 光标：竖线 + 上下短横，落在心的凹口上 -->
-  <g fill="#C9492F">
-    <rect x="482" y="300" width="60" height="170" rx="30"/>
-    <rect x="452" y="300" width="120" height="44" rx="22"/>
-    <rect x="452" y="426" width="120" height="44" rx="22"/>
-  </g>
-</svg>
+  <!-- 心是底，光标写在心上 -->
+  <g transform="translate(0,-190) translate(512,512) scale(1.12) translate(-512,-512)"><path d="M512 940 C 350 826 280 700 280 606 C 280 514 344 456 426 456 C 476 456 504 486 512 506 C 520 486 548 456 598 456 C 680 456 744 514 744 606 C 744 700 674 826 512 940 Z" fill="#F4EEE2"/>
+  <g fill="#C9492F"><rect x="480" y="566" width="64" height="200" rx="32"/><rect x="442" y="566" width="140" height="56" rx="28"/><rect x="442" y="710" width="140" height="56" rx="28"/></g>
+</g></svg>
