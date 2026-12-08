@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -381,6 +382,8 @@ struct Event {
     /// retype 的按键串。
     std::string before;
     std::string after;
+    /// retract 的替代文本。
+    std::string chosen;
     bool hasIndex = false;
     double index = -1;
     /// 日志里的自增上屏号；retype 的 of 指向它。
@@ -434,9 +437,20 @@ struct Stats {
 
 enum class Mode { Logged, Base, Session, Full };
 
+/// 逐条名次采集。--diff 用它比对两种 mode，
+/// ranks 与事件按下标对齐，-1 表示没定位到。
+struct RunCapture {
+    std::vector<long> ranks;
+    Stats stats;
+    std::uint64_t attempted = 0;
+};
+
 struct Options {
     std::string logPath;
     Mode mode = Mode::Logged;
+    /// --diff <mode>：base 与这个 mode 各跑一遍，逐 commit 比名次。
+    bool hasDiff = false;
+    Mode diffMode = Mode::Session;
     std::string reportPath;
     bool byKeys = false;
     bool sample = false;
@@ -472,6 +486,7 @@ bool isBlank(std::string_view line) {
 void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
+                 " [--diff session|full]"
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
@@ -598,6 +613,7 @@ bool parseLine(const std::string &line, Event &event, bool &malformed) {
     event.source = stringField(object, "source");
     event.before = stringField(object, "before");
     event.after = stringField(object, "after");
+    event.chosen = stringField(object, "chosen");
     const auto indexIt = object.find("index");
     if (indexIt != object.end() &&
         indexIt->second.type == Value::Type::Number &&
@@ -1221,7 +1237,7 @@ void printHoldoutHeader(const HoldoutSplit &split,
 }
 
 int runBase(const std::vector<Event> &events, const Options &options,
-            Report &report) {
+            Report &report, RunCapture *capture = nullptr) {
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -1243,6 +1259,9 @@ int runBase(const std::vector<Event> &events, const Options &options,
 
     Stats stats;
     std::uint64_t attempted = 0;
+    if (capture) {
+        capture->ranks.assign(events.size(), -1);
+    }
     for (std::size_t index = begin; index < events.size(); ++index) {
         const auto &event = events[index];
         if (event.type == "retype") {
@@ -1274,6 +1293,9 @@ int runBase(const std::vector<Event> &events, const Options &options,
             recordOffList(stats, path, event, rank);
         }
         report.row(event, Mode::Base, rank);
+        if (capture) {
+            capture->ranks[index] = rank;
+        }
         session.clear();
     }
 
@@ -1282,6 +1304,11 @@ int runBase(const std::vector<Event> &events, const Options &options,
         return 2;
     }
 
+    if (capture) {
+        capture->stats = stats;
+        capture->attempted = attempted;
+        return 0;
+    }
     printStats(stats, true);
     if (options.byKeys) {
         printBuckets(stats);
@@ -1301,7 +1328,7 @@ void feedEvent(huixin::PinyinSession &session, const Event &event) {
 }
 
 int runSession(const std::vector<Event> &events, const Options &options,
-               Report &report) {
+               Report &report, RunCapture *capture = nullptr) {
     HoldoutSplit split;
     if (options.holdout) {
         std::string error;
@@ -1400,6 +1427,9 @@ int runSession(const std::vector<Event> &events, const Options &options,
 
     Stats stats;
     std::uint64_t attempted = 0;
+    if (capture) {
+        capture->ranks.assign(events.size(), -1);
+    }
     std::uint64_t skippedKnown = 0;
     std::uint64_t maxEvidence = 0;
     bool haveTime = false;
@@ -1494,11 +1524,23 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 recordOffList(stats, path, event, rank);
             }
             report.row(event, options.mode, rank);
+            if (capture) {
+                capture->ranks[index] = rank;
+            }
         }
         session.clear();
         maxEvidence = std::max(maxEvidence, session.tracker().evidenceCount());
     }
 
+    if (capture) {
+        if (attempted == 0) {
+            std::cerr << "没有可用的记录: " << options.logPath << '\n';
+            return 2;
+        }
+        capture->stats = stats;
+        capture->attempted = attempted;
+        return 0;
+    }
     // 会话信号是本人这份日志里的真实产出；为 0 的通道要看事件本身是否成立。
     std::cout << "session_signals retype=" << session.tracker().retypeSignals()
               << " retract=" << session.tracker().retractSignals()
@@ -1533,7 +1575,172 @@ int runSession(const std::vector<Event> &events, const Options &options,
     return 0;
 }
 
-/// 确定性伪随机，不依赖标准库分布实现。
+const char *modeName(Mode mode) {
+    switch (mode) {
+    case Mode::Logged:
+        return "logged";
+    case Mode::Base:
+        return "base";
+    case Mode::Session:
+        return "session";
+    case Mode::Full:
+        return "full";
+    }
+    return "?";
+}
+
+/// 单个分类的比较结果。
+struct DiffBucket {
+    std::uint64_t n = 0;
+    std::uint64_t improved = 0;
+    std::uint64_t worsened = 0;
+    std::uint64_t unchanged = 0;
+};
+
+/// 返回 -1 变好、1 变差、0 不变。名次 -1 表示没定位到：
+/// 一边没定位到而另一边定位到，按定位到的为准；
+/// 两边都没定位到就算不变。
+int compareRank(long baseRank, long otherRank) {
+    if (baseRank < 0 && otherRank < 0) {
+        return 0;
+    }
+    if (baseRank < 0) {
+        return -1;
+    }
+    if (otherRank < 0) {
+        return 1;
+    }
+    if (otherRank < baseRank) {
+        return -1;
+    }
+    if (otherRank > baseRank) {
+        return 1;
+    }
+    return 0;
+}
+
+void countRank(DiffBucket &bucket, long baseRank, long otherRank) {
+    ++bucket.n;
+    switch (compareRank(baseRank, otherRank)) {
+    case -1:
+        ++bucket.improved;
+        break;
+    case 1:
+        ++bucket.worsened;
+        break;
+    default:
+        ++bucket.unchanged;
+        break;
+    }
+}
+
+void printDiffBucket(const char *label, const DiffBucket &bucket) {
+    std::cout << "diff: " << label << " n=" << bucket.n
+              << " improved=" << bucket.improved
+              << " worsened=" << bucket.worsened
+              << " unchanged=" << bucket.unchanged << '\n';
+}
+
+double top1Of(const RunCapture &capture) {
+    if (capture.stats.commits == 0) {
+        return 0.0;
+    }
+    return static_cast<double>(capture.stats.top1) /
+           static_cast<double>(capture.stats.commits);
+}
+
+/// 同一条日志跑 base 与另一 mode 两遍，逐 commit 比名次。
+/// 分类只用日志里已有的 retype / retract / split 事件，不按按键猜。
+int runDiff(const std::vector<Event> &events, const Options &options) {
+    Options baseOptions = options;
+    baseOptions.mode = Mode::Base;
+    baseOptions.hasDiff = false;
+    Report noReport;
+    RunCapture base;
+    const int baseStatus = runBase(events, baseOptions, noReport, &base);
+    if (baseStatus != 0) {
+        return baseStatus;
+    }
+
+    Options otherOptions = options;
+    otherOptions.mode = options.diffMode;
+    otherOptions.hasDiff = false;
+    RunCapture other;
+    const int otherStatus = runSession(events, otherOptions, noReport, &other);
+    if (otherStatus != 0) {
+        return otherStatus;
+    }
+
+    // retype 事件按 of 挂到 commit 上，attachRetype 已经做过一遍；
+    // 这里只数挂上的 commit，不重复解析 of。
+    DiffBucket retype;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == "commit" && events[i].hasRetype) {
+            countRank(retype, base.ranks[i], other.ranks[i]);
+        }
+    }
+
+    // retract：日志写在原上屏被删之后、替代文本上屏之前。
+    // 比较的是替代文本那次 commit 的名次，不猜 replaced 文本。
+    DiffBucket retract;
+    std::vector<std::size_t> commits;
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type == "commit") {
+            commits.push_back(i);
+        }
+    }
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (events[i].type != "retract") {
+            continue;
+        }
+        std::size_t next = events.size();
+        for (std::size_t j = i + 1; j < events.size(); ++j) {
+            if (events[j].type == "commit") {
+                next = j;
+                break;
+            }
+        }
+        if (next == events.size()) {
+            continue;
+        }
+        // 日志的 chosen 是替代文本；对不上就不拿别的上屏充当撤回结果。
+        if (!events[i].chosen.empty() &&
+            events[next].text != events[i].chosen) {
+            continue;
+        }
+        countRank(retract, base.ranks[next], other.ranks[next]);
+    }
+
+    // 日志里没有拆字标记：n=0，不按按键去猜。
+    DiffBucket split;
+    for (const auto &event : events) {
+        if (event.type != "split" || !event.hasOf) {
+            continue;
+        }
+        if (event.of == 0 || event.of > commits.size()) {
+            continue;
+        }
+        const std::size_t target = commits[event.of - 1];
+        countRank(split, base.ranks[target], other.ranks[target]);
+    }
+
+    printDiffBucket("retype", retype);
+    printDiffBucket("retract", retract);
+    printDiffBucket("split", split);
+
+    const double baseTop1 = top1Of(base);
+    const double otherTop1 = top1Of(other);
+    double delta = otherTop1 - baseTop1;
+    if (std::abs(delta) < 0.0005) {
+        delta = 0.0;
+    }
+    const char *sign = delta > 0.0 ? "+" : (delta < 0.0 ? "-" : "");
+    std::cout << "diff: top1 base=" << std::fixed << std::setprecision(3)
+              << baseTop1 << " " << modeName(options.diffMode) << "="
+              << otherTop1 << " delta=" << sign << std::abs(delta) << '\n';
+    return 0;
+}
+
 std::uint64_t nextRandom(std::uint64_t &state) {
     state += 0x9E3779B97F4A7C15ULL;
     std::uint64_t z = state;
@@ -1655,6 +1862,19 @@ int parseArgs(int argc, char **argv, Options &options) {
                 printUsage();
                 return 2;
             }
+        } else if (arg == "--diff") {
+            std::string mode;
+            if (!value(mode) || !parseMode(mode, options.diffMode)) {
+                printUsage();
+                return 2;
+            }
+            options.hasDiff = true;
+        } else if (arg.rfind("--diff=", 0) == 0) {
+            if (!parseMode(arg.substr(7), options.diffMode)) {
+                printUsage();
+                return 2;
+            }
+            options.hasDiff = true;
         } else if (arg == "--report") {
             if (!value(options.reportPath)) {
                 printUsage();
@@ -1820,6 +2040,23 @@ int parseArgs(int argc, char **argv, Options &options) {
         std::cerr << "--exclude-known 只用于 --mode full\n";
         return 2;
     }
+    if (options.hasDiff) {
+        if (options.mode != Mode::Base) {
+            std::cerr << "--diff 需要 --mode base\n";
+            return 2;
+        }
+        if (options.diffMode == Mode::Logged ||
+            options.diffMode == Mode::Base) {
+            std::cerr << "--diff 的 mode 只接受 session 或 full\n";
+            return 2;
+        }
+        if (options.holdout || options.excludeKnown || options.sample ||
+            !options.reportPath.empty() || !options.statsPath.empty()) {
+            std::cerr << "--diff 不能和 --holdout / --exclude-known /"
+                         " --sample / --report / --stats 一起用\n";
+            return 2;
+        }
+    }
     return 0;
 }
 
@@ -1868,6 +2105,10 @@ int main(int argc, char **argv) {
 
     if (!options.statsPath.empty()) {
         return runStats(events, malformed, options);
+    }
+
+    if (options.hasDiff) {
+        return runDiff(events, options);
     }
 
     Report report;

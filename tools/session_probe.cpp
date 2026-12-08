@@ -1,6 +1,8 @@
 // huixin-session-probe：会话学习的脚本化验收工具。
 //   --trace <tsv> 逐步执行脚本，打印每步候选前 5 条与会话证据条数
 //   --cases <tsv> 批量跑，逐条 PASS / FAIL，末行汇总
+//   --scenario retype|retract|split|all
+//                 跑内置的三个学习场景，打印目标词前后名次
 //   --dual 0|1    默认单轨；用例里的 dual 指令可单独覆盖
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 // 虚拟时钟由 idle 指令推进，不走真实 sleep。
@@ -20,6 +22,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -422,9 +425,215 @@ int runAll(const std::vector<Case> &cases, bool trace,
     return failed == 0 ? kExitOk : kExitFail;
 }
 
+/// 场景里的一步。只用到 type / backspace / select / idle / delete。
+struct Scenario {
+    std::string name;
+    std::string keys;
+    std::string target;
+    /// 取样前：把会话带到「用户看到初选名次」的位置。
+    std::vector<Step> warmup;
+    /// 取样后、终测前：退回与重选动作。
+    std::vector<Step> actions;
+};
+
+/// 在候选列表里找文本的位置，找不到返回 -1。
+long rankOf(const huixin::PinyinSession &session, const std::string &text) {
+    const auto &candidates = session.candidates();
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].text == text) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+bool applyScenarioStep(const Step &step, huixin::PinyinSession &session,
+                       const std::shared_ptr<VirtualClock> &clock,
+                       std::string &error) {
+    if (step.command == "type") {
+        if (!session.type(step.argument)) {
+            error = "无法输入: " + step.argument;
+            return false;
+        }
+        return true;
+    }
+    if (step.command == "backspace") {
+        std::size_t count = 0;
+        if (!parseNumber(step.argument, count)) {
+            error = "backspace 参数不是数字: " + step.argument;
+            return false;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!session.backspace()) {
+                // 缓冲已空，这一下删的是已上屏的字。
+                session.deleteCommitted(1);
+            }
+        }
+        return true;
+    }
+    if (step.command == "select") {
+        std::size_t index = 0;
+        if (!parseNumber(step.argument, index)) {
+            error = "select 参数不是数字: " + step.argument;
+            return false;
+        }
+        std::string text;
+        bool complete = false;
+        if (!session.select(index, text, &complete)) {
+            error = "select 越界或失败: " + step.argument;
+            return false;
+        }
+        if (complete) {
+            session.clear();
+        }
+        return true;
+    }
+    if (step.command == "idle") {
+        try {
+            clock->advance(std::stoll(step.argument));
+        } catch (...) {
+            error = "idle 参数不是数字: " + step.argument;
+            return false;
+        }
+        return true;
+    }
+    if (step.command == "delete") {
+        std::size_t count = 0;
+        if (!parseNumber(step.argument, count)) {
+            error = "delete 参数不是数字: " + step.argument;
+            return false;
+        }
+        session.deleteCommitted(count);
+        return true;
+    }
+    error = "场景不支持指令 " + step.command;
+    return false;
+}
+
+bool runScenario(const Scenario &scenario, huixin::PinyinCore &core,
+                 bool &valid, long &rankBefore, long &rankAfter,
+                 std::string &error) {
+    valid = false;
+    rankBefore = -1;
+    rankAfter = -1;
+    auto clock = std::make_shared<VirtualClock>();
+    huixin::PinyinSession session(core.ime(), &core.corrector(),
+                                  clockOf(clock));
+    session.setLearningEnabled(true);
+    session.setDualTrack(false);
+    if (!session.available()) {
+        error = "会话不可用";
+        return false;
+    }
+    for (const auto &step : scenario.warmup) {
+        if (!applyScenarioStep(step, session, clock, error)) {
+            return false;
+        }
+    }
+    rankBefore = rankOf(session, scenario.target);
+    for (const auto &step : scenario.actions) {
+        if (!applyScenarioStep(step, session, clock, error)) {
+            return false;
+        }
+    }
+    // 动作做完后再输入同一 keys，取第二次名次。
+    if (!session.type(scenario.keys)) {
+        error = "无法重新输入: " + scenario.keys;
+        return false;
+    }
+    rankAfter = rankOf(session, scenario.target);
+    // 预热名次 < 1 说明目标本来就靠前，证明不了前进。
+    valid = rankBefore >= 1;
+    return true;
+}
+
+std::vector<Scenario> builtinScenarios() {
+    return {
+        Scenario{"retype", "shijie", "视界",
+                 {{"type", "shijie"},
+                  {"backspace", "6"},
+                  {"type", "shijie"}},
+                 {{"select", "3"}}},
+        Scenario{"retract", "shijie", "视界",
+                 {{"type", "shijie"}},
+                 {{"select", "0"},
+                  {"idle", "500"},
+                  {"backspace", "1"},
+                  {"type", "shijie"},
+                  {"select", "3"}}},
+        Scenario{"split", "shijian", "事件",
+                 {{"type", "shijian"}},
+                 {{"backspace", "7"},
+                  {"type", "shi"},
+                  {"select", "3"},
+                  {"type", "jian"},
+                  {"select", "1"}}},
+    };
+}
+
+int runScenarios(const std::vector<std::string> &names,
+                 huixin::PinyinCore &core) {
+    const auto scenarios = builtinScenarios();
+    std::vector<const Scenario *> selected;
+    for (const auto &name : names) {
+        if (name == "all") {
+            for (const auto &scenario : scenarios) {
+                selected.push_back(&scenario);
+            }
+            continue;
+        }
+        bool found = false;
+        for (const auto &scenario : scenarios) {
+            if (scenario.name == name) {
+                selected.push_back(&scenario);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            std::cerr << "未知场景: " << name << '\n';
+            return kExitFail;
+        }
+    }
+
+    std::size_t passed = 0;
+    std::size_t failed = 0;
+    for (const Scenario *scenario : selected) {
+        bool valid = false;
+        long rankBefore = -1;
+        long rankAfter = -1;
+        std::string error;
+        const bool ran = runScenario(*scenario, core, valid, rankBefore,
+                                     rankAfter, error);
+        const bool ok = ran && valid && rankAfter >= 0 &&
+                        rankAfter < rankBefore;
+        if (ok) {
+            ++passed;
+        } else {
+            ++failed;
+        }
+        std::cout << "case: name=" << scenario->name
+                  << " target=" << scenario->target
+                  << " rank_before=" << rankBefore
+                  << " rank_after=" << rankAfter
+                  << " ok=" << (ok ? 1 : 0);
+        if (!error.empty()) {
+            std::cout << " error=" << error;
+        } else if (ran && !valid) {
+            std::cout << " error=invalid_baseline";
+        }
+        std::cout << '\n';
+    }
+    std::cout << "total=" << (passed + failed) << " pass=" << passed
+              << " fail=" << failed << '\n';
+    return failed == 0 ? kExitOk : kExitFail;
+}
+
 void usage() {
     std::cerr << "用法: huixin-session-probe --trace <tsv> | --cases <tsv>"
-                 " [--dual 0|1]\n";
+                 " [--dual 0|1]\n"
+                 "      huixin-session-probe --scenario retype|retract|split|all"
+                 " [--scenario ...]\n";
 }
 
 } // namespace
@@ -432,31 +641,77 @@ void usage() {
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
-    if (argc != 3 && argc != 5) {
-        usage();
-        return kExitFail;
-    }
-    const std::string mode = argv[1];
-    if (mode != "--trace" && mode != "--cases") {
-        usage();
-        return kExitFail;
-    }
+
+    std::string mode;
+    std::string path;
+    std::vector<std::string> scenarios;
     bool defaultDual = false;
-    if (argc == 5) {
-        if (std::string(argv[3]) != "--dual") {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        auto value = [&](std::string &out) -> bool {
+            if (i + 1 >= argc) {
+                return false;
+            }
+            out = argv[++i];
+            return true;
+        };
+        if (arg == "--trace" || arg == "--cases") {
+            if (!mode.empty() || !value(path)) {
+                usage();
+                return kExitFail;
+            }
+            mode = arg;
+        } else if (arg == "--scenario") {
+            std::string name;
+            if (!value(name)) {
+                usage();
+                return kExitFail;
+            }
+            scenarios.push_back(name);
+        } else if (arg.rfind("--scenario=", 0) == 0) {
+            scenarios.push_back(arg.substr(11));
+        } else if (arg == "--dual") {
+            std::string flag;
+            if (!value(flag) || (flag != "0" && flag != "1")) {
+                usage();
+                return kExitFail;
+            }
+            defaultDual = flag == "1";
+        } else {
             usage();
             return kExitFail;
         }
-        const std::string value = argv[4];
-        if (value != "0" && value != "1") {
+    }
+
+    if (!scenarios.empty()) {
+        if (!mode.empty() || !path.empty()) {
             usage();
             return kExitFail;
         }
-        defaultDual = value == "1";
+        // 夹具落在 build/ 下，不读也不写用户数据目录。
+        const std::filesystem::path root("build/session-scenario-fixture");
+        std::error_code ec;
+        std::filesystem::create_directories(root / "learning", ec);
+        if (ec) {
+            std::cerr << "夹具目录写不进去: " << root.string() << '\n';
+            return kExitUnavailable;
+        }
+        huixin::PinyinCore core(root.string());
+        if (!core.available()) {
+            std::cerr << "词库或语言模型不可用\n";
+            return kExitUnavailable;
+        }
+        core.setupCorrection();
+        return runScenarios(scenarios, core);
+    }
+
+    if (mode.empty() || path.empty()) {
+        usage();
+        return kExitFail;
     }
 
     bool ok = false;
-    const auto cases = loadCases(argv[2], ok);
+    const auto cases = loadCases(path, ok);
     if (!ok) {
         return kExitUnavailable;
     }
