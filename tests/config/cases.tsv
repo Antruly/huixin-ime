@@ -11,6 +11,7 @@ expect	ClearLearning=false
 expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
+expect	Punctuation=true
 missing
 expect	PageSize=5
 expect	DualTrack=false
@@ -19,6 +20,16 @@ expect	EventLog=false
 expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
+expect	Punctuation=true
+
+case	中文标点开关
+expect	Punctuation=true
+set	Punctuation=false
+expect	Punctuation=false
+set	Punctuation=maybe
+expect	Punctuation=true
+set	Punctuation=no
+expect	Punctuation=false
 
 case	模糊音开关
 set	FuzzyZhiChiShi=true

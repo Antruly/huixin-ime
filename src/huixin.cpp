@@ -1,5 +1,7 @@
 #include "huixin.h"
 
+#include "punctuation.h"
+
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -562,8 +564,22 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 中文标点：缓冲非空先把首选上屏，再输全角。
+    // [ ] 从这里起归标点，翻页只剩 - / = 与 PageUp / PageDown。
+    if (config_.Punctuation.value()) {
+        if (auto hit = punctuationForKey(key, !session->empty())) {
+            if (hit->commitFirst) {
+                // 复用候选上屏，日志与学习信号照常记。
+                commitCandidate(inputContext, state, 0);
+            }
+            inputContext->commitString(hit->text);
+            keyEvent.filterAndAccept();
+            return;
+        }
+    }
+
     // 翻页：候选页由列表对象自己管，不重建。只在真能翻时吞键，
-    // 否则 - / = 照常交给应用。
+    // 否则 - / = 照常交给应用。[ ] 只在标点开关关着时走到这里。
     {
         auto candidateList = inputContext->inputPanel().candidateList();
         if (candidateList && !candidateList->empty() && !session->empty()) {

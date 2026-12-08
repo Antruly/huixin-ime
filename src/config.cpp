@@ -151,6 +151,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "FuzzyZhiChiShi");
     sanitizeBool(raw, "FuzzyNL");
     sanitizeBool(raw, "FuzzyNasal");
+    sanitizeBool(raw, "Punctuation");
 }
 
 std::size_t clearLearningData(HuixinConfig &config, GlobalLearner &learner) {

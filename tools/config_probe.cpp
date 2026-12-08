@@ -123,6 +123,9 @@ std::string canonicalKey(const std::string &key) {
     if (name == "fuzzynasal") {
         return "FuzzyNasal";
     }
+    if (name == "punctuation") {
+        return "Punctuation";
+    }
     return {};
 }
 
@@ -188,6 +191,10 @@ bool readKey(const huixin::HuixinConfig &config, const std::string &key,
     }
     if (name == "fuzzynasal") {
         out = config.FuzzyNasal.value() ? "true" : "false";
+        return true;
+    }
+    if (name == "punctuation") {
+        out = config.Punctuation.value() ? "true" : "false";
         return true;
     }
     return false;
