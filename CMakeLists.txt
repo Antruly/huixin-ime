@@ -20,6 +20,8 @@ find_package(Fcitx5Config REQUIRED)
 find_package(LibIMECore REQUIRED)
 find_package(LibIMEPinyin REQUIRED)
 find_package(Threads REQUIRED)
+# 悬浮工具条用系统自带的 Qt5；缺了在 configure 阶段就报错，不静默跳过。
+find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets DBus)
 
 # 本地前缀里没有 fcitx5 开发包时，libime 的头文件在
 # <prefix>/include/LibIME，而导入目标写死成 /usr/include/LibIME。
@@ -226,6 +228,23 @@ target_compile_options(huixin-actions-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-actions-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 悬浮工具条：独立进程，只链 Qt5 Widgets / DBus。
+# 主插件与各探针都不链 Qt，面板挂了不影响 fcitx5。
+add_executable(huixin-panel
+  tools/panel/main.cpp
+  tools/panel/panel.cpp
+  tools/panel/panel.h
+)
+set_target_properties(huixin-panel PROPERTIES AUTOMOC ON)
+target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
+target_compile_options(huixin-panel PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 开机自启。安装前缀是 /usr 时 GNUInstallDirs 把 SYSCONFDIR 落成 /etc。
+install(FILES data/huixin-panel.desktop
+        DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/autostart)
+
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)
 # fcitx5 用文件名当插件 ID，必须叫 huixin.conf（不能是 huixin-addon.conf）
@@ -269,7 +288,7 @@ set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_MAINTAINER "zhuweiye <61441059+Antruly@users.noreply.github.com>")
 set(CPACK_DEBIAN_PACKAGE_DEPENDS
-    "fcitx5 (>= 5.0.0), libfcitx5config6, libfcitx5core7, libimepinyin0, libimecore0, libime-data, libime-data-language-model")
+    "fcitx5 (>= 5.0.0), libfcitx5config6, libfcitx5core7, libimepinyin0, libimecore0, libime-data, libime-data-language-model, libqt5widgets5, libqt5dbus5")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fcitx5-config-qt")
 set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/Antruly/huixin-ime")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")

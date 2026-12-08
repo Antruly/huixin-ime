@@ -36,7 +36,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake fcitx5 libfcitx5core-dev libfcitx5config-dev
+            build-essential cmake fcitx5 libfcitx5core-dev libfcitx5config-dev \
+            libimecore-dev libimepinyin-dev libboost-dev qtbase5-dev
       - name: 构建并打包
         run: |
           set -euo pipefail
