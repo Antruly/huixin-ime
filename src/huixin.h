@@ -3,8 +3,10 @@
 #include "config.h"
 #include "global_learner.h"
 #include "log.h"
+#include "phrase_table.h"
 #include "pinyin_core.h"
 
+#include <fcitx-utils/event.h>
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
@@ -80,6 +82,10 @@ public:
 private:
     void updateUI(fcitx::InputContext *inputContext);
 
+    /// 把短语表按当前配置接到会话上；密码框传 allowed=false 关掉。
+    /// 返回会话的短语表是否刚换过（候选缓存因此失效）。
+    bool attachPhrases(State *state, bool allowed);
+
     /// 把 config_ 落到会话、学习器、日志上。运行中调用立即生效。
     void applyConfig();
     /// 生效的双轨：配置开或环境变量强制开。
@@ -110,6 +116,14 @@ private:
     bool envDualTrack_ = false;
     bool envLearning_ = false;
     bool envLogging_ = false;
+    /// 用户短语表，全进程一份；密码框不查也不刷新。
+    PhraseTable phrases_;
+    /// 待处理的「重读短语表」事件源。事件源靠 unique_ptr 存活，
+    /// 丢掉它回调就不会跑，所以必须自己拿着；回调里自毁。
+    std::unique_ptr<fcitx::EventSource> phraseReloadEvent_;
+    /// 事件循环，短语表重读用。
+    fcitx::Instance *instance_;
+    /// 每个输入框的面板状态工厂。必须在实例与短语表之后构造。
     fcitx::FactoryFor<State> factory_;
     EventLog eventLog_;
     std::unique_ptr<GlobalLearner> learner_;

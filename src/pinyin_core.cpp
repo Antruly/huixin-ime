@@ -76,6 +76,17 @@ constexpr std::size_t kMaxRepairableKeys = 16;
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
+/// originIndex_ 里表示「这条来自用户短语表」。
+constexpr std::size_t kPhraseItem = static_cast<std::size_t>(-2);
+
+/// 一次按键最多展示几条短语候选。同缩写多行一般只有几条，
+/// 上限只防文件被写坏时候选列表无限长。
+constexpr std::size_t kMaxPhraseCandidates = 20;
+
+/// 短语候选的固定分。高于拼音候选的任何可能得分，只用来标记，
+/// 不参与排序器对所有拼音候选的相对顺序。
+constexpr double kPhraseScore = 1000.0;
+
 /// 双轨下会话最优要压过通用最优所需的最小 B_sess。
 constexpr double kDualMinSession = 0.25;
 
@@ -305,6 +316,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         base_.clear();
         originIndex_.clear();
         ranked_.clear();
+        phraseCount_ = 0;
         cacheValid_ = true;
         return cache_;
     }
@@ -314,6 +326,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         originIndex_.clear();
         ranked_.clear();
         variants_.clear();
+        phraseCount_ = 0;
 
         // 合法串不修；只有不合法或命中敲错表才进修键。
         if (corrector_ && keys_.size() <= kMaxRepairableKeys &&
@@ -408,6 +421,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         base_ = cache_;
         rerank();
         cacheValid_ = true;
+        // 短语在重排之后插：拼音候选之间的相对顺序完全不受影响。
+        if (phrases_ && !keys_.empty()) {
+            const auto texts = phrases_->match(keys_);
+            if (!texts.empty()) {
+                insertPhrases(texts);
+            }
+        }
     }
     return cache_;
 }
@@ -513,6 +533,77 @@ void PinyinSession::rerank() const {
     ranked_ = std::move(reorderedScores);
 }
 
+void PinyinSession::insertPhrases(const std::vector<std::string> &texts) const {
+    // rerank() 会整体重建 cache_ / originIndex_ / ranked_，
+    // 所以这里只做「重排后再插」的最后一步。学习关闭时 rerank() 直接返回，
+    // 缓存还是基础顺序，这时同样安全：短语永远在最前。
+    std::vector<std::string> unique;
+    unique.reserve(texts.size());
+    for (const auto &text : texts) {
+        if (unique.size() >= kMaxPhraseCandidates) {
+            break;
+        }
+        if (text.empty() ||
+            std::find(unique.begin(), unique.end(), text) != unique.end()) {
+            continue;
+        }
+        unique.push_back(text);
+    }
+    if (unique.empty()) {
+        return;
+    }
+
+    // 先淘汰拼音里同文本的候选。ranked_ 与 cache_ 同序时一并保留得分；
+    // 学习关闭时 rerank() 没跑，得分表为空，补零占位即可。
+    std::vector<Candidate> kept;
+    std::vector<std::size_t> keptOrigin;
+    std::vector<RankedIndex> keptScores;
+    kept.reserve(cache_.size());
+    keptOrigin.reserve(cache_.size());
+    keptScores.reserve(cache_.size());
+    for (std::size_t i = 0; i < cache_.size(); ++i) {
+        if (std::find(unique.begin(), unique.end(), cache_[i].text) !=
+            unique.end()) {
+            continue;
+        }
+        kept.push_back(cache_[i]);
+        keptOrigin.push_back(originIndex_[i]);
+        keptScores.push_back(i < ranked_.size() ? ranked_[i] : RankedIndex{});
+    }
+
+    std::vector<Candidate> phrases;
+    std::vector<std::size_t> phraseOrigin;
+    std::vector<RankedIndex> phraseScores;
+    phrases.reserve(unique.size());
+    phraseOrigin.reserve(unique.size());
+    phraseScores.reserve(unique.size());
+    for (const auto &text : unique) {
+        Candidate candidate;
+        candidate.text = text;
+        candidate.source = keys_;
+        candidate.badge = "短语";
+        candidate.phrase = true;
+        phrases.push_back(std::move(candidate));
+        phraseOrigin.push_back(kPhraseItem);
+
+        RankedIndex score;
+        score.baseIndex = kPhraseItem;
+        score.score = kPhraseScore;
+        score.base = kPhraseScore;
+        phraseScores.push_back(score);
+    }
+
+    phraseCount_ = phrases.size();
+    phrases.insert(phrases.end(), kept.begin(), kept.end());
+    phraseOrigin.insert(phraseOrigin.end(), keptOrigin.begin(),
+                        keptOrigin.end());
+    phraseScores.insert(phraseScores.end(), keptScores.begin(),
+                        keptScores.end());
+    cache_ = std::move(phrases);
+    originIndex_ = std::move(phraseOrigin);
+    ranked_ = std::move(phraseScores);
+}
+
 bool PinyinSession::decodesTarget(std::string_view target) const {
     if (!ime_) {
         return false;
@@ -558,8 +649,12 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
         origin == kCorrectionItem ? cache_[idx].source : keys_;
     const bool corrected = cache_[idx].correction;
     const bool sentence = cache_[idx].sentence;
+    const bool phrase = cache_[idx].phrase;
     bool done = true;
-    if (origin != kCorrectionItem) {
+    if (origin == kPhraseItem) {
+        // 短语整段上屏，不改拼音缓冲；由调用方在整段结束后清掉。
+        text = cache_[idx].text;
+    } else if (origin != kCorrectionItem) {
         context_->select(origin);
         // 只选了一部分不是失败：先拿到已确定的前缀，剩下的留给下一轮。
         text = context_->selectedSentence();
@@ -588,8 +683,8 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (complete) {
         *complete = done;
     }
-    // 部分上屏不算一次选词证据，只有整段选完才记。
-    if (learning_ && done && !text.empty()) {
+    // 部分上屏不算一次选词证据，只有整段选完才记。短语不进学习。
+    if (learning_ && done && !text.empty() && !phrase) {
         tracker_.noteCommit(text, chosenKeys,
                             classifySource(chosenKeys,
                                            utf8CharCount(text), corrected,

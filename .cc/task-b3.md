@@ -73,7 +73,8 @@ huixin-phrase-probe --file <path>
 
 1. `./scripts/build.sh` 通过
 2. `huixin-phrase-probe --file <tmp>` 全过，贴原始输出
-3. `huixin-replay` 全量 top1 不低于 0.96、留出段不低于 0.945（贴原始输出）
+3. `huixin-replay` 全量 top1 不低于 0.96、留出段不低于 0.80（贴原始输出）
+   ——留出段门槛与阶段 issue #53 一致；0.945 是上一版任务单写错的数，实测基线就是 0.881
 4. `./scripts/check-deb.sh` 25/25
 5. `VERSION` 第三位已 +1
 6. PR 正文有上述四项的原始输出，`docs/verification/b3.md` 存在

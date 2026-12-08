@@ -6,6 +6,7 @@
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
@@ -141,6 +142,7 @@ Engine::Engine(fcitx::Instance *instance)
     : configPath_(defaultConfigPath()), envDualTrack_(envDualTrack()),
       envLearning_(GlobalLearner::enabledFromEnv()),
       envLogging_(EventLog::enabledFromEnv()),
+      phrases_(defaultPhrasesPath()), instance_(instance),
       factory_([this](fcitx::InputContext &) {
           return new State(&core_, dualTrack(), config_.PageSize.value());
       }),
@@ -153,6 +155,10 @@ Engine::Engine(fcitx::Instance *instance)
     loadConfig(config_, configPath_);
     applyConfig();
     FCITX_INFO() << "huixin " << HUIXIN_VERSION << " loaded";
+    if (phrases_.enabled()) {
+        FCITX_INFO() << "huixin: 用户短语 " << phrases_.size() << " 条，坏行 "
+                     << phrases_.badLines();
+    }
     if (eventLog_.enabled()) {
         FCITX_INFO() << "huixin: 事件日志已开启";
     }
@@ -271,6 +277,20 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
 
+bool Engine::attachPhrases(State *state, bool allowed) {
+    auto *session = state->session();
+    const PhraseTable *previous = session->phrases();
+    const std::uint64_t previousGeneration = session->phraseGeneration();
+    if (!allowed || !phrases_.enabled()) {
+        session->setPhrases(nullptr);
+        return previous != nullptr;
+    }
+    const std::uint64_t generation = phrases_.generation();
+    session->setPhrases(&phrases_, generation);
+    // 表指针或 generation 变了，setPhrases 刚让候选缓存失效。
+    return previous != &phrases_ || previousGeneration != generation;
+}
+
 void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                              std::size_t index) {
     // 数字键、候选点击都走这里。回车原样上屏在 keyEvent 里单独处理。
@@ -283,6 +303,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     std::vector<std::string> top;
     bool corrected = false;
     bool sentence = false;
+    bool phrase = false;
     if (logging) {
         const auto &candidates = session->candidates();
         for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
@@ -291,6 +312,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         if (index < candidates.size()) {
             corrected = candidates[index].correction;
             sentence = candidates[index].sentence;
+            phrase = candidates[index].phrase;
         }
     }
 
@@ -315,7 +337,8 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
 
     if (logging && !text.empty()) {
         logCommit(inputContext, state, index, text, keys, pinyin, top,
-                  corrected, sentence);
+                  corrected, sentence,
+                  phrase ? std::string_view("phrase") : std::string_view());
     }
     if (learner_ && loggable(inputContext)) {
         learner_->noteCommit();
@@ -452,7 +475,29 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setDualTrack(dualTrack());
     session->setPageSize(config_.PageSize.value());
     // 密码框什么都不记，学习也关掉。
-    session->setLearningEnabled(loggable(inputContext));
+    const bool canLog = loggable(inputContext);
+    session->setLearningEnabled(canLog);
+    // 短语：按键路径上只 stat 一次，不读盘。文件真变了就把读盘
+    // 放到事件循环里做一个 defer，按键这一趟不碰文件。
+    // 密码框不刷新、不匹配，连 stat 都不做。
+    if (canLog) {
+        if (attachPhrases(state, true) && !session->empty()) {
+            // 候选缓存刚失效：面板里还是旧的页，数字键会错位，重建。
+            updateUI(inputContext);
+        }
+        if (phrases_.changed() && !phraseReloadEvent_) {
+            // 事件源要靠这个 unique_ptr 活着，回调跑完自己销毁。
+            phraseReloadEvent_ =
+                instance_->eventLoop().addDeferEvent(
+                    [this](fcitx::EventSource *) {
+                        phrases_.refreshIfChanged();
+                        phraseReloadEvent_.reset();
+                        return false;
+                    });
+        }
+    } else {
+        attachPhrases(state, false);
+    }
     // 全局权重只查内存表；学习器没开时直接返回 0，不做任何 IO。
     session->setGlobalLookup([this](std::string_view pattern,
                                     std::string_view target) {
