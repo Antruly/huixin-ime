@@ -53,9 +53,10 @@ if [ -n "$(git status --porcelain -- . ':(exclude).cc')" ]; then
   fail "$task" "$issue" "$subject" "工作区有未提交改动"
 fi
 
+BASE_BRANCH="${HUIXIN_BASE_BRANCH:-main}"
 git fetch -q origin
-git switch -q main
-git pull -q --ff-only || fail "$task" "$issue" "$subject" "main 无法快进"
+git switch -q "$BASE_BRANCH" 2>/dev/null || git switch -q -c "$BASE_BRANCH" origin/main
+git reset -q --hard origin/main || fail "$task" "$issue" "$subject" "$BASE_BRANCH 无法同步 origin/main"
 
 # 任务单可能刚随某个 PR 合进 origin/main，必须先更新再判定是否存在；
 # 顺序反了会把刚合入的任务误判成「任务文件不存在」。
@@ -84,7 +85,7 @@ timeout 2700 claude -p "$(cat "$TASKFILE")" \
 set -e
 
 if [ -z "$(git status --porcelain)" ]; then
-  git switch -q main
+  git switch -q "$BASE_BRANCH"
   fail "$task" "$issue" "$subject" "代理未产出改动" "$log"
 fi
 
@@ -106,7 +107,7 @@ for attempt in 1 2 3; do
     # 不这样做的话，下一个任务一开跑就撞「工作区有未提交改动」，整条队列卡死。
     git add -A -- . ':(exclude).cc' >/dev/null 2>&1 || true
     git commit -q -m "wip: ${task} 构建失败时的半成品（未完成，勿合）" >/dev/null 2>&1 || true
-    git switch -q main
+    git switch -q "$BASE_BRANCH"
     fail "$task" "$issue" "$subject" "构建或交付自检未过（3 轮）" "$build_log"
   fi
   state "fixing" "$task" "$issue" "$branch" "" "build-attempt-${attempt}"
@@ -164,7 +165,7 @@ url=$(gh pr create -R "$GH_REPO_NAME" --base main --head "$branch" \
   --title "$subject" --body-file "$body" 2>/dev/null | tail -1 || true)
 
 sed -i '1d' "$QUEUE"
-git switch -q main
+git switch -q "$BASE_BRANCH"
 state "pr-open" "$task" "$issue" "$branch" "${url:-}" "waiting-review"
 
 printf '会心开发：%s 已提交，PR 待审 —— %s\n' "$task" "${url:-（PR 创建失败，分支 $branch）}"
