@@ -89,9 +89,9 @@ for f in usr/share/fcitx5/addon/huixin.conf \
     fi
 done
 
-# 3. 五个可执行
+# 3. 六个可执行
 for f in huixin-replay huixin-probe huixin-session-probe \
-         huixin-learn-probe huixin-config-probe; do
+         huixin-learn-probe huixin-config-probe huixin-settings; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else

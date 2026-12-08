@@ -5,6 +5,7 @@
 
 #include "../src/config.h"
 #include "../src/global_learner.h"
+#include "config_keys.h"
 
 #include <fcitx-config/iniparser.h>
 #include <fcitx-config/rawconfig.h>
@@ -52,90 +53,11 @@ std::vector<std::string> splitTabs(const std::string &line) {
 }
 
 bool parseBool(const std::string &text, bool &out) {
-    std::string lower;
-    lower.reserve(text.size());
-    for (const char ch : text) {
-        lower.push_back(static_cast<char>(
-            ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch));
-    }
-    if (lower == "true" || lower == "1" || lower == "yes") {
-        out = true;
-        return true;
-    }
-    if (lower == "false" || lower == "0" || lower == "no") {
-        out = false;
-        return true;
-    }
-    return false;
+    return huixin_cli::parseBool(text, out);
 }
 
 bool parseInt(const std::string &text, int &out) {
-    try {
-        std::size_t used = 0;
-        const auto parsed = std::stoi(text, &used);
-        if (used != text.size()) {
-            return false;
-        }
-        out = static_cast<int>(parsed);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-/// 键名归一：大写驼峰与 kebab-case 都认。
-std::string normalizeKey(std::string key) {
-    std::string out;
-    for (const char ch : key) {
-        if (ch == '-' || ch == '_') {
-            continue;
-        }
-        out.push_back(static_cast<char>(
-            ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch));
-    }
-    return out;
-}
-
-/// 归一后的键名还原成配置文件里的写法；未知键返回空串。
-std::string canonicalKey(const std::string &key) {
-    const std::string name = normalizeKey(key);
-    if (name == "pagesize") {
-        return "PageSize";
-    }
-    if (name == "dualtrack") {
-        return "DualTrack";
-    }
-    if (name == "learning") {
-        return "Learning";
-    }
-    if (name == "eventlog") {
-        return "EventLog";
-    }
-    if (name == "clearlearning") {
-        return "ClearLearning";
-    }
-    if (name == "fuzzyzhichishi") {
-        return "FuzzyZhiChiShi";
-    }
-    if (name == "fuzzynl") {
-        return "FuzzyNL";
-    }
-    if (name == "fuzzynasal") {
-        return "FuzzyNasal";
-    }
-    if (name == "punctuation") {
-        return "Punctuation";
-    }
-    if (name == "assoc") {
-        return "Assoc";
-    }
-    if (name == "shuangpin") {
-        return "Shuangpin";
-    }
-    if (name == "showfullpinyin") {
-        return "ShowFullPinyin";
-    }
-    return {};
+    return huixin_cli::parseInt(text, out);
 }
 
 /// 读出已有文件，再把一条原样写上去；没写过的键保持默认。
@@ -169,69 +91,7 @@ void setRawValue(huixin::HuixinConfig &config, const std::string &key,
 /// 取一条用于断言的文本；未知键返回空串。
 bool readKey(const huixin::HuixinConfig &config, const std::string &key,
              std::string &out) {
-    const std::string name = normalizeKey(key);
-    if (name == "pagesize") {
-        out = std::to_string(config.PageSize.value());
-        return true;
-    }
-    if (name == "dualtrack") {
-        out = config.DualTrack.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "learning") {
-        out = config.Learning.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "eventlog") {
-        out = config.EventLog.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "clearlearning") {
-        out = config.ClearLearning.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "fuzzyzhichishi") {
-        out = config.FuzzyZhiChiShi.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "fuzzynl") {
-        out = config.FuzzyNL.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "fuzzynasal") {
-        out = config.FuzzyNasal.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "punctuation") {
-        out = config.Punctuation.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "assoc") {
-        out = config.Assoc.value() ? "true" : "false";
-        return true;
-    }
-    if (name == "shuangpin") {
-        switch (config.Shuangpin.value()) {
-        case huixin::ShuangpinScheme::flypy:
-            out = "flypy";
-            return true;
-        case huixin::ShuangpinScheme::ms:
-            out = "ms";
-            return true;
-        case huixin::ShuangpinScheme::abc:
-            out = "abc";
-            return true;
-        case huixin::ShuangpinScheme::none:
-            out = "none";
-            return true;
-        }
-        return false;
-    }
-    if (name == "showfullpinyin") {
-        out = config.ShowFullPinyin.value() ? "true" : "false";
-        return true;
-    }
-    return false;
+    return huixin_cli::readKeyValue(config, key, out);
 }
 
 struct Step {
@@ -403,7 +263,8 @@ private:
                 fail(result, "缺少 = : " + item);
                 return;
             }
-            const std::string key = canonicalKey(item.substr(0, equal));
+            const std::string key =
+                huixin_cli::canonicalKey(item.substr(0, equal));
             if (key.empty()) {
                 fail(result, "未知键 " + item.substr(0, equal));
                 return;
@@ -435,7 +296,7 @@ private:
             }
             const std::string key = arg(1).substr(0, equal);
             std::string want = arg(1).substr(equal + 1);
-            if (normalizeKey(key) != "pagesize") {
+            if (huixin_cli::normalizeKey(key) != "pagesize") {
                 bool flag = false;
                 if (parseBool(want, flag)) {
                     want = flag ? "true" : "false";
@@ -633,7 +494,8 @@ int main(int argc, char **argv) {
                 std::cerr << "缺少 = : " << item << '\n';
                 return kExitFail;
             }
-            const std::string key = canonicalKey(item.substr(0, equal));
+            const std::string key =
+                huixin_cli::canonicalKey(item.substr(0, equal));
             if (key.empty()) {
                 std::cerr << "未知键: " << item.substr(0, equal) << '\n';
                 return kExitFail;
