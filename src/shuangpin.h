@@ -22,4 +22,8 @@ bool decode(Scheme scheme, char first, char second, std::string &syllable);
 /// 其余单键不是音节，返回 false。
 bool decodeSingle(Scheme scheme, char key, std::string &syllable);
 
+/// 单个字母键还原成声母：i/u/v 按方案可能是 ch/sh/zh，其余字母就是它自己。
+/// 输入到一半（最后一个键还没等到韵母）时用它出候选。
+bool decodeInitial(Scheme scheme, char key, std::string &initial);
+
 } // namespace huixin

@@ -6,12 +6,14 @@
 #include "fuzzy.h"
 #include "phrase_table.h"
 #include "session_rank.h"
+#include "shuangpin.h"
 
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace libime {
@@ -178,12 +180,34 @@ public:
     void setPageSize(int size);
     int pageSize() const { return pageSize_; }
 
+    /// 双拼方案。None 时按键原样当全拼走，行为与旧版完全一致。
+    /// 切换方案会清掉当前缓冲：旧键在新方案下的还原不一样。
+    void setShuangpin(Scheme scheme);
+    Scheme shuangpin() const { return shuangpin_; }
+
+    /// preedit 显示还原后的全拼音节；默认关，只显示用户敲的原始键。
+    void setShowFullPinyin(bool enabled) { showFullPinyin_ = enabled; }
+    bool showFullPinyin() const { return showFullPinyin_; }
+
 private:
     /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
+    /// requireSyllables=false 时放行切不出音节的串，简拼补充候选要它。
     void decodeInto(const std::string &keys, bool correction,
                     const std::string &rule,
                     std::vector<Candidate> &out,
-                    double *topScore = nullptr) const;
+                    double *topScore = nullptr,
+                    bool requireSyllables = true) const;
+    /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
+    /// 返回 false，调用方按全拼处理。
+    std::string analyzeKeys() const;
+    /// 整串能否按当前方案还原成音节。None 方案下恒为 false。
+    bool converts() const { return shuangpin_ != Scheme::None && hasConverted_; }
+    /// 原始键到还原串的字节映射。还原串的前 convertedOffset 个字节
+    /// 对应原始键的前多少个字节；落不到音节边界时原样返回。
+    std::size_t rawOffsetForConverted(std::size_t convertedOffset) const;
+    /// 按 raw 重新灌 context_：双拼时灌还原串，否则灌原始键。
+    /// 返回 false 表示灌不进去，调用方需要回退。
+    bool refillContext(const std::string &raw);
     /// 解码一个模糊写法，结果追加到 out。textSeen 是已有候选文本，
     /// keySeen 是「文本 + 音节位置」，两处命中都跳过。
     void decodeFuzzy(const std::string &variant,
@@ -211,6 +235,13 @@ private:
     bool dualTrack_ = false;
     FuzzyOptions fuzzy_;
     int pageSize_ = 5;
+    Scheme shuangpin_ = Scheme::None;
+    bool showFullPinyin_ = false;
+    /// 上一次 analyzeKeys 的结果；converted_ 为 true 时有效。
+    mutable std::string converted_;
+    mutable bool hasConverted_ = false;
+    /// 每个已还原音节在还原串与原始键里的起点。部分上屏时截 keys_ 用。
+    mutable std::vector<std::pair<std::size_t, std::size_t>> spans_;
     mutable std::vector<CorrectionVariant> variants_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;

@@ -190,10 +190,13 @@ target_compile_definitions(huixin-emoji-probe PRIVATE
 
 install(TARGETS huixin-emoji-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
-# 双拼解码探针：三套方案各验 20+ 个音节，含零声母、zh/ch/sh、er。
+# 双拼解码探针：三套方案各验 25 个音节，另验与简拼/纠错/模糊音/短语/v 的共存。
 add_executable(huixin-shuangpin-probe tools/shuangpin_probe.cpp)
-target_link_libraries(huixin-shuangpin-probe PRIVATE huixin-core)
+target_link_libraries(huixin-shuangpin-probe PRIVATE huixin-core LibIME::Pinyin)
 target_compile_options(huixin-shuangpin-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-shuangpin-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-shuangpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

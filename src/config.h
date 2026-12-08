@@ -1,6 +1,7 @@
 #pragma once
 
 #include <fcitx-config/configuration.h>
+#include <fcitx-config/enum.h>
 #include <fcitx-config/option.h>
 #include <fcitx-config/rawconfig.h>
 
@@ -8,6 +9,7 @@
 #include <string>
 
 #include "fuzzy.h"
+#include "shuangpin.h"
 
 namespace huixin {
 
@@ -18,6 +20,10 @@ class GlobalLearner;
 using ToolTipBool =
     fcitx::Option<bool, fcitx::NoConstrain<bool>, fcitx::DefaultMarshaller<bool>,
                    fcitx::ToolTipAnnotation>;
+
+/// 双拼方案。写进 conf 的字符串与值一一对应，见下面的表。
+/// 设置页会按 dumpDescription 里的 Enum 列表列出来。
+FCITX_CONFIG_ENUM(ShuangpinScheme, none, flypy, ms, abc);
 
 /// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
 /// 三个模糊音开关默认全关，展开成 FuzzyOptions 交给会话。
@@ -30,6 +36,12 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> EventLog{this, "EventLog", "事件日志", false};
     fcitx::Option<bool> ClearLearning{this, "ClearLearning", "清空学习数据",
                                       false};
+    fcitx::Option<ShuangpinScheme> Shuangpin{
+        this, "Shuangpin", "双拼方案", ShuangpinScheme::none};
+    ToolTipBool ShowFullPinyin{
+        this, "ShowFullPinyin", "显示全拼", false, {}, {},
+        fcitx::ToolTipAnnotation("双拼时 preedit 同时显示还原后的全拼音节，"
+                                 "默认关，只显示敲的原始键。")};
     ToolTipBool Punctuation{
         this, "Punctuation", "中文标点", true, {}, {},
         fcitx::ToolTipAnnotation("打开后中文状态下打 , . ? ! ; : ( ) [ ] "
@@ -64,6 +76,22 @@ inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {
     options.nl = config.FuzzyNL.value();
     options.nasal = config.FuzzyNasal.value();
     return options;
+}
+
+/// 配置里的方案换成解码器认的那个。两边枚举顺序一致，仍逐项映射，
+/// 免得以后加方案时默认值悄悄错位。
+inline Scheme schemeOf(ShuangpinScheme scheme) {
+    switch (scheme) {
+    case ShuangpinScheme::flypy:
+        return Scheme::Flypy;
+    case ShuangpinScheme::ms:
+        return Scheme::Ms;
+    case ShuangpinScheme::abc:
+        return Scheme::Abc;
+    case ShuangpinScheme::none:
+        break;
+    }
+    return Scheme::None;
 }
 
 /// 读 conf。文件缺失或坏行都退到默认值，返回是否读到了文件。
