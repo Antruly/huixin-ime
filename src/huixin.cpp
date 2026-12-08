@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -27,6 +28,19 @@
 namespace huixin {
 
 namespace {
+
+/// 状态栏「日志」动作打开的数据目录：$XDG_DATA_HOME/huixin，
+/// 没设就用 ~/.local/share/huixin。与学习器、日志同根。
+std::string defaultDataDir() {
+    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
+        return (std::filesystem::path(xdg) / "huixin").string();
+    }
+    if (const char *home = std::getenv("HOME"); home && *home) {
+        return (std::filesystem::path(home) / ".local" / "share" / "huixin")
+            .string();
+    }
+    return {};
+}
 
 /// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置打开后仍生效。
 bool envDualTrack() {
@@ -169,6 +183,46 @@ Engine::Engine(fcitx::Instance *instance)
     if (learner_ && learner_->enabled()) {
         FCITX_INFO() << "huixin: 全局学习已开启 " << learner_->path();
     }
+    registerActions();
+}
+
+Engine::~Engine() {
+    if (actions_) {
+        actions_->unregisterAll(instance_->userInterfaceManager());
+    }
+}
+
+void Engine::registerActions() {
+    Actions::Hooks hooks;
+    // 常用表情取自表情表；表缺失或那一行坏了就静默不上屏。
+    hooks.emoji = [this] {
+        const EmojiTable *table = core_.emoji();
+        if (!table || !table->enabled()) {
+            return std::string();
+        }
+        auto hits = table->lookup("vweixiao", false);
+        return hits.empty() ? std::string() : hits.front().text;
+    };
+    hooks.toggleFuzzy = [this] { return toggleFuzzy(); };
+
+    Actions::Paths paths;
+    paths.phrases = defaultPhrasesPath();
+    paths.logDir = defaultDataDir();
+
+    actions_ = std::make_unique<Actions>(std::move(hooks), std::move(paths));
+    actions_->registerAll(instance_->userInterfaceManager());
+}
+
+bool Engine::toggleFuzzy() {
+    const bool turnOn = !(config_.FuzzyZhiChiShi.value() &&
+                          config_.FuzzyNL.value() && config_.FuzzyNasal.value());
+    config_.FuzzyZhiChiShi.setValue(turnOn);
+    config_.FuzzyNL.setValue(turnOn);
+    config_.FuzzyNasal.setValue(turnOn);
+    applyConfig();
+    saveConfig(config_, configPath_);
+    FCITX_INFO() << "huixin: 模糊音 " << (turnOn ? "全开" : "全关");
+    return turnOn;
 }
 
 const fcitx::Configuration *Engine::getConfig() const { return &config_; }
@@ -260,6 +314,23 @@ void Engine::settleLearning(State *state) {
         edges.push_back(std::move(edge));
     }
     learner_->endSession(edges);
+}
+
+void Engine::activate(const fcitx::InputMethodEntry &,
+                      fcitx::InputContextEvent &event) {
+    // 切到会心时把 8 个动作挂到这个输入框的状态栏。
+    if (actions_) {
+        actions_->attachTo(event.inputContext());
+    }
+}
+
+void Engine::deactivate(const fcitx::InputMethodEntry &entry,
+                        fcitx::InputContextEvent &event) {
+    // 切走时把动作从状态栏摘掉，再照旧走 reset。
+    if (actions_) {
+        actions_->detachFrom(event.inputContext());
+    }
+    reset(entry, event);
 }
 
 void Engine::reset(const fcitx::InputMethodEntry &,
@@ -585,6 +656,19 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             inputContext->commitString(hit->text);
             keyEvent.filterAndAccept();
             return;
+        }
+    }
+
+    // 状态栏动作的快捷键：只在缓冲为空、没按 Shift 时生效，不抢正常输入。
+    if (actions_) {
+        const int index = actions_->shortcutAction(key, session->empty());
+        if (index >= 0) {
+            if (auto *action =
+                    actions_->at(static_cast<std::size_t>(index))) {
+                action->activate(inputContext);
+                keyEvent.filterAndAccept();
+                return;
+            }
         }
     }
 

@@ -36,6 +36,8 @@ endif()
 
 # 引擎的编解码与修键部分，插件和 probe 共用。
 add_library(huixin-core STATIC
+  src/actions.cpp
+  src/actions.h
   src/candidate.h
   src/config.cpp
   src/config.h
@@ -57,7 +59,7 @@ add_library(huixin-core STATIC
   src/session_rank.h
 )
 target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
-                      Threads::Threads)
+                      Fcitx5::Core Threads::Threads)
 target_compile_options(huixin-core PRIVATE -Wall -Wextra)
 set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
@@ -178,6 +180,13 @@ target_compile_definitions(huixin-emoji-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-emoji-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 状态栏动作探针：名字、快捷键、无 GUI 下的回调与密码框。
+add_executable(huixin-actions-probe tools/actions_probe.cpp)
+target_link_libraries(huixin-actions-probe PRIVATE huixin-core Fcitx5::Core)
+target_compile_options(huixin-actions-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-actions-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 configure_file(data/huixin-addon.conf.in
                "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf" @ONLY)

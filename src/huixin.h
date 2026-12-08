@@ -1,5 +1,6 @@
 #pragma once
 
+#include "actions.h"
 #include "config.h"
 #include "global_learner.h"
 #include "log.h"
@@ -63,9 +64,14 @@ private:
 class Engine final : public fcitx::InputMethodEngineV2 {
 public:
     explicit Engine(fcitx::Instance *instance);
+    ~Engine() override;
 
     void keyEvent(const fcitx::InputMethodEntry &entry,
                   fcitx::KeyEvent &keyEvent) override;
+    void activate(const fcitx::InputMethodEntry &entry,
+                  fcitx::InputContextEvent &event) override;
+    void deactivate(const fcitx::InputMethodEntry &entry,
+                    fcitx::InputContextEvent &event) override;
     void reset(const fcitx::InputMethodEntry &entry,
                fcitx::InputContextEvent &event) override;
 
@@ -79,6 +85,9 @@ public:
     void commitCandidate(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
 
+    /// 状态栏动作要用的两个开关。动作注册之后由引擎持有。
+    Actions *actions() { return actions_.get(); }
+
 private:
     void updateUI(fcitx::InputContext *inputContext);
 
@@ -88,6 +97,12 @@ private:
 
     /// 把 config_ 落到会话、学习器、日志上。运行中调用立即生效。
     void applyConfig();
+    /// 三组模糊音一起翻，落盘后立即生效。状态栏动作用。
+    bool toggleFuzzy();
+    /// 状态栏「表情」：从表情表取一张常用表情。表缺失返回空串。
+    std::string firstEmoji() const;
+    /// 注册/注销状态栏动作。注册失败只记一条警告，不影响打字。
+    void registerActions();
     /// 生效的双轨：配置开或环境变量强制开。
     bool dualTrack() const;
     /// 生效的学习：配置开或环境变量强制开。
@@ -128,6 +143,8 @@ private:
     EventLog eventLog_;
     std::unique_ptr<GlobalLearner> learner_;
     std::uint64_t nextCommitId_ = 1;
+    /// 状态栏动作。析构前要从 userInterfaceManager 注销，所以由引擎自己拿。
+    std::unique_ptr<Actions> actions_;
 };
 
 } // namespace huixin
