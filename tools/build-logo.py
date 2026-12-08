@@ -18,7 +18,20 @@ INK_TOP, INK_MID, INK_BOT = "#2B3442", "#171E28", "#0A0E14"
 XUAN, ZHU = "#F4EEE2", "#C9492F"
 PAPER, INK_TEXT = "#F7F1E6", "#20263A"
 
-raw = SRC.read_text()
+# 源稿里图形只占画面 59% 宽，放进 1024 的图标显得小；按实测中心放大到 ~78%
+MARK_CENTER = (1131.9, 1189.3)
+MARK_SCALE = 1.32
+CANVAS_CENTER = 2267.7 / 2
+MARK_TF = "translate(%.2f %.2f) scale(%.3f) translate(%.2f %.2f)" % (
+    CANVAS_CENTER, CANVAS_CENTER, MARK_SCALE, -MARK_CENTER[0], -MARK_CENTER[1])
+
+def drop_stray_corner(svg: str) -> str:
+    """源文件左下角有一块白色补丁（Illustrator 导出残留），整条路径删掉。"""
+    return re.sub(r'<path class="st0" d="M7\.4,1799\.5.*?/>', '', svg, flags=re.S)
+
+
+raw = drop_stray_corner(SRC.read_text())
+
 
 def variant(bg_top, bg_mid, bg_bot, stroke, heart, stroke_width=0, bg=True):
     s = raw
@@ -28,6 +41,9 @@ def variant(bg_top, bg_mid, bg_bot, stroke, heart, stroke_width=0, bg=True):
     s = s.replace('.st0{fill:#FFFFFF;}', '.st0{fill:%s;}' % stroke)
     # 心
     s = s.replace('.st2{fill:#BF1A20;}', '.st2{fill:%s;}' % heart)
+    # 把图形整体放大到画布中心
+    s = s.replace('<g>', '<g transform="%s">' % MARK_TF, 1)
+    s = re.sub(r'(<path class="st2"[^>]*/>)', r'<g transform="%s">\1</g>' % MARK_TF, s, count=1, flags=re.S)
     if stroke_width:
         # 小尺寸光学修正：给笔画加同色描边，轮廓不变粗一圈
         s = s.replace('<g>', '<g stroke="%s" stroke-width="%d" stroke-linejoin="round">' % (stroke, stroke_width), 1)
