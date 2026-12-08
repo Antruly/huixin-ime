@@ -70,7 +70,7 @@ def main() -> None:
     <div>
       <h1>会心</h1>
       <p class="sub">huixin IME　·　把删掉的字，捡回来。</p>
-      <p class="sub">言为心声 —— 「言」的口，是一枚心。</p>
+      <p class="sub">名字取「心」，标志是「心 + 正在输入的光标」。</p>
     </div>
   </header>
 

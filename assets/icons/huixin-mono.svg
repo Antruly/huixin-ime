@@ -1,13 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="会心">
-  <!-- 单色版：托盘/面板用，颜色继承 currentColor -->
+  <path d="M512 872 C 380 772 320 664 320 588 C 320 512 372 462 440 462 C 484 462 506 486 512 502 C 518 486 540 462 584 462 C 652 462 704 512 704 588 C 704 664 644 772 512 872 Z" fill="none" stroke="currentColor" stroke-width="88" stroke-linejoin="round"/>
   <g fill="currentColor">
-    <rect x="232" y="282" width="560" height="72" rx="36"/>
-    <rect x="240" y="398" width="544" height="72" rx="36"/>
-    <rect x="248" y="514" width="528" height="72" rx="36"/>
-    <rect x="474" y="126" width="76" height="106" rx="38"/>
+    <rect x="482" y="300" width="60" height="170" rx="30"/>
+    <rect x="452" y="300" width="120" height="44" rx="22"/>
+    <rect x="452" y="426" width="120" height="44" rx="22"/>
   </g>
-  <path d="M512 920 C 396 834 352 742 352 686 C 352 640 388 612 430 612
-           C 470 612 502 640 512 664 C 522 640 554 612 594 612
-           C 636 612 672 640 672 686 C 672 742 628 834 512 920 Z"
-        fill="none" stroke="currentColor" stroke-width="68" stroke-linejoin="round"/>
 </svg>
