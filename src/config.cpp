@@ -148,6 +148,9 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "Learning");
     sanitizeBool(raw, "EventLog");
     sanitizeBool(raw, "ClearLearning");
+    sanitizeBool(raw, "FuzzyZhiChiShi");
+    sanitizeBool(raw, "FuzzyNL");
+    sanitizeBool(raw, "FuzzyNasal");
 }
 
 std::size_t clearLearningData(HuixinConfig &config, GlobalLearner &learner) {

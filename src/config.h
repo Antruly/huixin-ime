@@ -7,11 +7,20 @@
 #include <cstddef>
 #include <string>
 
+#include "fuzzy.h"
+
 namespace huixin {
 
 class GlobalLearner;
 
-/// 设置页的五项。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
+/// 带悬停说明的布尔项。fcitx5 的说明走 ToolTipAnnotation，
+/// 5.0 起就有；不用 OptionWithAnnotation 别名，老版本没有。
+using ToolTipBool =
+    fcitx::Option<bool, fcitx::NoConstrain<bool>, fcitx::DefaultMarshaller<bool>,
+                   fcitx::ToolTipAnnotation>;
+
+/// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
+/// 三个模糊音开关默认全关，展开成 FuzzyOptions 交给会话。
 FCITX_CONFIGURATION(
     HuixinConfig,
     fcitx::Option<int, fcitx::IntConstrain> PageSize{
@@ -20,11 +29,33 @@ FCITX_CONFIGURATION(
     fcitx::Option<bool> Learning{this, "Learning", "全局学习", false};
     fcitx::Option<bool> EventLog{this, "EventLog", "事件日志", false};
     fcitx::Option<bool> ClearLearning{this, "ClearLearning", "清空学习数据",
-                                      false};);
+                                      false};
+    ToolTipBool FuzzyZhiChiShi{
+        this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
+        fcitx::ToolTipAnnotation(
+            "打开后 zh、ch、sh 与 z、c、s 互通，模糊出来的候选排在精确"
+            "候选之后。默认关。")};
+    ToolTipBool FuzzyNL{
+        this, "FuzzyNL", "模糊音 n/l", false, {}, {},
+        fcitx::ToolTipAnnotation("打开后音节开头的 n 与 l 互通，模糊出来的"
+                                 "候选排在精确候选之后。默认关。")};
+    ToolTipBool FuzzyNasal{
+        this, "FuzzyNasal", "模糊音前后鼻音", false, {}, {},
+        fcitx::ToolTipAnnotation("打开后 en/eng、in/ing、an/ang 互通，模糊"
+                                 "出来的候选排在精确候选之后。默认关。")};);
 
 /// 页大小的边界。配置、probe、会话三处共用。
 constexpr int kPageSizeMin = 3;
 constexpr int kPageSizeMax = 9;
+
+/// 三个开关合成会话要的那一组。
+inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {
+    FuzzyOptions options;
+    options.zhiChiShi = config.FuzzyZhiChiShi.value();
+    options.nl = config.FuzzyNL.value();
+    options.nasal = config.FuzzyNasal.value();
+    return options;
+}
 
 /// 读 conf。文件缺失或坏行都退到默认值，返回是否读到了文件。
 bool loadConfig(HuixinConfig &config, const std::string &path);

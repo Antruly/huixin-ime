@@ -59,6 +59,9 @@ constexpr std::size_t kMaxTotalCandidates = 30;
 /// 把原串自己解出的正确整句挤到后面。差距小于这个值就按简拼处理。
 constexpr double kCorrectionMargin = 3.0;
 
+/// 模糊音打开后候选总数上限：现有总上限的 1.5 倍。
+constexpr std::size_t kMaxFuzzyCandidates = kMaxTotalCandidates * 3 / 2;
+
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
 
@@ -109,6 +112,14 @@ std::string dataHome() {
         return std::string(home) + "/.local/share/huixin";
     }
     return {};
+}
+
+/// 候选在解码串里结束的字节位置，去重键的「音节位置」。
+std::size_t sentenceEnd(const libime::SentenceResult &result) {
+    if (result.sentence().empty()) {
+        return 0;
+    }
+    return result.sentence().back()->to()->index();
 }
 
 /// 候选路径上只要有一段是纠错出来的，就认为整条是纠错候选。
@@ -272,6 +283,15 @@ void PinyinSession::setPageSize(int size) {
     pageSize_ = std::clamp(size, 3, 9);
 }
 
+void PinyinSession::setFuzzy(const FuzzyOptions &options) {
+    if (fuzzy_.zhiChiShi == options.zhiChiShi && fuzzy_.nl == options.nl &&
+        fuzzy_.nasal == options.nasal) {
+        return;
+    }
+    fuzzy_ = options;
+    cacheValid_ = false;
+}
+
 void PinyinSession::clear() {
     keys_.clear();
     variants_.clear();
@@ -310,6 +330,39 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     }
 }
 
+void PinyinSession::decodeFuzzy(const std::string &variant,
+                                std::unordered_set<std::string> &textSeen,
+                                std::unordered_set<std::string> &keySeen,
+                                std::vector<Candidate> &out) const {
+    if (!scratch_ || out.size() >= kMaxFuzzyCandidates ||
+        !Corrector::isValidPinyin(variant)) {
+        return;
+    }
+    scratch_->clear();
+    if (!scratch_->type(variant)) {
+        return;
+    }
+    const auto &results = scratch_->candidates();
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        if (i >= kPerVariantCandidates || out.size() >= kMaxFuzzyCandidates) {
+            break;
+        }
+        std::string text = results[i].toString();
+        // 去重键是「文本 + 音节位置」：同一段拼音上第一次出现的那条留下。
+        const std::string key =
+            text + "\x1f" + std::to_string(sentenceEnd(results[i]));
+        if (!keySeen.insert(key).second || !textSeen.insert(text).second) {
+            continue;
+        }
+        Candidate candidate{std::move(text), false, results[i].size() > 1,
+                            "fuzzy", "", "模糊"};
+        candidate.fuzzy = true;
+        // 学习按用户实际敲的串记，不按等价写法记。
+        candidate.source = keys_;
+        out.push_back(std::move(candidate));
+    }
+}
+
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (!context_) {
         cache_.clear();
@@ -327,6 +380,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         ranked_.clear();
         variants_.clear();
         phraseCount_ = 0;
+        // 这里往下到 rerank() 之前都按新缓冲重建，见 cacheValid_ 的置位。
 
         // 合法串不修；只有不合法或命中敲错表才进修键。
         if (corrector_ && keys_.size() <= kMaxRepairableKeys &&
@@ -394,6 +448,29 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
             originIndex_.push_back(kCorrectionItem);
         }
+
+        // 模糊音：对 keys_ 逐个展开等价写法，模糊组整组接在精确组之后。
+        // 精确组已经占满原上限时也要让模糊组进来，上限按 1.5 倍放宽。
+        std::unordered_set<std::string> positionSeen;
+        for (std::size_t i = 0; i < cache_.size(); ++i) {
+            const std::size_t origin = originIndex_[i];
+            const std::size_t position =
+                origin < results.size() ? sentenceEnd(results[origin])
+                                        : keys_.size();
+            positionSeen.insert(cache_[i].text + "\x1f" +
+                                std::to_string(position));
+        }
+        if (fuzzy_.any()) {
+            const auto variants = expand(keys_, fuzzy_);
+            for (const auto &variant : variants) {
+                if (variant == keys_) {
+                    continue;
+                }
+                decodeFuzzy(variant, seen, positionSeen, cache_);
+            }
+            originIndex_.resize(cache_.size(), kCorrectionItem);
+        }
+
         // 权重表里学过、这一轮 libime 没给出的目标，补到最前面。
         // 来源只认当前生效的权重表；没有钩子或表里没有就什么都不加。
         if (globalTargets_ && !keys_.empty()) {
@@ -413,10 +490,12 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                     learnedOrigin.end());
             }
         }
-        // 修正候选加上原始串可能超过总上限，截断。
-        if (cache_.size() > kMaxTotalCandidates) {
-            cache_.resize(kMaxTotalCandidates);
-            originIndex_.resize(kMaxTotalCandidates);
+        // 修正候选加上原始串可能超过总上限，截断。模糊音开着时上限放宽 1.5 倍。
+        const std::size_t limit =
+            fuzzy_.any() ? kMaxFuzzyCandidates : kMaxTotalCandidates;
+        if (cache_.size() > limit) {
+            cache_.resize(limit);
+            originIndex_.resize(limit);
         }
         base_ = cache_;
         rerank();
@@ -500,13 +579,30 @@ void PinyinSession::rerank() const {
         }
     }
 
-    // 标记只在这里定：单轨第 1 条，双轨前两条。
+    // 模糊组整体排在精确组之后。精确组内部的相对顺序原样保留；
+    // 全关时没有任何模糊候选，这一段不生效。
+    if (fuzzy_.any()) {
+        std::stable_partition(order.begin(), order.end(),
+                              [this](std::size_t index) {
+                                  return !base_[index].fuzzy;
+                              });
+    }
+
+    // 标记只在这里定：单轨带标记的那条，双轨前两条。
+    // 标记跟着候选本身走，模糊组被挪到后面也不会把标记贴错人。
     std::vector<std::string> badges(order.size());
+    const auto mark = [&order, &badges](std::size_t index,
+                                        const char *text) {
+        const auto found = std::find(order.begin(), order.end(), index);
+        if (found != order.end()) {
+            badges[static_cast<std::size_t>(found - order.begin())] = text;
+        }
+    };
     if (dual) {
-        badges[0] = "●";
-        badges[1] = "○";
-    } else if (!order.empty() && ranked_.front().session > 0.0) {
-        badges[0] = "●";
+        mark(sessionBest, "●");
+        mark(0, "○");
+    } else if (!ranked_.empty() && ranked_.front().session > 0.0) {
+        mark(ranked_.front().baseIndex, "●");
     }
 
     // ranked_ 跟着 cache_ 一起重排，rankScores() 保持与列表同序。
@@ -523,7 +619,10 @@ void PinyinSession::rerank() const {
     for (std::size_t i = 0; i < order.size(); ++i) {
         const std::size_t index = order[i];
         Candidate candidate = base_[index];
-        candidate.badge = std::move(badges[i]);
+        // 模糊候选的标记固定为「模糊」，不被轨道标记覆盖。
+        if (!candidate.fuzzy) {
+            candidate.badge = std::move(badges[i]);
+        }
         reordered.push_back(std::move(candidate));
         reorderedOrigin.push_back(originIndex_[index]);
         reorderedScores.push_back(scores[index]);

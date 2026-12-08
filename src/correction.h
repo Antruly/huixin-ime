@@ -50,6 +50,9 @@ public:
     /// 整个串能切成若干合法音节。
     static bool isValidPinyin(std::string_view keys);
 
+    /// 单个小写音节是否在 libime 的音节表里。模糊音切分用。
+    static bool isPinyinSyllable(std::string_view syllable);
+
     std::size_t typoCount() const { return typos_.size(); }
 
 private:

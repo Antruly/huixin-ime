@@ -8,11 +8,31 @@ expect	DualTrack=false
 expect	Learning=false
 expect	EventLog=false
 expect	ClearLearning=false
+expect	FuzzyZhiChiShi=false
+expect	FuzzyNL=false
+expect	FuzzyNasal=false
 missing
 expect	PageSize=5
 expect	DualTrack=false
 expect	Learning=false
 expect	EventLog=false
+expect	FuzzyZhiChiShi=false
+expect	FuzzyNL=false
+expect	FuzzyNasal=false
+
+case	模糊音开关
+set	FuzzyZhiChiShi=true
+expect	FuzzyZhiChiShi=true
+expect	FuzzyNL=false
+expect	FuzzyNasal=false
+set	FuzzyNL=yes
+expect	FuzzyNL=true
+set	FuzzyNasal=maybe
+expect	FuzzyNasal=false
+reload
+expect	FuzzyZhiChiShi=true
+expect	FuzzyNL=true
+expect	FuzzyNasal=false
 
 case	页大小夹取
 set	PageSize=2
