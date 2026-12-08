@@ -159,6 +159,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeInt(raw, "PageSize", kPageSizeMin, kPageSizeMax);
     sanitizeBool(raw, "DualTrack");
     sanitizeBool(raw, "Learning");
+    sanitizeBool(raw, "Migration");
     sanitizeBool(raw, "EventLog");
     sanitizeBool(raw, "ClearLearning");
     sanitizeBool(raw, "FuzzyZhiChiShi");

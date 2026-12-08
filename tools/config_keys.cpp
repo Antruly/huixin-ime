@@ -42,9 +42,11 @@ bool parseBoolImpl(std::string_view text, bool &out, bool allowYesNo) {
 
 const std::vector<std::string> &configKeys() {
     static const std::vector<std::string> keys = {
-        "PageSize",     "DualTrack",  "Learning",       "EventLog",
-        "ClearLearning", "Shuangpin", "ShowFullPinyin", "Punctuation",
-        "Assoc",        "FuzzyZhiChiShi", "FuzzyNL",    "FuzzyNasal",
+        "PageSize",      "DualTrack",       "Learning",
+        "EventLog",      "ClearLearning",   "Shuangpin",
+        "ShowFullPinyin", "Punctuation",    "Assoc",
+        "FuzzyZhiChiShi", "FuzzyNL",        "FuzzyNasal",
+        "Migration",
     };
     return keys;
 }
@@ -100,7 +102,8 @@ bool isBoolKey(std::string_view canonical) {
            canonical == "EventLog" || canonical == "ClearLearning" ||
            canonical == "ShowFullPinyin" || canonical == "Punctuation" ||
            canonical == "Assoc" || canonical == "FuzzyZhiChiShi" ||
-           canonical == "FuzzyNL" || canonical == "FuzzyNasal";
+           canonical == "FuzzyNL" || canonical == "FuzzyNasal" ||
+           canonical == "Migration";
 }
 
 bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
@@ -135,6 +138,8 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
         value = config.DualTrack.value();
     } else if (name == "Learning") {
         value = config.Learning.value();
+    } else if (name == "Migration") {
+        value = config.Migration.value();
     } else if (name == "EventLog") {
         value = config.EventLog.value();
     } else if (name == "ClearLearning") {

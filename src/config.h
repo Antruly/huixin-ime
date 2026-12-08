@@ -55,6 +55,11 @@ FCITX_CONFIGURATION(
         this, "Learning", "全局学习", false, {}, {},
         fcitx::ToolTipAnnotation("全局学习，取值 true/false；打开后按你的"
                                  "退格、重选与撤回调整候选顺序，默认 false。")};
+    ToolTipBool Migration{
+        this, "Migration", "从现用输入法迁移", false, {}, {},
+        fcitx::ToolTipAnnotation(
+            "从现用输入法迁移，取值 true/false；打开后 "
+            "huixin-settings migrate --apply 才会写入学习数据，默认 false。")};
     ToolTipBool EventLog{
         this, "EventLog", "事件日志", false, {}, {},
         fcitx::ToolTipAnnotation("事件日志，取值 true/false；打开后把按键"
