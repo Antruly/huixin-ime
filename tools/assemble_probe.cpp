@@ -112,6 +112,9 @@ makeSession(huixin::PinyinCore &core,
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
     session->setDualTrack(false);
+    // 与引擎一致：读音表与词形表都接上，上下文资格按逐字读音判定。
+    session->setCharPinyin(&core.charPinyin());
+    session->setWordIndex(&core.wordIndex());
     if (model) {
         session->setContextLookup(
             [model](std::string_view previous, std::string_view candidate) {

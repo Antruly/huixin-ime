@@ -9,6 +9,7 @@
 #include "shuangpin.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,6 +24,20 @@ class PinyinIME;
 } // namespace libime
 
 namespace huixin {
+
+/// 单字读音表：字 → 带引号的拼音读法，如 `打 → da`、`的 → de, di`。
+/// 多音字各记一条。按拼音前缀匹配按键串，不再只有首字母。
+using PinyinOfChar = std::unordered_map<std::string, std::vector<std::string>>;
+
+/// 词库里的词形：词文本 + 带引号的拼音读法。
+/// 多音词每个读法各记一条；用来把预测单字扩成词。
+struct WordForm {
+    std::string text;
+    std::string pinyin;
+};
+
+/// 词首字 → 以它开头的词形。按首字索引，补词只查这里。
+using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
@@ -43,6 +58,12 @@ public:
     /// 读敲错表，接 libime 的 Qwerty 纠错档。
     void setupCorrection();
 
+    /// 单字读音表，构造时从词库建一次；按键路径只读。
+    const PinyinOfChar &charPinyin() const { return charPinyin_; }
+
+    /// 词首字 → 词形，构造时从词库建一次；上下文补词只查内存。
+    const WordIndex &wordIndex() const { return wordIndex_; }
+
     /// 加载 <数据目录>/learning/ngram.tsv（user-ngram 导入产物）。
     /// 文件不存在时为空，重排不受影响。
     void loadBigram();
@@ -58,6 +79,8 @@ private:
     std::shared_ptr<libime::PinyinIME> ime_;
     Corrector corrector_;
     std::shared_ptr<const BigramModel> bigram_;
+    PinyinOfChar charPinyin_;
+    WordIndex wordIndex_;
     EmojiTable emoji_;
 };
 
@@ -115,6 +138,20 @@ public:
     /// 上下文 bigram 查询，透传给排序器；默认空。
     void setContextLookup(ContextLookup lookup) {
         ranker_.setContextLookup(std::move(lookup));
+    }
+    /// 上下文预测下一词，把语言模型没给出的简拼目标补进候选；默认空。
+    void setContextPredict(ContextPredict predict) {
+        contextPredict_ = std::move(predict);
+    }
+    /// 单字读音表；上下文补词判定简拼要不要收这条候选。空指针时补词关闭。
+    void setCharPinyin(const PinyinOfChar *table) {
+        charPinyin_ = table;
+        cacheValid_ = false;
+    }
+    /// 词库词形表；把预测单字扩成词时用。空指针时只补单字。
+    void setWordIndex(const WordIndex *index) {
+        wordIndex_ = index;
+        cacheValid_ = false;
     }
     /// 全局提位查询，透传给排序器；默认空。
     void setGlobalPromotion(GlobalPromotion promotion) {
@@ -233,6 +270,9 @@ private:
     /// 把短语与表情/符号候选按给定顺序插到最前；与已有同文本候选去重。
     /// 传入顺序决定展示顺序，调用方保证短语在表情之前。
     void insertWhole(const std::vector<Candidate> &whole) const;
+    /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
+    void injectContext(const std::string &decodeKeys,
+                       std::unordered_set<std::string> &seen) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;
@@ -246,6 +286,9 @@ private:
     std::unordered_map<std::string, std::string> assembledTargets_;
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
+    ContextPredict contextPredict_;
+    const PinyinOfChar *charPinyin_ = nullptr;
+    const WordIndex *wordIndex_ = nullptr;
     SessionTracker tracker_;
     const PhraseTable *phrases_ = nullptr;
     std::uint64_t phraseGeneration_ = 0;
@@ -269,6 +312,8 @@ private:
     mutable std::vector<Candidate> base_;
     /// rank() 输出的基础下标顺序，与 cache_ 同序。
     mutable std::vector<RankedIndex> ranked_;
+    /// 与 base_ 同序：本条候选能否整串吃完按键，决定它有没有资格拿上下文分。
+    mutable std::vector<bool> contextEligible_;
     /// cache_ 里短语候选的条数，都在最前面。
     mutable std::size_t phraseCount_ = 0;
     mutable bool cacheValid_ = false;
