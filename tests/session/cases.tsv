@@ -279,3 +279,54 @@ select	7
 idle	400
 type	cs
 expect-top1	测试
+
+case	重复选择置顶-jie 三选
+type	jie
+select	3
+idle	60000
+type	jie
+select	3
+idle	60000
+type	jie
+select	3
+idle	60000
+type	jie
+expect-top1	接
+
+case	重复选择置顶-yg 三选
+type	yg
+select	1
+idle	60000
+type	yg
+select	1
+idle	60000
+type	yg
+select	1
+idle	60000
+type	yg
+expect-top1	应该
+
+case	重复选择置顶-ci 两选
+type	ci
+select	2
+idle	60000
+type	ci
+select	2
+idle	60000
+type	ci
+expect-top1	词
+
+case	重复选择置顶-首次不顶
+type	jie
+select	3
+idle	60000
+type	jie
+expect-top1	节
+
+case	重复选择置顶-退格打断不算
+type	jie
+select	3
+backspace	1
+idle	60000
+type	jie
+expect-top1	节

@@ -865,8 +865,8 @@ void SessionRanker::setRetopSeconds(int seconds) {
     retopSeconds_ = std::clamp(seconds, kRetopSecondsMin, kRetopSecondsMax);
 }
 
-void SessionRanker::noteRetype(const std::string &pattern,
-                               const std::string &text) {
+void SessionRanker::setRetop(const std::string &pattern,
+                             const std::string &text) {
     if (pattern.empty() || text.empty() || retopSeconds_ <= 0) {
         return;
     }
@@ -884,6 +884,18 @@ void SessionRanker::noteRetype(const std::string &pattern,
             ++iter;
         }
     }
+}
+
+void SessionRanker::noteRetype(const std::string &pattern,
+                               const std::string &text) {
+    setRetop(pattern, text);
+}
+
+void SessionRanker::noteRepeatSelection(const std::string &pattern,
+                                        const std::string &text) {
+    // 同串同目标第 2 次干净选择才进来。只写置顶表，
+    // 不动 retyped_ 与证据：口径与重打分开。
+    setRetop(pattern, text);
 }
 
 std::string SessionRanker::retopTarget(const std::string &pattern) const {
@@ -1368,6 +1380,14 @@ void SessionTracker::settlePendingSelections(bool force) {
     // 走到这里说明没有退格打断；整批转正，按本会话序号记账。
     for (auto &selection : pendingSelections_) {
         selection.session = sessionId_;
+        // 同串同目标第 2 次干净选择才置顶；第 1 次点错不该当场改序。
+        // 只在第 2 次写一次，之后再选不刷新，避免一直续期。
+        unsigned &repeats =
+            cleanRepeats_[selection.pattern][selection.target];
+        ++repeats;
+        if (repeats == 2) {
+            ranker_.noteRepeatSelection(selection.pattern, selection.target);
+        }
         cleanSelections_.push_back(std::move(selection));
     }
     pendingSelections_.clear();
@@ -1623,12 +1643,15 @@ void SessionTracker::expireIfIdle() {
 }
 
 void SessionTracker::reset() {
+    // 失焦、切应用也会走到这里：待定选择在清会话前定案，
+    // 已经作废的不在此列。cleanSelections_ 留到全局学习取走。
+    // 先定案再清证据：新写的置顶跟着旧会话一起清掉。
+    settlePendingSelections(true);
     ranker_.reset();
     strongSignals_.clear();
     assemblies_.clear();
-    // 失焦、切应用也会走到这里：待定选择在清会话前定案，
-    // 已经作废的不在此列。cleanSelections_ 留到全局学习取走。
-    settlePendingSelections(true);
+    // 重复选择计数按会话记，换会话重新数。
+    cleanRepeats_.clear();
     // 换一段会话就换一个序号：同一输入框连用几天，
     // 下一天的第一次选择也要算新会话。
     sessionId_ = newSessionId();
