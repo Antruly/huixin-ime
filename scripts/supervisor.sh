@@ -105,7 +105,10 @@ for attempt in 1 2 3; do
     tail -20 "$build_log" >&2
     # 把半成品留在任务分支上，工作区回干净的 main。
     # 不这样做的话，下一个任务一开跑就撞「工作区有未提交改动」，整条队列卡死。
-    git add -A -- . ':(exclude).cc' >/dev/null 2>&1 || true
+    git add -A >/dev/null 2>&1 || true
+    # .cc/ 里只有运行态不进库；TEMPLATE 与任务单是仓库内容，失败分支也要留着。
+    git reset -q -- .cc/queue.txt .cc/queue.lock .cc/state.json \
+      .cc/failed.txt .cc/logs .cc/blocked .cc/merged >/dev/null 2>&1 || true
     git commit -q -m "wip: ${task} 构建失败时的半成品（未完成，勿合）" >/dev/null 2>&1 || true
     git switch -q "$BASE_BRANCH"
     fail "$task" "$issue" "$subject" "构建或交付自检未过（3 轮）" "$build_log"
@@ -131,7 +134,10 @@ msg=$(mktemp)
   echo
   grep -E "Built target|Linking" "$build_log" | tail -2 || true
 } >"$msg"
-git add -A -- . ':(exclude).cc'
+git add -A
+# .cc/ 里只有运行态不进库；TEMPLATE 与任务单是仓库内容，必须随 PR 提交。
+git reset -q -- .cc/queue.txt .cc/queue.lock .cc/state.json \
+  .cc/failed.txt .cc/logs .cc/blocked .cc/merged
 # 代理可能一条改动都没产出（任务已完成、文件已存在、或它空转）。这时 `git commit`
 # 会以 1 退出，`set -e` 直接把脚本带走，队列行不删、failed.txt 也不写，driver 下一轮
 # 又捞到同一行，成了每两分钟烧一次代理的死循环（#170 就是这么冒出来的重复 PR）。
