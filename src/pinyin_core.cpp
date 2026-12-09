@@ -965,6 +965,10 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
         return false;
     }
     const std::size_t origin = originIndex_[idx];
+    // 学习要判断「候选数 ≥2 且不是第 1 条」，上屏前先取下来。
+    SelectionInfo selectionInfo;
+    selectionInfo.count = candidates().size();
+    selectionInfo.index = idx;
     // 上屏前把这条候选的信息取下来，select 之后缓存会失效。
     const std::string chosenKeys =
         origin == kCorrectionItem ? cache_[idx].source : keys_;
@@ -1018,7 +1022,8 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
         tracker_.noteCommit(text, chosenKeys,
                             classifySource(chosenKeys,
                                            utf8CharCount(text), corrected,
-                                           sentence));
+                                           sentence),
+                            &selectionInfo);
     }
     return true;
 }

@@ -101,6 +101,39 @@ session-end
 expect-entry	waijian	外检	0.08	8	8
 expect-count	1
 
+case	选择对数增长
+enable
+select	waijian	外检	1
+select	waijian	外检	2
+select	waijian	外检	3
+expect-entry	waijian	外检	0.0091	3	3
+expect-count	1
+flush
+reload
+expect-entry	waijian	外检	0.0091	3	3
+
+case	选择同会话只算一次
+enable
+select	waijian	外检	7
+select	waijian	外检	7
+select	waijian	外检	7
+expect-entry	waijian	外检	0.0091	3	1
+
+case	选择每串最多八个目标
+enable
+select	waijian	外勤	11
+select	waijian	外间	12
+select	waijian	外键	13
+select	waijian	外建	14
+select	waijian	外剪	15
+select	waijian	外捡	16
+select	waijian	外见	17
+select	waijian	外简	18
+select	waijian	外检	19
+expect-count	8
+expect-missing	waijian	外勤
+expect-entry	waijian	外检	0.0040	1	1
+
 case	半衰期
 enable
 session-begin	editor

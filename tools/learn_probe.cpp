@@ -1,11 +1,18 @@
 // huixin-learn-probe：全局学习的脚本化验收工具。
 // 逐条执行用例，PASS / FAIL，末行汇总。
+//   --cases <tsv>       逐条执行脚本用例
+//   --scenario frequency 跑高频选择场景，打印目标词前后名次
 // 退出码：0 全过，1 有用例失败，3 数据目录不可写或参数不对。
 // 判定全部走 GlobalLearner 的同一套代码，这里只做脚本驱动与断言。
 // --dir 必须指到 build/ 下，绝不写用户目录。
 
 #include "../src/global_learner.h"
+#include "../src/pinyin_core.h"
+#include "../src/session_rank.h"
 
+#include <fcitx-utils/log.h>
+
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -274,6 +281,27 @@ private:
             edges_.clear();
             return;
         }
+        if (command == "select") {
+            // 干净选择的弱信号：pattern / target / 会话序号。
+            bool ok = false;
+            need(step, 4, result, ok);
+            if (!ok) {
+                return;
+            }
+            std::size_t session = 0;
+            if (!parseNumber(arg(3), session)) {
+                fail(result, "select 会话号不是数字: " + arg(3));
+                return;
+            }
+            if (learner_) {
+                huixin::WeakSelection selection;
+                selection.pattern = arg(1);
+                selection.target = arg(2);
+                selection.session = session;
+                learner_->noteSelection(selection);
+            }
+            return;
+        }
         if (command == "signal") {
             bool ok = false;
             need(step, 4, result, ok);
@@ -464,6 +492,7 @@ private:
 void usage() {
     std::cerr << "用法: huixin-learn-probe --cases <tsv> [--dir <目录>] "
                  "[--enable 0|1] [--max-entries N]\n"
+                 "      huixin-learn-probe --scenario frequency [--dir <目录>]\n"
                  "用例内可用 max-entries <N> 改上限。\n";
 }
 
@@ -488,10 +517,189 @@ bool checkWritable(const std::filesystem::path &dir) {
     return true;
 }
 
+// ---- frequency 场景：同一 keys 反复选同一个目标，看名次 ----
+
+/// 名次：0 起；-1 表示没定位到。
+long rankOf(const huixin::PinyinSession &session, const std::string &text) {
+    const auto &candidates = session.candidates();
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i].text == text) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+/// 按 keys 起一个会话，确认目标不在第 1 条上，选中并把干净选择取出来。
+/// 选中第 idx 条才算「不是默认」，与引擎的弱信号口径一致。
+bool pickTarget(huixin::PinyinCore &core, const std::string &keys,
+                const std::string &target,
+                huixin::CleanSelection &selection, std::string &error) {
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    session.setLearningEnabled(true);
+    if (!session.available()) {
+        error = "会话不可用";
+        return false;
+    }
+    if (!session.type(keys)) {
+        error = "无法输入: " + keys;
+        return false;
+    }
+    const long rank = rankOf(session, target);
+    if (rank < 0) {
+        error = "目标不在候选里: " + target;
+        return false;
+    }
+    if (rank == 0) {
+        // 第 1 条是默认，选了也没有信息量，换一条也不符合场景。
+        error = "目标本来就在第 1 条";
+        return false;
+    }
+    std::string text;
+    bool complete = false;
+    if (!session.select(static_cast<std::size_t>(rank), text, &complete)) {
+        error = "选择失败";
+        return false;
+    }
+    // 干净学习：先确认这次选择真的挂成了待定；没有退格，
+    // 下一次上屏（或超时）才转正。这里显式模拟那个结算点。
+    if (session.tracker().pendingSelectionCount() != 1) {
+        error = "选择没有挂成待定";
+        return false;
+    }
+    session.tracker().settlePendingSelections(true);
+    auto clean = session.tracker().takeCleanSelections();
+    if (clean.size() != 1 || clean.front().target != target) {
+        error = "待定选择没有转正";
+        return false;
+    }
+    selection = std::move(clean.front());
+    return true;
+}
+
+/// 跑一档 picks：每档新建 learner 与数据目录。picks 转正后
+/// 新起一个会话重新输入同一 keys，取目标名次。
+long runFrequencyCase(huixin::PinyinCore &core, const std::string &keys,
+                      const std::string &target, std::size_t picks,
+                      const std::filesystem::path &caseDir,
+                      std::string &error) {
+    std::error_code ec;
+    std::filesystem::remove_all(caseDir, ec);
+    std::filesystem::create_directories(caseDir, ec);
+    if (ec) {
+        error = "建目录失败: " + caseDir.string();
+        return -1;
+    }
+
+    // 虚拟时钟，每次选择隔一天：会话序号因此每次都不同。
+    static const auto kBase = parseIso("2026-12-01T00:00:00");
+    auto clock = kBase;
+
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = caseDir.string();
+    huixin::GlobalLearner learner(config, [&clock] { return clock; });
+
+    for (std::size_t i = 0; i < picks; ++i) {
+        huixin::CleanSelection selection;
+        if (!pickTarget(core, keys, target, selection, error)) {
+            return -1;
+        }
+        huixin::WeakSelection weak;
+        weak.pattern = selection.pattern;
+        weak.target = selection.target;
+        // 每次选择都换一个会话号，模拟「隔一段时间再选一次」。
+        weak.session = i + 1;
+        learner.noteSelection(weak);
+        clock += std::chrono::hours(24);
+    }
+    learner.flush();
+
+    // 结算后新起会话，重新输入同一 keys，看目标现在排第几。
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    session.setLearningEnabled(true);
+    session.setGlobalLookup([&learner](std::string_view pattern,
+                                       std::string_view candidate) {
+        const auto record = learner.find(std::string(pattern),
+                                         std::string(candidate));
+        return record ? std::min(1.0, record->w) : 0.0;
+    });
+    session.setGlobalTargets([&learner](std::string_view pattern) {
+        return learner.targets(pattern);
+    });
+    session.setGlobalPromotion([&learner](std::string_view pattern,
+                                          std::string_view candidate) {
+        return learner.promotionLevel(std::string(pattern),
+                                      std::string(candidate));
+    });
+    if (!session.available() || !session.type(keys)) {
+        error = "无法重新输入: " + keys;
+        return -1;
+    }
+    return rankOf(session, target);
+}
+
+int runFrequency(huixin::PinyinCore &core, const std::filesystem::path &dir) {
+    const std::string keys = "cs";
+    const std::string target = "测试";
+    const long rankBefore = [&core, &keys, &target]() {
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        if (!session.available() || !session.type(keys)) {
+            return -1L;
+        }
+        return rankOf(session, target);
+    }();
+    if (rankBefore < 1) {
+        std::cerr << "预热名次不在第 2 条以后，证明不了前进: " << rankBefore
+                  << '\n';
+        return kExitUnavailable;
+    }
+
+    const std::size_t pickSteps[] = {1, 3, 5, 7};
+    std::size_t passed = 0;
+    std::size_t failed = 0;
+    long previousRank = rankBefore;
+    for (const std::size_t picks : pickSteps) {
+        const auto caseDir = dir / ("frequency-" + std::to_string(picks));
+        std::string error;
+        const long rankAfter =
+            runFrequencyCase(core, keys, target, picks, caseDir, error);
+        // 1 次允许不变；3 次进前 2；5 次第 1；名次随次数单调不升。
+        bool ok = rankAfter >= 0 && rankAfter <= previousRank;
+        if (picks >= 3) {
+            ok = ok && rankAfter <= 1;
+        }
+        if (picks >= 5) {
+            ok = ok && rankAfter == 0;
+        }
+        if (rankAfter >= 0) {
+            previousRank = rankAfter;
+        }
+        if (ok) {
+            ++passed;
+        } else {
+            ++failed;
+        }
+        std::cout << "case: name=frequency picks=" << picks
+                  << " rank_before=" << rankBefore
+                  << " rank_after=" << rankAfter
+                  << " ok=" << (ok ? 1 : 0);
+        if (!error.empty()) {
+            std::cout << " error=" << error;
+        }
+        std::cout << '\n';
+    }
+    std::cout << "total=" << (passed + failed) << " pass=" << passed
+              << " fail=" << failed << '\n';
+    return failed == 0 ? kExitOk : kExitFail;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     std::string casesPath;
+    std::string scenario;
     std::string dirArg = "build/learn-db";
     bool enabled = false;
     std::size_t maxEntries = 2000;
@@ -503,6 +711,8 @@ int main(int argc, char **argv) {
         };
         if (arg == "--cases") {
             casesPath = value();
+        } else if (arg == "--scenario") {
+            scenario = value();
         } else if (arg == "--dir") {
             dirArg = value();
         } else if (arg == "--enable") {
@@ -522,15 +732,13 @@ int main(int argc, char **argv) {
             return kExitFail;
         }
     }
-    if (casesPath.empty()) {
+    if (casesPath.empty() && scenario.empty()) {
         usage();
         return kExitFail;
     }
-
-    bool ok = false;
-    const auto cases = loadCases(casesPath, ok);
-    if (!ok) {
-        return kExitUnavailable;
+    if (!casesPath.empty() && !scenario.empty()) {
+        usage();
+        return kExitFail;
     }
 
     std::filesystem::path dir;
@@ -540,6 +748,34 @@ int main(int argc, char **argv) {
         return kExitUnavailable;
     }
     std::error_code ec;
+
+    if (!scenario.empty()) {
+        if (scenario != "frequency") {
+            std::cerr << "未知场景: " << scenario << '\n';
+            usage();
+            return kExitFail;
+        }
+        std::filesystem::remove_all(dir, ec);
+        if (!checkWritable(dir)) {
+            return kExitUnavailable;
+        }
+        // 名次判据要真实解码与排序，词库缺失时直接报不可用。
+        fcitx::Log::setLogRule("default=3");
+        huixin::PinyinCore core;
+        if (!core.available()) {
+            std::cerr << "词库或语言模型不可用\n";
+            return kExitUnavailable;
+        }
+        core.setupCorrection();
+        return runFrequency(core, dir);
+    }
+
+    bool ok = false;
+    const auto cases = loadCases(casesPath, ok);
+    if (!ok) {
+        return kExitUnavailable;
+    }
+
     std::filesystem::remove_all(dir, ec);
     if (!checkWritable(dir)) {
         return kExitUnavailable;

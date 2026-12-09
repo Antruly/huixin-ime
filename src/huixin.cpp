@@ -339,19 +339,29 @@ void Engine::settleLearning(State *state) {
         return;
     }
     auto signals = state->session()->tracker().takeStrongSignals();
-    if (signals.empty()) {
-        return;
+    if (!signals.empty()) {
+        std::vector<LearnedEdge> edges;
+        edges.reserve(signals.size());
+        for (const auto &signal : signals) {
+            LearnedEdge edge;
+            edge.pattern = signal.pattern;
+            edge.target = signal.target;
+            edge.source = signal.source;
+            edges.push_back(std::move(edge));
+        }
+        learner_->endSession(edges);
     }
-    std::vector<LearnedEdge> edges;
-    edges.reserve(signals.size());
-    for (const auto &signal : signals) {
-        LearnedEdge edge;
-        edge.pattern = signal.pattern;
-        edge.target = signal.target;
-        edge.source = signal.source;
-        edges.push_back(std::move(edge));
+    // 会话收尾：没被退格打断的待定选择先定案，再取走。
+    state->session()->tracker().settlePendingSelections(true);
+    // 干净的选择走弱信号：立即入表，增量按 1/sqrt(n) 收缩。
+    for (const auto &selection :
+         state->session()->tracker().takeCleanSelections()) {
+        WeakSelection weak;
+        weak.pattern = selection.pattern;
+        weak.target = selection.target;
+        weak.session = selection.session;
+        learner_->noteSelection(weak);
     }
-    learner_->endSession(edges);
 }
 
 void Engine::activate(const fcitx::InputMethodEntry &,
@@ -423,6 +433,8 @@ void Engine::reset(const fcitx::InputMethodEntry &,
         settleLearning(state);
     } else {
         state->session()->tracker().takeStrongSignals();
+        // 密码框永远不留待定选择。
+        state->session()->tracker().discardSelections();
     }
     state->learnSeen = false;
     state->session()->clear();
@@ -514,6 +526,16 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                   corrected, sentence, origin);
     }
     if (learner_ && loggable(inputContext)) {
+        // 上一次上屏的待定选择在这次上屏时已转正：取走记入权重。
+        // 强信号仍等到会话结束再结算，这里只动弱信号。
+        for (const auto &selection :
+             state->session()->tracker().takeCleanSelections()) {
+            WeakSelection weak;
+            weak.pattern = selection.pattern;
+            weak.target = selection.target;
+            weak.session = selection.session;
+            learner_->noteSelection(weak);
+        }
         learner_->noteCommit();
     }
     state->composing = false;
@@ -808,6 +830,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             return std::vector<std::string>();
         }
         return learner_->targets(pattern);
+    });
+    // 选择提位：跨会话攒够次数的目标进前 2 / 置顶，同样只查内存。
+    session->setGlobalPromotion([this](std::string_view pattern,
+                                       std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return 0;
+        }
+        return learner_->promotionLevel(std::string(pattern),
+                                        std::string(target));
     });
 
     const auto &key = keyEvent.key();

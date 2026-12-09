@@ -164,3 +164,48 @@ expect-label	0
 case	无标记也有序号
 type	nihao
 expect-label	0
+
+case	干净学习-选后无退格转正
+type	cs
+select	7
+expect-pending	1
+idle	6000
+type	cs
+expect-clean	1,测试
+expect-pending	0
+
+case	干净学习-选后退格作废
+type	cs
+select	7
+expect-pending	1
+backspace	1
+expect-pending	0
+idle	6000
+type	cs
+expect-clean	0,
+
+case	干净学习-删除已上屏作废
+type	cs
+select	7
+expect-pending	1
+delete	1
+expect-pending	0
+idle	6000
+type	cs
+expect-clean	0,
+
+case	干净学习-删后重选只学新的
+type	cs
+select	7
+expect-pending	1
+backspace	1
+type	cs
+select	1
+idle	6000
+type	cs
+expect-clean	1,产生
+
+case	干净学习-选第一条不记
+type	cs
+select	0
+expect-pending	0

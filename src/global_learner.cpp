@@ -19,8 +19,9 @@ namespace {
 
 constexpr std::size_t kFlushCommits = 50;
 
-/// 列固定八个。
+/// 列固定八列起点；第九列 picks 可选，旧文件没有。
 constexpr std::size_t kColumns = 8;
+constexpr std::size_t kColumnsWithPicks = 9;
 
 std::string formatIso(std::chrono::system_clock::time_point tp) {
     const std::time_t secs = std::chrono::system_clock::to_time_t(tp);
@@ -72,9 +73,9 @@ std::vector<std::string> splitTabs(std::string_view line) {
     }
 }
 
-/// 强信号给 0.30 档，弱信号给 0.08 档。
+/// 强信号给 0.30 档，弱信号给 0.08 档。选择只按次数累计，也归弱档。
 bool isWeakSource(std::string_view source) {
-    return source == "retype";
+    return source == "retype" || source == "select";
 }
 
 std::string entryKey(std::string_view pattern, std::string_view target) {
@@ -83,6 +84,9 @@ std::string entryKey(std::string_view pattern, std::string_view target) {
     key.append(target);
     return key;
 }
+
+/// 选择信号在表里的 source 标记。读盘时靠它区分强弱。
+constexpr const char *kSelectSource = "select";
 
 } // namespace
 
@@ -284,6 +288,53 @@ bool GlobalLearner::undo(const std::string &pattern,
     return true;
 }
 
+void GlobalLearner::noteSelection(const WeakSelection &selection) {
+    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(selection.pattern, selection.target);
+    auto [iter, fresh] = entries_.try_emplace(key);
+    Entry &entry = iter->second;
+    if (fresh) {
+        entry.pattern = selection.pattern;
+        entry.target = selection.target;
+        entry.first = now;
+        entry.decayedAt = now;
+    } else {
+        // 先补上次结算以来的衰减，再累计本次。
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (entry.w > 0.0 && days > 0.0) {
+            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        }
+        entry.decayedAt = now;
+    }
+    // 同一会话同一对只算一次，重开应用才算新会话。
+    if (!entry.hasSession || entry.lastSession != selection.session) {
+        entry.hasSession = true;
+        entry.lastSession = selection.session;
+        ++entry.sessions;
+    }
+    ++entry.picks;
+    ++entry.nEff;
+    entry.last = now;
+    // 选择是弱信号：source 标成 select，读盘和强信号共用一张表。
+    if (entry.source.empty() || entry.source == kSelectSource) {
+        entry.source = kSelectSource;
+    }
+    // 第 n 次增量按 1/sqrt(n) 收缩，刷次数刷不出线性权重。
+    const double delta =
+        config_.etaSelect / std::sqrt(static_cast<double>(entry.picks));
+    entry.w = std::min(config_.wMax, entry.w + delta);
+    applyPatternCapLocked();
+    applyCapLocked();
+    rebuildIndexLocked();
+    requestWriteLocked();
+}
+
 void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
     if (!enabled_ || edges.empty()) {
         return;
@@ -461,6 +512,28 @@ std::size_t GlobalLearner::size() const {
 
 std::string GlobalLearner::path() const { return path_.string(); }
 
+int GlobalLearner::promotionLevel(const std::string &pattern,
+                                  const std::string &target) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto iter = entries_.find(entryKey(pattern, target));
+    if (iter == entries_.end() || iter->second.w <= 0.0) {
+        return 0;
+    }
+    const Entry &entry = iter->second;
+    // 只有跨会话攒下来的选择才提位。强信号与迁移数据走原有打分，
+    // 免得一次导入就把候选序整个翻掉。
+    if (entry.source != kSelectSource) {
+        return 0;
+    }
+    if (entry.sessions >= 5) {
+        return 2;
+    }
+    if (entry.sessions >= 3) {
+        return 1;
+    }
+    return 0;
+}
+
 std::optional<LearnedRecord>
 GlobalLearner::find(const std::string &pattern,
                     const std::string &target) const {
@@ -499,7 +572,8 @@ bool GlobalLearner::reload() {
                 continue;
             }
             const auto fields = splitTabs(line);
-            if (fields.size() != kColumns) {
+            if (fields.size() != kColumns &&
+                fields.size() != kColumnsWithPicks) {
                 ++bad;
                 continue;
             }
@@ -511,6 +585,10 @@ bool GlobalLearner::reload() {
                 entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
                 entry.sessions =
                     static_cast<std::size_t>(std::stoull(fields[4]));
+                if (fields.size() == kColumnsWithPicks) {
+                    entry.picks =
+                        static_cast<std::size_t>(std::stoull(fields[8]));
+                }
             } catch (...) {
                 ++bad;
                 continue;
@@ -638,6 +716,8 @@ std::string GlobalLearner::snapshotLocked() const {
         out += formatIso(entry->last);
         out += '\t';
         out += entry->source;
+        out += '\t';
+        out += std::to_string(entry->picks);
         out += '\n';
     }
     return out;
@@ -703,6 +783,34 @@ void GlobalLearner::applyCapLocked() {
     const std::size_t excess = live.size() - config_.maxEntries;
     for (std::size_t i = 0; i < excess; ++i) {
         entries_.erase(live[i].second);
+    }
+}
+
+void GlobalLearner::applyPatternCapLocked() {
+    // 逐 pattern 收口：每个 keys 下最多留 maxTargetsPerPattern 个目标。
+    std::unordered_map<std::string, std::vector<std::string>> groups;
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            groups[entry.pattern].push_back(key);
+        }
+    }
+    const std::size_t limit = config_.maxTargetsPerPattern;
+    for (auto &[pattern, keys] : groups) {
+        if (keys.size() <= limit) {
+            continue;
+        }
+        std::sort(keys.begin(), keys.end(),
+                  [this](const std::string &a, const std::string &b) {
+                      const Entry &ea = entries_.at(a);
+                      const Entry &eb = entries_.at(b);
+                      if (ea.w != eb.w) {
+                          return ea.w > eb.w;
+                      }
+                      return ea.last > eb.last;
+                  });
+        for (std::size_t i = limit; i < keys.size(); ++i) {
+            entries_.erase(keys[i]);
+        }
     }
 }
 

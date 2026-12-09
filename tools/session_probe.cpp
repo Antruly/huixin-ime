@@ -10,7 +10,8 @@
 //
 // 指令：type / backspace / select / enter / delete / idle / dual /
 //       expect-top1 / expect-list / expect-marks / expect-label /
-//       expect-empty-evidence / expect-buffer / expect-commit。
+//       expect-empty-evidence / expect-buffer / expect-commit /
+//       expect-pending / expect-clean。
 // select 与引擎一致：整段选完才清缓冲，只选了一部分就保留剩余拼音。
 // enter 模拟回车原样上屏。expect-commit 比对本用例累计上屏的文本，
 // expect-buffer 比对当前原始按键缓冲。
@@ -408,6 +409,44 @@ CaseResult runCase(const Case &testCase, bool trace,
             }
             if (trace) {
                 std::cout << "  expect-label\t" << index << "\tgot=" << got
+                          << '\n';
+            }
+        } else if (step.command == "expect-clean") {
+            // 干净学习：[退格打断后，非 0] 已转正条数 / 最后一条目标。
+            // 参数 "<count>,<target>"，target 为空表示没有目标。
+            const auto want = splitComma(step.argument);
+            std::size_t wantCount = 0;
+            if (want.empty() || !parseNumber(want[0], wantCount)) {
+                fail("expect-clean 参数不是数字: " + step.argument);
+                continue;
+            }
+            const std::size_t got = session->tracker().cleanSelectionCount();
+            const std::string gotTarget =
+                session->tracker().lastCleanTarget();
+            const std::string wantTarget = want.size() > 1 ? want[1] : "";
+            if (got != wantCount || gotTarget != wantTarget) {
+                fail("expect-clean got=" + std::to_string(got) + "/" +
+                     gotTarget + " want=" + std::to_string(wantCount) + "/" +
+                     wantTarget);
+            }
+            if (trace) {
+                std::cout << "  expect-clean\t" << step.argument
+                          << "\tgot=" << got << "/" << gotTarget << '\n';
+            }
+        } else if (step.command == "expect-pending") {
+            // 待定选择条数：上屏后立刻是 1，退格 / 删除之后是 0。
+            std::size_t want = 0;
+            if (!parseNumber(step.argument, want)) {
+                fail("expect-pending 参数不是数字: " + step.argument);
+                continue;
+            }
+            const std::size_t got = session->tracker().pendingSelectionCount();
+            if (got != want) {
+                fail("expect-pending got=" + std::to_string(got) +
+                     " want=" + std::to_string(want));
+            }
+            if (trace) {
+                std::cout << "  expect-pending\t" << want << "\tgot=" << got
                           << '\n';
             }
         } else if (step.command == "expect-empty-evidence") {
