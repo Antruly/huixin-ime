@@ -14,6 +14,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
+expect	SmartPunctuation=true
 expect	Assoc=false
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
@@ -28,6 +29,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	Punctuation=true
+expect	SmartPunctuation=true
 expect	Assoc=false
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
@@ -40,6 +42,15 @@ set	Punctuation=maybe
 expect	Punctuation=true
 set	Punctuation=no
 expect	Punctuation=false
+
+case	情境标点开关
+expect	SmartPunctuation=true
+set	SmartPunctuation=false
+expect	SmartPunctuation=false
+set	SmartPunctuation=maybe
+expect	SmartPunctuation=true
+set	SmartPunctuation=no
+expect	SmartPunctuation=false
 
 case	联想开关
 set	Assoc=true

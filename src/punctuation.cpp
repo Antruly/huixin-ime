@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -15,20 +16,21 @@ namespace {
 struct PunctuationRule {
     fcitx::KeySym sym;
     std::string_view text;
+    char ascii;
 };
 
-/// 十个键的全角输出。顺序只影响查表时间，不影响行为。
+/// 十个键的全角输出与对应的半角字符。顺序只影响查表时间，不影响行为。
 constexpr std::array<PunctuationRule, 10> kRules{{
-    {FcitxKey_comma, "，"},
-    {FcitxKey_period, "。"},
-    {FcitxKey_question, "？"},
-    {FcitxKey_exclam, "！"},
-    {FcitxKey_semicolon, "；"},
-    {FcitxKey_colon, "："},
-    {FcitxKey_parenleft, "（"},
-    {FcitxKey_parenright, "）"},
-    {FcitxKey_bracketleft, "【"},
-    {FcitxKey_bracketright, "】"},
+    {FcitxKey_comma, "，", ','},
+    {FcitxKey_period, "。", '.'},
+    {FcitxKey_question, "？", '?'},
+    {FcitxKey_exclam, "！", '!'},
+    {FcitxKey_semicolon, "；", ';'},
+    {FcitxKey_colon, "：", ':'},
+    {FcitxKey_parenleft, "（", '('},
+    {FcitxKey_parenright, "）", ')'},
+    {FcitxKey_bracketleft, "【", '['},
+    {FcitxKey_bracketright, "】", ']'},
 }};
 
 /// 带 Shift / Ctrl / Alt 一律不转换，交回应用。
@@ -39,19 +41,163 @@ bool modified(const fcitx::Key &key) {
            states.testAny(fcitx::KeyState::Alt);
 }
 
+const PunctuationRule *ruleOf(fcitx::KeySym sym) {
+    for (const auto &rule : kRules) {
+        if (rule.sym == sym) {
+            return &rule;
+        }
+    }
+    return nullptr;
+}
+
+/// URL 里可以半角直出的键：. / : ? & =
+bool urlKey(fcitx::KeySym sym) {
+    return sym == FcitxKey_period || sym == FcitxKey_slash ||
+           sym == FcitxKey_colon || sym == FcitxKey_question ||
+           sym == FcitxKey_ampersand || sym == FcitxKey_equal;
+}
+
+/// 场景键里用的字符，和 ASCII 输出一致；查不到返回 0。
+char scenarioChar(fcitx::KeySym sym) {
+    if (const PunctuationRule *rule = ruleOf(sym)) {
+        return rule->ascii;
+    }
+    switch (sym) {
+    case FcitxKey_slash:
+        return '/';
+    case FcitxKey_ampersand:
+        return '&';
+    case FcitxKey_equal:
+        return '=';
+    default:
+        break;
+    }
+    return 0;
+}
+
+/// 尾部最近一段是否已经在 URL 里：最后一个空白之后出现过 `://`。
+bool inUrl(std::string_view previous) {
+    const auto space = previous.find_last_of(" \t\n\r");
+    const std::string_view token =
+        space == std::string_view::npos ? previous : previous.substr(space + 1);
+    return token.find("://") != std::string_view::npos;
+}
+
+/// ASCII 字母或数字。
+bool isAsciiAlnum(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+           (ch >= 'A' && ch <= 'Z');
+}
+
+/// 末尾整个词是 http / https / ws / wss。按长的先比。
+/// 前面紧挨着字母或数字的不算，免得把 news、myhttp 当协议。
+bool endsWithScheme(std::string_view previous) {
+    constexpr std::string_view kSchemes[] = {"https", "http", "wss", "ws"};
+    for (const auto scheme : kSchemes) {
+        if (previous.size() < scheme.size() ||
+            previous.substr(previous.size() - scheme.size()) != scheme) {
+            continue;
+        }
+        if (previous.size() == scheme.size()) {
+            return true;
+        }
+        const unsigned char before = static_cast<unsigned char>(
+            previous[previous.size() - scheme.size() - 1]);
+        if (!isAsciiAlnum(before)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 解出上一个 UTF-8 字符。空串或坏字节返回 0。
+std::uint32_t lastChar(std::string_view text) {
+    if (text.empty()) {
+        return 0;
+    }
+    std::size_t start = text.size() - 1;
+    while (start > 0 &&
+           (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    const unsigned char lead = static_cast<unsigned char>(text[start]);
+    std::uint32_t value = 0;
+    std::size_t extra = 0;
+    if (lead < 0x80) {
+        value = lead;
+    } else if ((lead & 0xE0) == 0xC0) {
+        value = lead & 0x1F;
+        extra = 1;
+    } else if ((lead & 0xF0) == 0xE0) {
+        value = lead & 0x0F;
+        extra = 2;
+    } else if ((lead & 0xF8) == 0xF0) {
+        value = lead & 0x07;
+        extra = 3;
+    } else {
+        return 0;
+    }
+    if (text.size() - start - 1 != extra) {
+        return 0;
+    }
+    for (std::size_t i = 1; i <= extra; ++i) {
+        const unsigned char next =
+            static_cast<unsigned char>(text[start + i]);
+        if ((next & 0xC0) != 0x80) {
+            return 0;
+        }
+        value = (value << 6) | (next & 0x3F);
+    }
+    return value;
+}
+
+bool asciiDigit(std::uint32_t ch) { return ch >= '0' && ch <= '9'; }
+
+bool asciiLetter(std::uint32_t ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
 } // namespace
 
 std::optional<std::string> mapPunctuation(const fcitx::Key &key) {
     if (modified(key)) {
         return std::nullopt;
     }
-    const fcitx::KeySym sym = key.sym();
-    for (const auto &rule : kRules) {
-        if (rule.sym == sym) {
-            return std::string(rule.text);
-        }
+    if (const PunctuationRule *rule = ruleOf(key.sym())) {
+        return std::string(rule->text);
     }
     return std::nullopt;
+}
+
+std::string punctuationScenario(const fcitx::Key &key,
+                                std::string_view previous) {
+    const fcitx::KeySym sym = key.sym();
+    const char keyChar = scenarioChar(sym);
+    if (keyChar == 0 || previous.empty()) {
+        return {};
+    }
+    // URL 的判断优先：进了 URL 之后数字、字母都照半角走。
+    if (inUrl(previous) && urlKey(sym)) {
+        return std::string("url:") + keyChar;
+    }
+    if (sym == FcitxKey_colon && endsWithScheme(previous)) {
+        return std::string("term:") + keyChar;
+    }
+    const std::uint32_t last = lastChar(previous);
+    if (asciiDigit(last)) {
+        if (sym == FcitxKey_period || sym == FcitxKey_comma) {
+            return std::string("digit:") + keyChar;
+        }
+        return {};
+    }
+    if (asciiLetter(last)) {
+        // 只认这四个键；其它标点不激进，保持全角。
+        if (sym == FcitxKey_semicolon || sym == FcitxKey_comma ||
+            sym == FcitxKey_period || sym == FcitxKey_colon) {
+            return std::string("letter:") + keyChar;
+        }
+    }
+    return {};
 }
 
 std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
@@ -63,6 +209,27 @@ std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
     PunctuationHit hit;
     hit.text = std::move(*text);
     hit.commitFirst = composing;
+    return hit;
+}
+
+std::optional<PunctuationHit>
+punctuationForKey(const fcitx::Key &key, bool composing,
+                  const PunctuationContext &context) {
+    auto text = mapPunctuation(key);
+    if (!text) {
+        return std::nullopt;
+    }
+    PunctuationHit hit;
+    hit.commitFirst = composing;
+    const bool halfwidth = context.smart && !context.preferFullWidth &&
+                           !punctuationScenario(key, context.previous).empty();
+    if (halfwidth) {
+        if (const PunctuationRule *rule = ruleOf(key.sym())) {
+            hit.text = std::string(1, rule->ascii);
+            return hit;
+        }
+    }
+    hit.text = std::move(*text);
     return hit;
 }
 

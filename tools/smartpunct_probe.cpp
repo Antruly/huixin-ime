@@ -1,0 +1,193 @@
+// huixin-smartpunct-probe：情境标点的离线断言。
+// 只构造 fcitx::Key 与内存里的上文，不接输入法、不读文件。
+// 输出固定前缀，便于 grep：
+//   smart: prev=3 key=. out=. ok=1
+//   smart: backspaced=1 prev=3 key=. out=。 ok=1
+//   smart: off prev=3 key=. out=。 ok=1
+// 末行 total=<n> pass=<n> fail=<n>。
+
+#include "../src/config.h"
+#include "../src/punctuation.h"
+
+#include <fcitx-utils/key.h>
+#include <fcitx-utils/keysym.h>
+
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+
+namespace {
+
+int gTotal = 0;
+int gFailures = 0;
+
+bool report(const std::string &line, bool ok) {
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("%s ok=%d\n", line.c_str(), ok ? 1 : 0);
+    return ok;
+}
+
+/// 会话里记「退格删过」的场景，和线上 State 的用法一致。
+struct Session {
+    bool smart = true;
+    std::unordered_set<std::string> fullWidthScenarios;
+
+    std::string scenario(const fcitx::Key &key, std::string_view previous) const {
+        return smart ? huixin::punctuationScenario(key, previous)
+                     : std::string();
+    }
+
+    /// 退格删掉刚上屏的标点：把场景记成要全角。
+    void backspace(const fcitx::Key &key, std::string_view previous) {
+        const std::string key2 = scenario(key, previous);
+        if (!key2.empty()) {
+            fullWidthScenarios.insert(key2);
+        }
+    }
+
+    std::string press(const fcitx::Key &key, std::string_view previous) {
+        huixin::PunctuationContext context;
+        context.previous = previous;
+        context.smart = smart;
+        const std::string name = scenario(key, previous);
+        context.preferFullWidth =
+            !name.empty() && fullWidthScenarios.count(name) > 0;
+        const auto hit = huixin::punctuationForKey(key, false, context);
+        return hit ? hit->text : std::string("<none>");
+    }
+};
+
+struct KeyName {
+    const char *name;
+    fcitx::KeySym sym;
+};
+
+constexpr KeyName kKeys[] = {
+    {".", FcitxKey_period},
+    {",", FcitxKey_comma},
+    {";", FcitxKey_semicolon},
+    {":", FcitxKey_colon},
+    {"?", FcitxKey_question},
+    {"!", FcitxKey_exclam},
+    {"(", FcitxKey_parenleft},
+};
+
+fcitx::KeySym symOf(std::string_view name) {
+    for (const auto &item : kKeys) {
+        if (name == item.name) {
+            return item.sym;
+        }
+    }
+    return FcitxKey_None;
+}
+
+/// 一次断言：给上文与键，要得到的输出。
+void expect(const std::string &label, std::string_view previous,
+            std::string_view keyName, std::string_view want,
+            Session &session) {
+    const fcitx::Key key(symOf(keyName));
+    const std::string out = session.press(key, previous);
+    const std::string prefix =
+        label.empty() ? std::string() : " " + label;
+    report("smart:" + prefix + " prev=" + std::string(previous) + " key=" +
+               std::string(keyName) + " out=" + out,
+           out == want);
+}
+
+} // namespace
+
+int main() {
+    huixin::HuixinConfig config;
+    report(std::string("smart: config=default value=") +
+               (config.SmartPunctuation.value() ? "true" : "false"),
+           config.SmartPunctuation.value());
+
+    Session session;
+    // 数字后面：小数点和千分位都半角。
+    expect("", "3", ".", ".", session);
+    expect("", "3.14", ".", ".", session);
+    expect("", "1", ",", ",", session);
+    expect("", "42", "?", "？", session);
+    // 英文后面：只认 ; , . :，其它标点不激进。
+    expect("", "abc", ";", ";", session);
+    expect("", "abc", ",", ",", session);
+    expect("", "abc", ".", ".", session);
+    expect("", "abc", ":", ":", session);
+    expect("", "abc", "?", "？", session);
+    expect("", "abc", "!", "！", session);
+    // 末尾是中文、标点、空白：一律全角。
+    expect("", "中文", ",", "，", session);
+    expect("", "中文abc,", ";", "；", session);
+    expect("", "abc ", ".", "。", session);
+    // 协议头后面接冒号半角。
+    expect("", "http", ":", ":", session);
+    expect("", "https", ":", ":", session);
+    expect("", "ws", ":", ":", session);
+    expect("", "wss", ":", ":", session);
+    expect("", "http", "?", "？", session);
+    // URL 里：. : ? 都半角，空白之后退出 URL。
+    expect("", "http://example", ".", ".", session);
+    expect("", "https://a.com/x", ".", ".", session);
+    expect("", "http://example.com/a", "?", "?", session);
+    expect("", "http://example.com/a?b=1&c", ":", ":", session);
+    expect("", "http://example.com 然后", ".", "。", session);
+    expect("", "http://example.com 然后", "?", "？", session);
+    expect("", "http://example.com ", "?", "？", session);
+    // 中文标点开关关着时情境标点不生效。
+    {
+        Session off;
+        off.smart = false;
+        expect("off", "3", ".", "。", off);
+        expect("off", "abc", ";", "；", off);
+        expect("off", "https", ":", "：", off);
+    }
+
+    // 退格还原：半角小数点被删一次，同场景下次给全角。
+    {
+        Session back;
+        const fcitx::Key key(symOf("."));
+        const std::string first = back.press(key, "3");
+        back.backspace(key, "3");
+        const std::string second = back.press(key, "3");
+        report("smart: backspaced=1 prev=3 key=. out=" + second,
+               first == "." && second == "。");
+        // 只影响被删的那个场景：英文分号仍半角。
+        const std::string other = back.press(fcitx::Key(symOf(";")), "abc");
+        report("smart: backspaced=1 prev=abc key=; out=" + other,
+               other == ";");
+    }
+
+    // 全角本来就不记场景；退格删全角不会误伤别的。
+    {
+        Session plain;
+        const std::string out = plain.press(fcitx::Key(symOf(",")), "中文");
+        const std::string name =
+            huixin::punctuationScenario(fcitx::Key(symOf(",")), "中文");
+        report("smart: prev=中文 key=, scenario=" +
+                   (name.empty() ? "<none>" : name) + " out=" + out,
+               out == "，" && name.empty());
+    }
+
+    // 缓冲非空时仍要先上屏候选，这条与开关无关。
+    {
+        huixin::PunctuationContext context;
+        context.previous = "3";
+        context.smart = true;
+        const auto hit = huixin::punctuationForKey(
+            fcitx::Key(FcitxKey_period), true, context);
+        report(std::string("smart: prev=3 key=. composing=1 out=") +
+                   (hit ? hit->text : "<none>") + " commitFirst=" +
+                   (hit && hit->commitFirst ? "1" : "0"),
+               hit && hit->text == "." && hit->commitFirst);
+    }
+
+    std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
+                gFailures);
+    return gFailures == 0 ? 0 : 1;
+}

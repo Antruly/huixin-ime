@@ -167,6 +167,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "FuzzyNL");
     sanitizeBool(raw, "FuzzyNasal");
     sanitizeBool(raw, "Punctuation");
+    sanitizeBool(raw, "SmartPunctuation");
     sanitizeBool(raw, "Assoc");
     sanitizeShuangpin(raw);
     sanitizeBool(raw, "ShowFullPinyin");
