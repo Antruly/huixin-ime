@@ -20,8 +20,15 @@
 
 - `huixin-assoc-probe` 追加三条：
   - `nodup: ctx=你好 count=<n> self=<n>`，其中 `self` 必须为 0（候选里不含「你好」）
-  - `marker: first=<text> badge=<|↳>`，断言 badge 不含候选文本
+  - `marker: first=<text> label=<label>`，断言 `label` 以候选序号开头（如 `1`、`3`）
   - `limit: count=<n>`，断言 ≤3
+- **候选序号必须始终可见**：`badge` 不许覆盖序号，只能拼在序号后面
+  - 联想：`1↳`
+  - 双轨置顶：`1●` / `2●`
+  - 模糊音：`1模`
+  - 短语：`1短`
+  - 没有标记时就是 `1`、`2`、`3`
+  - `huixin-session-probe` 加一条 `label: index=<n> label=<s> digits=<0|1>`，断言 `digits=1`
 - `huixin-replay` 与 `docs/verification/m9d.md` 逐项相同
 - `check-deb` 25/25
 - `docs/verification/b15.md` 贴原始输出
