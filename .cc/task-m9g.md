@@ -307,3 +307,29 @@ miss=14 miss_parse=5 deep_rescue=6`、holdout `top1=0.884 top3=0.954 miss=10 dee
 
 预算：最多 80 轮，`./scripts/build.sh` 最多 3 次。第 40 轮前 6 条可见且 0 变差，
 第 70 轮前文档改完；第 80 轮硬停。
+
+## 审查意见（PR #217 打回，第 11 轮）
+
+`f764391` 工程项全过（审查在独立 worktree 复跑，数字与正文一致）：`./scripts/build.sh` 通过；
+`--cases` 20/20；session 24/24；perf p99 3.09–3.64 ms；deb 0.1.45、`check-deb` 28/28；
+`VERSION` 只动第三位；正文 `Refs #183`；无工具名。
+
+卡在两处：
+
+1. **#183 门槛仍是 16 / 7**。复跑 full `miss=16 miss_parse=7`、holdout `miss=13 top1=0.881`，
+   与上一轮打回时一模一样，`miss` 一条没减；#183 要 14 / 5。
+2. **第 1 条没做**。`applyDeep()` 还是把整句填进原串候选段**尾部**的逐字槽，注释也这么写，
+   没有改成「按解码名次插入到没有已定位目标的空档」。名次因此还是 16–23：`lje` 23（不可见）、
+   `smde` 16、`duoguimk` 17、`gogntogn` 19、`fangjlai` 17、`fabyu` 19，0 条进前 3。
+3. 文档名次两套：§3.2 与 §3.5 的 `smde` 16/17、`fangjlai` 17/18、`fabyu` 19/18、`gogntogn` 19/20
+   互相矛盾；holdout `deep_rescue=2`，逐条表列了 5 条。
+4. 首个提交 `13b88d8` 标题 `docs(b18)` 却带进 `.cc/task-b18.md` 与全部 m9g 改动；该任务单已由 #216
+   进 main。分支基于 `3b22bc2`，落后 main `73a45aa`，合并前需 update-branch 去掉这层。
+
+第 11 轮只做这一件事：把落位改成「按解码名次插入，插入点只选没有已定位目标的区间」，不许再用段尾槽位。
+验收仍是第 10 轮那三条：6 条全 <20、至少 1 条 ≤3、full/holdout 逐事件 0 变差、full `miss ≤14` 且
+`miss_parse ≤5`。若 0 变差前提下做不到，按上面第 3 条停手，把不可达数据写进
+`docs/verification/m9g.md` 的 `## 4. 结论`，交人改 #183 门槛；不许用同样的落位再交一轮。
+
+预算：最多 80 轮，`./scripts/build.sh` 最多 3 次；第 40 轮前出可见名次，第 70 轮前文档落纸，第 80 轮硬停。
+
