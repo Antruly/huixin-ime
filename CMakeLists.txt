@@ -196,6 +196,13 @@ target_compile_options(huixin-punct-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-punct-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 情境标点探针：按上文尾巴断言数字、英文、URL 后的半角与退格还原。
+add_executable(huixin-smartpunct-probe tools/smartpunct_probe.cpp)
+target_link_libraries(huixin-smartpunct-probe PRIVATE huixin-core)
+target_compile_options(huixin-smartpunct-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-smartpunct-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 用户短语探针：--file，自造临时表，断言解析、命中、热重载与候选插入。
 add_executable(huixin-phrase-probe tools/phrase_probe.cpp)
 target_link_libraries(huixin-phrase-probe PRIVATE huixin-core LibIME::Pinyin)

@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace huixin {
@@ -51,6 +52,16 @@ public:
     std::string retractText;
     std::uint64_t retractOf = 0;
     std::chrono::steady_clock::time_point retractAt;
+
+    // ---- 情境标点：按已上屏文本的尾巴判半角 / 全角 ----
+    /// 本输入框已上屏文本的尾巴，够判 URL、数字、英文就行。
+    std::string contextTail;
+    /// 刚上屏的是半角标点：接下来的退格若删它，就把场景记成要全角。
+    bool halfPunctPending = false;
+    std::string halfPunctScenario;
+    std::chrono::steady_clock::time_point halfPunctAt;
+    /// 本会话里退格删过半角标点的场景，下次同场景给全角。
+    std::unordered_set<std::string> fullWidthScenarios;
 
     // ---- 联想：上屏后给下一词 ----
     /// 面板里现在放的是联想候选。
