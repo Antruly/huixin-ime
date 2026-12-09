@@ -425,6 +425,9 @@ struct Stats {
     std::uint64_t otherHit = 0;
     /// 诊断：解析不通过、但宽口径解码其实有目标串的条数。
     std::uint64_t missParseDecodable = 0;
+    /// 深度通道救回的条数：目标落在可见候选（<20）且来源为 deep。
+    /// 不进 commits，只另记。
+    std::uint64_t deepRescue = 0;
     /// 上下文 bigram：重排时至少有一条候选命中 / 目标候选命中。
     std::uint64_t bigramHits = 0;
     std::uint64_t bigramTargetHits = 0;
@@ -713,14 +716,19 @@ Path pathOf(const Event &event) {
     return Path::Candidate;
 }
 
-/// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
+/// 候选可见条数，与引擎的 kMaxCandidates 一致。深度通道救回的目标
+/// 只在这个名次内才算救回，落到更后面照旧记 miss。
+constexpr long kVisibleCandidates = 20;
+
+/// miss_parse 是解析标签，不是解码开关：Corrector::isValidPinyin 为 false
+/// 只说明严格切分失败，主路径仍会解码，深度通道也照常跑。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
                 const Event &event) {
     static const bool debug = std::getenv("HUIXIN_DEBUG_MISS") != nullptr;
-    // 解析不通过（按 Corrector 的严格切分）。
+    // 解析标签只按严格切分判；解码是否被跳过另由 miss_parse_decodable 说明。
     if (!huixin::Corrector::isValidPinyin(event.keys)) {
         ++stats.missParse;
-        // 缩写串 libime 仍能解，单独记数，避免把这类误判成解析问题。
+        // 解析不通过的串里真有解码路径能取到目标的，单独记数。
         if (session.decodesTarget(event.text)) {
             ++stats.missParseDecodable;
         }
@@ -780,8 +788,27 @@ void recordRank(Stats &stats, long rank, std::size_t keyCount) {
 }
 
 /// 记一条候选通道的结果：定位到就记名次，定位不到记 miss 并分桶。
+/// 深度通道（rule 为 "deep"）的可见命中单记 deep_rescue，不进 commits：
+/// 它是放宽 n-best 后救回的新句，不是主解码可解的事件。
+/// 名次到 20 之外的不算救回，照旧记 miss。
 void recordCandidate(Stats &stats, const huixin::PinyinSession &session,
                      const Event &event, long rank) {
+    const auto &list = session.candidates();
+    const bool deep =
+        rank >= 0 && static_cast<std::size_t>(rank) < list.size() &&
+        list[static_cast<std::size_t>(rank)].rule == "deep";
+    if (deep) {
+        if (rank < kVisibleCandidates) {
+            ++stats.deepRescue;
+            debugTailRank(event, rank);
+            return;
+        }
+        // 名次看不到，不算救回也不算命中，照旧计入 miss 与分桶。
+        ++stats.miss;
+        recordMiss(stats, session, event);
+        debugTailRank(event, rank);
+        return;
+    }
     recordRank(stats, rank, event.keys.size());
     debugTailRank(event, rank);
     if (rank < 0) {
@@ -822,6 +849,9 @@ void printStats(const Stats &stats, bool withMiss) {
         std::cout << "miss_parse=" << stats.missParse
                   << " miss_dict=" << stats.missDict
                   << " miss_truncated=" << stats.missTruncated << '\n';
+        if (stats.deepRescue != 0) {
+            std::cout << "deep_rescue=" << stats.deepRescue << '\n';
+        }
         if (stats.missParseDecodable != 0) {
             std::cout << "miss_parse_decodable=" << stats.missParseDecodable
                       << '\n';
