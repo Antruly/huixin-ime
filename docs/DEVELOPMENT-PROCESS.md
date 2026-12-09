@@ -105,3 +105,37 @@ watchdog（每 15 min）──确保──> driver（常驻）
 | `task-m9.md` | #53 排序达标 | M9（0.1.12） |
 
 M10 之后的需求在 M9 验收通过后再写，避免需求提前僵化。
+
+## 8. 任务单约定
+
+任务单 `.cc/task-*.md` 是调度器的输入，只写要改什么、要贴什么证据。骨架见 `.cc/TEMPLATE.md`。
+固定七节：标题（`# 任务：…`）、`## 背景`、`## 已核实事实`、`## 要做`、`## 不许`、`## 交付物`、`## 预算`。
+
+### 8.1 谁提交
+
+- 编码代理只改工作区文件，**不执行** `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
+- 分支、提交、推送、开 PR 都由 `scripts/supervisor.sh` 做。代理自己提交会让工作区变干净，
+  supervisor 判「未产出改动」把任务出队（#170、#177 都是这样白跑一轮）。
+- 改完保持工作区有改动即可。`.cc/` 下只有 `queue.txt`、`queue.lock`、`state.json`、`failed.txt`、
+  `logs/`、`blocked/`、`merged/` 是运行态，不随 PR 提交；任务单与 `.cc/TEMPLATE.md` 是仓库内容，随 PR 入库。
+
+### 8.2 分支名、提交信息、PR 正文
+
+- 分支名由 supervisor 生成：`task/<任务文件名去掉 .md>-<月日时分秒>`。
+- 提交信息取队列行第三列（`任务文件|issue 号|提交标题`），正文自动写 `Closes #N`；
+  任务单里写 `closes: no` 则改用 `Refs #N`，供多个任务共用一个阶段 issue。
+- PR 正文由 supervisor 生成，自动摘验收文档 `## 3. 原始输出` 整节，标题降一级嵌进「## 验证」。
+  所以验收文档必须有这一节，且内容要能独立看懂。
+
+### 8.3 预算
+
+- 任务单必须给轮次预算和构建次数上限，写进 `## 预算`：
+  `最多 <N> 轮，构建最多 <M> 次。<哪一轮之前必须有什么落地>。`
+- 编码阶段的轮次上限是 supervisor 的 `--max-turns`，构建失败最多回炉 3 次。
+- 到预算还没做完就停，把现状写进验收文档，不硬撑。
+
+### 8.4 验收文档路径
+
+- 任务文件名去掉 `task-` 前缀，对应到 `docs/verification/`：
+  `.cc/task-cc-convention.md` → `docs/verification/cc-convention.md`。
+- `## 3. 原始输出` 放命令的原始输出，`## 4. 结论` 逐条核对验收点。
