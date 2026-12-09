@@ -2,6 +2,22 @@
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。
 
+## 执行纪律（第 4 轮，先看这一节）
+
+上一轮（12-09 13:02）四十五分钟全花在仓库外模拟合并策略，仓库零改动被超时杀掉。
+本轮按下面顺序做，不许再开离线实验：
+
+1. 第 1–20 轮只读 `src/pinyin_core.cpp` 的 `candidates()` 与 `rerank()`，直接写第一版改动，
+   然后跑一次 `./scripts/build.sh`。
+2. 落地位置：深度解码的候选要在 `candidates()` 里并入 `cache_`，位置在 `base_ = cache_;`
+   （约 `src/pinyin_core.cpp:682`）之前；不要像短语那样接在 `rerank()` 之后，那样只有 rank≥21。
+   新候选写成 `Candidate{text, true, false, kDeepRule, keys_, {}}`，`source` 记用户敲的串，
+   让 `classifySource()` 当纠正项给它打分，它才有机会落 0–2 名。
+3. 第 60 轮前 `contain` 用例全过，第 120 轮前 `docs/verification/m9g.md` 写完，第 150 轮停。
+4. 不许在仓库外写模拟器、脚本或原型，也不许用临时目录；唯一裁判是
+   `./build/huixin-replay` 与 `./build/huixin-probe` 的原始输出。
+5. 实测救回条最好也只到 rank≥3 时，把名次分布如实写进 `## 4. 结论`，不许为凑门槛改判据。
+
 ## 背景
 
 上一轮（12-09 12:00）跑满 200 轮、仓库零改动出队。不是代理偷懒：任务单的前提写错了。
