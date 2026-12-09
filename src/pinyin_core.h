@@ -23,6 +23,11 @@ class PinyinIME;
 
 namespace huixin {
 
+/// 深度解码出的一条句子。text 是上屏文本，按解码名次排列。
+struct DeepItem {
+    std::string text;
+};
+
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:
@@ -227,6 +232,14 @@ private:
                      std::unordered_set<std::string> &textSeen,
                      std::unordered_set<std::string> &keySeen,
                      std::vector<Candidate> &out) const;
+    /// 解析类串的深度解码：直接调解码器取 n-best 句子。
+    /// 不动共享 IME 的状态；合法串不调用。
+    std::vector<DeepItem> deepDecode(const std::string &decodeKeys) const;
+    /// 深度解码结果填进原串候选段尾部的逐字槽：整句替换单字，
+    /// 段外与段内的词、整句候选都不动。文本已出现的跳过。
+    void applyDeep(const std::string &decodeKeys, std::size_t originCount,
+                   std::unordered_set<std::string> &seen,
+                   std::vector<Candidate> &out) const;
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
     /// 把短语与表情/符号候选按给定顺序插到最前；与已有同文本候选去重。
