@@ -31,6 +31,13 @@
   - `git diff --stat origin/main`。
 - `## 4. 结论` 一节逐条核对验收点。
 
+## 审查意见（2026-12-09，PR #177 打回）
+
+上一轮的 `.cc/TEMPLATE.md` 没进 PR：代理建了文件，但调度器提交时把 `.cc/` 整棵排除。调度器已按 `task-supervisor-cc-stage.md` 修好（暂存只剔运行态）。本轮必须自证模板真的入库，不能只是「工作区里有」。
+
+- 收尾前自己查：`git ls-tree -r --name-only HEAD -- .cc/ | grep TEMPLATE` 在**提交之后**应命中。代理不能提交，所以改为在验收文档里写清楚：`git status --porcelain -- .cc` 必须列出 `?? .cc/TEMPLATE.md`（说明它是待提交的新文件，而不是被忽略）。
+- 任务单规定的 grep 若还只命中一处，就在 `## 3. 原始输出` 里照贴，并在 `## 4. 结论` 写明原因；不许把 `--untracked` 的版本当成交付证据顶替。
+
 ## 预算
 
 最多 40 轮，构建最多 1 次。
