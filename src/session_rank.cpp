@@ -602,6 +602,63 @@ void SessionRanker::setGlobalWeight(double weight) {
     globalWeight_ = std::clamp(weight, 0.0, 1.0);
 }
 
+void SessionRanker::setRetopSeconds(int seconds) {
+    retopSeconds_ = std::clamp(seconds, kRetopSecondsMin, kRetopSecondsMax);
+}
+
+void SessionRanker::noteRetype(const std::string &pattern,
+                               const std::string &text) {
+    if (pattern.empty() || text.empty() || retopSeconds_ <= 0) {
+        return;
+    }
+    const auto current = now();
+    // 置顶按串记：只顶这个串，且只顶这一次改出来的目标。
+    retop_[pattern] = {text, current};
+    // 顺手清掉过期的：表只活一段会话，量很小。
+    for (auto iter = retop_.begin(); iter != retop_.end();) {
+        const double age =
+            std::chrono::duration<double>(current - iter->second.second)
+                .count();
+        if (age < 0.0 || age > static_cast<double>(retopSeconds_)) {
+            iter = retop_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+std::string SessionRanker::retopTarget(const std::string &pattern) const {
+    if (pattern.empty() || retopSeconds_ <= 0) {
+        return {};
+    }
+    const auto iter = retop_.find(pattern);
+    if (iter == retop_.end()) {
+        return {};
+    }
+    const double age =
+        std::chrono::duration<double>(now() - iter->second.second).count();
+    if (age < 0.0 || age > static_cast<double>(retopSeconds_)) {
+        return {};
+    }
+    return iter->second.first;
+}
+
+std::size_t SessionRanker::retopCount() const {
+    if (retopSeconds_ <= 0) {
+        return 0;
+    }
+    const auto current = now();
+    std::size_t count = 0;
+    for (const auto &[pattern, slot] : retop_) {
+        const double age =
+            std::chrono::duration<double>(current - slot.second).count();
+        if (age >= 0.0 && age <= static_cast<double>(retopSeconds_)) {
+            ++count;
+        }
+    }
+    return count;
+}
+
 std::vector<RankedIndex> SessionRanker::rank(
     const std::vector<RankItem> &items, std::string_view pattern,
     std::string_view previous) const {
@@ -610,6 +667,9 @@ std::vector<RankedIndex> SessionRanker::rank(
     if (items.empty()) {
         return out;
     }
+    // 重打置顶：只认完全相同的输入串，且目标必须在候选里。
+    const std::string patternText(pattern);
+    const std::string retop = retopTarget(patternText);
     // 会话证据或全局权重，二者都没有时不动顺序。
     // 全局值先算一遍：排序前要据此决定是否短路，主循环复用同一份。
     std::vector<double> globals(items.size(), 0.0);
@@ -654,6 +714,17 @@ std::vector<RankedIndex> SessionRanker::rank(
     }
     const bool anySignal = anyEvidence || anyGlobal || anyContext;
 
+    // 置顶目标在候选里才生效；不在就退回加权排序，绝不造候选。
+    std::size_t retopIndex = items.size();
+    if (!retop.empty()) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (items[i].text == retop) {
+                retopIndex = i;
+                break;
+            }
+        }
+    }
+
     const double denominator =
         items.size() > 1 ? static_cast<double>(items.size() - 1) : 1.0;
     for (std::size_t i = 0; i < items.size(); ++i) {
@@ -681,12 +752,27 @@ std::vector<RankedIndex> SessionRanker::rank(
         }
         ranked.global = globals[i];
         ranked.context = contexts[i];
+        ranked.retop = i == retopIndex;
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
                        globalWeight_ * ranked.global +
                        kContextWeight * ranked.context;
         out.push_back(ranked);
+    }
+    if (retopIndex < items.size()) {
+        // 置顶优先于其余信号：重打意图是用户直接指令，排序保持第一条。
+        std::stable_sort(out.begin(), out.end(),
+                         [](const RankedIndex &a, const RankedIndex &b) {
+                             if (a.retop != b.retop) {
+                                 return a.retop;
+                             }
+                             if (a.score != b.score) {
+                                 return a.score > b.score;
+                             }
+                             return a.baseIndex < b.baseIndex;
+                         });
+        return out;
     }
     if (!anySignal) {
         // 没有会话证据、全局权重与上下文：不排序，列表与关闭学习逐条一致。
@@ -812,6 +898,7 @@ void SessionRanker::reset() {
     evidence_.clear();
     retyped_.clear();
     retypedPatterns_.clear();
+    retop_.clear();
     lastChoice_.clear();
     sourceCounts_.clear();
     sourceTotal_ = 0;
@@ -951,6 +1038,11 @@ void SessionTracker::queueStrong(SignalKind kind, std::string_view pattern,
         ranker_.markRetyped(signal.target);
     } else {
         ranker_.markRetyped(signal.pattern, signal.target);
+    }
+    // 重打 / 撤回改选就是用户的纠错意图：同一串下次输入直接顶到第一条。
+    // 拆字拼出来的文本不挂，串本身并没有被重打。
+    if (kind == SignalKind::Retype || kind == SignalKind::Retract) {
+        ranker_.noteRetype(signal.pattern, signal.target);
     }
     strongSignals_.push_back(std::move(signal));
 }

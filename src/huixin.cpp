@@ -783,6 +783,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 配置可能刚改过，下一键按新值展示。
     session->setDualTrack(dualTrack());
     session->setPageSize(config_.PageSize.value());
+    session->setRetopSeconds(config_.RetopSeconds.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
     session->setShuangpin(schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());

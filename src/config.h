@@ -9,6 +9,7 @@
 #include <string>
 
 #include "fuzzy.h"
+#include "session_rank.h"
 #include "shuangpin.h"
 
 namespace huixin {
@@ -51,6 +52,12 @@ FCITX_CONFIGURATION(
         this, "DualTrack", "双轨展示", false, {}, {},
         fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
                                  "出学习排序与原始顺序两条轨，默认 false。")};
+    ToolTipInt RetopSeconds{
+        this, "RetopSeconds", "重打置顶时长", 90,
+        fcitx::IntConstrain(kRetopSecondsMin, kRetopSecondsMax), {},
+        fcitx::ToolTipAnnotation(
+            "重打置顶时长（秒），取值 0–600，默认 90。退格重打或撤回改选后，"
+            "该串在此时长内第一条固定为改选的目标；0 关闭，只走加权。")};
     ToolTipBool Learning{
         this, "Learning", "全局学习", false, {}, {},
         fcitx::ToolTipAnnotation("全局学习，取值 true/false；打开后按你的"

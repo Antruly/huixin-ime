@@ -157,6 +157,7 @@ std::string defaultConfigPath() {
 
 void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeInt(raw, "PageSize", kPageSizeMin, kPageSizeMax);
+    sanitizeInt(raw, "RetopSeconds", kRetopSecondsMin, kRetopSecondsMax);
     sanitizeBool(raw, "DualTrack");
     sanitizeBool(raw, "Learning");
     sanitizeBool(raw, "Migration");

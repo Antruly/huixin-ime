@@ -132,6 +132,13 @@ target_compile_definitions(huixin-session-probe PRIVATE
 
 install(TARGETS huixin-session-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 重打置顶探针：一次重打即置顶、过期回落、不跨串、关掉时的兜底。
+add_executable(huixin-retop-probe tools/retop_probe.cpp)
+target_link_libraries(huixin-retop-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-retop-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-retop-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 全局学习验收工具：--cases，带 --dir 与 --max-entries。
 add_executable(huixin-learn-probe tools/learn_probe.cpp)
 target_link_libraries(huixin-learn-probe PRIVATE huixin-core)
