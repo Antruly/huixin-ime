@@ -607,9 +607,12 @@ std::vector<RankedIndex> SessionRanker::rank(
     for (std::size_t i = 0; i < items.size(); ++i) {
         RankedIndex ranked;
         ranked.baseIndex = i;
-        ranked.base = items.size() > 1
-                          ? (denominator - static_cast<double>(i)) / denominator
-                          : 1.0;
+        ranked.base = items[i].base >= 0.0
+                          ? items[i].base
+                          : (items.size() > 1
+                                 ? (denominator - static_cast<double>(i)) /
+                                       denominator
+                                 : 1.0);
         if (sourceTotal_ > 0) {
             const auto iter = sourceCounts_.find(items[i].source);
             if (iter != sourceCounts_.end()) {
