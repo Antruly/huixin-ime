@@ -142,18 +142,20 @@ const fcitx::KeyList &selectionKeys() {
     static const fcitx::KeyList keys = {
         fcitx::Key(FcitxKey_1), fcitx::Key(FcitxKey_2),
         fcitx::Key(FcitxKey_3), fcitx::Key(FcitxKey_4),
-        fcitx::Key(FcitxKey_5),
+        fcitx::Key(FcitxKey_5), fcitx::Key(FcitxKey_6),
+        fcitx::Key(FcitxKey_7), fcitx::Key(FcitxKey_8),
+        fcitx::Key(FcitxKey_9),
     };
     return keys;
 }
 
-/// 数字 1–5 在本页内的下标；其他键返回 -1。
+/// 数字 1–9 在本页内的下标；其他键返回 -1。
 int selectionIndex(const fcitx::Key &key) {
     if (!key.isSimple()) {
         return -1;
     }
     const auto sym = key.sym();
-    if (sym >= FcitxKey_1 && sym <= FcitxKey_5) {
+    if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
         return static_cast<int>(sym - FcitxKey_1);
     }
     return -1;
@@ -1129,15 +1131,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             return; // 没候选就别吞数字键
         }
         // candidate() 的 i 是页内下标，翻页后自然就选当前页。
-        if (index >= candidateList->size()) {
-            if (const char digit = digitOf(key); digit != 0) {
-                appendContextTail(state, std::string_view(&digit, 1));
-            }
-            return; // 越界放行
+        if (index < candidateList->size()) {
+            candidateList->candidate(index).select(inputContext);
+            keyEvent.filterAndAccept();
+            return;
         }
-        candidateList->candidate(index).select(inputContext);
-        keyEvent.filterAndAccept();
-        return;
+        // 越界数字没有候选可选：不吞键，接着走下面的原样交给应用，
+        // 尾巴与 Passthrough 日志两条兜底都还在。
     }
 
     if (key.check(FcitxKey_space)) {
@@ -1235,7 +1235,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
-    // 0 与 6–9 没有候选可选，原样交给应用；记进尾巴供下一键判标点。
+    // 没被选中的数字（0 与越界数字）原样交给应用；记进尾巴供下一键判标点。
     // 其余没接住的可见 ASCII（`/` `&` `=` 等）同样记进去，URL 才拼得全。
     if (const char digit = digitOf(key); digit != 0) {
         appendContextTail(state, std::string_view(&digit, 1));
