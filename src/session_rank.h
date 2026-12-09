@@ -180,6 +180,10 @@ public:
     bool wasRetyped(const std::string &pattern,
                     const std::string &text) const;
 
+    /// 同串同词重复输入：给半强度正向证据，并记进同一张门。
+    /// pattern 为空或 text 为空时不记。
+    void noteRepeat(const std::string &pattern, const std::string &text);
+
     /// 全局权重钩子是否接上。没接时全局项恒为 0，
     /// 「没有中文选择记录」就无从判断，调用方据此决定要不要用裸串提位。
     bool hasGlobalLookup() const { return static_cast<bool>(globalLookup_); }
@@ -214,6 +218,8 @@ private:
     /// 目标 → 重打它用的输入串。同文本换了串就不算重打。
     std::unordered_map<std::string, std::unordered_set<std::string>>
         retypedPatterns_;
+    /// 输入串 → 本会话最近一次上屏的文本。同串同词再输入一次算确认。
+    std::unordered_map<std::string, std::string> lastChoice_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
     std::size_t sourceTotal_ = 0;
 };
