@@ -2,6 +2,8 @@
 // 只构造 fcitx::Key 与内存里的上文，不接输入法、不读文件。
 // 输出固定前缀，便于 grep：
 //   smart: prev=3 key=. out=. ok=1
+//   smart: digit=3 key=: out=: ok=1
+//   smart: scenario prev=HTTP key=: name=term:: ok=1
 //   smart: backspaced=1 prev=3 key=. out=。 ok=1
 //   smart: off prev=3 key=. out=。 ok=1
 // 末行 total=<n> pass=<n> fail=<n>。
@@ -119,6 +121,28 @@ void expect(const std::string &label, std::string_view previous,
            out == want);
 }
 
+/// 数字尾巴的断言：输出固定为 `smart: digit=<上文> key=<键> out=<输出>`，
+/// 和任务单里的逐条格式一致。
+void expectDigit(std::string_view previous, std::string_view keyName,
+                 std::string_view want, Session &session) {
+    const fcitx::Key key(symOf(keyName));
+    const std::string out = session.press(key, previous);
+    report("smart: digit=" + std::string(previous) + " key=" +
+               std::string(keyName) + " out=" + out,
+           out == want);
+}
+
+/// 场景名断言：看判定落进哪一组，而不是只看输出。
+void expectScenario(std::string_view previous, std::string_view keyName,
+                    std::string_view want, Session &session) {
+    const std::string name = session.scenario(fcitx::Key(symOf(keyName)),
+                                              previous);
+    report("smart: scenario prev=" + std::string(previous) + " key=" +
+               std::string(keyName) + " name=" +
+               (name.empty() ? "<none>" : name),
+           name == want);
+}
+
 /// 行级代码判定的断言：给 surroundingText 的可见行、尾巴与键，要得到的输出。
 /// line 为空表示客户端没给 surroundingText，走退化路径。
 void expectLine(const std::string &prefix, std::string_view line,
@@ -178,6 +202,55 @@ int main() {
         expect("off", "3", ".", "。", off);
         expect("off", "abc", ";", "；", off);
         expect("off", "https", ":", "：", off);
+    }
+
+    // 数字后面 `:` `;`：时间里、编号里都半角。`.` 是回归，不许变。
+    // 纯 ASCII 尾巴本来就被 b21 的行级判定覆盖；这里同时压上中文前缀，
+    // 行级判定不发声，走的就是本轮的 digit 分支。
+    {
+        Session digit;
+        expectDigit("3", ":", ":", digit);
+        expectDigit("3", ";", ";", digit);
+        expectDigit("3", ".", ".", digit);
+        expectDigit("3", ",", ",", digit);
+        // 场景仍叫 `digit:`，退格还原按同一个键记。
+        expectScenario("3", ":", "digit::", digit);
+        // 行里有汉字：b21 的行级判定不发声，只有 digit 分支能判半角。
+        expect("", "中文3", ":", ":", digit);
+        expect("", "中文3", ";", ";", digit);
+        expectScenario("中文3", ":", "digit::", digit);
+    }
+    {
+        Session cjkDigit;
+        expectLine("cjk:", "价格 3", ":", ":", cjkDigit, "价格 3");
+        expectLine("cjk:", "12:30 的 5", ";", ";", cjkDigit, "12:30 的 5");
+        // 汉字尾巴后冒号仍全角。
+        expectLine("cjk:", "价格", ":", "：", cjkDigit, "价格");
+    }
+    // scheme 判定大小写不敏感：大写协议头后冒号同样半角，场景是 `term:`。
+    // 注意 `prev=HTTP key=:` 在 b20 的 letter 规则下本来就半角，
+    // 这里真正新增的是场景归属（`term:` 而不是 `letter:`）。
+    {
+        Session scheme;
+        expect("", "HTTP", ":", ":", scheme);
+        expectScenario("HTTP", ":", "term::", scheme);
+        expect("", "HTTPS", ":", ":", scheme);
+        expectScenario("HTTPS", ":", "term::", scheme);
+        expect("", "WS", ":", ":", scheme);
+        expectScenario("WS", ":", "term::", scheme);
+        expect("", "WSS", ":", ":", scheme);
+        expectScenario("WSS", ":", "term::", scheme);
+        expectScenario("ws", ":", "term::", scheme);
+        expectScenario("Http", ":", "term::", scheme);
+        // 前一字节是字母的不算协议：news / myhttp 仍走 letter 场景。
+        expectScenario("news", ":", "letter::", scheme);
+        expectScenario("myhttp", ":", "letter::", scheme);
+        expect("", "news", ":", ":", scheme);
+        // 汉字后冒号仍全角。
+        expect("", "中文", ":", "：", scheme);
+        expectScenario("中文", ":", "", scheme);
+        // 中文后接 ASCII 协议头，前面的汉字不影响判定。
+        expectScenario("中文HTTP", ":", "term::", scheme);
     }
 
     // 退格还原：半角小数点被删一次，同场景下次给全角。
