@@ -226,3 +226,32 @@ session 15/15；perf p99 3.15 ms；`--deb` 出 0.1.42，`check-deb` 28/28；分�
 最多 120 轮，`./scripts/build.sh` 最多 3 次。第 30 轮前 replay 口径改完并复现 2811/545；
 第 80 轮前插位与逐事件核对完成；第 100 轮前 `m9g.md` 写完。到预算没做完就停，
 把现状写进 `## 4. 结论`，不硬撑。
+
+## 审查意见（PR #197 打回，第 7 轮）
+
+`8573e47` 构建、探针、deb 全过：`./scripts/build.sh` 通过；`--cases` 11/11、session 17/17、
+p99 3.39 ms、deb 0.1.43、`check-deb` 28/28；分支基于 `f253841` 单提交，VERSION 只动第三位，
+无夹带、无工具名、正文 `Refs #183`。指标按第 6 轮口径也达标：full `top1=0.972 top3=0.996
+miss=14 miss_parse=5 deep_rescue=6`、holdout `top1=0.884 top3=0.954 miss=10 deep_rescue=5`，
+救回 6 条、4 条进前 3。卡在排序回归与交付物：
+
+1. **逐事件名次变差**。同日志两份 `--report` 按 (keys,text) 对齐：full 2936 行 17 条变差、
+   holdout 587 行 17 条变差，0 丢失。`sm→生命` 0→1（原本 rank 0）、`bwo→帮我` 2→3、
+   `nizlai→你再` 8→12，字面串 `cc`/`duos`/`md`/`wj` 20→24。第 6 轮「原本 rank 0 的必须仍是
+   rank 0、0 变差」未做到。
+2. **holdout top3 0.963→0.954**（525→520/545），是第 1 条的连带结果。
+3. **`docs/verification/m9g.md` 连续第四轮缺失**；`tools/probe.cpp` 无 `contain` 模式、
+   `cases.tsv` 未动（11 条、0 条 contain）。第 6 轮第 3 条写的「9 条 contain 保留」在 main 上
+   不存在，本轮从零加，不能跳过。
+
+本轮按这个顺序做：
+
+1. 插位收窄：深度候选只能放在解码分高于该处候选的位置，已定位目标一个都不许后移；
+   先跑 full/holdout `--report` 与 main 逐行对比，17 条变差清零、0 丢失再往下走。
+2. 补 `contain` 模式与 ≥6 条用例（≥4 条取自 11 条清单 + 3 条不可能串），已有 11 条行不改。
+3. 补 `docs/verification/m9g.md`：`## 3. 原始输出` 按第 6 轮第 4 条列全，`## 4. 结论` 给
+   门槛表对照、11 条矩阵、full 与 holdout 逐事件对比的计数。
+4. 门槛数字不变；救回条名次照实写。
+
+预算：最多 120 轮，`./scripts/build.sh` 最多 3 次。第 40 轮前 17 条变差清零，
+第 80 轮前 `contain` 用例全过，第 100 轮前 `m9g.md` 写完。
