@@ -128,13 +128,20 @@ class HuixinCandidateWord final : public fcitx::CandidateWord {
 public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
                         fcitx::Text text, bool correction,
-                        const std::string &badge, bool assoc = false)
+                        const std::string &badge, std::size_t pageSize,
+                        bool assoc = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
           assoc_(assoc) {
-        // 标记显示在候选序号位置。空串保持默认，不设。
-        if (!badge.empty()) {
-            setCustomLabel(fcitx::Text(badge));
+        // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
+        // 前 5 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
+        // `1. ` 不一致，但和带标记的候选同一套样式；数字键只到 5，
+        // 再靠后的位置不编序号。序号按页内位置算，与选词键一致。
+        const std::size_t position =
+            pageSize > 0 ? index % pageSize : index;
+        const std::string label = candidateLabel(position, badge);
+        if (!label.empty()) {
+            setCustomLabel(fcitx::Text(label));
         }
     }
 
@@ -511,11 +518,13 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
     state->composing = false;
     // 会话词对：上一次上屏按词级追加，供会话内联想用。
+    // 去重要用到上一次上屏，先在入队前取下来。
+    const std::string previous = state->assocPrev;
     if (!text.empty()) {
         pushAssocPair(state, text);
     }
     state->assocHops = 0;
-    if (startAssoc(inputContext, state, text)) {
+    if (startAssoc(inputContext, state, text, previous)) {
         return;
     }
     updateUI(inputContext);
@@ -555,23 +564,33 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     state->hasLastCommit = false;
     state->retractPending = false;
     // 词对进会话历史，链式联想从这里查。
+    // 去重要用到上一条上屏，先在入队前取下来。
+    const std::string previous = state->assocPrev;
     pushAssocPair(state, word);
     ++state->assocHops;
     if (state->assocHops < kAssocMaxHops &&
-        startAssoc(inputContext, state, word)) {
+        startAssoc(inputContext, state, word, previous)) {
         return;
     }
     updateUI(inputContext);
 }
 
 bool Engine::startAssoc(fcitx::InputContext *inputContext, State *state,
-                        const std::string &text) {
+                        const std::string &text,
+                        const std::string &previous) {
     // 联想只在明文框、缓冲为空、开关打开时出现。
     if (!config_.Assoc.value() || !loggable(inputContext) || text.empty()) {
         return false;
     }
+    // 刚上屏的词、上一次上屏的词、上下文本身都不再推；suggestAssoc
+    // 另外把 context 自身也挡掉，这里把两次上屏都交进去。
+    std::vector<std::string> exclude;
+    exclude.push_back(text);
+    if (!previous.empty() && previous != text) {
+        exclude.push_back(previous);
+    }
     const auto words = suggestAssoc(core_.bigram(), state->assocHistory,
-                                    text);
+                                    text, kAssocLimit, exclude);
     if (words.empty()) {
         return false;
     }
@@ -661,7 +680,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         for (std::size_t i = 0; i < state->assocWords.size(); ++i) {
             list->append<HuixinCandidateWord>(
                 this, state, i, fcitx::Text(state->assocWords[i]), false,
-                std::string("联想"), true);
+                std::string(kAssocBadge), state->assocWords.size(), true);
         }
         list->setGlobalCursorIndex(0);
         panel.setCandidateList(std::move(list));
@@ -682,12 +701,14 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         const auto &candidates = session->candidates();
         if (!candidates.empty()) {
             auto list = std::make_unique<fcitx::CommonCandidateList>();
-            list->setPageSize(session->pageSize());
+            const std::size_t pageSize =
+                static_cast<std::size_t>(session->pageSize());
+            list->setPageSize(static_cast<int>(pageSize));
             list->setSelectionKey(selectionKeys());
             for (std::size_t i = 0; i < candidates.size(); ++i) {
                 list->append<HuixinCandidateWord>(
                     this, state, i, fcitx::Text(candidates[i].text),
-                    candidates[i].correction, candidates[i].badge);
+                    candidates[i].correction, candidates[i].badge, pageSize);
             }
             list->setGlobalCursorIndex(0);
             panel.setCandidateList(std::move(list));

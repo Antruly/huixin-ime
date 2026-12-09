@@ -150,3 +150,17 @@ select	0
 idle	500
 type	bb
 expect-top1	宝宝
+
+case	序号始终可见
+type	shijie
+backspace	6
+idle	500
+type	shijie
+select	1
+idle	500
+type	shijie
+expect-label	0
+
+case	无标记也有序号
+type	nihao
+expect-label	0

@@ -11,9 +11,12 @@
 #include "../src/pinyin_core.h"
 #include "../src/session_rank.h"
 
+#include <fcitx/candidatelist.h>
+
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,7 +26,6 @@ namespace {
 
 int gTotal = 0;
 int gFailures = 0;
-
 bool report(const std::string &line, bool ok) {
     ++gTotal;
     if (!ok) {
@@ -46,6 +48,17 @@ const std::string &at(const std::vector<std::string> &words, std::size_t i) {
     static const std::string none = "<none>";
     return i < words.size() ? words[i] : none;
 }
+
+/// 最小候选：只用来让 CommonCandidateList 读回标签。
+class AssocWord final : public fcitx::CandidateWord {
+public:
+    AssocWord(std::string text, std::string label)
+        : fcitx::CandidateWord(fcitx::Text(std::move(text))) {
+        setCustomLabel(fcitx::Text(std::move(label)));
+    }
+
+    void select(fcitx::InputContext *) const override {}
+};
 
 /// 写临时夹具：<root>/learning/ngram.tsv。返回 false 表示写不进去。
 bool writeFixture(const std::filesystem::path &root) {
@@ -76,6 +89,9 @@ bool writeFixture(const std::filesystem::path &root) {
     out << "多\t五\t2\n";
     out << "多\t六\t2\n";
     out << "少\t孤\t1\n";
+    // 上屏「你好」之后不该再把「你好」当下一词推回来。
+    out << "你好\t你好\t5\n";
+    out << "你好\t世界\t3\n";
     return static_cast<bool>(out);
 }
 
@@ -143,22 +159,78 @@ void runModel(const huixin::BigramModel *model) {
                at(words, 1) == "下午" && at(words, 2) == "天气");
     }
 
-    // 7. 最多 5 条。
+    // 7. 最多 3 条：宁可少也不要重复。
     {
         const auto words = huixin::suggestAssoc(model, empty, "多");
         report("limit: ctx=多 count=" + std::to_string(words.size()) +
                    " first=" + at(words, 0),
-               words.size() == huixin::kAssocLimit && at(words, 0) == "六");
+               words.size() <= huixin::kAssocLimit &&
+                   words.size() == huixin::kAssocLimit &&
+                   at(words, 0) == "六");
     }
 
-    // 8. 只出现 1 次的不出。
+    // 8. 去重：刚上屏的词与上次上屏的词都不再推。
+    {
+        const std::vector<std::string> exclude = {"你好"};
+        const auto words =
+            huixin::suggestAssoc(model, empty, "你好", huixin::kAssocLimit,
+                                 exclude);
+        std::size_t self = 0;
+        for (const auto &word : words) {
+            if (word == "你好") {
+                ++self;
+            }
+        }
+        report("nodup: ctx=你好 count=" + std::to_string(words.size()) +
+                   " self=" + std::to_string(self),
+               self == 0 && words.size() <= huixin::kAssocLimit);
+    }
+
+    // 9. 标记只拼在序号后，不并入候选文本；按 classic UI 的取法读回标签。
+    {
+        const std::vector<std::string> exclude = {"你好"};
+        const auto words =
+            huixin::suggestAssoc(model, empty, "你好", huixin::kAssocLimit,
+                                 exclude);
+        const std::string first = at(words, 0);
+        // 与引擎一样放进 CommonCandidateList：有 custom label 用它的，
+        // 否则用列表给的序号，正是 classic UI 的显示口径。
+        fcitx::CommonCandidateList list;
+        list.setPageSize(static_cast<int>(huixin::kAssocLimit));
+        list.setSelectionKey({fcitx::Key(FcitxKey_1), fcitx::Key(FcitxKey_2),
+                              fcitx::Key(FcitxKey_3)});
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            list.append<AssocWord>(words[i],
+                                   huixin::candidateLabel(i,
+                                                          huixin::kAssocBadge));
+        }
+        std::string label;
+        std::string candidate;
+        if (!list.empty()) {
+            const auto &word = list.candidate(0);
+            label = word.hasCustomLabel() ? word.customLabel().toString()
+                                          : list.label(0).toString();
+            candidate = word.text().toString();
+        }
+        // 序号打头；去掉开头的数字就是标记部分。
+        const std::size_t digits = label.find_first_not_of("0123456789");
+        const std::string badge =
+            digits == std::string::npos ? std::string() : label.substr(digits);
+        const bool ok = !label.empty() && label.front() == '1' &&
+                        badge == huixin::kAssocBadge &&
+                        badge.find(candidate) == std::string::npos &&
+                        candidate.find(badge) == std::string::npos;
+        report("marker: first=" + first + " badge=" + badge, ok);
+    }
+
+    // 10. 只出现 1 次的不出。
     {
         const auto words = huixin::suggestAssoc(model, empty, "少");
         report("rare: ctx=少 count=" + std::to_string(words.size()),
                words.empty());
     }
 
-    // 9. 会话内历史：本次上屏的搭配也进候选，次数按会话累计。
+    // 11. 会话内历史：本次上屏的搭配也进候选，次数按会话累计。
     {
         std::vector<huixin::SessionBigram> history;
         history.push_back({"我们", "好的", 1});
@@ -172,7 +244,7 @@ void runModel(const huixin::BigramModel *model) {
                words.size() == 2 && at(words, 0) == "是的");
     }
 
-    // 10. 表为空、历史为空时联想关闭，不报错。
+    // 12. 表为空、历史为空时联想关闭，不报错。
     {
         const auto words = huixin::suggestAssoc(&emptyModel, empty, "我们");
         report("empty: model=0 history=0 count=" +
@@ -180,7 +252,7 @@ void runModel(const huixin::BigramModel *model) {
                words.empty());
     }
 
-    // 11. 配置开关，默认为关。
+    // 13. 配置开关，默认为关。
     {
         huixin::HuixinConfig config;
         report(std::string("assoc: config=default enabled=") +

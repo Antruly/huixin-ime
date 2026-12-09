@@ -83,8 +83,8 @@ FCITX_CONFIGURATION(
     ToolTipBool Assoc{
         this, "Assoc", "联想下一词", false, {}, {},
         fcitx::ToolTipAnnotation(
-            "上屏后按上文列出几条下一词，带「联想」标记；按字母、退格、"
-            "Esc、空格、回车或失焦即收起。词对来自学习数据，默认关。")};
+            "上屏后按上文列出几条下一词，标记 ↳ 显示在候选序号后；按字母、"
+            "退格、Esc、空格、回车或失焦即收起。词对来自学习数据，默认关。")};
     ToolTipBool FuzzyZhiChiShi{
         this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
         fcitx::ToolTipAnnotation(
