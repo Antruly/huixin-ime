@@ -171,6 +171,9 @@ suggestAssoc(const BigramModel *model,
 struct RankItem {
     std::string_view text;
     SourceKind source = SourceKind::Full;
+    /// 基础分覆盖。非负时用这个值，负数表示按列表名次现场算。
+    /// 深度解码补进来的句子不占原有候选的名次分母，走覆盖。
+    double base = -1.0;
 };
 
 /// 上屏时随 text 带上来的候选取值信息。
