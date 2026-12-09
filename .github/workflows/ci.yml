@@ -68,6 +68,14 @@ jobs:
           if git grep -nP '\t' -- '*.cpp' '*.h'; then
             echo "::error::源码使用制表符，请用 4 空格"; exit 1
           fi
+      - name: docs 路径脱敏
+        run: |
+          hits=$(git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs || true)
+          bad=$(printf '%s\n' "$hits" | grep -vE '\.local/opt/huixin-deps/|\.local/share/qingjian/' || true)
+          if [ -n "$bad" ]; then
+            printf 'docs 中出现家目录点目录绝对路径：\n%s\n' "$bad"
+            exit 1
+          fi
 
   version-bump:
     name: version-bump
