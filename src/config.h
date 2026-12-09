@@ -87,6 +87,12 @@ FCITX_CONFIGURATION(
         this, "Punctuation", "中文标点", true, {}, {},
         fcitx::ToolTipAnnotation("打开后中文状态下打 , . ? ! ; : ( ) [ ] "
                                  "输出全角标点；Shift + 同键仍输出半角。默认开。")};
+    ToolTipBool SmartPunctuation{
+        this, "SmartPunctuation", "情境标点", true, {}, {},
+        fcitx::ToolTipAnnotation(
+            "情境标点，取值 true/false；打开后数字后面打 . 出小数点、"
+            "英文后面打 ; , . : 出半角、网址里的标点也出半角，其余仍用全角。"
+            "同一场景里的半角标点被退格删掉一次后改回全角。默认开。")};
     ToolTipBool Assoc{
         this, "Assoc", "联想下一词", false, {}, {},
         fcitx::ToolTipAnnotation(

@@ -65,6 +65,30 @@ constexpr std::size_t kAssocMaxHops = 2;
 /// 会话内词对最多留这么多条，长会话不无限涨。
 constexpr std::size_t kAssocHistoryMax = 256;
 
+/// 情境标点只看已上屏文本的尾巴，留够判 URL 与末尾字符就行。
+constexpr std::size_t kContextTailMax = 256;
+
+/// 记下已上屏的文本尾巴。超长从最旧的字节开始丢。
+void appendContextTail(State *state, std::string_view text) {
+    state->contextTail.append(text);
+    if (state->contextTail.size() > kContextTailMax) {
+        state->contextTail.erase(
+            0, state->contextTail.size() - kContextTailMax);
+    }
+}
+
+/// 退格删掉尾巴上的一个 UTF-8 字符。
+void popContextTail(State *state) {
+    std::string &tail = state->contextTail;
+    while (!tail.empty() &&
+           (static_cast<unsigned char>(tail.back()) & 0xC0) == 0x80) {
+        tail.pop_back();
+    }
+    if (!tail.empty()) {
+        tail.pop_back();
+    }
+}
+
 /// 记一条会话词对，超上限从最旧的开始丢。
 void pushAssocPair(State *state, const std::string &next) {
     if (!state->assocPrev.empty()) {
@@ -120,6 +144,18 @@ char letterOf(const fcitx::Key &key) {
     }
     if (key.isUAZ()) {
         return static_cast<char>(key.sym() - FcitxKey_A + FcitxKey_a);
+    }
+    return 0;
+}
+
+/// 数字键的字符值；主键盘与数字小键盘都认，别的返回 0。
+char digitOf(const fcitx::Key &key) {
+    const fcitx::KeySym sym = key.sym();
+    if (sym >= FcitxKey_0 && sym <= FcitxKey_9) {
+        return static_cast<char>('0' + (sym - FcitxKey_0));
+    }
+    if (sym >= FcitxKey_KP_0 && sym <= FcitxKey_KP_9) {
+        return static_cast<char>('0' + (sym - FcitxKey_KP_0));
     }
     return 0;
 }
@@ -187,6 +223,10 @@ void State::resetLogState() {
     retractPending = false;
     lastCommitText.clear();
     retractText.clear();
+    contextTail.clear();
+    halfPunctPending = false;
+    halfPunctScenario.clear();
+    fullWidthScenarios.clear();
 }
 
 Engine::Engine(fcitx::Instance *instance)
@@ -505,6 +545,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
     if (!text.empty()) {
         inputContext->commitString(text);
+        appendContextTail(state, text);
     }
     if (!complete) {
         // 只上屏了前缀，剩余拼音留在缓冲里接着选。
@@ -563,6 +604,7 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     const bool logging = eventLog_.enabled() && loggable(inputContext);
     if (!word.empty()) {
         inputContext->commitString(word);
+        appendContextTail(state, word);
     }
     if (logging && !word.empty()) {
         // 联想选择只记日志，不产学习信号。
@@ -847,6 +889,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // 半角标点上屏后只认紧接着的那一次退格；别的键一来就作废。
+    if (!key.check(FcitxKey_BackSpace)) {
+        state->halfPunctPending = false;
+    }
+
     const bool logging = eventLog_.enabled() && loggable(inputContext);
 
     if (key.check(FcitxKey_Escape)) {
@@ -887,9 +934,18 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             // 会话层单独记一次删除：连续删超过 8 字就整段作废。
             session->deleteCommitted(1);
+            // 刚上屏的半角标点被退格删掉：这个场景记成要全角，
+            // 只在本会话生效，不写全局。
+            if (state->halfPunctPending &&
+                now - state->halfPunctAt <= kRetractWindow) {
+                state->fullWidthScenarios.insert(state->halfPunctScenario);
+            }
+            state->halfPunctPending = false;
+            popContextTail(state);
             return;
         }
         session->backspace();
+        state->halfPunctPending = false;
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
@@ -906,11 +962,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
     }
 
-    // 中文标点：缓冲非空先把首选上屏，再输全角。
+    // 中文标点：缓冲非空先把首选上屏，再输标点。
+    // SmartPunctuation 打开时按已上屏文本的尾巴决定半角还是全角。
     // [ ] 从这里起归标点，翻页只剩 - / = 与 PageUp / PageDown。
     if (config_.Punctuation.value()) {
-        if (auto hit = punctuationForKey(key, !session->empty())) {
-            if (hit->commitFirst) {
+        if (mapPunctuation(key)) {
+            if (!session->empty()) {
                 // 复用候选上屏，日志与学习信号照常记。
                 commitCandidate(inputContext, state, 0);
             }
@@ -919,8 +976,29 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 state->assocWords.clear();
                 updateUI(inputContext);
             }
-            inputContext->commitString(hit->text);
-            keyEvent.filterAndAccept();
+            PunctuationContext context;
+            context.previous = state->contextTail;
+            context.smart = config_.SmartPunctuation.value();
+            const std::string scenario =
+                context.smart
+                    ? punctuationScenario(key, context.previous)
+                    : std::string();
+            context.preferFullWidth =
+                !scenario.empty() &&
+                state->fullWidthScenarios.count(scenario) > 0;
+            auto hit = punctuationForKey(key, false, context);
+            if (hit) {
+                inputContext->commitString(hit->text);
+                appendContextTail(state, hit->text);
+                // 半角标点刚上屏：退格删掉它就记成这个场景要全角。
+                const bool halfwidth =
+                    hit->text.size() == 1 &&
+                    static_cast<unsigned char>(hit->text[0]) < 0x80;
+                state->halfPunctPending = !scenario.empty() && halfwidth;
+                state->halfPunctScenario = scenario;
+                state->halfPunctAt = now;
+                keyEvent.filterAndAccept();
+            }
             return;
         }
     }
@@ -987,10 +1065,17 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             candidateList && !candidateList->empty() &&
             (!session->empty() || state->assocActive);
         if (!selectable) {
+            // 没候选可选的数字直接交给应用上屏，尾巴记下来。
+            if (const char digit = digitOf(key); digit != 0) {
+                appendContextTail(state, std::string_view(&digit, 1));
+            }
             return; // 没候选就别吞数字键
         }
         // candidate() 的 i 是页内下标，翻页后自然就选当前页。
         if (index >= candidateList->size()) {
+            if (const char digit = digitOf(key); digit != 0) {
+                appendContextTail(state, std::string_view(&digit, 1));
+            }
             return; // 越界放行
         }
         candidateList->candidate(index).select(inputContext);
@@ -1004,9 +1089,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             state->assocActive = false;
             state->assocWords.clear();
             updateUI(inputContext);
+            appendContextTail(state, " ");
             return;
         }
         if (session->empty()) {
+            // 空白也上屏了：URL 判定到空白为止。
+            appendContextTail(state, " ");
             return;
         }
         auto candidateList = inputContext->inputPanel().candidateList();
@@ -1028,15 +1116,18 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             state->assocActive = false;
             state->assocWords.clear();
             updateUI(inputContext);
+            appendContextTail(state, "\n");
             return;
         }
         if (session->empty()) {
+            appendContextTail(state, "\n");
             return; // 空缓冲不吞回车
         }
         // 回车原样上屏：把原始按键串交给应用，不走候选。
         const std::string raw = session->keys();
         const std::string pinyin = session->preedit();
         inputContext->commitString(raw);
+        appendContextTail(state, raw);
         session->clear();
         updateUI(inputContext);
         // 先记日志再结束组句，ms 才按这次输入的起点算。
@@ -1055,6 +1146,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         !key.check(FcitxKey_Control_R)) {
         if (!session->empty()) {
             commitCandidate(inputContext, state, 0);
+        }
+        // 大写字母直通应用，也算已上屏文本，标点判定要看它。
+        const char upper = letterOf(key);
+        if (upper != 0) {
+            appendContextTail(state, std::string_view(&upper, 1));
         }
         return;
     }
@@ -1077,6 +1173,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
+    }
+
+    // 0 与 6–9 没有候选可选，原样交给应用；记进尾巴供下一键判标点。
+    if (const char digit = digitOf(key); digit != 0) {
+        appendContextTail(state, std::string_view(&digit, 1));
     }
 
     // 没接住的键原样交给客户端。只在上屏缓冲非空时记，免得把日常按键记满。
