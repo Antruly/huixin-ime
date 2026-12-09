@@ -120,18 +120,20 @@ const fcitx::KeyList &selectionKeys() {
     static const fcitx::KeyList keys = {
         fcitx::Key(FcitxKey_1), fcitx::Key(FcitxKey_2),
         fcitx::Key(FcitxKey_3), fcitx::Key(FcitxKey_4),
-        fcitx::Key(FcitxKey_5),
+        fcitx::Key(FcitxKey_5), fcitx::Key(FcitxKey_6),
+        fcitx::Key(FcitxKey_7), fcitx::Key(FcitxKey_8),
+        fcitx::Key(FcitxKey_9),
     };
     return keys;
 }
 
-/// 数字 1–5 在本页内的下标；其他键返回 -1。
+/// 数字 1–9 在本页内的下标；其他键返回 -1。
 int selectionIndex(const fcitx::Key &key) {
     if (!key.isSimple()) {
         return -1;
     }
     const auto sym = key.sym();
-    if (sym >= FcitxKey_1 && sym <= FcitxKey_5) {
+    if (sym >= FcitxKey_1 && sym <= FcitxKey_9) {
         return static_cast<int>(sym - FcitxKey_1);
     }
     return -1;
