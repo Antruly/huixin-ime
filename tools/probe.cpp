@@ -1,6 +1,6 @@
 // huixin-probe：命令行验收工具。
 //   --keys <串>   打印该串的候选
-//   --cases <tsv> 批量跑 repair / baseline 用例
+//   --cases <tsv> 批量跑 repair / baseline / contain 用例
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 
 #include "../src/correction.h"
@@ -78,6 +78,24 @@ bool checkRepair(const std::vector<huixin::Candidate> &repairedList,
            repairedList.front().correction;
 }
 
+/// contain 要求第 2 列文本出现在候选列表任意位置，且这一条带 correction=true；
+/// 列表里还必须至少有一条单字候选（不可能串也要有逐字结果）。
+/// 第 2 列为 `-` 时只查不崩与逐字候选，用于不可能串。
+bool checkContain(const std::vector<huixin::Candidate> &list,
+                  const std::string &text) {
+    bool hit = text == "-";
+    bool single = false;
+    for (const auto &candidate : list) {
+        if (huixin::utf8CharCount(candidate.text) == 1) {
+            single = true;
+        }
+        if (candidate.text == text && candidate.correction) {
+            hit = true;
+        }
+    }
+    return hit && single;
+}
+
 /// baseline 要求候选列表与关闭纠错时逐条相同。
 bool checkBaseline(const std::vector<huixin::Candidate> &list,
                    const std::vector<huixin::Candidate> &rawList) {
@@ -148,6 +166,16 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
             const std::string want =
                 baselineList.empty() ? "(空)" : baselineList.front().text;
             detail = "got=" + got + " want=" + want;
+        } else if (test.mode == "contain") {
+            // 深度解码通道：目标文本在任意位置都算过，但必须标成纠正候选。
+            if (!repaired->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            ok = checkContain(repaired->candidates(), test.correct);
+            detail = ok ? "候选含目标" : "未命中目标";
         } else if (test.mode == "baseline") {
             // 同一串，一份开纠错一份关纠错，逐条比较。
             if (!repaired->type(test.input) || !baseline->type(test.input)) {

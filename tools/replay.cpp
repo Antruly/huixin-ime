@@ -713,7 +713,9 @@ Path pathOf(const Event &event) {
     return Path::Candidate;
 }
 
-/// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
+/// miss_parse 是解析标签，不是解码开关：isValidPinyin 为 false 只表示
+/// 整串切不成音节，不代表 libime 没解码。解析类串照样走候选通道，
+/// 深度解码通道也会放宽 n-best 再解一次。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
                 const Event &event) {
     static const bool debug = std::getenv("HUIXIN_DEBUG_MISS") != nullptr;

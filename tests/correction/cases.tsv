@@ -16,3 +16,17 @@ shi	shi	baseline
 ni	ni	baseline
 hao	hao	baseline
 zhongguo	zhongguo	baseline
+
+# 解析类 miss 的深度解码通道：目标出现在任意位置，且带 correction=true。
+# 取自 #183 的 11 条解析类 miss，只收本通道实际能救回的。
+lje	了巨额	contain
+smde	说明的	contain
+duoguimk	多轨模块	contain
+gogntogn	个哦概念图哦功能	contain
+fangjlai	放假来	contain
+fabyu	发布于	contain
+
+# 不可能串：不崩，且至少有一条单字候选。第 2 列 `-` 表示不查目标文本。
+qwxz	-	contain
+bbbbbb	-	contain
+khgfj	-	contain

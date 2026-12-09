@@ -144,6 +144,9 @@ suggestAssoc(const BigramModel *model,
 struct RankItem {
     std::string_view text;
     SourceKind source = SourceKind::Full;
+    /// 显式基础分；负数表示按在列表里的位置推导。
+    /// 后端补进来的候选用它落位，不因为列表变长而改动原有候选的基础分。
+    double base = -1.0;
 };
 
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
