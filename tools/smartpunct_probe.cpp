@@ -84,6 +84,13 @@ fcitx::KeySym symOf(std::string_view name) {
             return item.sym;
         }
     }
+    // 字母、数字直接用 ASCII 当 keysym，序列断言用它逐字追加。
+    if (name.size() == 1) {
+        const unsigned char ch = static_cast<unsigned char>(name[0]);
+        if (ch >= 0x21 && ch <= 0x7e) {
+            return static_cast<fcitx::KeySym>(ch);
+        }
+    }
     return FcitxKey_None;
 }
 
@@ -185,6 +192,66 @@ int main() {
                    (hit ? hit->text : "<none>") + " commitFirst=" +
                    (hit && hit->commitFirst ? "1" : "0"),
                hit && hit->text == "." && hit->commitFirst);
+    }
+
+    // 顺序断言：从空尾巴起，逐键经 keyEvent 那条追加函数把字符喂进上文。
+    // `http`、`:` 之后 `/` 是没接住的键：`/` 不在标点表里，直通应用，
+    // 只有 appendTailKey 会把它记下来；两个 `/` 之后尾巴里才出现 `://`。
+    const auto feed = [](std::string &tail, std::string_view text) {
+        for (const char c : text) {
+            const fcitx::Key key(
+                static_cast<fcitx::KeySym>(static_cast<unsigned char>(c)));
+            huixin::appendTailKey(tail, key);
+        }
+    };
+    {
+        Session seq;
+        std::string tail;
+        feed(tail, "http://x");
+        const fcitx::Key dot(symOf("."));
+        const std::string out = seq.press(dot, tail);
+        report("smart: chain prev=" + tail + " key=. out=" + out,
+               tail == "http://x" && out == ".");
+        // 空白打断后按 `.` 回全角。
+        huixin::appendTail(tail, " ");
+        const std::string afterSpace = seq.press(dot, tail);
+        report("smart: chain prev=" + tail + " key=. out=" + afterSpace,
+               afterSpace == "。");
+    }
+    {
+        Session seq;
+        std::string tail;
+        feed(tail, "https://");
+        const std::string out = seq.press(fcitx::Key(symOf(".")), tail);
+        report("smart: chain prev=" + tail + " key=. out=" + out,
+               tail == "https://" && out == ".");
+    }
+    {
+        Session seq;
+        std::string tail;
+        feed(tail, "https://a");
+        const std::string out = seq.press(fcitx::Key(symOf(":")), tail);
+        report("smart: chain prev=" + tail + " key=: out=" + out,
+               tail == "https://a" && out == ":");
+    }
+
+    // 尾巴追加的边界：Shift 的符号（`:` 是 Shift + `;`）照记，
+    // Ctrl / Alt / Super 与功能键不记。
+    {
+        std::string tail;
+        const fcitx::Key colonShift(FcitxKey_colon, fcitx::KeyState::Shift);
+        huixin::appendTailKey(tail, colonShift);
+        report("smart: tail key=shift+colon value=" + tail,
+               tail == ":");
+        const fcitx::Key slashCtrl(FcitxKey_slash, fcitx::KeyState::Ctrl);
+        huixin::appendTailKey(tail, slashCtrl);
+        const fcitx::Key slashSuper(FcitxKey_slash, fcitx::KeyState::Super);
+        huixin::appendTailKey(tail, slashSuper);
+        const fcitx::Key f1(FcitxKey_F1);
+        huixin::appendTailKey(tail, f1);
+        const fcitx::Key space(FcitxKey_space);
+        huixin::appendTailKey(tail, space);
+        report("smart: tail modifiers skipped value=" + tail, tail == ":");
     }
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

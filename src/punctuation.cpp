@@ -169,6 +169,32 @@ std::optional<std::string> mapPunctuation(const fcitx::Key &key) {
     return std::nullopt;
 }
 
+void appendTail(std::string &tail, std::string_view text) {
+    tail.append(text);
+    if (tail.size() > kContextTailMax) {
+        tail.erase(0, tail.size() - kContextTailMax);
+    }
+}
+
+bool appendTailKey(std::string &tail, const fcitx::Key &key) {
+    // Shift / CapsLock / NumLock 不算：`:` 本来就是 Shift + `;` 打出来的，
+    // sym 已经是应用真正收到的字符。Ctrl / Alt / Super 等一律不记。
+    constexpr auto kAllowed =
+        fcitx::KeyStates({fcitx::KeyState::Shift, fcitx::KeyState::CapsLock,
+                          fcitx::KeyState::NumLock});
+    if (static_cast<bool>(key.states() & ~kAllowed)) {
+        return false;
+    }
+    const fcitx::KeySym sym = key.sym();
+    // 只认可见 ASCII；空格、控制键、功能键都不记。
+    if (sym < 0x21 || sym > 0x7e) {
+        return false;
+    }
+    const char ch = static_cast<char>(sym);
+    appendTail(tail, std::string_view(&ch, 1));
+    return true;
+}
+
 std::string punctuationScenario(const fcitx::Key &key,
                                 std::string_view previous) {
     const fcitx::KeySym sym = key.sym();
