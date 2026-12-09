@@ -2,11 +2,24 @@
 
 #include <fcitx-utils/key.h>
 
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
 
 namespace huixin {
+
+/// 已上屏文本的尾巴最多留这么多字节，够判 URL 与末尾字符。
+constexpr std::size_t kContextTailMax = 256;
+
+/// 往尾巴追加已上屏文本；超长从最旧的字节开始丢。
+void appendTail(std::string &tail, std::string_view text);
+
+/// 没接住的键原样交给客户端时，若会打印可见 ASCII（sym 落在 0x21–0x7e，
+/// 除 Shift / CapsLock / NumLock 外无修饰键），就把这个字符追加进尾巴并
+/// 返回 true。`/`、`&`、`=` 这类不进拼音的键靠它进尾巴，URL 的 `://`
+/// 才拼得起来；`:` 是 Shift + `;` 打出来的，Shift 不算修饰。
+bool appendTailKey(std::string &tail, const fcitx::Key &key);
 
 /// 一次标点键的转换结果。
 struct PunctuationHit {

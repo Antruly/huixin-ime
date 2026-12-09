@@ -65,16 +65,10 @@ constexpr std::size_t kAssocMaxHops = 2;
 /// 会话内词对最多留这么多条，长会话不无限涨。
 constexpr std::size_t kAssocHistoryMax = 256;
 
-/// 情境标点只看已上屏文本的尾巴，留够判 URL 与末尾字符就行。
-constexpr std::size_t kContextTailMax = 256;
-
-/// 记下已上屏的文本尾巴。超长从最旧的字节开始丢。
+/// 记下已上屏的文本尾巴。上限与追加逻辑在 punctuation 里，探针直接调
+/// 同一份 `appendTail()`。
 void appendContextTail(State *state, std::string_view text) {
-    state->contextTail.append(text);
-    if (state->contextTail.size() > kContextTailMax) {
-        state->contextTail.erase(
-            0, state->contextTail.size() - kContextTailMax);
-    }
+    appendTail(state->contextTail, text);
 }
 
 /// 退格删掉尾巴上的一个 UTF-8 字符。
@@ -1201,8 +1195,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     // 0 与 6–9 没有候选可选，原样交给应用；记进尾巴供下一键判标点。
+    // 其余没接住的可见 ASCII（`/` `&` `=` 等）同样记进去，URL 才拼得全。
     if (const char digit = digitOf(key); digit != 0) {
         appendContextTail(state, std::string_view(&digit, 1));
+    } else {
+        appendTailKey(state->contextTail, key);
     }
 
     // 没接住的键原样交给客户端。只在上屏缓冲非空时记，免得把日常按键记满。
