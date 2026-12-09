@@ -17,6 +17,17 @@ Refs #237（b20 后续轮；尾巴与 scheme 判定漏项，b20 已在 #237 结�
 2. 数字键在「有候选/无候选」两条路径里都只记了单个 digit，标点分支却按「尾巴最后一个字符」判断，取到的不是刚上屏的数字。
 3. scheme 判定只比对了带冒号的形式，`http` 本身没进尾词表。
 
+## 现状（b20 第 3 轮合并后再核一遍，别重做）
+
+b20 第 3 轮（PR #250，`1f948de`，`VERSION=0.2.4`）落地后，下面第 1–3 条已经从引擎侧解决，本轮**只补断言、不重写实现**：
+
+- 第 1 条「尾巴统一录」：`Engine::keyEvent` 末尾的直通分支对非数字键调 `appendTailKey(state->contextTail, key)`，可见 ASCII（`0x21–0x7e`）一律进尾巴；`/ & =` 都通了，探针 `smart: chain prev=http://x key=. out=.` 是这条的证据。
+- 第 2 条「scheme 判定」：`src/punctuation.cpp` 已有 `kSchemes = {https, http, wss, ws}` 与 `inUrl()`；`prev=http key=:`、`prev=https://a key=:` 已出半角。
+- 第 3 条「数字判定」：`punctuationForKey` 里已有 `digit:` 分支，`prev=3 key=.`、`prev=1 key=,` 已出半角。
+- 第 4、5 条（退格还原、开关默认开）b20 第 1 轮就有，探针里有断言。
+
+真正没做的是**第 0 条行级代码判定**，以及把上面这些在 `huixin-smartpunct-probe` 里钉成与 `keyEvent` 同路径的断言（现在 `chain` 系列调的是 `appendTailKey()` 本身，`keyEvent` 的接线仍只有人工能验）。
+
 ## 要做的
 
 0. **行级代码判定**（用户新增）：当前行从行首到光标全是 ASCII（字母/数字/`_ ( ) [ ] { } = < > + - * / & | ! . , : ; ' "` 及空格缩进），且不含任何 CJK，就判为「在写代码」——此时 `;` `,` `.` `:` `(` `)` `{` `}` `[` `]` 一律**半角**，不管尾巴是字母还是数字
