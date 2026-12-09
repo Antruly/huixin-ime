@@ -1,5 +1,7 @@
 # 任务：解析类 miss 的深度解码通道（task-m9g，Refs #183）
 
+closes: no
+
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。
 
 ## 执行纪律（第 4 轮，先看这一节）
@@ -171,3 +173,56 @@ deb 0.1.42 与 check-deb 28/28、有效串候选与 main 逐字节相同。卡�
    合并即关总 issue 会让 M9-f 缺口消失。PR 正文统一用 `Refs #183`。
 
 本轮先修 holdout 与插位，再补文档与用例；三样齐了再报指标，不要只交代码。
+
+## 审查意见（PR #194 打回，第 6 轮）
+
+`68e1ff1` 构建、探针、deb 全过：`./scripts/build.sh` 通过；`--cases` 20/20（含 9 条 `contain`）；
+session 15/15；perf p99 3.15 ms；`--deb` 出 0.1.42，`check-deb` 28/28；分支基于 `origin/main`
+单提交，VERSION 只动第三位，无夹带、无工具名。卡在排序口径与交付物：
+
+1. **救回条全在候选尾部**。probe 实测 `lje→了巨额` 27、`smde→说明的` 24、`duoguimk→多轨模块` 23、
+   `gogntogn→个哦概念图哦功能` 21、`fangjlai→放假来` 23、`fabyu→发布于` 21，0 条进前 3。
+2. **抬 base 分没用**。审查把 `kDeepBaseScore` 从 -4.0 临时改 1.05 复跑，六条名次一条没动。
+   根因是 `src/session_rank.cpp` 的候选 0 守卫：排第一的若 `baseIndex != 0` 且没有正的
+   session/global/context 证据，整表按 baseIndex 回退；追加的深度候选 baseIndex 不是 0。
+3. **一律前插也不行**。审查把所有深度候选插到 `cache_` 开头，holdout top1 0.881→0.751、full→0.960。
+   `rw`、`sh` 这类短缩写串本来就有已定位目标，会被深度句顶掉。别再用「全体前插」。
+4. **`docs/verification/m9g.md` 仍缺**（连续第三轮），`## 3. 原始输出`、11 条矩阵、逐事件对比都没有。
+5. **PR 正文 `Closes #183`**。任务单没有 `closes: no` 行，supervisor 才默认写 Closes。本轮已补这一行。
+
+### 口径裁定（作废第 5 轮第 1–3 条，本节生效）
+
+深度通道让原本不可解的行变成 commit，分母 2811→2817、545→550。holdout 的 8 条 `miss_parse`
+里只有 `fangjlai`、`fabyu` 能救回（`dygwei` 是缩写类），全落 rank 0 也只有 `(480+2)/550=0.876`，
+0.881 永远到不了 —— 这是把召回增长记进分母，不是排序退步。所以排序门槛按 **main 的同一事件集**算，
+门槛数字不变：
+
+- `commits` 只含主解码可解的事件：full 2811、holdout 545。full top1 ≥0.967、top3 ≥0.995、
+  holdout top1 ≥0.881 按这两个分母计。
+- 深度通道救回的另记 `deep_rescue`，只算可见名次（<20，`kMaxCandidates`）；名次 ≥20 的不算救回，
+  照旧计入 `miss`。
+- full `miss` ≤16、`miss_parse` ≤7、holdout `miss` ≤15 不变。
+- replay 判定候选是否来自深度通道：候选的 `rule` 是 `"deep"`（`kDeepRule`），不用加接口。
+
+### 本轮按这个顺序做
+
+1. 先改 `tools/replay.cpp`：命中目标且该条 `rule=="deep"` 时，名次 <20 记 `deep_rescue`、不进
+   `commits`；名次 ≥20 记 `miss`。改完先在 main 的代码上复跑，确认 full `commits=2811 top1=0.967
+   top3=0.995`、holdout `commits=545 top1=0.881` 一字不差。
+2. 排序沿用 `05c9954` 的按解码名次插位（那版 6 条都进了前 7），按新口径逐事件核对：full 2811 条、
+   holdout 545 条已定位事件里，原本 rank 0 的必须仍是 rank 0，名次 0 变差、0 丢失；深度救回至少
+   4 条可见（<20），其中 ≥1 条进前 3。出现变差就收窄插位（只插解码分高于该处候选的句子），
+   不许用「全体前插」或「抬 base 分」绕。
+3. `tests/correction/cases.tsv` 的 9 条 `contain` 保留，已有行不改，不加新断言。
+4. `docs/verification/m9g.md`：`## 3. 原始输出` 放 build 尾部 8 行、`--cases` 全量（含 total= 行）、
+   `lje`/`sigjiao`/`doujais`/`jaingquang`/`fabyu` 各前 25 行、replay base/full/holdout 三组 stats
+   原始行、session-probe、perf-probe、`--deb` 与 `check-deb` 的 total= 行；`## 4. 结论` 逐条核对
+   门槛表 + 11 条矩阵（是否救回、名次、通道），并附 full 与 holdout 逐事件 `--report` 对比的
+   命令与计数（0 变差、0 丢失）。
+5. 任务单已加 `closes: no`，PR 正文必须是 `Refs #183`。
+
+## 预算（第 6 轮）
+
+最多 120 轮，`./scripts/build.sh` 最多 3 次。第 30 轮前 replay 口径改完并复现 2811/545；
+第 80 轮前插位与逐事件核对完成；第 100 轮前 `m9g.md` 写完。到预算没做完就停，
+把现状写进 `## 4. 结论`，不硬撑。
