@@ -12,6 +12,7 @@ compile_commands.json
 
 # 调度运行时
 .cc/queue.txt
+.cc/queue.lock
 .cc/state.json
 .cc/logs/
 .cc/blocked/
