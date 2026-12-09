@@ -85,7 +85,8 @@ struct RankedIndex {
     double penalty = 0.0;
     /// 全局权重查询给出的加成，已归一化到 [0,1]。
     double global = 0.0;
-    /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
+    /// 上下文 bigram 给出的值，已归一化到 [0,1]。
+    /// kContextNeutral 表示表里没有这条搭配，不参与加分。
     double context = 0.0;
     /// 本次重打置顶命中，展示层据此给第一条带 ●。
     bool retop = false;
@@ -99,9 +100,21 @@ using GlobalLookup =
 using GlobalTargets =
     std::function<std::vector<std::string>(std::string_view pattern)>;
 
-/// 上下文查询：(前一段上屏文本, 候选文本) → [0,1]。
+/// 一个后词与它在表里的累计次数。
+struct NextWord {
+    std::string word;
+    std::uint64_t count = 0;
+};
+
+/// 上下文查询：(前一段上屏文本, 候选文本) → 原始搭配强度。
+/// 强度是表里的累计次数，不是概率；0 表示表里没有这条搭配。
+/// 归一化在 SessionRanker::rank 里按候选列表做，见 kContextNeutral。
 using ContextLookup =
     std::function<double(std::string_view previous, std::string_view candidate)>;
+
+/// 按上文列后词，(上文, 后词) 的全部原始次数，候选组装用。只读内存。
+using ContextPredict =
+    std::function<std::vector<NextWord>(std::string_view previous)>;
 
 /// 全局提位等级：0 不动，1 进前 2，2 置顶。
 /// 只给跨会话累计到一定次数的干净选择用；权重本身太小，
@@ -118,10 +131,16 @@ public:
     bool load(const std::string &path);
     std::size_t size() const { return rows_.size(); }
 
-    /// 前文 previous 之后接上 candidate 的最高次数归一到 [0,1]。
-    /// 没有命中返回 0。
+    /// 前文 previous 之后接上 candidate 的累计搭配次数。
+    /// 前文取末尾 1–2 个词（词表最大匹配；切不出词时退到末 1–2 字），
+    /// 候选按词表取首词。表里没有这条搭配时返回 0，归一化交给调用方。
     double score(std::string_view previous,
                  std::string_view candidate) const;
+
+    /// 前文之后全部后词与累计次数，按次数从大到小。
+    /// 前文取法与 score 一致；不过滤次数，调用方按按键与字数自己挑。
+    /// 同一后词在 3 列与 4 列前文里出现时次数相加。
+    std::vector<NextWord> successors(std::string_view previous) const;
 
     /// 前文 ctx 之后次数 ≥2 的后词，按次数从大到小。
     /// 词级只匹配 ctx 的结尾；次数相同的按表中靠后的行优先。
@@ -135,9 +154,26 @@ private:
         std::string next;
         std::uint64_t count = 0;
     };
+    /// 一个前文之后各后词的累计次数。
+    struct ContextStats {
+        std::unordered_map<std::string, std::uint64_t> nextCounts;
+        std::uint64_t maxCount = 0;
+    };
+    /// 前文末尾 1–2 个词；词表最大匹配，切不出词时退到末 1–2 字。
+    std::vector<std::string> tailWords(std::string_view previous) const;
+    /// 上文的候选前文键：末 1–2 个词；切不出词时是末 1–2 个字。
+    std::vector<std::string> contextKeys(std::string_view previous) const;
+    /// 某个前文键之后各后词的累计次数，按次数从大到小。
+    std::vector<NextWord> successorsOf(std::string_view key) const;
+
     std::vector<Row> rows_;
-    /// 按后词首字分桶，候选先按首字缩小范围。
-    std::unordered_map<std::string, std::vector<std::size_t>> byFirst_;
+    std::size_t maxWordBytes_ = 0;
+    /// 词表：所有出现过的前文词与后词。
+    std::unordered_set<std::string> words_;
+    /// 前文末词 → 后词次数；四列前文按 context1 记。
+    std::unordered_map<std::string, ContextStats> byLastWord_;
+    /// 「前两词」键（词之间以 \t 相连）→ 后词次数。
+    std::unordered_map<std::string, ContextStats> byLastTwoWords_;
     /// 按前文末字分桶，联想反查先看同一个末字。
     std::unordered_map<std::string, std::vector<std::size_t>> byContextLast_;
 };
@@ -247,8 +283,21 @@ public:
 
     /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
     static constexpr double kGlobalWeight = 0.35;
-    /// 上下文项权重。bigram 命中精度高，权重取得比全局项略大。
-    static constexpr double kContextWeight = 0.50;
+    /// 上下文项权重。加成值按「候选里最强的搭配」归一，见 rank()。
+    ///
+    /// 推导（改前算例 `然后+dal`）：榜首的 base+source 最多到
+    /// 1.00+0.20=1.20；「打了」base=0.6522，上下文值 0.8802，扣掉中性值
+    /// 后是 0.3802。要翻盘需 k > (1.20-0.6522)/0.3802 = 1.4408。
+    /// 补词修正后「打了」的 base 升到 0.75，实际门槛降到 1.184；
+    /// 取 1.70 对两种情形都有余量（改前留 18%，改后留 44%）。
+    /// 中性值 0.5 保留：表里没有搭配的候选不加分，避免弱搭配乱翻。
+    static constexpr double kContextWeight = 1.70;
+    /// 上下文中性值。表里没有这条搭配就是这个值，不加不减。
+    static constexpr double kContextNeutral = 0.5;
+    /// 二阶搭配的折算系数：前文 → 中间词 → 候选，两跳次数取几何平均。
+    /// 只有一阶搭配时 `然后 → 打` 会与「大量」的直接搭配拉不开，
+    /// 二阶把 `然后 → 打 → 了` 接上同一个打分路径，不作特判。
+    static constexpr double kContextChainWeight = 0.6;
 
 private:
     using Points =

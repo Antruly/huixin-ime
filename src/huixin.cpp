@@ -178,7 +178,13 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
             [bigram](std::string_view previous, std::string_view candidate) {
                 return bigram->score(previous, candidate);
             });
+        session_->setContextPredict([bigram](std::string_view previous) {
+            return bigram->successors(previous);
+        });
     }
+    // 上下文补词要判定读音，单字表与词形表在 PinyinCore 构造时已建好。
+    session_->setCharPinyin(&core->charPinyin());
+    session_->setWordIndex(&core->wordIndex());
 }
 
 void State::resetLogState() {
