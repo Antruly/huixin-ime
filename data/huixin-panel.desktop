@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=会心工具条
+Comment=会心输入法的悬浮工具条
+Exec=huixin-panel --autostart
+Icon=huixin
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

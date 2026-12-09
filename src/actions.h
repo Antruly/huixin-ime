@@ -21,7 +21,7 @@ namespace huixin {
 inline constexpr std::string_view kSymbols = "，。？！：；（）【】「」…—";
 
 /// 状态栏动作。动作对象由这里持有，注册到 fcitx5 的 userInterfaceManager。
-/// 回调只做一次上屏或一次 fork，失败静默；没有自己造窗口。
+/// 回调只做一次上屏或一次启动请求，失败静默；没有自己造窗口。
 class Actions {
 public:
     /// 引擎提供的三件事。没给的走保守默认：不上屏、不翻配置、真启动。
@@ -67,8 +67,8 @@ public:
     /// Ctrl+; 只命中有这个快捷键的动作；Ctrl+Shift+; 不命中。
     int findByShortcut(const fcitx::Key &key) const;
 
-    /// keyEvent 的口径：只在拼音缓冲为空、且没按 Shift 时认快捷键。
-    /// 这样 `;` `,` 之类的正常输入与标点不受影响。
+    /// keyEvent 的口径：一般快捷键只在拼音缓冲为空、且没按 Shift 时认。
+    /// 工具条切换这类非上屏动作允许缓冲非空，见 Entry::allowComposed。
     int shortcutAction(const fcitx::Key &key, bool bufferEmpty) const;
 
     /// fork 后 exec，父进程立即返回，等都不等。
@@ -81,12 +81,14 @@ private:
         std::string shortcut;
         /// 快捷键的结构化形式，查表用。没有快捷键时是默认 Key。
         fcitx::Key key;
+        /// 缓冲非空也认。true 只给「切工具条」这类不在当前输入框上屏的动作。
+        bool allowComposed = false;
         std::unique_ptr<fcitx::SimpleAction> action;
     };
 
     Entry &make(const std::string &name, const std::string &shortText,
                 const std::string &longText, const std::string &shortcut,
-                const fcitx::Key &key);
+                const fcitx::Key &key, bool allowComposed = false);
     /// 统一包一层：判空、判密码框、吞异常。
     void bind(fcitx::SimpleAction *action,
               std::function<void(fcitx::InputContext *)> handler);

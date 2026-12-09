@@ -1,0 +1,131 @@
+#pragma once
+
+#include <QPoint>
+#include <QString>
+#include <QStringList>
+#include <QVariantMap>
+#include <QWidget>
+
+#include <memory>
+#include <vector>
+
+class QLabel;
+class QSettings;
+class QSocketNotifier;
+class QTimer;
+class QToolButton;
+
+namespace huixin {
+namespace panel {
+
+/// 命令行给出的一次性动作。
+enum class Mode {
+    Run,           // 没有参数：恢复上次显隐，并把已有窗口呼出
+    Autostart,     // 开机自启，交给 AutoShow 决定
+    Toggle,
+    Show,
+    Hide,
+    ResetPosition,
+    Selftest,
+};
+
+struct Options {
+    Mode mode = Mode::Run;
+    bool help = false;
+};
+
+/// 面板配置路径：$XDG_CONFIG_HOME/huixin/panel.conf。
+QString panelConfigPath();
+/// 单实例锁：$XDG_CACHE_HOME/huixin/panel.lock。
+QString panelLockPath();
+/// 本地 socket：$XDG_CACHE_HOME/huixin/panel.sock。
+QString panelSocketPath();
+
+/// 向正在运行的实例发一条命令。没人在跑返回 false。
+bool sendCommand(const QString &command);
+
+/// 不建窗，验证配置、锁、D-Bus、按钮映射四项。
+int runSelftest();
+
+/// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
+class Panel : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit Panel(const QString &configPath, QWidget *parent = nullptr);
+    ~Panel() override;
+
+    /// 单实例 socket 服务端。端口交给事件循环，不额外开线程。
+    bool startServer();
+
+    /// 启动时的动作：显式 show/hide/toggle 或恢复上次状态。
+    void applyInitial(Mode mode);
+
+    void showPanel();
+    void hidePanel();
+    void togglePanel();
+    void resetPosition();
+
+    /// 另一实例或引擎通过 socket 发来的命令。
+    void handleCommand(const QString &command);
+
+    /// 七个按钮的文字与动作名，自检也读这张表。
+    struct ButtonSpec {
+        const char *label;
+        const char *action;
+    };
+    static const std::vector<ButtonSpec> &buttonSpecs();
+
+protected:
+    void paintEvent(QPaintEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+
+private slots:
+    void onNewConnection();
+    void onInputMethodUpdated();
+    void onPropertiesChanged(const QString &interfaceName,
+                             const QVariantMap &changed,
+                             const QStringList &invalidated);
+    void onNameOwnerChanged(const QString &name, const QString &oldOwner,
+                            const QString &newOwner);
+    void clearToast();
+
+private:
+    void buildUi();
+    /// 按当前内容收紧窗口尺寸；反馈行出现/消失时调用。
+    void relayout();
+    void onButtonClicked(const QString &action);
+
+    void wireDbus();
+    bool autoShow() const;
+    QString currentInputMethod() const;
+    void applyAutoShow();
+
+    void switchToHuixin();
+    void openPhrases();
+    /// 按钮做不到的动作在条上给一句可见反馈，不静默。
+    void showToast(const QString &text);
+
+    QPoint defaultPosition() const;
+    bool positionOnScreen(const QPoint &pos) const;
+    void restorePosition();
+    void savePosition();
+    void saveVisible(bool visible);
+
+    QString configPath_;
+    std::unique_ptr<QSettings> settings_;
+    std::vector<QToolButton *> buttons_;
+    QLabel *toast_ = nullptr;
+    QTimer *toastTimer_ = nullptr;
+
+    int serverFd_ = -1;
+    QSocketNotifier *serverNotifier_ = nullptr;
+
+    bool dragging_ = false;
+    QPoint dragOffset_;
+};
+
+} // namespace panel
+} // namespace huixin

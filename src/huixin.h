@@ -136,6 +136,9 @@ private:
     /// 只在 activate 里调，进程内最多一次。
     void maybeHintMigration();
 
+    /// 外部程序启动排到事件循环。keyEvent 里只入队，不 fork。
+    void launchLater(std::vector<std::string> argv);
+
     /// 上屏记录，以及顺带判定的 retype / retract。
     /// index 为 -1 表示不是候选选中（回车原样上屏）；source 为空时
     /// 按 sentence / word 自动分。
@@ -170,6 +173,9 @@ private:
     std::unique_ptr<Actions> actions_;
     /// 首启迁移提示是否已经写过，保证一次。
     bool migrationHintShown_ = false;
+    /// 待启动的外部程序。事件源靠 unique_ptr 存活，回调里自毁。
+    std::unique_ptr<fcitx::EventSource> launchEvent_;
+    std::vector<std::vector<std::string>> pendingLaunches_;
 };
 
 } // namespace huixin
