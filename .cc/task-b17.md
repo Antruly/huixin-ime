@@ -1,79 +1,81 @@
-# 任务：上文感知排序，真实 user-ngram 下修「然后 + dal / dl」（task-b17，Closes #207）
+# 任务：上文感知排序，修「上下文把短候选抬到首位」的全拼回归（task-b17，Closes #207）
 
-约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本轮是第 3 轮，上一轮 PR #219（提交 `954695f`）打回。
+约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本轮是第 4 轮，上一轮 PR #229（提交 `f8ee8b9`）打回。
 
 ## 背景
 
-上一轮交付了 `huixin-context-probe --ngram`、上文补词与链路打分，构建、回放、打包都过，
-但**两条核心验收全不过**，自造夹具也没过：真实 ngram 下 `then-dal` 第一条是「带来」，
-`then-dl` 第一条是「带了」；自造夹具下两条都是「打蜡」。上下文分算出来了，但翻不过来。
-本轮只做「让分真的能翻盘」和「补齐验收文档」两件事。
+上一轮把 `dal` / `dl` 两条验收做通了，回放、打包、探针全过，但引入一处用户可感知回归：
+**有上文时，只能吃掉按键串一部分的短候选被上下文分抬到了首位**。审查给的例子是
+`然后 + dale`——第一条从「打了」变成「打」，「打」只吃掉 `da`，`le` 两个字键没人接。
+用户打 4 键拿回 1 个字的候选，这是错序。本轮只做这一件事，不重做打分、不重做补词。
 
 ## 已核实事实
 
-- 真实 user-ngram：`~/.local/share/qingjian/learning/user-ngram.tsv`，4241 行；
-  导入命令 `./build/huixin-import --from ~/.local/share/qingjian/learning --to <根> --replace`。
-- 上一轮实测（worktree `954695f`，`./scripts/build.sh` 通过）：
-  - 自造夹具：`total=3 pass=1 fail=2`，`then-dal first=打蜡`、`then-dl first=打蜡`、`no-ctx ok=1`；
-  - 真实 ngram：`total=3 pass=1 fail=2`，`then-dal first=带来`、`then-dl first=带了`、`no-ctx ok=1`。
-- `then-dal` 真实数据算例：`打了 base=0.6522 source=0 context=0.8802 score=1.1084 baseIdx=8`，
-  排第 4；首条 `带来 base=1.0000 source=1.0000 score=1.2000`。
-- 自造夹具算例：`打了 base=0.6522 context=0.8588 score=1.0828`，排第 4；
-  `打蜡 base=1.0000 source=1.0000 score=1.2000`（「打蜡」不在夹具 ngram 里，来自词库基础序）。
-- 当前打分：`score = base + kSourceWeight*source + ... + kContextWeight*max(0, context-0.5)`，
-  `kContextWeight=1.20`，因此上下文最多只能加 `0.60`；要翻盘需补
-  `1.2000-0.6522=0.5478` 且必须严格大于，0.8802 的上下文只贡献 0.456。
-- 回归基线（上一轮实测）：`session top1=0.796 top3=0.950`；
-  `full top1=0.973 top3=0.996 avg_rank=0.043 miss=18`；`holdout top1=0.881`；
-  `session-probe 24/24`；`deb 0.1.46`、`check-deb 28/28`。这些不许回退。
-- main 当前 `VERSION=0.1.44`。上一轮写成了 0.1.46（加了 2），本轮基线是 0.1.44。
+- `origin/main` 当前 `VERSION=0.2.0`；本轮从 `0.2.0` 改成 `0.2.1`（只动第三位）。
+- 上一轮（`f8ee8b9`）审查时本机实测，全部可复现：构建通过；`huixin-context-probe`
+  自造夹具 `total=3 pass=3`、真实 ngram `total=3 pass=3`；replay base `top1=0.772 top3=0.948`、
+  session `top1=0.796 top3=0.950`、full `top1=0.973 top3=0.997`、holdout `top1=0.881 top3=0.963`；
+  deb `0.2.1`、`check-deb total=29 pass=29`；`p99=2.78ms`；session 30/30、assoc 14/14、
+  learn 13/13、config 14/14、retop 7/7、correction 11/11、shuangpin 92/92、emoji 9/9、
+  punct 75/75、actions 31/31、phrase 10/10、fuzzy 17/17。
+- 回归的原始行（真实 ngram，同一段前文「然后」）：
+  - 无上文 `./build/huixin-probe --keys dale` → `0 打了`、`1 大乐`、`2 大了`、`3 打`；
+  - 有上文 `--dump=dale` → `rank=0 text=打 base=0.7895 context=1.0000 score=1.8395`、
+    `rank=1 text=打了 base=1.0000 context=0.8802 score=1.6463`。
+- main 上 `kContextWeight=0.50`、上下文按 `min(1, count/4)`：「打了」= `1.0+0.5×1.0=1.5000`，
+  「打」= `0.7895+0.5×1.0=1.2895`，「打了」在先。是本轮把权重提到 1.70、归一化换成
+  「按候选列表最高次数 log1p 映射」（「打了」被压到 0.8802，「打」仍是 1.0000）之后才翻过来。
+- `keysMatchPinyin(keys, 拼音)`（上一轮加在 `src/pinyin_core.cpp` 的匿名命名空间里）已经能判定
+  「每个音节至少吃一键、键正好分完」：`dale` 对「打」= 假（剩 `le`），对「打了」（`da'le`）= 真；
+  `dal` 对「打了」= 真（`da` + `l`）。这套判据是可复用的，但当前只在补词里用，没进打分。
+- 上下文分在 `SessionRanker::rank()` 里算（`contexts` 数组 + `kContextWeight`），
+  候选文本到读音的对照在这层拿不到：`PinyinSession` 有 `charPinyin_` / `wordIndex_` 与
+  本次按键串。
 
 ## 要做
 
-1. **先让自造夹具过**：`./build/huixin-context-probe` 必须 `total=3 pass=3`，
-   `then-dal`/`then-dl` 的 `first=打了`。夹具里没有「打蜡」，不许用改夹具、删对手的方式变绿；
-   要改的是打分机制本身。
-2. **让真实数据过**：`./build/huixin-context-probe --ngram ~/.local/share/qingjian/learning/user-ngram.tsv`
-   也必须 `total=3 pass=3`，`then-dal`、`then-dl` 的 `first=打了`。
-3. **重做上下文与基础序的换算**（三选一，先在文档写清推导再改代码）：
-   - 提高 `kContextWeight` 到能覆盖 `base+source` 最大差并留余量（按上面算例至少 >1.65）；
-   - 或改归一化：本候选列表里最高搭配次数映射到 1.0，且让同一条搭配在
-     `base+source` 落后的候选上获得足够增量；
-   - 或收紧 `source` 只对真实来源统计生效，不让首位候选白拿 0.2。
-   任选一种都要在 `docs/verification/b17.md` 给出「改前/改后」同一算例的四个分项与名次。
-4. **简拼同一路径**：`dl` 与 `dal`、`dale` 必须走同一套 `rerank()`，不许为 `dl` 写特判；
-   补词仍先按声母/字数过滤再截断，`打` 在真实前文里排第 25 也要能取到。
-5. **不做跨句**：上下文仍只读 `lastCommittedText`；失焦、切应用、换输入框清空。
-6. **VERSION**：从 main 的 `0.1.44` 改成 `0.1.45`，只加第三位 1 次；`git show origin/main:VERSION` 先核对。
-7. **文档**：新建 `docs/verification/b17.md`，必须有：
-   - `## 3. 原始输出`：自造夹具全文、真实 ngram 全文、`huixin-probe --keys dal/dl/dale` 前 6 行、
-     replay base/session/full/holdout 的 stats 行、`build.sh` 末尾 8 行、`--deb` 与 `check-deb` 的 `total=` 行、
-     `huixin-perf-probe` 输出；
-   - `## 2. 算例`：`然后+dal` 的 base / source / context / 最终分与名次（改前改后各一份）；
-   - `## 4. 结论`：逐条核对 issue #207 的验收与下面的数字门槛；
-   - `## 5. 留给人工`：真机打字验收项。
+1. **上下文加分只对能整串吃完按键的候选生效**。判定用「每个音节至少吃一键、键正好分完」
+   这条口径（上一轮的 `keysMatchPinyin` 就是它，挪到能被打分侧复用即可）。
+   实现方式二选一，不要为任何输入串写分支：
+   - 由 `PinyinSession` 在组装候选时算出「本条候选能否整串吃完按键」，把逐候选的资格位
+     交给 `SessionRanker`（例如 `RankedIndex` 加一个 `bool contextEligible` 或
+     `rank()` 多收一个等长 bool 数组）；
+   - 或由 `PinyinSession` 直接把「上下文值」算好传进去，`SessionRanker` 不再自己调查询。
+   不合格的候选上下文项按中性值处理，不加不减。
+2. **不许动 `kContextWeight` 的取值方向**：`dal` / `dl` 两条验收是靠它翻过来的，
+   把权重降回去会让 #207 复现。修的是「谁有资格拿上下文分」，不是「上下文分多大」。
+3. **探针加一条**：`huixin-context-probe` 增加
+   `case: name=then-dale ctx=然后 keys=dale first=打了 ok=1`，自造夹具与真实 ngram 两组都要
+   `total=4 pass=4 fail=0`。真实 ngram 那条要用 `--ngram ~/.local/share/qingjian/learning/user-ngram.tsv`。
+4. **文档如实改**：
+   - `docs/verification/b17.md` §2.4 与 §4「已知边界」：`dale` 那条要写成本轮引入、本轮修好，
+     并贴改前（`rank=0 打`）与改后（`rank=0 打了`）两段 dump；
+   - §2.1 的「改前」算例要标明基线是上一轮被关分支的 `kContextWeight=1.20`（不是 main 的 0.50），
+     另给一份 main（0.50）的同一算例；
+   - §4 结论表补一行 `then-dale`。
 
 ## 不许
 
-- 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
-- 不许只拿自造夹具结案；真实 ngram 的两条 case 必须有原始行。
-- 不许用特判、写死「打了」、删词库候选、改夹具计数来让用例变绿。
-- 不许把 `~/.local/share/qingjian/` 下的原始数据或日志提交进仓库；文档只写相对路径或 `~`。
-- `keyEvent` 里不许文件 IO、不许建表；声母表与词表仍在 `PinyinCore` 构造时建。
+- 不许写死「打了」、不许按 `dale` / `dal` / `dl` 分支、不许删「打」这个候选、不许改夹具计数。
+- 不许把 `kContextWeight` 降回 1.20 或更低来「顺带修好」全拼。
+- 不许只拿自造夹具结案，真实 ngram 的 4 条 case 必须有原始行。
+- 不许改 `VERSION` 第二位，不许打 tag，不许动 `~/.local/share/qingjian/` 下的原始数据。
+- 不许把用户数据或日志提交进仓库，文档只写 `~` 或相对路径。
+- `keyEvent` 里不许文件 IO、不许建表；读音表与词形表仍在 `PinyinCore` 构造时建。
 - 文档、注释、提交信息里不出现代理/IDE 工具名。
-- 不许改 `VERSION` 第二位，不许打 tag。
 
 ## 交付物
 
-- 代码（含 `tools/context_probe.cpp` 的 `--ngram` 与打分改动）。
-- `docs/verification/b17.md`（上一轮完全缺失，本轮必须先建文件再写内容）。
-- PR 正文必须直接贴：两条 `huixin-context-probe` 的 `total=` 行、`check-deb` 的 `total=` 行、
-  replay full 与 holdout 的 stats 行；只贴 `Built target` 视为未交付。
-- 数字门槛：真实 ngram 两条 case 全过；full `top1 ≥ 0.967`、`top3 ≥ 0.995`；holdout `≥ 0.881`；
-  `check-deb 28/28`；`p99 ≤ 8ms`；`session-probe 24/24`；assoc 14/14、learn 13/13、config 13/13 不回退。
+- 代码（上下文资格判定 + 打分侧接线）。
+- `docs/verification/b17.md` 更新（§2.1 基线、§2.4、§4）。
+- PR 正文直接贴：两组 `huixin-context-probe` 的 `total=` 行、`check-deb` 的 `total=` 行、
+  replay full 与 holdout 的 stats 行、`p99` 行；只贴 `Built target` 视为未交付。
+- 数字门槛：真实 ngram `total=4 pass=4`；full `top1 ≥ 0.967`、`top3 ≥ 0.995`；holdout `≥ 0.881`；
+  session `≥ 0.796`；`check-deb` 全过（29/29）；`p99 ≤ 8ms`；session 30/30、assoc 14/14、
+  learn 13/13、config 14/14 不回退。
 
 ## 预算
 
-最多 120 轮，构建最多 6 次。第 30 轮前自造夹具与真实 ngram 两组都要 `pass=3`；
-第 80 轮前 `docs/verification/b17.md` 的 §2、§3 写完；第 100 轮前 §4 写完。
-到预算没做完就停，把当前分数与缺口写进文档，不要只交代码。
+最多 90 轮，构建最多 5 次。第 20 轮前 `then-dale` 两条（夹具 + 真实 ngram）要 `pass`；
+第 50 轮前 §2.4 与 §4 改完；第 70 轮前 PR 正文贴齐原始行。到预算没做完就停，
+把当前 `dump` 与缺口写进文档，不要只交代码。
