@@ -279,6 +279,10 @@ public:
     /// 重打意图：给 (pattern, text) 打会话级置顶标记，有效期内下次同串
     /// 输入第一条强制是它。只认完全相同的串，不跨串、不跨词。
     void noteRetype(const std::string &pattern, const std::string &text);
+    /// 同串同目标第 2 次干净选择：同样写置顶表，但不动 retyped_ 与证据。
+    /// 只认完全相同的串与目标，换目标覆盖，有效期与重打置顶共用。
+    void noteRepeatSelection(const std::string &pattern,
+                             const std::string &text);
     /// 该串当前有效的置顶目标；没有或过期返回空串。
     std::string retopTarget(const std::string &pattern) const;
     /// 未过期的置顶标记条数，probe 断言用。
@@ -323,6 +327,8 @@ private:
     std::chrono::steady_clock::time_point now() const;
     double decayed(const Points &points) const;
     void prune(Evidence &evidence) const;
+    /// 写置顶表并清过期项；noteRetype 与 noteRepeatSelection 共用。
+    void setRetop(const std::string &pattern, const std::string &text);
 
     SessionClock clock_;
     GlobalLookup globalLookup_;
@@ -491,6 +497,9 @@ private:
     std::chrono::steady_clock::time_point pendingSince_{};
     /// 已转正的选择，等 takeCleanSelections 取走。
     std::vector<CleanSelection> cleanSelections_;
+    /// 本会话 (串, 目标) 的干净选择次数。同串同目标第 2 次置顶。
+    std::unordered_map<std::string, std::unordered_map<std::string, unsigned>>
+        cleanRepeats_;
 };
 
 } // namespace huixin
