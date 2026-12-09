@@ -1381,6 +1381,11 @@ int runSession(const std::vector<Event> &events, const Options &options,
             [&learner](std::string_view pattern) {
                 return learner->targets(pattern);
             });
+        session.setGlobalPromotion(
+            [&learner](std::string_view pattern, std::string_view target) {
+                return learner->promotionLevel(std::string(pattern),
+                                               std::string(target));
+            });
     } else if (useRebuilt) {
         session.setGlobalLookup(
             [&rebuilt](std::string_view pattern, std::string_view target) {

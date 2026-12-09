@@ -115,6 +115,10 @@ public:
     void setContextLookup(ContextLookup lookup) {
         ranker_.setContextLookup(std::move(lookup));
     }
+    /// 全局提位查询，透传给排序器；默认空。
+    void setGlobalPromotion(GlobalPromotion promotion) {
+        ranker_.setGlobalPromotion(std::move(promotion));
+    }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
 

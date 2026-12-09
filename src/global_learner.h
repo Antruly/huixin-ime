@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -31,6 +32,10 @@ struct LearnConfig {
     std::size_t weakSessions = 3;
     double minConfidence = 0.6;
     double halfLifeDays = 30.0;
+    /// 一次普通选择的起始增量；第 n 次按 1/sqrt(n) 收缩。
+    double etaSelect = 0.004;
+    /// 每个 keys 下最多保留几个选择目标。
+    std::size_t maxTargetsPerPattern = 8;
 };
 
 /// 一条会话信号。pattern 是当次解码用的键串。
@@ -38,6 +43,14 @@ struct LearnedEdge {
     std::string pattern;
     std::string target;
     std::string source; // retract / split / retype
+};
+
+/// 一次干净的选择。弱信号，按次数累计，同一会话同一对只计一次。
+struct WeakSelection {
+    std::string pattern;
+    std::string target;
+    /// 会话序号，用来判断是不是同一会话里的重复选择。
+    std::uint64_t session = 0;
 };
 
 /// 一条已学到的权重，probe 断言用。
@@ -83,6 +96,9 @@ public:
 
     /// 结算本会话：每 (pattern,target) 每会话只计 1，过阈值才写。
     void endSession(const std::vector<LearnedEdge> &edges);
+    /// 一条干净的选择。弱信号立即入表，增量按 1/sqrt(n) 收缩；
+    /// 同一会话同一 (pattern,target) 不再加增量。
+    void noteSelection(const WeakSelection &selection);
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -100,6 +116,10 @@ public:
     /// 查一条，probe 断言用。
     std::optional<LearnedRecord> find(const std::string &pattern,
                                       const std::string &target) const;
+    /// 选择的提位等级：0 不动，1 进前 2，2 置顶。
+    /// 只对弱选择按会话数晋级，强信号与迁移数据不受影响。
+    int promotionLevel(const std::string &pattern,
+                       const std::string &target) const;
     /// 按 pattern 列目标，按 w 从大到小；只读内存索引，不读盘。
     /// 候选组装时用来补 libime 没给出的已学词。无记录返回空。
     std::vector<std::string> targets(std::string_view pattern) const;
@@ -116,6 +136,11 @@ private:
         std::chrono::system_clock::time_point last{};
         /// 上次衰减到的时刻；不落盘，读盘时等于 last。
         std::chrono::system_clock::time_point decayedAt{};
+        /// 选择信号的累计次数，1/sqrt(n) 用它。强信号不计。
+        std::size_t picks = 0;
+        /// 上次计入的会话序号；同一会话重复选择不再加增量。
+        std::uint64_t lastSession = 0;
+        bool hasSession = false;
     };
 
     std::chrono::system_clock::time_point currentTime() const;
@@ -126,6 +151,8 @@ private:
     bool writeFile(const std::string &text);
     void writeNow();
     void applyCapLocked();
+    /// 每个 keys 下最多留 maxTargetsPerPattern 个目标，按权重淘汰。
+    void applyPatternCapLocked();
     void rebuildIndexLocked();
     void requestWriteLocked();
     bool hasRowsLocked() const;

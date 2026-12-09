@@ -62,6 +62,14 @@ struct StrongSignal {
     std::string source;
 };
 
+/// 一条已经转正的选择。弱信号，进全局权重。
+struct CleanSelection {
+    std::string pattern;
+    std::string target;
+    /// 会话序号；全局学习按它区分会话。
+    std::uint64_t session = 0;
+};
+
 /// 重排结果，baseIndex 指向基础列表。
 struct RankedIndex {
     std::size_t baseIndex = 0;
@@ -87,6 +95,12 @@ using GlobalTargets =
 /// 上下文查询：(前一段上屏文本, 候选文本) → [0,1]。
 using ContextLookup =
     std::function<double(std::string_view previous, std::string_view candidate)>;
+
+/// 全局提位等级：0 不动，1 进前 2，2 置顶。
+/// 只给跨会话累计到一定次数的干净选择用；权重本身太小，
+/// 单靠打分压不过基础序。
+using GlobalPromotion =
+    std::function<int(std::string_view pattern, std::string_view target)>;
 
 /// 词级 bigram：前词 → 后词 → 次数。只读，加载后不再改。
 /// 前文按「另一个提交文本的后缀」匹配，后词按「候选文本的前缀」匹配。
@@ -159,6 +173,13 @@ struct RankItem {
     SourceKind source = SourceKind::Full;
 };
 
+/// 上屏时随 text 带上来的候选取值信息。
+/// count 是当次候选条数，index 是页内位置（从 0 起）。
+struct SelectionInfo {
+    std::size_t count = 0;
+    std::size_t index = 0;
+};
+
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
 class SessionRanker {
 public:
@@ -178,6 +199,8 @@ public:
     void setGlobalLookup(GlobalLookup lookup);
     /// 上下文查询。空函数时上下文项为 0。
     void setContextLookup(ContextLookup lookup);
+    /// 全局提位。空函数时不提位。
+    void setGlobalPromotion(GlobalPromotion promotion);
     /// 全局项权重，默认 kGlobalWeight。
     void setGlobalWeight(double weight);
     double globalWeight() const { return globalWeight_; }
@@ -224,6 +247,7 @@ private:
     SessionClock clock_;
     GlobalLookup globalLookup_;
     ContextLookup contextLookup_;
+    GlobalPromotion globalPromotion_;
     double globalWeight_ = kGlobalWeight;
     std::unordered_map<std::string, Evidence> evidence_;
     /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。
@@ -247,11 +271,13 @@ public:
     /// 缓冲被放弃（Esc、切走），把退格前的串记为 abandoned。
     void noteAbandon();
     /// 上屏时调用。keys 是本次解码用的串，用来拼 run 的拼音。
+    /// info 非空且候选数 ≥2、选中的不是第 1 条时挂一条待定选择；
+    /// 到下一次上屏或空闲 5 秒才转正，中途退格 / 删除就作废。
     void noteCommit(const std::string &text, const std::string &keys,
-                    SourceKind kind);
+                    SourceKind kind, const SelectionInfo *info = nullptr);
     /// 删掉 n 个已上屏字符。连续累计 > 8 就结束会话并清零证据。
     void noteDelete(std::size_t count);
-    /// 有按键动作，刷新空闲计时。
+    /// 有按键动作，刷新空闲计时；到点把待定选择转正。
     void noteActivity();
     /// 重打信号：打错了再改的串上屏。pattern 是最终解码用的串，
     /// target 是上屏文本。replay 从日志的 retype 事件重建。
@@ -261,8 +287,10 @@ public:
     void setApp(std::string_view app);
     /// 结束当前 run（Esc、换行），拆字证据不再跨过它。
     void endRun();
-    /// 会话空闲超时则重置。
+    /// 会话空闲超时则重置；到点时先把待定选择转正。
     void expireIfIdle();
+    /// 结算待定选择；force 为 false 时不足 5 秒不转。
+    void settlePendingSelections(bool force = true);
     void reset();
 
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
@@ -277,6 +305,20 @@ public:
 
     /// 取走门控通过的强信号，取完清空。全局学习用。
     std::vector<StrongSignal> takeStrongSignals();
+    /// 取走已转正的选择，取完清空。全局学习用。
+    std::vector<CleanSelection> takeCleanSelections();
+    /// 待定选择条数，probe 断言「退格作废」用。
+    std::size_t pendingSelectionCount() const {
+        return pendingSelections_.size();
+    }
+    /// 已转正选择条数与最后一条的目标，probe 断言用。
+    std::size_t cleanSelectionCount() const {
+        return cleanSelections_.size();
+    }
+    std::string lastCleanTarget() const {
+        return cleanSelections_.empty() ? std::string()
+                                        : cleanSelections_.back().target;
+    }
 
 private:
     struct Abandoned {
@@ -303,9 +345,20 @@ private:
     /// 攒一条待结算信号；没有 pattern 或 target 就不收。
     void queueStrong(SignalKind kind, std::string_view pattern,
                      std::string_view target);
+    /// 挂一条待定选择；候选 <2 或选了第 1 条时不挂。
+    void queueSelection(std::string_view pattern, std::string_view target,
+                        std::size_t count, std::size_t index);
+    /// 退格、删除、放弃缓冲都会让待定选择作废。
+    void dirtySelections();
+public:
+    /// 密码框用：丢掉待定与已转正的选择，本次不学。
+    void discardSelections();
+private:
 
     SessionRanker &ranker_;
     SessionClock clock_;
+    /// 本会话的序号，全局学习按它区分重复选择。
+    std::uint64_t sessionId_ = 0;
     Run run_;
     Abandoned abandoned_;
     std::string backspaceStart_;
@@ -331,6 +384,11 @@ private:
 
     std::string app_;
     std::vector<StrongSignal> strongSignals_;
+    /// 待定选择：上屏后先挂着，没被退格打断才转正。
+    std::vector<CleanSelection> pendingSelections_;
+    std::chrono::steady_clock::time_point pendingSince_{};
+    /// 已转正的选择，等 takeCleanSelections 取走。
+    std::vector<CleanSelection> cleanSelections_;
 };
 
 } // namespace huixin
