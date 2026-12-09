@@ -1,5 +1,6 @@
 #include "huixin.h"
 
+#include "panel_notify.h"
 #include "punctuation.h"
 
 #include <fcitx/addonfactory.h>
@@ -229,6 +230,10 @@ void Engine::registerActions() {
         return hits.empty() ? std::string() : hits.front().text;
     };
     hooks.toggleFuzzy = [this] { return toggleFuzzy(); };
+    // 动作回调只入队，真正 fork 放到事件循环，keyEvent 里不启动进程。
+    hooks.launch = [this](const std::vector<std::string> &argv) {
+        launchLater(argv);
+    };
 
     Actions::Paths paths;
     paths.phrases = defaultPhrasesPath();
@@ -344,11 +349,30 @@ void Engine::settleLearning(State *state) {
 
 void Engine::activate(const fcitx::InputMethodEntry &,
                       fcitx::InputContextEvent &event) {
-    // 切到会心时把 8 个动作挂到这个输入框的状态栏。
+    // 切到会心时把 9 个动作挂到这个输入框的状态栏。
     if (actions_) {
         actions_->attachTo(event.inputContext());
     }
+    // 面板的自动显隐走本地 socket：fcitx5 5.1.22 没有输入法变更信号。
+    notifyPanel("auto-show");
     maybeHintMigration();
+}
+
+void Engine::launchLater(std::vector<std::string> argv) {
+    pendingLaunches_.push_back(std::move(argv));
+    if (launchEvent_) {
+        return;
+    }
+    launchEvent_ = instance_->eventLoop().addDeferEvent(
+        [this](fcitx::EventSource *) {
+            auto pending = std::move(pendingLaunches_);
+            pendingLaunches_.clear();
+            launchEvent_.reset();
+            for (const auto &launch : pending) {
+                Actions::spawnDetached(launch);
+            }
+            return false;
+        });
 }
 
 void Engine::maybeHintMigration() {
@@ -379,6 +403,7 @@ void Engine::deactivate(const fcitx::InputMethodEntry &entry,
     if (actions_) {
         actions_->detachFrom(event.inputContext());
     }
+    notifyPanel("auto-hide");
     reset(entry, event);
 }
 

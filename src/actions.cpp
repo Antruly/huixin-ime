@@ -73,6 +73,11 @@ Actions::Actions(Hooks hooks, Paths paths)
          fcitx::Key());
     make("huixin-fuzzy", "模糊音", "三组模糊音一起开关", "", fcitx::Key());
     make("huixin-logdir", "日志", "打开会心数据目录", "", fcitx::Key());
+    // 切工具条不在当前输入框上屏，缓冲非空也生效；密码框仍然拦在 bind 里。
+    make("huixin-panel-toggle", "工具条", "显示或隐藏会心工具条", "Ctrl+Alt+H",
+         fcitx::Key(FcitxKey_h, fcitx::KeyStates({fcitx::KeyState::Ctrl,
+                                                 fcitx::KeyState::Alt})),
+         true);
 
     auto bindByName = [this](const char *name,
                              std::function<void(fcitx::InputContext *)> fn) {
@@ -111,6 +116,9 @@ Actions::Actions(Hooks hooks, Paths paths)
     });
     bindByName("huixin-logdir",
                [this](fcitx::InputContext *) { openLogDir(); });
+    bindByName("huixin-panel-toggle", [this](fcitx::InputContext *) {
+        hooks_.launch({"huixin-panel", "--toggle"});
+    });
 }
 
 Actions::~Actions() = default;
@@ -119,11 +127,12 @@ Actions::Entry &Actions::make(const std::string &name,
                               const std::string &shortText,
                               const std::string &longText,
                               const std::string &shortcut,
-                              const fcitx::Key &key) {
+                              const fcitx::Key &key, bool allowComposed) {
     Entry entry;
     entry.name = name;
     entry.shortcut = shortcut;
     entry.key = key;
+    entry.allowComposed = allowComposed;
     entry.action = std::make_unique<fcitx::SimpleAction>();
     entry.action->setShortText(shortText);
     entry.action->setLongText(longText);
@@ -217,10 +226,20 @@ int Actions::findByShortcut(const fcitx::Key &key) const {
 }
 
 int Actions::shortcutAction(const fcitx::Key &key, bool bufferEmpty) const {
-    if (!bufferEmpty || key.states().testAny(fcitx::KeyState::Shift)) {
+    if (key.states().testAny(fcitx::KeyState::Shift)) {
         return -1;
     }
-    return findByShortcut(key);
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        if (entries_[i].shortcut.empty() || !key.check(entries_[i].key)) {
+            continue;
+        }
+        // 输入框里正在组句时，只放过不往上屏的动作（切工具条）。
+        if (!bufferEmpty && !entries_[i].allowComposed) {
+            continue;
+        }
+        return static_cast<int>(i);
+    }
+    return -1;
 }
 
 void Actions::openPhrases() {
