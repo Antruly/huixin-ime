@@ -255,3 +255,23 @@ miss=14 miss_parse=5 deep_rescue=6`、holdout `top1=0.884 top3=0.954 miss=10 dee
 
 预算：最多 120 轮，`./scripts/build.sh` 最多 3 次。第 40 轮前 17 条变差清零，
 第 80 轮前 `contain` 用例全过，第 100 轮前 `m9g.md` 写完。
+
+## 审查意见（PR #199 打回，第 8 轮）
+
+`3874709` 构建、探针、deb 0.1.43、`check-deb` 全过，但运行预算在 check-deb 之后耗尽：
+`docs/verification/m9g.md` 连续第五轮缺失（正文自认「没有验收记录」），没有 `## 3. 原始输出`、
+11 条矩阵与 full/holdout 逐事件对比，第 7 轮第 1 条的 17 条名次变差也没有核对结果。
+
+本轮**不许重写解码逻辑**，只做核对与收尾，顺序固定：
+
+1. 第 1–10 轮：`git fetch origin task/task-m9g-1209174644`，以 `3874709` 的 `src/`、`tools/`、
+   `tests/`、`VERSION` 为起点落地（`git cherry-pick -n FETCH_HEAD` 或按路径 `git checkout FETCH_HEAD --`），
+   跑 `./scripts/build.sh` 一次，再跑 replay full/holdout 两组，第 20 轮前把
+   `top1/top3/miss/deep_rescue` 与 `--report` 计数先写进 `m9g.md` 的 `## 4. 结论`（数字先落纸）。
+2. 第 10–50 轮：按第 7 轮第 1 条核对逐事件名次；仍有变差只收窄插位条件，不动其他代码，改一次跑一次对比。
+3. 第 50–100 轮：补 `## 3. 原始输出`，内容按第 6 轮第 4 条列全（build 尾部 8 行、`--cases` 全量含
+   `total=` 行、`lje`/`sigjiao`/`doujais`/`jaingquang`/`fabyu` 各前 25 行、replay base/full/holdout
+   三组 stats、session-probe、perf-probe、`--deb` 与 `check-deb` 的 `total=` 行），并给 11 条矩阵。
+4. 文档写完再补剩余代码细节；第 100 轮硬停，写不完就停，不许把预算再花在排序实验上。
+
+门槛表与口径不变：救回条名次照实写，不许为凑门槛改判据。`VERSION` 0.1.43 保持第三位。
