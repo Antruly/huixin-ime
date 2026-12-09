@@ -1,8 +1,32 @@
 你在仓库 ~/dev/huixin-ime 里工作。先读 `src/huixin.cpp`（`appendContextTail`、标点分支）、`src/punctuation.{h,cpp}`。
 
-# 任务：整行 ASCII 时代码标点一律半角（b21，Closes #255）
+# 任务：整行 ASCII 时代码标点一律半角——行级判定只加不压（b21 第 2 轮，Closes #255）
 
-Refs #237（b20 后续轮；尾巴、scheme、数字判定已在 #250 落地，本单只剩行级代码判定）
+Refs #237、#257（b20 后续轮；尾巴、scheme、数字判定已在 #250 落地，本单只剩行级代码判定，
+外加把它对 b20 尾巴规则的影响收回到「只加不压」）
+
+## 上一轮为什么被打回（PR #258，分支 `task/task-b21-1210053513`）
+
+工程项全过（build、smartpunct 53/53、punct 75/75、config 15/15、session 30/30、deb 0.2.5、
+check-deb 29/29、VERSION 只进第三位、范围无夹带）。打回是因为 `punctuationForKey` 里写了：
+
+```cpp
+if (!context.hasLine && !punctuationScenario(key, context.previous).empty()) {
+```
+
+只要客户端给了 `surroundingText`、这一行里有汉字或中文标点，八个键就直接落全角，
+`digit:` / `letter:` / URL 规则整条不参与。审查用 `pressLine()` 补三条实测：
+
+```text
+cjkdigit:      line=价格 3     key=. out=。  (期望 .)
+cjkdigitspace: line=价格 3.1   key=. out=。  (期望 .)
+cjkletter:     line=中文 abc   key=; out=；  (期望 ;)
+```
+
+main 上 `smart: prev=3 key=. out=. ok=1`，所以这是上一轮引入的变化，正好落回 #257 第 3 条
+（数字后 `.` 半角）要修的症状：中文行里的 `地址：https://…` 冒号、中文句子里的 `3.14` 仍出全角。
+
+#255 的说法是「行内出现任意汉字或中文标点 → 立刻**按非代码行处理**」，不是「强制全角」。
 
 ## 实测现象
 
@@ -30,7 +54,8 @@ b20 第 3 轮（PR #250，`1f948de`，`VERSION=0.2.4`）落地后，下面第 1�
 
 0. **行级代码判定**（本轮唯一要实现的新行为）：当前行从行首到光标全是 ASCII（字母/数字/`_ ( ) [ ] { } = < > + - * / & | ! . , : ; ' " ` ~ @ # $ % ^ \` 及空格缩进），且不含任何 CJK，就判为「在写代码」——此时 `;` `,` `.` `:` `(` `)` `{` `}` `[` `]` 一律**半角**，不管尾巴是字母还是数字
    - 判定只需要本行可见文本，取 `surroundingText` 的光标前部分到最近一个换行；拿不到就退化为「本次会话已上屏的 ASCII 尾巴」
-   - 行内出现任意汉字或中文标点 → 立刻不是代码行，恢复全角
+   - 行内出现任意汉字或中文标点 → 立刻不是代码行，**回落到 b20 的尾巴规则**（`digit:`／`letter:`／URL／其余全角）。
+     不许写成「拿得到行就直接全角」——那会把中文句子里的 `3.14`、中文行里的 URL 冒号一起压成全角
    - 开关与 `SmartPunctuation` 共用，默认开；关掉时与现在完全一致
 1. ~~**尾巴统一录**~~：b20 第 3 轮已做（`Engine::keyEvent` 直通分支调 `appendTailKey`），只需在探针里确认，别重写
 2. ~~**scheme 判定**~~：b20 第 3 轮已做（`kSchemes` + `inUrl()`），只需确认
@@ -46,7 +71,10 @@ b20 第 3 轮（PR #250，`1f948de`，`VERSION=0.2.4`）落地后，下面第 1�
 - `code: line=  if (x) { key=( out=( ok=1`
 - `code: line=int a = 1 key=. out=. ok=1`
 - `code: line=  printf("%d" key=( out=( ok=1`（引号/百分号在同一行里仍算代码行）
-- `cjk: line=中文 int key=; out=； ok=1`（行内有汉字立刻回全角，不误伤）
+- `cjk: line=中文 int key=; out=; ok=1`（行内有汉字：回到尾巴规则，尾巴是英文字母 → 半角）
+- `cjk: line=价格 3 key=. out=. ok=1`（中文行 + 数字尾巴 → 半角，不许被行级判定压掉）
+- `cjk: line=地址:https://x key=: out=: ok=1`（中文行里的 URL → 半角）
+- `cjk: line=中文 key=; out=； ok=1`（尾巴是汉字 → 仍全角，不误伤）
 - `empty: no-surrounding key=; out=； ok=1`（拿不到 surroundingText 时退化，不崩不吞键）
 - `off: code key=; out=； ok=1`（开关关掉时行为不变）
 - `total=<n> pass=<n> fail=<n>`
@@ -65,10 +93,12 @@ b20 第 3 轮（PR #250，`1f948de`，`VERSION=0.2.4`）落地后，下面第 1�
 - `huixin-smartpunct-probe` 追加上述 case，逐条 `PASS`/`FAIL`，末行 `total=<n> pass=<n> fail=<n>`。
 - `docs/verification/b21.md`，`## 3. 原始输出` 里贴：build 末尾 8 行、smartpunct 全量输出、punct 75/75、config、session 30/30、`--deb` 与 `check-deb` 29/29、deb 名与 sha256、replay base/full/holdout 的 `commits=… top1=…` 行。
 - `## 4. 结论` 逐条对照「验收（硬指标）」。
-- 真机打字（`http` + `:`、`1.`）标「待人工」。
+- 真机打字（VS Code 里一行 `int a = f(x);`、中文句里的 `1.`、中文行里的 `https://…`）标「待人工」。
+  这三条只有探针证据，不许在文档里写成「已真机验证」。
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
 ## 预算
 
-最多 3 轮，构建最多 4 次。第 1 轮先把尾巴录入与 scheme 判定做对并出探针输出，第 2 轮补代码行判定，第 3 轮只收口文档与回归数字。
+最多 2 轮，构建最多 3 次。第 1 轮就改完 `punctuationForKey` 的条件并补齐断言与文档；
+第 2 轮只收口回归数字。上一轮的实现已经能用，**不要重写 `lineBeforeCursor` 与 `allAscii`**，只改那一处回落逻辑。
