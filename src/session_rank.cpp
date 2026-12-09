@@ -29,6 +29,8 @@ constexpr double kEvidenceScale = 120.0;
 
 /// 退格重打属中等信号。
 constexpr double kRetypeConfidence = 0.5;
+/// 同串同词重复输入只是确认，强度取重打的一半。
+constexpr double kRepeatConfidence = 0.25;
 
 /// 上屏后多久内删除算撤回。
 constexpr auto kRetractWindow = std::chrono::seconds(5);
@@ -696,6 +698,25 @@ bool SessionRanker::wasRetyped(const std::string &pattern,
            (pattern.empty() || iter->second.contains(pattern));
 }
 
+void SessionRanker::noteRepeat(const std::string &pattern,
+                               const std::string &text) {
+    if (pattern.empty() || text.empty()) {
+        return;
+    }
+    auto &last = lastChoice_[pattern];
+    const bool repeated = last == text;
+    last = text;
+    if (!repeated) {
+        return;
+    }
+    // 同一串连着上屏同一个词：用户已经用两次确认了这个选择。
+    // 证据量取重打的一半，门按「串 + 目标」记，换个串不加分。
+    auto &entry = evidence_[text];
+    entry.positive.emplace_back(now(), kEvidenceScale * kRepeatConfidence);
+    prune(entry);
+    markRetyped(pattern, text);
+}
+
 std::size_t SessionRanker::evidenceCount() const {
     std::size_t count = 0;
     for (const auto &[text, entry] : evidence_) {
@@ -713,6 +734,7 @@ void SessionRanker::reset() {
     evidence_.clear();
     retyped_.clear();
     retypedPatterns_.clear();
+    lastChoice_.clear();
     sourceCounts_.clear();
     sourceTotal_ = 0;
 }
@@ -920,6 +942,8 @@ void SessionTracker::noteCommit(const std::string &text,
     selection.kind = SignalKind::Selection;
     selection.source = kind;
     ranker_.observe(selection);
+    // 同一串连着上屏同一个词，给半强度确认；换了词或换了串都不算。
+    ranker_.noteRepeat(keys, text);
 
     emitSplit();
 

@@ -130,3 +130,23 @@ type	nihao
 enter
 expect-commit	nihao
 expect-buffer
+
+case	同串同词重复
+type	bb
+select	3
+idle	500
+type	bb
+select	3
+idle	500
+type	bb
+expect-top1	版本
+
+case	同串换词不加成
+type	bb
+select	3
+idle	500
+type	bb
+select	0
+idle	500
+type	bb
+expect-top1	宝宝
