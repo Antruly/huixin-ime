@@ -270,6 +270,9 @@ bool PinyinSession::type(std::string_view text) {
     if (!context_) {
         return false;
     }
+    // 按键打断分次选词：已有的前缀不再是同一次输入。
+    assemblyKeys_.clear();
+    assemblyText_.clear();
     // 双拼：缓冲存原始键，context_ 里是还原过的音节串。
     // 还原不了就按全拼走，旧路径不变。
     if (shuangpin_ != Scheme::None) {
@@ -308,6 +311,9 @@ bool PinyinSession::backspace() {
     if (!context_) {
         return false;
     }
+    // 退格回到已拼出的前缀上，这次拼装不算数了。
+    assemblyKeys_.clear();
+    assemblyText_.clear();
     const std::string before = keys_;
     if (shuangpin_ != Scheme::None && !keys_.empty()) {
         const std::string next = keys_.substr(0, keys_.size() - 1);
@@ -449,6 +455,8 @@ void PinyinSession::clear() {
     converted_.clear();
     hasConverted_ = false;
     spans_.clear();
+    assemblyKeys_.clear();
+    assemblyText_.clear();
     if (!context_) {
         return;
     }
@@ -672,6 +680,19 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                     learnedOrigin.end());
             }
         }
+        // 本会话刚拼出的整串：全局权重可能还没写回，同串输入先把整串补上。
+        // 排序器已经给它打了置顶，候选在不在列表里决定第一条是不是它。
+        if (learning_) {
+            const auto assembled = assembledTargets_.find(keys_);
+            if (assembled != assembledTargets_.end() &&
+                !assembled->second.empty() &&
+                seen.insert(assembled->second).second) {
+                cache_.insert(cache_.begin(),
+                              Candidate{assembled->second, false, false, "",
+                                        keys_, {}});
+                originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+            }
+        }
         // 修正候选加上原始串可能超过总上限，截断。模糊音开着时上限放宽 1.5 倍。
         const std::size_t limit =
             fuzzy_.any() ? kMaxFuzzyCandidates : kMaxTotalCandidates;
@@ -745,7 +766,7 @@ void PinyinSession::rerank() const {
             classifySource(candidate.source, utf8CharCount(candidate.text),
                            candidate.correction, candidate.sentence)});
     }
-    ranked_ = ranker_.rank(items, keys_, tracker_.lastCommittedText());
+    ranked_ = ranker_.rank(items, keys_, tracker_.contextText());
     if (ranked_.size() != base_.size()) {
         return;
     }
@@ -986,6 +1007,8 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     // 上屏前把这条候选的信息取下来，select 之后缓存会失效。
     const std::string chosenKeys =
         origin == kCorrectionItem ? cache_[idx].source : keys_;
+    // 分次选词要把原始整串留到拼完，后面的 keys_ 会被截掉。
+    const std::string fullKeys = keys_;
     const bool corrected = cache_[idx].correction;
     const bool sentence = cache_[idx].sentence;
     const bool phrase = cache_[idx].phrase;
@@ -1006,6 +1029,14 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                 // 一个音节都没吃掉，再选也是原地打转，按失败处理。
                 text.clear();
                 return false;
+            }
+            // 同一串分几次拼：记下原始整串与已拼出的部分。
+            if (learning_ && !fullKeys.empty()) {
+                if (assemblyKeys_.empty()) {
+                    assemblyKeys_ = fullKeys;
+                }
+                assemblyText_ += text;
+                tracker_.notePartial(text, assemblyKeys_);
             }
             context_->erase(0, consumed);
             // consumed 是已确定部分在还原串里的字节数。双拼要按音节
@@ -1031,13 +1062,30 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (complete) {
         *complete = done;
     }
-    // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习。
+    // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习，
+    // 但上屏文本要并进上下文尾巴，后面的候选才看得到它们。
     if (learning_ && done && !text.empty() && !phrase && !emoji) {
-        tracker_.noteCommit(text, chosenKeys,
-                            classifySource(chosenKeys,
-                                           utf8CharCount(text), corrected,
-                                           sentence),
-                            &selectionInfo);
+        if (!assemblyKeys_.empty()) {
+            // 整串拼完：这次上屏只记最终结果，中间步骤不进学习。
+            const std::string assembled = assemblyText_ + text;
+            tracker_.noteCommit(text, assemblyKeys_,
+                                classifySource(assemblyKeys_,
+                                               utf8CharCount(assembled),
+                                               corrected, sentence),
+                                nullptr);
+            assembledTargets_[assemblyKeys_] = assembled;
+            assemblyKeys_.clear();
+            assemblyText_.clear();
+        } else {
+            tracker_.noteCommit(text, chosenKeys,
+                                classifySource(chosenKeys,
+                                               utf8CharCount(text),
+                                               corrected, sentence),
+                                &selectionInfo);
+        }
+    } else if (learning_ && done && !text.empty()) {
+        // 短语、表情、符号：不进学习，只进上下文。
+        tracker_.noteContext(text);
     }
     return true;
 }
@@ -1057,6 +1105,9 @@ void PinyinSession::expireSession() {
 
 void PinyinSession::resetSession() {
     tracker_.reset();
+    assemblyKeys_.clear();
+    assemblyText_.clear();
+    assembledTargets_.clear();
     cacheValid_ = false;
 }
 
@@ -1066,6 +1117,8 @@ void PinyinSession::noteApp(std::string_view app) {
 }
 
 void PinyinSession::cancelCompose() {
+    assemblyKeys_.clear();
+    assemblyText_.clear();
     if (learning_) {
         tracker_.noteAbandon();
     }

@@ -99,6 +99,9 @@ public:
     /// 一条干净的选择。弱信号立即入表，增量按 1/sqrt(n) 收缩；
     /// 同一会话同一 (pattern,target) 不再加增量。
     void noteSelection(const WeakSelection &selection);
+    /// 同一次输入分多次选词拼出的整串。权重按强信号记，
+    /// 下次同 keys 直接提位；立即落盘，重开应用也还在。
+    void noteAssembly(const std::string &pattern, const std::string &target);
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。

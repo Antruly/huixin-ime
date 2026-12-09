@@ -70,6 +70,13 @@ struct CleanSelection {
     std::uint64_t session = 0;
 };
 
+/// 同一次输入分多次选词、拼出的完整文本。全局权重按整串记，
+/// 不走会话强信号的批量结算，每次拼完立即入表。
+struct AssemblySignal {
+    std::string pattern;
+    std::string target;
+};
+
 /// 重打置顶默认有效时长与可配置范围（秒）。0 关闭置顶，只走加权。
 inline constexpr int kRetopSecondsDefault = 90;
 inline constexpr int kRetopSecondsMin = 0;
@@ -140,6 +147,10 @@ private:
     std::unordered_map<std::string, std::vector<std::size_t>> byFirst_;
     /// 按前文末字分桶，联想反查先看同一个末字。
     std::unordered_map<std::string, std::vector<std::size_t>> byContextLast_;
+    /// 同一前文的次数总和，条件概率的分母。
+    std::unordered_map<std::string, std::uint64_t> contextTotals_;
+    /// 字级兜底：前文末字 + 后词首字 → 次数。
+    std::unordered_map<std::string, std::uint64_t> charCounts_;
 };
 
 /// 一次上屏留下的前后词对。只在本次会话里攒，不落盘。
@@ -300,6 +311,12 @@ public:
     /// 到下一次上屏或空闲 5 秒才转正，中途退格 / 删除就作废。
     void noteCommit(const std::string &text, const std::string &keys,
                     SourceKind kind, const SelectionInfo *info = nullptr);
+    /// 只上屏了前缀、缓冲里还有拼音。和 commit 共用同一个 run：
+    /// 同一段 run 里分几次拼出的完整文本最后按整串记一次。
+    void notePartial(const std::string &text, const std::string &keys);
+    /// 拼音之外的已上屏文本（标点、联想、回车原样）。只并进上下文尾巴，
+    /// 不产学习信号；标点在查表时断链。
+    void noteContext(std::string_view text);
     /// 删掉 n 个已上屏字符。连续累计 > 8 就结束会话并清零证据。
     void noteDelete(std::size_t count);
     /// 有按键动作，刷新空闲计时；到点把待定选择转正。
@@ -322,6 +339,8 @@ public:
     std::size_t prefixTruncations() const { return prefixTruncations_; }
     /// 上一次上屏文本，上下文 bigram 的前文。没有上屏时为空。
     const std::string &lastCommittedText() const { return lastCommitText_; }
+    /// 本会话已上屏文本的尾巴。上下文按词取后缀，标点断链在读的时候做。
+    const std::string &contextText() const { return contextText_; }
 
     /// 各类会话信号实际产出的条数，replay 打印可核对计数用。
     std::size_t retypeSignals() const { return retypeSignals_; }
@@ -330,6 +349,8 @@ public:
 
     /// 取走门控通过的强信号，取完清空。全局学习用。
     std::vector<StrongSignal> takeStrongSignals();
+    /// 取走拼装完成的整串信号，取完清空。全局学习用。
+    std::vector<AssemblySignal> takeAssemblies();
     /// 取走已转正的选择，取完清空。全局学习用。
     std::vector<CleanSelection> takeCleanSelections();
     /// 待定选择条数，probe 断言「退格作废」用。
@@ -363,6 +384,9 @@ private:
         bool syllablesOk = true;
         std::chrono::steady_clock::time_point lastCommit;
         bool splitUsed = false;
+        /// 本次 run 里分次上屏的完整文本与首次的输入串。
+        std::string keys;
+        std::size_t parts = 0;
     };
 
     std::chrono::steady_clock::time_point now() const;
@@ -390,6 +414,8 @@ private:
     /// 打多了再删：删到最后剩下的串；下次上屏若正是它，算一次退格重打。
     std::string truncatedKeys_;
     std::chrono::steady_clock::time_point truncatedAt_;
+    /// 本会话已上屏文本的尾巴。上下文按词取后缀，标点截断在读取处做。
+    std::string contextText_;
     std::size_t nextRunId_ = 1;
     std::size_t prefixTruncations_ = 0;
     std::size_t retypeSignals_ = 0;
@@ -409,6 +435,7 @@ private:
 
     std::string app_;
     std::vector<StrongSignal> strongSignals_;
+    std::vector<AssemblySignal> assemblies_;
     /// 待定选择：上屏后先挂着，没被退格打断才转正。
     std::vector<CleanSelection> pendingSelections_;
     std::chrono::steady_clock::time_point pendingSince_{};

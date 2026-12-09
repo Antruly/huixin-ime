@@ -12,6 +12,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -238,6 +239,11 @@ private:
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;
     std::string keys_;
+    /// 分次选词时的原始整串与已拼出的文本；输入 / 退格 / 清空即作废。
+    std::string assemblyKeys_;
+    std::string assemblyText_;
+    /// 本会话拼装完成的整串：keys → 完整文本，补齐候选用。
+    std::unordered_map<std::string, std::string> assembledTargets_;
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
     SessionTracker tracker_;

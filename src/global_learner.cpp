@@ -335,6 +335,47 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
     requestWriteLocked();
 }
 
+void GlobalLearner::noteAssembly(const std::string &pattern,
+                                 const std::string &target) {
+    if (!enabled_ || pattern.empty() || target.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
+    auto [iter, fresh] = entries_.try_emplace(key);
+    Entry &entry = iter->second;
+    if (fresh) {
+        entry.pattern = pattern;
+        entry.target = target;
+        entry.first = now;
+        entry.decayedAt = now;
+    } else {
+        // 先补上次结算以来的衰减，再累计本次。
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (entry.w > 0.0 && days > 0.0) {
+            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        }
+        entry.decayedAt = now;
+    }
+    // 整串拼装是强信号：与重打同档，覆盖此前的弱选择来源。
+    entry.source = "assemble";
+    ++entry.nEff;
+    ++entry.sessions;
+    entry.last = now;
+    const double delta =
+        config_.etaStrong * (1.0 - entry.w / config_.wMax);
+    if (delta > 0.0) {
+        entry.w = std::min(config_.wMax, entry.w + delta);
+    }
+    applyPatternCapLocked();
+    applyCapLocked();
+    rebuildIndexLocked();
+    requestWriteLocked();
+}
+
 void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
     if (!enabled_ || edges.empty()) {
         return;
@@ -520,6 +561,10 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
         return 0;
     }
     const Entry &entry = iter->second;
+    // 整串拼装是用户亲手分几次选出来的最终结果，一次就提位。
+    if (entry.source == "assemble") {
+        return 2;
+    }
     // 只有跨会话攒下来的选择才提位。强信号与迁移数据走原有打分，
     // 免得一次导入就把候选序整个翻掉。
     if (entry.source != kSelectSource) {

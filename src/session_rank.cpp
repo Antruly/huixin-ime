@@ -51,6 +51,8 @@ constexpr std::size_t kMaxDeleteRun = 8;
 constexpr double kSplitThreshold = 0.85;
 /// 证据点保留 4τ，再老对 B_sess 已无影响。
 constexpr double kEvidenceKeepSeconds = 4.0 * kTauSeconds;
+/// 上下文尾巴最多保留的码点数。四词足够，留一点余量。
+constexpr std::size_t kContextTailUnits = 32;
 
 /// 音节表，口径与 correction.cpp 一致。
 const std::unordered_set<std::string> &syllables() {
@@ -184,12 +186,68 @@ std::string lastUnits(std::string_view text, std::size_t count) {
     return std::string(text.substr(start));
 }
 
+/// UTF-8 码点数。
+std::size_t unitCount(std::string_view text) {
+    std::size_t count = 0;
+    for (const char c : text) {
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// 句读断链。上下文只取最后一个标点之后的词。
+bool isBreakUnit(std::string_view unit) {
+    return unit == "，" || unit == "。" || unit == "？" || unit == "！" ||
+           unit == "、" || unit == "；" || unit == "：" || unit == "\n" ||
+           unit == "\r";
+}
+
+/// 已上屏文本的尾巴：最后一个句读之后的全部内容。
+std::string contextTail(std::string_view text) {
+    if (text.empty()) {
+        return {};
+    }
+    std::size_t cut = 0;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        std::size_t next = pos + 1;
+        while (next < text.size() &&
+               (static_cast<unsigned char>(text[next]) & 0xC0) == 0x80) {
+            ++next;
+        }
+        const std::string_view unit = text.substr(pos, next - pos);
+        if (isBreakUnit(unit)) {
+            cut = next;
+        }
+        pos = next;
+    }
+    return std::string(text.substr(cut));
+}
+
+/// 词级键：一个列可能是空串，拼接时加分隔符免得歧义。
+std::string contextKey(std::string_view context0, std::string_view context1) {
+    std::string key(context0);
+    key.push_back('\x1f');
+    key.append(context1);
+    return key;
+}
+
+/// 前文的词数，四词封顶。
+std::size_t wordLevel(std::string_view context0, std::string_view context1) {
+    return std::min<std::size_t>(
+        4, unitCount(context0) + unitCount(context1));
+}
+
 } // namespace
 
 bool BigramModel::load(const std::string &path) {
     rows_.clear();
     byFirst_.clear();
     byContextLast_.clear();
+    contextTotals_.clear();
+    charCounts_.clear();
     if (path.empty()) {
         return false;
     }
@@ -241,6 +299,8 @@ bool BigramModel::load(const std::string &path) {
         const std::size_t index = rows_.size();
         const std::string first(firstUnit(row.next));
         const std::string last(lastUnits(row.context1, 1));
+        contextTotals_[contextKey(row.context0, row.context1)] += count;
+        charCounts_[last + '\x1f' + first] += count;
         rows_.push_back(std::move(row));
         byFirst_[first].push_back(index);
         byContextLast_[last].push_back(index);
@@ -253,28 +313,51 @@ double BigramModel::score(std::string_view previous,
     if (previous.empty() || candidate.empty() || rows_.empty()) {
         return 0.0;
     }
-    const auto iter = byFirst_.find(std::string(firstUnit(candidate)));
+    const std::string tail = contextTail(previous);
+    if (tail.empty()) {
+        return 0.0;
+    }
+    const std::string first(firstUnit(candidate));
+    const auto iter = byFirst_.find(first);
     if (iter == byFirst_.end()) {
         return 0.0;
     }
-    std::uint64_t best = 0;
+    double best = 0.0;
+    bool enough = false;
     for (const std::size_t index : iter->second) {
         const Row &row = rows_[index];
         if (!candidate.starts_with(row.next)) {
             continue;
         }
-        if (!contextMatches(previous, row.context0, row.context1)) {
+        if (!contextMatches(tail, row.context0, row.context1)) {
             continue;
         }
-        if (row.count > best) {
-            best = row.count;
-        }
+        enough = true;
+        const std::size_t level = wordLevel(row.context0, row.context1);
+        const auto totalIter =
+            contextTotals_.find(contextKey(row.context0, row.context1));
+        const double total =
+            totalIter == contextTotals_.end()
+                ? 1.0
+                : static_cast<double>(totalIter->second);
+        const double prob =
+            std::min(1.0, static_cast<double>(row.count) / total);
+        // 长者优先：长度独占 0.20 一档，四词封顶；同长度再比条件概率。
+        const double value =
+            0.15 + 0.20 * static_cast<double>(level) + 0.05 * prob;
+        best = std::max(best, value);
     }
-    if (best == 0) {
+    if (enough) {
+        return best;
+    }
+    // 词级 ngram 缺失时按字级兜底：上文末字 + 候选首字。
+    const auto chars =
+        charCounts_.find(lastUnits(tail, 1) + '\x1f' + first);
+    if (chars == charCounts_.end() || chars->second == 0) {
         return 0.0;
     }
-    // 次数 2 次起就已经是真实搭配；4 次封顶，避免高频虚词一家独大。
-    return std::min(1.0, static_cast<double>(best) / 4.0);
+    // 低于词级任何一档，避免字级压过词级。
+    return std::min(0.30, static_cast<double>(chars->second) / 10.0);
 }
 
 std::vector<std::pair<std::string, std::uint64_t>>
@@ -944,6 +1027,9 @@ void SessionTracker::noteActivity() {
     lastActivity_ = now();
     // 新按键之后，退格串要重新算起点。
     backspaceStart_.clear();
+    // 分次选词被新按键打断：已经拼出的前缀不再算同一次输入。
+    run_.parts = 0;
+    run_.keys.clear();
     // 距上次上屏已过 5 秒且中间没有退格：这段选择已经干净。
     settlePendingSelections(false);
 }
@@ -951,6 +1037,9 @@ void SessionTracker::noteActivity() {
 void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
     lastActivity_ = now();
+    // 退格回到拼装中的前缀上，这次拼装作废。
+    run_.parts = 0;
+    run_.keys.clear();
     // 退格打断本次选择：删缓冲也算，待定选择整批作废。
     dirtySelections();
     // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
@@ -1053,6 +1142,12 @@ std::vector<StrongSignal> SessionTracker::takeStrongSignals() {
     return out;
 }
 
+std::vector<AssemblySignal> SessionTracker::takeAssemblies() {
+    std::vector<AssemblySignal> out;
+    out.swap(assemblies_);
+    return out;
+}
+
 void SessionTracker::queueSelection(std::string_view pattern,
                                     std::string_view target,
                                     std::size_t count, std::size_t index) {
@@ -1102,6 +1197,45 @@ std::vector<CleanSelection> SessionTracker::takeCleanSelections() {
     std::vector<CleanSelection> out;
     out.swap(cleanSelections_);
     return out;
+}
+
+void SessionTracker::notePartial(const std::string &text,
+                                 const std::string &keys) {
+    if (text.empty()) {
+        return;
+    }
+    const auto current = now();
+    // 和 noteCommit 共用 run：相邻间隔超过门槛就另起一段。
+    if (!run_.active || current - run_.lastCommit >= kRunGap) {
+        run_ = Run{};
+        run_.active = true;
+        run_.id = nextRunId_++;
+    }
+    run_.lastCommit = current;
+    run_.text += text;
+    if (run_.keys.empty()) {
+        run_.keys = keys;
+        // 音节按整串记一次；后面几段不再重复追加。
+        const auto syllables = parseSyllables(keys);
+        if (syllables.empty()) {
+            run_.syllablesOk = false;
+        } else {
+            run_.syllables.insert(run_.syllables.end(), syllables.begin(),
+                                  syllables.end());
+        }
+    }
+    ++run_.parts;
+    lastActivity_ = current;
+}
+
+void SessionTracker::noteContext(std::string_view text) {
+    if (text.empty()) {
+        return;
+    }
+    contextText_.append(text);
+    if (unitCount(contextText_) > kContextTailUnits) {
+        contextText_ = lastUnits(contextText_, kContextTailUnits);
+    }
 }
 
 void SessionTracker::noteCommit(const std::string &text,
@@ -1168,16 +1302,28 @@ void SessionTracker::noteCommit(const std::string &text,
         run_.id = nextRunId_++;
         run_.lastCommit = current;
     }
+    // 分次上屏：run 里已记着前几段，这次是最后一段，整串到这里才齐。
+    const bool assembled = run_.parts > 0 && !run_.keys.empty();
+    const std::string partialText = run_.text;
     run_.lastCommit = current;
     run_.text += text;
     // 音节按每次上屏各自切分后追加。分两次上屏的 shi + jian
     // 仍是 shi/jian；若把按键串硬拼成 sjan 就再也切不开。
-    const auto syllables = parseSyllables(keys);
-    if (syllables.empty()) {
-        run_.syllablesOk = false;
-    } else {
-        run_.syllables.insert(run_.syllables.end(), syllables.begin(),
-                              syllables.end());
+    // 整串拼装的首段已在 notePartial 里记过整串音节，这里不再重复。
+    if (!assembled) {
+        const auto syllables = parseSyllables(keys);
+        if (syllables.empty()) {
+            run_.syllablesOk = false;
+        } else {
+            run_.syllables.insert(run_.syllables.end(), syllables.begin(),
+                                  syllables.end());
+        }
+    }
+    const std::string committed = assembled ? partialText + text : text;
+    // 上下文累积到会话尾巴里，标点截断在读的时候做。
+    contextText_.append(committed);
+    if (unitCount(contextText_) > kContextTailUnits) {
+        contextText_ = lastUnits(contextText_, kContextTailUnits);
     }
 
     SessionSignal selection;
@@ -1185,16 +1331,35 @@ void SessionTracker::noteCommit(const std::string &text,
     selection.source = kind;
     ranker_.observe(selection);
     // 同一串连着上屏同一个词，给半强度确认；换了词或换了串都不算。
-    ranker_.noteRepeat(keys, text);
+    if (!assembled) {
+        ranker_.noteRepeat(keys, text);
+    }
     // 干净的选择先挂成待定，不当场进全局权重。
-    if (info) {
+    if (info && !assembled) {
         queueSelection(keys, text, info->count, info->index);
+    }
+    if (assembled) {
+        const std::string pattern = run_.keys;
+        // 拼出的整串是比单次选词更强的信号：权重按重打算，同串置顶。
+        SessionSignal signal;
+        signal.kind = SignalKind::Selection;
+        signal.pattern = pattern;
+        signal.target = committed;
+        signal.confidence = kRetypeConfidence;
+        signal.source = SourceKind::Full;
+        ranker_.observe(signal);
+        ranker_.markRetyped(pattern, committed);
+        ranker_.noteRetype(pattern, committed);
+        assemblies_.push_back(AssemblySignal{pattern, committed});
+        run_.parts = 0;
+        run_.keys.clear();
+        run_.splitUsed = true;
     }
 
     emitSplit();
 
     lastCommitValid_ = true;
-    lastCommitText_ = text;
+    lastCommitText_ = committed;
     lastCommitAt_ = current;
     lastActivity_ = current;
 }
@@ -1245,8 +1410,11 @@ bool SessionTracker::emitSplit() {
 
 void SessionTracker::noteDelete(std::size_t count) {
     const auto current = now();
-    // 删掉刚上屏的字就是反悔，待定选择整批作废。
+    // 删掉刚上屏的字就是反悔，待定选择整批作废；
+    // 拼装到一半的前缀也不再算数。
     dirtySelections();
+    run_.parts = 0;
+    run_.keys.clear();
     if (deleteRun_ > 0 && current - lastDeleteAt_ > kRetractWindow) {
         deleteRun_ = 0;
     }
@@ -1275,6 +1443,7 @@ void SessionTracker::expireIfIdle() {
 void SessionTracker::reset() {
     ranker_.reset();
     strongSignals_.clear();
+    assemblies_.clear();
     // 失焦、切应用也会走到这里：待定选择在清会话前定案，
     // 已经作废的不在此列。cleanSelections_ 留到全局学习取走。
     settlePendingSelections(true);
@@ -1282,6 +1451,7 @@ void SessionTracker::reset() {
     // 下一天的第一次选择也要算新会话。
     sessionId_ = newSessionId();
     run_ = Run{};
+    contextText_.clear();
     abandoned_ = Abandoned{};
     backspaceStart_.clear();
     truncatedKeys_.clear();
