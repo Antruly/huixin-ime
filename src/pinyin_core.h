@@ -119,6 +119,15 @@ public:
     void setGlobalPromotion(GlobalPromotion promotion) {
         ranker_.setGlobalPromotion(std::move(promotion));
     }
+    /// 重打置顶有效时长（秒），透传给排序器；0 关闭。
+    /// 变了才让候选缓存失效：按键路径每键都会调它。
+    void setRetopSeconds(int seconds) {
+        if (ranker_.retopSeconds() == seconds) {
+            return;
+        }
+        ranker_.setRetopSeconds(seconds);
+        cacheValid_ = false;
+    }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
 

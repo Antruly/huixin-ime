@@ -209,3 +209,73 @@ case	干净学习-选第一条不记
 type	cs
 select	0
 expect-pending	0
+
+case	重打置顶-一次即顶
+type	yg
+backspace	2
+idle	500
+type	yg
+select	13
+idle	500
+type	yg
+expect-top1	因果
+expect-marks	●,
+expect-label	0
+
+case	重打置顶-不跨串
+type	yg
+backspace	2
+idle	500
+type	yg
+select	13
+idle	500
+type	yig
+expect-list	一个,一根,一共,一句,一改,乙肝,一股,一贯,衣柜,一过,一锅,一干,一国,义工,异国,一高,一,以,已,亦,yig
+
+case	重打置顶-同串换目标覆盖
+type	yg
+backspace	2
+idle	500
+type	yg
+select	13
+idle	500
+backspace	1
+type	yg
+select	1
+idle	500
+type	yg
+expect-top1	应该
+
+case	重打置顶-90 秒过期
+type	yg
+backspace	2
+idle	500
+type	yg
+select	13
+idle	89900
+type	yg
+expect-top1	因果
+idle	200
+type	yg
+expect-marks	,
+
+case	重打置顶-撤回也置顶
+type	yg
+select	4
+idle	500
+backspace	1
+type	yg
+select	13
+idle	500
+type	yg
+expect-top1	因果
+
+case	重打置顶-目标不在候选里不造词
+type	cs
+backspace	2
+idle	500
+type	cs
+select	7
+idle	400
+type	cs
+expect-top1	测试

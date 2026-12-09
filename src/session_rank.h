@@ -70,6 +70,11 @@ struct CleanSelection {
     std::uint64_t session = 0;
 };
 
+/// 重打置顶默认有效时长与可配置范围（秒）。0 关闭置顶，只走加权。
+inline constexpr int kRetopSecondsDefault = 90;
+inline constexpr int kRetopSecondsMin = 0;
+inline constexpr int kRetopSecondsMax = 600;
+
 /// 重排结果，baseIndex 指向基础列表。
 struct RankedIndex {
     std::size_t baseIndex = 0;
@@ -82,6 +87,8 @@ struct RankedIndex {
     double global = 0.0;
     /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
     double context = 0.0;
+    /// 本次重打置顶命中，展示层据此给第一条带 ●。
+    bool retop = false;
 };
 
 /// 全局权重查询：(pattern, target) → [0,1]。调用方保证值域，ranker 再夹一次。
@@ -205,6 +212,10 @@ public:
     void setGlobalWeight(double weight);
     double globalWeight() const { return globalWeight_; }
 
+    /// 重打置顶有效时长（秒）。0 表示关闭，只走加权。默认 90。
+    void setRetopSeconds(int seconds);
+    int retopSeconds() const { return retopSeconds_; }
+
     /// 有正向证据的候选条数。
     std::size_t evidenceCount() const;
 
@@ -215,6 +226,14 @@ public:
     bool wasRetyped(const std::string &text) const;
     bool wasRetyped(const std::string &pattern,
                     const std::string &text) const;
+
+    /// 重打意图：给 (pattern, text) 打会话级置顶标记，有效期内下次同串
+    /// 输入第一条强制是它。只认完全相同的串，不跨串、不跨词。
+    void noteRetype(const std::string &pattern, const std::string &text);
+    /// 该串当前有效的置顶目标；没有或过期返回空串。
+    std::string retopTarget(const std::string &pattern) const;
+    /// 未过期的置顶标记条数，probe 断言用。
+    std::size_t retopCount() const;
 
     /// 同串同词重复输入：给半强度正向证据，并记进同一张门。
     /// pattern 为空或 text 为空时不记。
@@ -249,12 +268,18 @@ private:
     ContextLookup contextLookup_;
     GlobalPromotion globalPromotion_;
     double globalWeight_ = kGlobalWeight;
+    int retopSeconds_ = kRetopSecondsDefault;
     std::unordered_map<std::string, Evidence> evidence_;
     /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。
     std::unordered_set<std::string> retyped_;
     /// 目标 → 重打它用的输入串。同文本换了串就不算重打。
     std::unordered_map<std::string, std::unordered_set<std::string>>
         retypedPatterns_;
+    /// 输入串 → (置顶目标, 设置时刻)。只对完全相同的串生效。
+    std::unordered_map<std::string,
+                       std::pair<std::string,
+                                 std::chrono::steady_clock::time_point>>
+        retop_;
     /// 输入串 → 本会话最近一次上屏的文本。同串同词再输入一次算确认。
     std::unordered_map<std::string, std::string> lastChoice_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;

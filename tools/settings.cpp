@@ -163,6 +163,20 @@ bool applyValue(huixin::HuixinConfig &config, const std::string &key,
         config.PageSize.setValue(value);
         return true;
     }
+    if (key == "RetopSeconds") {
+        int value = 0;
+        if (!huixin_cli::parseInt(raw, value)) {
+            reason = "RetopSeconds 必须是整数: " + raw;
+            return false;
+        }
+        if (value < huixin::kRetopSecondsMin ||
+            value > huixin::kRetopSecondsMax) {
+            reason = "RetopSeconds 必须在 0–600 之间: " + raw;
+            return false;
+        }
+        config.RetopSeconds.setValue(value);
+        return true;
+    }
     if (key == "Shuangpin") {
         if (raw == "none") {
             config.Shuangpin.setValue(huixin::ShuangpinScheme::none);
@@ -802,7 +816,7 @@ int selftest() {
         harness.check("Shuangpin 非法值", badScheme && badCase && goodScheme);
     }
 
-    // 5. list 含 13 项
+    // 5. list 含 14 项
     {
         std::ostringstream out;
         const int code = listConfig(conf, out);
@@ -839,8 +853,8 @@ int selftest() {
                 keysMatch = false;
             }
         }
-        harness.check("list 含 13 项",
-                      code == kExitOk && lines.size() == 14 && keysMatch &&
+        harness.check("list 含 14 项",
+                      code == kExitOk && lines.size() == 15 && keysMatch &&
                           complete && tips);
     }
 

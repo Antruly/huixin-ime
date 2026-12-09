@@ -751,6 +751,7 @@ void PinyinSession::rerank() const {
     }
     // 双轨只在同一 base 列表内调序：会话最优、通用最优、其余按基础顺序。
     // 两个最优相同或会话证据不够强时退回单轨。
+    // 重打置顶的目标就是会话最优，双轨照常给它 ●、给通用最优 ○。
     const std::size_t sessionBest = ranked_.front().baseIndex;
     const bool dual = dualTrack_ && sessionBest != 0 &&
                       ranked_.front().session > kDualMinSession;
@@ -812,6 +813,15 @@ void PinyinSession::rerank() const {
                               [this](std::size_t index) {
                                   return !base_[index].fuzzy;
                               });
+        // 置顶目标本身是模糊候选时，用户刚纠正的就是它，仍留在第一条。
+        if (!ranked_.empty() && ranked_.front().retop) {
+            const std::size_t target = ranked_.front().baseIndex;
+            const auto found = std::find(order.begin(), order.end(), target);
+            if (found != order.end() && found != order.begin()) {
+                order.erase(found);
+                order.insert(order.begin(), target);
+            }
+        }
     }
 
     // 标记只在这里定：单轨带标记的那条，双轨前两条。
@@ -828,6 +838,10 @@ void PinyinSession::rerank() const {
         mark(sessionBest, "●");
         mark(0, "○");
     } else if (!ranked_.empty() && ranked_.front().session > 0.0) {
+        mark(ranked_.front().baseIndex, "●");
+    }
+    // 重打置顶的第一条同样带 ●，与双轨的单轨标记一致。
+    if (!ranked_.empty() && ranked_.front().retop) {
         mark(ranked_.front().baseIndex, "●");
     }
 

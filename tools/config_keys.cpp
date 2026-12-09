@@ -42,11 +42,11 @@ bool parseBoolImpl(std::string_view text, bool &out, bool allowYesNo) {
 
 const std::vector<std::string> &configKeys() {
     static const std::vector<std::string> keys = {
-        "PageSize",      "DualTrack",       "Learning",
-        "EventLog",      "ClearLearning",   "Shuangpin",
-        "ShowFullPinyin", "Punctuation",    "Assoc",
-        "FuzzyZhiChiShi", "FuzzyNL",        "FuzzyNasal",
-        "Migration",
+        "PageSize",      "DualTrack",        "RetopSeconds",
+        "Learning",      "EventLog",         "ClearLearning",
+        "Shuangpin",     "ShowFullPinyin",   "Punctuation",
+        "Assoc",         "FuzzyZhiChiShi",   "FuzzyNL",
+        "FuzzyNasal",    "Migration",
     };
     return keys;
 }
@@ -114,6 +114,10 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
     }
     if (name == "PageSize") {
         out = std::to_string(config.PageSize.value());
+        return true;
+    }
+    if (name == "RetopSeconds") {
+        out = std::to_string(config.RetopSeconds.value());
         return true;
     }
     if (name == "Shuangpin") {

@@ -4,6 +4,7 @@
 case	默认值
 set	PageSize=5
 expect	PageSize=5
+expect	RetopSeconds=90
 expect	DualTrack=false
 expect	Learning=false
 expect	Migration=false
@@ -18,6 +19,7 @@ expect	Shuangpin=none
 expect	ShowFullPinyin=false
 missing
 expect	PageSize=5
+expect	RetopSeconds=90
 expect	DualTrack=false
 expect	Learning=false
 expect	Migration=false
@@ -68,6 +70,15 @@ set	PageSize=7
 expect	PageSize=7
 set	PageSize=-4
 expect	PageSize=3
+
+case	重打置顶时长夹取
+expect	RetopSeconds=90
+set	RetopSeconds=0
+expect	RetopSeconds=0
+set	RetopSeconds=1200
+expect	RetopSeconds=600
+set	RetopSeconds=-5
+expect	RetopSeconds=0
 
 case	学习开关
 set	Learning=true

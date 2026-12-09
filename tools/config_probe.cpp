@@ -270,10 +270,10 @@ private:
                 return;
             }
             const std::string rawValue = item.substr(equal + 1);
-            if (key == "PageSize") {
+            if (key == "PageSize" || key == "RetopSeconds") {
                 int number = 0;
                 if (!parseInt(rawValue, number)) {
-                    fail(result, "PageSize 不是整数: " + rawValue);
+                    fail(result, key + " 不是整数: " + rawValue);
                     return;
                 }
             }
@@ -296,7 +296,7 @@ private:
             }
             const std::string key = arg(1).substr(0, equal);
             std::string want = arg(1).substr(equal + 1);
-            if (huixin_cli::normalizeKey(key) != "pagesize") {
+            if (huixin_cli::isBoolKey(huixin_cli::canonicalKey(key))) {
                 bool flag = false;
                 if (parseBool(want, flag)) {
                     want = flag ? "true" : "false";
@@ -501,10 +501,10 @@ int main(int argc, char **argv) {
                 return kExitFail;
             }
             const std::string rawValue = item.substr(equal + 1);
-            if (key == "PageSize") {
+            if (key == "PageSize" || key == "RetopSeconds") {
                 int number = 0;
                 if (!parseInt(rawValue, number)) {
-                    std::cerr << "PageSize 不是整数: " << rawValue << '\n';
+                    std::cerr << key << " 不是整数: " << rawValue << '\n';
                     return kExitFail;
                 }
             }
