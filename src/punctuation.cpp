@@ -89,13 +89,30 @@ bool isAsciiAlnum(unsigned char ch) {
            (ch >= 'A' && ch <= 'Z');
 }
 
-/// 末尾整个词是 http / https / ws / wss。按长的先比。
+/// 只把 ASCII 大写转小写，别的字节原样返回。
+unsigned char asciiLower(unsigned char ch) {
+    return ch >= 'A' && ch <= 'Z' ? static_cast<unsigned char>(ch - 'A' + 'a')
+                                  : ch;
+}
+
+/// 末尾整个词是 http / https / ws / wss（大小写不敏感）。按长的先比。
 /// 前面紧挨着字母或数字的不算，免得把 news、myhttp 当协议。
 bool endsWithScheme(std::string_view previous) {
     constexpr std::string_view kSchemes[] = {"https", "http", "wss", "ws"};
     for (const auto scheme : kSchemes) {
-        if (previous.size() < scheme.size() ||
-            previous.substr(previous.size() - scheme.size()) != scheme) {
+        if (previous.size() < scheme.size()) {
+            continue;
+        }
+        const std::string_view tail =
+            previous.substr(previous.size() - scheme.size());
+        bool same = true;
+        for (std::size_t i = 0; i < scheme.size(); ++i) {
+            if (asciiLower(static_cast<unsigned char>(tail[i])) != scheme[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (!same) {
             continue;
         }
         if (previous.size() == scheme.size()) {
@@ -283,7 +300,9 @@ std::string punctuationScenario(const fcitx::Key &key,
     }
     const std::uint32_t last = lastChar(previous);
     if (asciiDigit(last)) {
-        if (sym == FcitxKey_period || sym == FcitxKey_comma) {
+        // 数字后面 `:` `;` 也半角：时间、编号。
+        if (sym == FcitxKey_period || sym == FcitxKey_comma ||
+            sym == FcitxKey_colon || sym == FcitxKey_semicolon) {
             return std::string("digit:") + keyChar;
         }
         return {};
