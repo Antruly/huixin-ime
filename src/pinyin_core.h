@@ -23,6 +23,13 @@ class PinyinIME;
 
 namespace huixin {
 
+/// 深度解码出的一条句子。text 是上屏文本，score 是解码器给的分。
+struct DeepItem {
+    std::string text;
+    double score = 0.0;
+    bool sentence = false;
+};
+
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:
@@ -197,6 +204,9 @@ private:
                     std::vector<Candidate> &out,
                     double *topScore = nullptr,
                     bool requireSyllables = true) const;
+    /// 解析类串的深度解码：直接调解码器取 n-best 句子。
+    /// 不动共享 IME 的状态；合法串不调用。
+    std::vector<DeepItem> deepDecode(const std::string &decodeKeys) const;
     /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
     /// 返回 false，调用方按全拼处理。
     std::string analyzeKeys() const;
