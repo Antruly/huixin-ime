@@ -217,6 +217,13 @@ target_compile_options(huixin-assoc-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-assoc-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 整串组装与多词上下文探针：分次选词、上下文长者优先与不污染。
+add_executable(huixin-assemble-probe tools/assemble_probe.cpp)
+target_link_libraries(huixin-assemble-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-assemble-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-assemble-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 表情/符号探针：读仓库 data/ 下的两张表，逐项断言命中、隔离与坏行。
 add_executable(huixin-emoji-probe tools/emoji_probe.cpp)
 target_link_libraries(huixin-emoji-probe PRIVATE huixin-core LibIME::Pinyin)

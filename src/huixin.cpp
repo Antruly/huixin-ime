@@ -376,7 +376,12 @@ void Engine::applyConfig() {
 
 void Engine::settleLearning(State *state) {
     if (!learner_) {
+        state->session()->tracker().takeAssemblies();
         return;
+    }
+    // 分次选词的整串：正常路径在每次上屏时已经入表，这里兜底清空。
+    for (const auto &assembly : state->session()->tracker().takeAssemblies()) {
+        learner_->noteAssembly(assembly.pattern, assembly.target);
     }
     auto signals = state->session()->tracker().takeStrongSignals();
     if (!signals.empty()) {
@@ -473,6 +478,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
         settleLearning(state);
     } else {
         state->session()->tracker().takeStrongSignals();
+        state->session()->tracker().takeAssemblies();
         // 密码框永远不留待定选择。
         state->session()->tracker().discardSelections();
     }
@@ -567,6 +573,11 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
                   corrected, sentence, origin);
     }
     if (learner_ && loggable(inputContext)) {
+        // 分次选词拼出的整串立即入表：同串下次输入第一条就是它。
+        for (const auto &assembly :
+             state->session()->tracker().takeAssemblies()) {
+            learner_->noteAssembly(assembly.pattern, assembly.target);
+        }
         // 上一次上屏的待定选择在这次上屏时已转正：取走记入权重。
         // 强信号仍等到会话结束再结算，这里只动弱信号。
         for (const auto &selection :
@@ -605,6 +616,9 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     if (!word.empty()) {
         inputContext->commitString(word);
         appendContextTail(state, word);
+        if (loggable(inputContext)) {
+            state->session()->tracker().noteContext(word);
+        }
     }
     if (logging && !word.empty()) {
         // 联想选择只记日志，不产学习信号。
@@ -990,6 +1004,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             if (hit) {
                 inputContext->commitString(hit->text);
                 appendContextTail(state, hit->text);
+                // 标点进上下文尾巴：后面的词只在断点之后取上文。
+                state->session()->tracker().noteContext(hit->text);
                 // 半角标点刚上屏：退格删掉它就记成这个场景要全角。
                 const bool halfwidth =
                     hit->text.size() == 1 &&
@@ -1128,6 +1144,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         const std::string pinyin = session->preedit();
         inputContext->commitString(raw);
         appendContextTail(state, raw);
+        if (loggable(inputContext)) {
+            state->session()->tracker().noteContext(raw);
+        }
         session->clear();
         updateUI(inputContext);
         // 先记日志再结束组句，ms 才按这次输入的起点算。
