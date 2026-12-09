@@ -94,6 +94,43 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
     return true;
 }
 
+/// contain 要求第 2 列文本出现在候选列表任意位置，且命中项带 correction=true。
+/// rank 回传命中位置，找不到时不动。
+bool checkContain(const std::vector<huixin::Candidate> &list,
+                  const std::string &text, std::size_t &rank) {
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text == text) {
+            rank = i;
+            return list[i].correction;
+        }
+    }
+    return false;
+}
+
+/// 第 2 列为 `-` 时不查纠正目标：候选必须非空，且至少有单字候选或
+/// 原串本身仍留在列表里（切不出音节的串由引擎原样垫在尾部）。
+bool checkSingle(const std::vector<huixin::Candidate> &list,
+                 const std::string &input) {
+    if (list.empty()) {
+        return false;
+    }
+    for (const auto &candidate : list) {
+        if (candidate.text == input) {
+            return true;
+        }
+        std::size_t chars = 0;
+        for (const char c : candidate.text) {
+            if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+                ++chars;
+            }
+        }
+        if (chars == 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
 int runKeys(huixin::PinyinCore &core, const std::string &keys) {
     auto session = makeSession(core, true);
     if (!session->available()) {
@@ -158,6 +195,26 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
             }
             ok = checkBaseline(repaired->candidates(), baseline->candidates());
             detail = ok ? "候选一致" : "候选不一致";
+        } else if (test.mode == "contain") {
+            // 第 2 列的目标文本只要出现在任一位置，且命中项是纠正项。
+            // 第 2 列为 `-` 时只查不崩、有逐字候选。
+            if (!repaired->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const auto &list = repaired->candidates();
+            if (test.correct == "-") {
+                ok = checkSingle(list, test.input);
+                detail = ok ? "non-empty 原串保留"
+                            : "为空或原串丢失";
+            } else {
+                std::size_t rank = 0;
+                ok = checkContain(list, test.correct, rank);
+                detail = ok ? "hit rank=" + std::to_string(rank)
+                            : "未命中或 correction!=true";
+            }
         } else {
             std::cout << "FAIL\t" << test.input << " -> " << test.correct
                       << "\t未知模式 " << test.mode << '\n';

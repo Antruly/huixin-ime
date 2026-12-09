@@ -49,7 +49,7 @@ FCITX_CONFIGURATION(
         fcitx::IntConstrain(kPageSizeMin, kPageSizeMax), {},
         fcitx::ToolTipAnnotation("每页候选数，取值 3–9，默认 5。")};
     ToolTipBool DualTrack{
-        this, "DualTrack", "双轨展示", false, {}, {},
+        this, "DualTrack", "双轨展示", true, {}, {},
         fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
                                  "出学习排序与原始顺序两条轨，默认 false。")};
     ToolTipInt RetopSeconds{
@@ -59,7 +59,7 @@ FCITX_CONFIGURATION(
             "重打置顶时长（秒），取值 0–600，默认 90。退格重打或撤回改选后，"
             "该串在此时长内第一条固定为改选的目标；0 关闭，只走加权。")};
     ToolTipBool Learning{
-        this, "Learning", "全局学习", false, {}, {},
+        this, "Learning", "全局学习", true, {}, {},
         fcitx::ToolTipAnnotation("全局学习，取值 true/false；打开后按你的"
                                  "退格、重选与撤回调整候选顺序，默认 false。")};
     ToolTipBool Migration{
@@ -68,7 +68,7 @@ FCITX_CONFIGURATION(
             "从现用输入法迁移，取值 true/false；打开后 "
             "huixin-settings migrate --apply 才会写入学习数据，默认 false。")};
     ToolTipBool EventLog{
-        this, "EventLog", "事件日志", false, {}, {},
+        this, "EventLog", "事件日志", true, {}, {},
         fcitx::ToolTipAnnotation("事件日志，取值 true/false；打开后把按键"
                                  "与选择写成 JSONL 便于回放，默认 false。")};
     ToolTipBool ClearLearning{
