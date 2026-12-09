@@ -333,3 +333,45 @@ miss=14 miss_parse=5 deep_rescue=6`、holdout `top1=0.884 top3=0.954 miss=10 dee
 
 预算：最多 80 轮，`./scripts/build.sh` 最多 3 次；第 40 轮前出可见名次，第 70 轮前文档落纸，第 80 轮硬停。
 
+## 审查意见（PR #222 打回，第 12 轮）
+
+`6927f49` 的工程项全过（审查在独立 worktree 复跑）：`./scripts/build.sh` 通过；`--cases` 20/20；
+perf p99 3.01–3.14 ms；deb 0.1.46、`check-deb` 29/29；基于 `14d5c04` 单提交、无夹带、
+`VERSION` 只动第三位、正文 `Refs #183`、无工具名。但本轮要求的那一件事没做：
+
+1. **代码与第 10 轮的 `f764391` 逐字节相同**。`git diff f764391 6927f49 -- src tools tests`
+   扣掉 main 上 b18 的重打置顶改动后一行不差，整份提交只多 `VERSION` 0.1.45→0.1.46。
+   `applyDeep()` 仍是段尾逐字槽（头文件注释原文「填进原串候选段尾部的逐字槽」），
+   第 11 轮要的落位改动没有发生。
+2. **收益项零变化**：full `miss=16 miss_parse=7`、holdout `miss=13`，与第 10 轮打回时相同；
+   `--cases` 名次 `lje` 23（不可见）、`smde` 16、`duoguimk` 17、`gogntogn` 19、`fangjlai` 17、
+   `fabyu` 19，0 条 ≤3。
+3. **`docs/verification/m9g.md` 连续第六轮缺失**，PR 文件列表里没有该文件。
+
+第 12 轮只有两种交付，二选一，不许再交同一份代码：
+
+**A. 落位做到**：6 条救回全部 <20，至少 1 条 ≤3；full/holdout 逐事件对比 0 变差、0 丢失；
+full `miss ≤14`、`miss_parse ≤5`（#183 原文，不许改数字）。
+
+**B. 判死**：用 `./scripts/build.sh` 与 full/holdout 两组 replay 说明「0 变差前提下 A 做不到」，
+把不可达的事实写进 `docs/verification/m9g.md` 的 `## 4. 结论`：哪几条做不到、卡在哪个约束、
+差多少。这是第 10 轮第 3 条给的出口，走 B 也算做完。
+
+无论 A/B，`docs/verification/m9g.md` 必须出现在 PR 文件列表里：`## 3. 原始输出` 按第 6 轮第 4 条
+列全，`## 4. 结论` 带 11 条矩阵（是否救回、名次、通道）。提交前自检两条：
+
+```bash
+git diff --name-only origin/main -- docs/verification/m9g.md   # 空输出 = 文档没交
+git diff origin/main -- src/pinyin_core.cpp                     # 空输出 = 代码没动
+```
+
+任一为空就不要提交，先补齐。审查侧本机实测（同一日志、同一 `build/m9-weights`）：
+full `commits=2811 top1=0.968 top3=0.995 miss=16 miss_parse=7 deep_rescue=4`、
+holdout `commits=545 top1=0.881 top3=0.963 miss=13 deep_rescue=2`。重跑不会让名次前移。
+
+`--session-probe` 在 main `14d5c04` 上就是 29/30（`重打置顶-不跨串`），不是本单引入的，
+不在本单范围，不要动它。
+
+预算：最多 60 轮，`./scripts/build.sh` 最多 3 次。第 30 轮前 A/B 定下来，第 50 轮前文档落纸，
+第 60 轮硬停。到点没定就按 B 收尾，把已得数据写进结论。
+
