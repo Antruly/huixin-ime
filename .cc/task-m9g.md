@@ -1,24 +1,35 @@
+# 任务：解析类 miss 的深度解码通道（task-m9g，Refs #183）
+
+约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。
+
 ## 背景
 
-M9 达标后（`docs/verification/m9.md`）唯一没动的召回缺口是 `miss=20`：`miss_parse=11`、`miss_dict=9`。
-`miss_parse` 的 11 条都是能看懂的真实敲错（缺元音、相邻键、重复键），却因为「严格切分不过就不解码」
-被整条丢掉。用户在真机上打错一个字母就整句没有候选，比排序错更伤体验。
+上一轮（12-09 12:00）跑满 200 轮、仓库零改动出队。不是代理偷懒：任务单的前提写错了。
+「解析不过就整条丢弃」不成立 —— `lje` 这类串一直在解码，缺的是目标没进前 20。按旧方向去放宽
+`splitValid()`，指标不会动。本轮按实测事实重写范围与门槛。
 
-这一单只做这一条：让解析类 miss 进纠错通道。不动排序权重、不动 UI。
+## 已核实事实
 
-## 实测基线（2026-12-09，main `590171e`，VERSION `0.1.41`）
-
-```
-$ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-    --mode full --weights-dir build/m9-weights
-commits=2811 top1=0.967 top3=0.995 mrr=0.982 avg_rank=0.052 miss=20
-miss_parse=11 miss_dict=9 miss_truncated=0
-raw=97 hit=97
-other=8 hit=3
-retype=189 retract=17
-```
-
-`HUIXIN_DEBUG_MISS=1` 打出的 11 条 `miss_parse`（键 → 目标）：
+- `src/pinyin_core.cpp:576` 主路径无条件调用 `context_->candidates()`，候选照常产生。
+  `./build/huixin-probe --keys lje` 实跑 12 条：`0 了 correction=true rule=delete source=le`、
+  `5 累计额`、`6 了解` … `source=lje`；目标 `了巨额` 不在前 20。
+- `decodeInto()` 的 `requireSyllables`（`src/pinyin_core.h:199` 默认 true，判定在
+  `src/pinyin_core.cpp:469`）只挡修正变体与双拼回退，主路径不走它。
+- 名额常量：`kMaxCandidates=20`（`:50`）、`kMaxDecodedVariants=2`（`:66`）、
+  `kPerVariantCandidates=5`（`:70`）、`kMaxRepairableKeys=16`（`:77`）。
+- `tools/replay.cpp:716` 的注释「解析口径与解码路径一致」与代码不符：`:721` 的 `miss_parse`
+  只是 `!Corrector::isValidPinyin(event.keys)` 的标签，不代表解码被跳过。
+- 基线实跑（12-09 12:20，main `858385c`，VERSION 0.1.41，`--mode full --weights-dir build/m9-weights`）：
+  `commits=2811 top1=2719(0.96727) top3=2798(0.99538) mrr=0.982 avg_rank=0.052 miss=20`；
+  `miss_parse=11 miss_dict=9 miss_truncated=0`，且没有 `miss_parse_decodable` 行 —— 11 条目标
+  连 `decodesTarget()`（`maxSentenceLength=35`）都取不到。留出 0.2：
+  `commits=545 top1=480(0.88073) top3=525(0.96330) miss=15 miss_parse=13`。
+- 门槛算术：top1 比率的分母是已定位 commit。救回 6 条后分母 2817，若救回条不在 rank 0，
+  `2719/2817=0.9652`，低于旧门槛 0.967。旧单「miss≤14 且 top1≥0.967」只在救回条全部落 rank 0
+  时才成立，实际做不到。本轮改成绝对命中数 + 比率下限。
+- 上一轮日志（`.cc/logs/cc-task-m9g.md-1209111502.log`）在仓库外试到：n-best 提到 64 能取回
+  7/11，名次 2–20。未入库，本单需在仓库内复测。
+- 11 条 `miss_parse`（键 → 目标），`HUIXIN_DEBUG_MISS=1` 打出：
 
 ```
 lje → 了巨额      sigjiao → 四个角   smde → 说明的
@@ -27,74 +38,66 @@ gogntogn → 个哦概念图哦功能  jaingquang → 景区昂
 fangjlai → 放假来   dygwei → 第一个为   fabyu → 发布于
 ```
 
-## 已核实事实
-
-- 严格切分在 `src/correction.cpp:171` `Corrector::isValidPinyin()`，实现是 `splitValid()`
-  （`src/correction.cpp:188`，逐音节可达性 DP，syllables() 查表）。过不了就 `false`。
-- 解码入口 `src/pinyin_core.cpp:459` `PinyinSession::decodeInto()`：
-  `if (requireSyllables && !Corrector::isValidPinyin(keys)) return;`——整串直接不解码。
-  同文件 `:494` `decodeFuzzy()` 也对变体做同样检查。
-- 纠错变体在 `src/correction.cpp:229` `Corrector::variants()`：规则有 delete / insert /
-  neighbor，`kMaxVariants=3`，且要求变体自己 `isValidPinyin`。`shouldRepair()`（`:214`）
-  在串长 <3 时禁用规则。
-- `splitValid()` 只做「真实音节拼起来」的判定，不含任何容错：缺一个字母（`sigjiao` 缺 `e`）、
-  多一个字母（`doujais`）、邻键（`jaingquang` 的 `a/i`）都判 false。
-- 修完必须不回退 M9 的硬指标，阈值见下。
-
 ## 要做
 
-1. 让解析类的串也能解码，而不是整条丢弃。至少覆盖三类敲错：漏打一个元音、多打一个字母、
-   相邻键替换。做法自选（放宽 `splitValid` 的可达性、或在 `decodeInto` 里用 `variants()`
-   的结果代替直接 return），但必须满足：
-   - 合法拼音串的解码路径与现在逐字节相同（`variants()` 已有「合法就不动」的底线，别破坏）；
-   - 命中纠错通道的候选要带现有标记，用户能看出这是补出来的；
-   - 单条按键的额外开销仍要满足 p99 ≤ 8 ms。
-2. 给纠错层补用例：在 `tests/correction/cases.tsv` 里追加行，覆盖上面 11 条中至少 6 条
-   （含 `sigjiao`、`doujais`、`jaingquang`），要求目标文本出现在候选里；再加 3 条
-   **故意不可能**的随机串，断言不崩、不只给逐字结果。已有行一行都不许改。
-3. 不改任何现有用例的期望值（`tests/` 下已有断言一律保持原样，只能新增）。
+1. `src/pinyin_core.cpp:522` 的 `candidates()` 末尾加一条深度解码通道：`!Corrector::isValidPinyin(decodeKeys)`
+   且键数 ≤ `kMaxRepairableKeys` 时，用独立 `PinyinContext`（`setMaxSentenceLength(35)` 量级）
+   重解一次；结果按文本去重后**追加**在现有候选之后，上限用新常量（名字写进源码）。
+   已有候选一条都不许挪位。
+2. 追加的候选带 `correction=true` 和明确的规则名（沿用 `Candidate` 现有的 rule 字符串体系，
+   新名字定义成常量），`source` 记用户实际敲的串。
+3. 合法串路径逐字节不变：`isValidPinyin(decodeKeys)` 为真的串不进新通道；`--cases` 的
+   `baseline` 用例必须继续逐条相同，`repair` 用例不得改期望。
+4. `tools/probe.cpp` 增加 `contain` 模式（第 3 列写 `contain`）：断言第 2 列文本出现在候选
+   列表任意位置，且命中项的 `correction` 为 true。`repair` / `baseline` 语义不动。
+5. `tests/correction/cases.tsv` 追加 ≥6 条 `contain`，其中 ≥4 条取自上面 11 条清单
+   （优先 `sigjiao` 缺元音、`jaingquang` 邻键、`doujais` 多打、`fabyu`）；另加 3 条不可能串
+   （如 `qwxz`、`bbbbbb`、`khgfj`）断言不崩、有逐字候选。已有行一条不改。
+6. `tools/replay.cpp:716` 的注释改成「miss_parse 是解析标签，不是解码开关」，并让
+   `miss_parse_decodable` 覆盖新通道，救回的条要在 replay 里看得见。
+7. `docs/verification/m9g.md` 的 `## 4. 结论` 给 11 条逐条矩阵：是否救回、名次、走哪条通道；
+   救不回的写类别（缩写 / 缺词 / 多字错）。纯首字母缩写允许救不回，但不许为它们写特判。
+8. `VERSION` 第三位 +1（0.1.41 → 0.1.42）。第二位不许动。
 
 ## 不许
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
-- 不针对评测集调参：不许把上面 11 条的具体键值写进权重表、typo 表或特判分支。
-  只许改通用的切分/纠错规则。
-- 不改 与本题无关的文件；不动 UI（`panel`、`settings`）。
-- 不降低任何现有阈值、不删用例。
-- 文档、注释、提交信息里不出现代理/IDE 工具名。
+- 不改排序权重、不动 UI（`panel`、`settings`）。
+- 不针对这 11 条的具体键值写特判，不进权重表、纠错表。
+- 不降低 `tests/` 现有断言，不删用例。
+- 不把仓库外原型当交付：第 60 轮前必须先在仓库内改文件并跑一次 `./scripts/build.sh`。
+- 文档、注释、提交信息里不出现代理/IDE 工具名；验收文档不写家目录点目录绝对路径。
 
-## 验收（原始输出贴进 `docs/verification/m9g.md` 的 `## 3. 原始输出`）
+## 交付物
 
-```bash
-./scripts/build.sh
-./build/huixin-probe --cases tests/correction/cases.tsv
-./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode base
-./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-    --mode full --weights-dir build/m9-weights
-./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-    --mode full --weights-dir build/m9-weights --holdout 0.2
-./build/huixin-session-probe --cases tests/session/cases.tsv
-./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3
-```
-
-门槛（相对上面基线，只许更好）：
+- 上述代码、`contain` 用例与注释修正。
+- `docs/verification/m9g.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节）：
+  - `./scripts/build.sh` 末尾 8 行；
+  - `./build/huixin-probe --cases tests/correction/cases.tsv` 的全部输出（含 total= 行）；
+  - `./build/huixin-probe --keys lje`、`sigjiao`、`doujais`、`jaingquang`、`fabyu` 各串前 25 行；
+  - `huixin-replay` base / full / holdout 三组 stats 原始行；
+  - `./build/huixin-session-probe --cases tests/session/cases.tsv`；
+  - `./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3`；
+  - `./scripts/build.sh --deb` 与 `scripts/check-deb.sh` 的 total= 行。
+- 改动前后 `--report` 逐行对比：原本已定位的 (keys,text) 名次不得变差；留出段同样核。
+- 门槛（相对上面基线，只许更好）：
 
 | 指标 | 要求 |
 |---|---|
-| full `miss` | ≤ 14（基线 20，至少要救回 6 条解析类） |
-| full `miss_parse` | ≤ 5（基线 11） |
-| full `top1` | ≥ 0.967（不许回退） |
-| full `top3` | ≥ 0.995 |
-| holdout `top1` | ≥ 0.881（不许回退） |
+| full `miss` | ≤ 16（至少救回 4 条） |
+| full `miss_parse` | ≤ 7 |
+| full top1 命中数 | ≥ 2719；比率 ≥ 0.965 |
+| full top3 命中数 | ≥ 2798；比率 ≥ 0.993 |
+| holdout top1 命中数 | ≥ 480；比率 ≥ 0.878 |
+| holdout `miss` | ≤ 15 |
 | session-probe | 15/15 |
 | p99 | ≤ 8 ms |
+| 阶段 #53 | top1 ≥ 0.85、top3 ≥ 0.95、avg_rank ≤ 0.35、miss ≤ 54，一项都不许回退 |
 
-`miss_dict`（词库缺口，如 `dinshi` → 但是）不在本单范围，数字不许变差即可。
+- `## 4. 结论` 逐条核对上表，并给 11 条矩阵。
 
 ## 预算
 
-- 最多 200 轮、`./scripts/build.sh` 最多 3 次（第 3 次仍不过就交半成品）。
-- 前 20 轮只读：`src/correction.cpp`、`src/correction.h`、`src/pinyin_core.cpp`
-  （只看 `decodeInto` / `decodeFuzzy` / 候选拼装），不要全仓乱翻。
-- 一单一个指标：只动召回，不顺手改排序打分。
-
+最多 160 轮，`./scripts/build.sh` 最多 3 次。前 40 轮只读与跑现有二进制；第 60 轮前必须有
+第一版仓库内改动并 build 一次；第 120 轮前 `contain` 用例全过。到预算没做完就停，把现状写进
+`## 4. 结论`，不硬撑。
