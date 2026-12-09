@@ -38,6 +38,15 @@
 - 收尾前自己查：`git ls-tree -r --name-only HEAD -- .cc/ | grep TEMPLATE` 在**提交之后**应命中。代理不能提交，所以改为在验收文档里写清楚：`git status --porcelain -- .cc` 必须列出 `?? .cc/TEMPLATE.md`（说明它是待提交的新文件，而不是被忽略）。
 - 任务单规定的 grep 若还只命中一处，就在 `## 3. 原始输出` 里照贴，并在 `## 4. 结论` 写明原因；不许把 `--untracked` 的版本当成交付证据顶替。
 
+## 审查意见（2026-12-09，PR #181 打回）
+
+PR #181 只提交了 `docs/DEVELOPMENT-PROCESS.md` 与 `docs/verification/cc-convention.md`，`.cc/TEMPLATE.md` 不在提交里：`git ls-tree -r --name-only HEAD -- .cc/ | grep TEMPLATE` 无输出，PR files 只有两个路径。任务第 2 条（新增模板）未完成，验收文档 `## 4. 结论` 第 4 条「模板真的能入库」与事实不符。调度器已在 #180 改为暂存时只剔运行态，本轮仍未带上，下一轮必须把「文件真的进了提交」当成交付的一部分。
+
+- 收尾时执行 `git add -N .cc/TEMPLATE.md`：只登记意图、不提交，作用是让新文件进入索引与 `git diff --stat`，调度器随后的 `git add -A` 不会漏掉它。
+- 验收文档 `## 3. 原始输出` 必须同时贴 `git status --porcelain -- .cc` 和 `git diff --stat origin/main`，两条都要出现 `.cc/TEMPLATE.md`。
+- `## 4. 结论` 只写已经发生的事实，不写「会随 PR 提交」这类推断；模板是否入库由审查在 PR 文件列表与 head commit 上复核。
+- 其余要求不变：第 8 节四小节、模板七节、预算与证据路径。
+
 ## 预算
 
 最多 40 轮，构建最多 1 次。
