@@ -109,8 +109,10 @@ private:
 
     /// 上屏完成后查联想，有候选就把它设成当前面板并返回 true。
     /// 配置关、密码框、表里没有候选都返回 false。
+    /// previous 是再上一次的上屏文本，与 text 一起从候选里剔除。
     bool startAssoc(fcitx::InputContext *inputContext, State *state,
-                    const std::string &text);
+                    const std::string &text,
+                    const std::string &previous = std::string());
 
     /// 把短语表按当前配置接到会话上；密码框传 allowed=false 关掉。
     /// 返回会话的短语表是否刚换过（候选缓存因此失效）。

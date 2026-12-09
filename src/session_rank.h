@@ -130,15 +130,28 @@ struct SessionBigram {
 };
 
 /// 联想候选上限。与设置页页大小无关，候选一条一行。
-constexpr std::size_t kAssocLimit = 5;
+/// 宁可少也不要重复，所以由 5 收到 3。
+constexpr std::size_t kAssocLimit = 3;
+
+/// 联想标记。只拼在候选序号后，不并入候选文本。
+inline constexpr std::string_view kAssocBadge = "↳";
+
+/// 数字选词键只到 5；再靠后的位置不编序号。
+inline constexpr std::size_t kCandidateKeyCount = 5;
+
+/// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1模`。
+/// index 是页内位置（从 0 起），超出数字选词范围时只留标记。
+std::string candidateLabel(std::size_t index, std::string_view badge);
 
 /// 上屏后按上文给下一词。先查最后一个字，命中不足再退到两个字；
 /// 全局表与会话历史合并，同词取最大次数，次数不足 2 的不出。
+/// exclude 里的词一律跳过（刚上屏、上一次上屏、当前上下文）。
 /// context 为空或表为空时返回空。
 std::vector<std::string>
 suggestAssoc(const BigramModel *model,
              const std::vector<SessionBigram> &history,
-             std::string_view context, std::size_t limit = kAssocLimit);
+             std::string_view context, std::size_t limit = kAssocLimit,
+             const std::vector<std::string> &exclude = {});
 
 /// 一条待重排的候选。
 struct RankItem {

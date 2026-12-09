@@ -9,8 +9,8 @@
 // 会话判定全部走 PinyinSession 里的同一套代码，这里只做脚本驱动与断言。
 //
 // 指令：type / backspace / select / enter / delete / idle / dual /
-//       expect-top1 / expect-list / expect-marks / expect-empty-evidence /
-//       expect-buffer / expect-commit。
+//       expect-top1 / expect-list / expect-marks / expect-label /
+//       expect-empty-evidence / expect-buffer / expect-commit。
 // select 与引擎一致：整段选完才清缓冲，只选了一部分就保留剩余拼音。
 // enter 模拟回车原样上屏。expect-commit 比对本用例累计上屏的文本，
 // expect-buffer 比对当前原始按键缓冲。
@@ -381,6 +381,34 @@ CaseResult runCase(const Case &testCase, bool trace,
             if (trace) {
                 std::cout << "  expect-marks\t" << wantText << "\tgot="
                           << gotText << '\n';
+            }
+        } else if (step.command == "expect-label") {
+            // 候选标签必须保留序号，标记只能拼在序号后。
+            std::size_t index = 0;
+            if (!parseNumber(step.argument, index)) {
+                fail("expect-label 参数不是数字: " + step.argument);
+                continue;
+            }
+            const auto &candidates = session->candidates();
+            std::string got;
+            if (index < candidates.size()) {
+                const std::size_t pageSize =
+                    static_cast<std::size_t>(session->pageSize());
+                got = huixin::candidateLabel(pageSize > 0 ? index % pageSize
+                                                          : index,
+                                             candidates[index].badge);
+            }
+            const bool hasDigit =
+                !got.empty() && got.front() >= '1' && got.front() <= '5';
+            // 标签一直打出来，便于验收直接比对。
+            std::cout << "label: index=" << index << " label=" << got
+                      << " digits=" << (hasDigit ? 1 : 0) << '\n';
+            if (!hasDigit) {
+                fail("expect-label 缺少序号: " + got);
+            }
+            if (trace) {
+                std::cout << "  expect-label\t" << index << "\tgot=" << got
+                          << '\n';
             }
         } else if (step.command == "expect-empty-evidence") {
             const auto count = session->tracker().evidenceCount();

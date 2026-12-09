@@ -388,19 +388,64 @@ collectAssoc(const BigramModel *model,
 
 } // namespace
 
+/// 标记收成一个字，序号列才放得下；未知标记原样保留。
+std::string_view compactBadge(std::string_view badge) {
+    if (badge == "联想") {
+        return kAssocBadge;
+    }
+    if (badge == "模糊") {
+        return "模";
+    }
+    if (badge == "短语") {
+        return "短";
+    }
+    if (badge == "表情") {
+        return "表";
+    }
+    if (badge == "符号") {
+        return "符";
+    }
+    return badge;
+}
+
+std::string candidateLabel(std::size_t index, std::string_view badge) {
+    // 数字键只到 5；再靠后的位置不显示序号，免得给出按不出来的数字。
+    std::string label;
+    if (index < kCandidateKeyCount) {
+        label = std::to_string(index + 1);
+    }
+    if (!badge.empty()) {
+        label.append(compactBadge(badge));
+    }
+    return label;
+}
+
 std::vector<std::string>
 suggestAssoc(const BigramModel *model,
              const std::vector<SessionBigram> &history,
-             std::string_view context, std::size_t limit) {
+             std::string_view context, std::size_t limit,
+             const std::vector<std::string> &exclude) {
     std::vector<std::string> out;
     if (context.empty() || limit == 0) {
         return out;
     }
     std::vector<std::string> seen;
+    const auto blocked = [&exclude, context](std::string_view word) {
+        // 上下文本身与调用方给的排除项都不再推。
+        if (word == context) {
+            return true;
+        }
+        return std::find(exclude.begin(), exclude.end(), word) !=
+               exclude.end();
+    };
     const auto take = [&](std::string_view ctx) {
         for (auto &item : collectAssoc(model, history, ctx)) {
             if (out.size() >= limit) {
                 return;
+            }
+            // 刚上屏的词、上一次上屏的词与上下文本身都不再推。
+            if (blocked(item.text)) {
+                continue;
             }
             if (std::find(seen.begin(), seen.end(), item.text) != seen.end()) {
                 continue;
