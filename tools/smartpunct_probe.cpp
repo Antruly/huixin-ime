@@ -61,6 +61,18 @@ struct Session {
         const auto hit = huixin::punctuationForKey(key, false, context);
         return hit ? hit->text : std::string("<none>");
     }
+
+    /// surroundingText 可见行版的按键：行级代码判定走这条。
+    std::string pressLine(const fcitx::Key &key, std::string_view previous,
+                          std::string_view line, bool hasLine = true) {
+        huixin::PunctuationContext context;
+        context.previous = previous;
+        context.line = line;
+        context.hasLine = hasLine;
+        context.smart = smart;
+        const auto hit = huixin::punctuationForKey(key, false, context);
+        return hit ? hit->text : std::string("<none>");
+    }
 };
 
 struct KeyName {
@@ -103,6 +115,19 @@ void expect(const std::string &label, std::string_view previous,
     const std::string prefix =
         label.empty() ? std::string() : " " + label;
     report("smart:" + prefix + " prev=" + std::string(previous) + " key=" +
+               std::string(keyName) + " out=" + out,
+           out == want);
+}
+
+/// 行级代码判定的断言：给 surroundingText 的可见行、尾巴与键，要得到的输出。
+/// line 为空表示客户端没给 surroundingText，走退化路径。
+void expectLine(const std::string &prefix, std::string_view line,
+                std::string_view keyName, std::string_view want,
+                Session &session, std::string_view previous = "") {
+    const fcitx::Key key(symOf(keyName));
+    const std::string out =
+        session.pressLine(key, previous, line, !line.empty());
+    report(prefix + " line=" + std::string(line) + " key=" +
                std::string(keyName) + " out=" + out,
            out == want);
 }
@@ -252,6 +277,55 @@ int main() {
         const fcitx::Key space(FcitxKey_space);
         huixin::appendTailKey(tail, space);
         report("smart: tail modifiers skipped value=" + tail, tail == ":");
+    }
+
+    // 行级代码判定：surroundingText 光标前这一行全是 ASCII 就按代码行，
+    // 八个键一律半角，不看尾巴。
+    {
+        Session code;
+        expectLine("code:", "int a = f(x", ";", ";", code);
+        expectLine("code:", "  if (x) {", "(", "(", code);
+        expectLine("code:", "int a = 1", ".", ".", code);
+        expectLine("code:", "  printf(\"%d\"", "(", "(", code);
+        expectLine("code:", "std::vector<int>", "]", "]", code);
+        expectLine("code:", "x = (a + b)", ",", ",", code);
+        // 空白缩进不影响；`?` `!` 不在八键表里，保持全角。
+        expectLine("code:", "\treturn x", ";", ";", code);
+        expectLine("code:", "a ? b", "?", "？", code);
+    }
+    // 行内有汉字 / 中文标点：不是代码行，回落到 b20 的尾巴规则。
+    // 行级判定只加不压：尾巴上是英文字母就给半角，是汉字才全角。
+    {
+        Session cjk;
+        expectLine("cjk:", "中文 int", ";", ";", cjk, "int");
+        expectLine("cjk:", "价格 3", ".", ".", cjk, "3");
+        expectLine("cjk:", "价格 3.1", ".", ".", cjk, "3.1");
+        expectLine("cjk:", "地址:https://x", ":", ":", cjk, "地址:https://x");
+        // 尾巴是汉字：b20 就是全角，不许被行级判定带成半角。
+        expectLine("cjk:", "中文", ";", "；", cjk, "中文");
+        // 中文行里的英文字母仍照 b20 走：`;` 半角，`(` 不在 letter 场景里，全角。
+        expectLine("cjk:", "中文，abc", ";", ";", cjk, "abc");
+        expectLine("cjk:", "中文 int", "(", "（", cjk, "int");
+    }
+    // 拿不到 surroundingText：退化为会话尾巴，空尾巴给全角，不崩不吞键。
+    {
+        Session plain;
+        const std::string out =
+            plain.pressLine(fcitx::Key(symOf(";")), "", "", false);
+        report(std::string("empty: no-surrounding key=; out=") + out,
+               out == "；");
+        const std::string fallback =
+            plain.pressLine(fcitx::Key(symOf(";")), "abc", "", false);
+        report("empty: fallback prev=abc key=; out=" + fallback,
+               fallback == ";");
+    }
+    // 开关关掉时与 b20 完全一致，不看行。
+    {
+        Session off;
+        off.smart = false;
+        const std::string out =
+            off.pressLine(fcitx::Key(symOf(";")), "", "int a = f(x");
+        report("off: code key=; out=" + out, out == "；");
     }
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
