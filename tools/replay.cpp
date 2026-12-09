@@ -713,7 +713,8 @@ Path pathOf(const Event &event) {
     return Path::Candidate;
 }
 
-/// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
+/// miss_parse 是解析标签，不是解码开关：切分不过的串照样解码，
+/// 目标没进候选才记 miss。宽口径解码（含深度通道）能取到目标的另计。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
                 const Event &event) {
     static const bool debug = std::getenv("HUIXIN_DEBUG_MISS") != nullptr;
@@ -1366,6 +1367,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
     auto clock = std::make_shared<VirtualClock>();
     huixin::PinyinSession session(core.ime(), &core.corrector(),
                                   clockOf(clock));
+    session.setDeepIme(core.deepIme());
     session.setLearningEnabled(true);
     if (learner) {
         session.setGlobalLookup([&learner](std::string_view pattern,

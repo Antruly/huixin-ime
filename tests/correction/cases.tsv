@@ -1,6 +1,8 @@
 # 输入<TAB>正确串<TAB>模式。`#` 开头是注释。
 # repair：输入串的候选 0 必须等于正确串的候选 0，且带 correction=true。
 # baseline：合法串的候选列表必须与关闭纠错时逐条相同。
+# contain：目标文本出现在候选任意位置，且命中项 correction=true。
+# present：目标文本出现在候选任意位置，不要求 correction；不可能串用它断言不崩。
 
 # 六类手滑
 dogn	dong	repair
@@ -16,3 +18,17 @@ shi	shi	baseline
 ni	ni	baseline
 hao	hao	baseline
 zhongguo	zhongguo	baseline
+
+# 深度通道：解析不过的串换大 n-best 再解，目标补在候选末尾
+lje	了巨额	contain
+smde	说明的	contain
+duoguimk	多轨模块	contain
+gogntogn	个哦概念图哦功能	contain
+fangjlai	放假来	contain
+fabyu	发布于	contain
+
+# 不可能串：不崩，至少给出逐字候选
+qwxz	前	present
+bbbbbb	不	present
+khgfj	可	present
+

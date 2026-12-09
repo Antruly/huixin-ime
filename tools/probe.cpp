@@ -1,6 +1,6 @@
 // huixin-probe：命令行验收工具。
 //   --keys <串>   打印该串的候选
-//   --cases <tsv> 批量跑 repair / baseline 用例
+//   --cases <tsv> 批量跑 repair / baseline / contain / present 用例
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 
 #include "../src/correction.h"
@@ -64,8 +64,10 @@ struct Case {
 /// 用例之间不共享缓冲，每条都新建会话；corrector 为空即关闭纠错。
 [[nodiscard]] std::unique_ptr<huixin::PinyinSession>
 makeSession(huixin::PinyinCore &core, bool withCorrection) {
-    return std::make_unique<huixin::PinyinSession>(
+    auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), withCorrection ? &core.corrector() : nullptr);
+    session->setDeepIme(core.deepIme());
+    return session;
 }
 
 /// repair 要求 top1 等于正确串的 top1，且带 correction=true。
@@ -92,6 +94,32 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
         }
     }
     return true;
+}
+
+/// contain 要求目标文本出现在候选任意位置，且命中项带 correction=true。
+/// 返回名次；没命中返回 -1。corrected 回传命中项的纠错标记。
+long checkContain(const std::vector<huixin::Candidate> &list,
+                  const std::string &text, bool &corrected) {
+    corrected = false;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text == text) {
+            corrected = list[i].correction;
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+/// present 只要求目标文本出现在候选任意位置，不要求 correction。
+/// 用于不可能串：断言不崩、至少给出逐字候选。返回名次，没命中返回 -1。
+long checkPresent(const std::vector<huixin::Candidate> &list,
+                  const std::string &text) {
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text == text) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
 }
 
 int runKeys(huixin::PinyinCore &core, const std::string &keys) {
@@ -158,6 +186,35 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
             }
             ok = checkBaseline(repaired->candidates(), baseline->candidates());
             detail = ok ? "候选一致" : "候选不一致";
+        } else if (test.mode == "contain") {
+            if (!repaired->type(test.input) || !baseline->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            bool corrected = false;
+            const long rank =
+                checkContain(repaired->candidates(), test.correct, corrected);
+            ok = rank >= 0 && corrected;
+            if (rank < 0) {
+                detail = "未命中";
+            } else if (!corrected) {
+                detail = "命中但 correction=false";
+            } else {
+                detail = "命中 rank=" + std::to_string(rank);
+            }
+        } else if (test.mode == "present") {
+            if (!repaired->type(test.input) || !baseline->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const long rank = checkPresent(repaired->candidates(),
+                                           test.correct);
+            ok = rank >= 0;
+            detail = ok ? "命中 rank=" + std::to_string(rank) : "未命中";
         } else {
             std::cout << "FAIL\t" << test.input << " -> " << test.correct
                       << "\t未知模式 " << test.mode << '\n';

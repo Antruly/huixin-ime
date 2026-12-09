@@ -76,6 +76,18 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 解析不过的串走深度通道时，独立解码器的 n-best 用这个值。
+/// 默认名额只够一页，目标常排在现有候选之后。
+constexpr std::size_t kDeepNBest = 96;
+
+/// 深度通道一次最多追加几条候选：一页。再多就是把整句拼接结果堆进候选，
+/// 主候选的分母也跟着变大。
+constexpr std::size_t kMaxDeepCandidates = 9;
+
+/// 深度通道候选的规则名，与 typo / swap / delete / insert / neighbor 同属
+/// 候选的 rule 字符串。
+constexpr const char *kDeepRuleName = "deep";
+
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
@@ -183,6 +195,21 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
                                                    std::move(model));
         FCITX_INFO() << "拼音词库: " << dictPath << " 语言模型: "
                      << (modelPath.empty() ? "libime 默认" : modelPath);
+        // 深度通道单独一份解码器：抬 n-best 会清空共用解码器上的所有缓冲。
+        // 语言模型文件按共享指针传进去，不重复占一份大表。
+        try {
+            auto deepDict = std::make_unique<libime::PinyinDictionary>();
+            deepDict->load(libime::PinyinDictionary::SystemDict,
+                           dictPath.c_str(), libime::PinyinDictFormat::Binary);
+            auto deepModel = std::make_unique<libime::UserLanguageModel>(
+                ime_->model()->languageModelFile());
+            deepIme_ = std::make_shared<libime::PinyinIME>(
+                std::move(deepDict), std::move(deepModel));
+            deepIme_->setNBest(kDeepNBest);
+        } catch (const std::exception &e) {
+            FCITX_WARN() << "深度解码器建不起来，深度通道关闭: " << e.what();
+            deepIme_.reset();
+        }
     } catch (const std::exception &e) {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
         ime_.reset();
@@ -486,6 +513,29 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     }
 }
 
+std::vector<Candidate>
+PinyinSession::deepDecode(const std::string &decodeKeys,
+                          std::size_t limit) const {
+    std::vector<Candidate> out;
+    if (!deepIme_ || decodeKeys.empty()) {
+        return out;
+    }
+    libime::PinyinContext deep(deepIme_.get());
+    deep.setMaxSentenceLength(35);
+    if (!deep.type(decodeKeys)) {
+        return out;
+    }
+    const auto &results = deep.candidates();
+    const std::size_t take = std::min(results.size(), limit);
+    out.reserve(take);
+    for (std::size_t i = 0; i < take; ++i) {
+        out.push_back(Candidate{results[i].toString(), true,
+                                results[i].size() > 1, kDeepRuleName, keys_,
+                                {}});
+    }
+    return out;
+}
+
 void PinyinSession::decodeFuzzy(const std::string &variant,
                                 std::unordered_set<std::string> &textSeen,
                                 std::unordered_set<std::string> &keySeen,
@@ -541,6 +591,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 双拼时原始键要还原成音节串再交给 libime；未配置双拼时
         // decodeKeys 就是 keys_，下面每一处都退化成旧行为。
         const std::string decodeKeys = converts() ? converted_ : keys_;
+
+        // 解析不过的串默认只出得起一页候选，目标常落在 n-best 深处。
+        // 深度通道用独立解码器，不碰当前缓冲；已有候选一条都不挪位。
+        std::vector<Candidate> deep;
+        if (!decodeKeys.empty() &&
+            decodeKeys.size() <= kMaxRepairableKeys &&
+            !Corrector::isValidPinyin(decodeKeys)) {
+            deep = deepDecode(decodeKeys, kMaxDeepCandidates);
+        }
 
         // 合法串不修；只有不合法或命中敲错表才进修键。
         if (corrector_ && decodeKeys.size() <= kMaxRepairableKeys &&
@@ -728,6 +787,28 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         if (!whole.empty()) {
             insertWhole(whole);
+        }
+        // 深度通道接在最后：现有候选一条都不挪位，只往后追加。
+        if (!deep.empty()) {
+            // 学习关闭时 rankScores() 本来就是空的，这里跟着保持一致。
+            const bool scoresAligned = ranked_.size() == cache_.size();
+            std::unordered_set<std::string> deepSeen;
+            deepSeen.reserve(cache_.size());
+            for (const auto &candidate : cache_) {
+                deepSeen.insert(candidate.text);
+            }
+            for (auto &candidate : deep) {
+                if (!deepSeen.insert(candidate.text).second) {
+                    continue;
+                }
+                cache_.push_back(std::move(candidate));
+                originIndex_.push_back(kCorrectionItem);
+                if (scoresAligned) {
+                    RankedIndex score;
+                    score.baseIndex = cache_.size() - 1;
+                    ranked_.push_back(score);
+                }
+            }
         }
     }
     return cache_;
@@ -938,6 +1019,18 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
     };
     if (decodeHas(converts() ? converted_ : keys_)) {
         return true;
+    }
+    // 深度通道：解析不过的串用独立解码器的大 n-best 再解一遍。
+    // 这里取满 n-best，比候选列表追加的一页更深：命中的说明名额不够，
+    // 没命中的才是真的解不出来。
+    const std::string decodeKeys = converts() ? converted_ : keys_;
+    if (!decodeKeys.empty() && decodeKeys.size() <= kMaxRepairableKeys &&
+        !Corrector::isValidPinyin(decodeKeys)) {
+        for (const auto &candidate : deepDecode(decodeKeys, kDeepNBest)) {
+            if (candidate.text == target) {
+                return true;
+            }
+        }
     }
     if (converts()) {
         // 双拼原始键也当简拼试一遍，与候选列表的补充路径一致。

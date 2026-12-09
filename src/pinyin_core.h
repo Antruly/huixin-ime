@@ -37,6 +37,9 @@ public:
     /// 词库或语言模型缺一个就返回 false，此时按键原样交给应用。
     bool available() const { return ime_ != nullptr; }
     std::shared_ptr<libime::PinyinIME> ime() const { return ime_; }
+    /// 深度通道专用解码器：与 ime() 共用语言模型文件，但 n-best 单独调大。
+    /// 共用一份解码器会在抬 n-best 时清掉别的输入框缓冲，所以必须分开。
+    std::shared_ptr<libime::PinyinIME> deepIme() const { return deepIme_; }
     const Corrector &corrector() const { return corrector_; }
 
     /// 读敲错表，接 libime 的 Qwerty 纠错档。
@@ -55,6 +58,7 @@ private:
     /// 数据根目录；空表示按环境变量现取。
     std::string dataRoot_;
     std::shared_ptr<libime::PinyinIME> ime_;
+    std::shared_ptr<libime::PinyinIME> deepIme_;
     Corrector corrector_;
     std::shared_ptr<const BigramModel> bigram_;
     EmojiTable emoji_;
@@ -79,6 +83,14 @@ public:
     bool backspace();
     void clear();
 
+    /// 深度解码器；为空时深度通道不启用（默认空，引擎会设）。
+    void setDeepIme(std::shared_ptr<libime::PinyinIME> ime) {
+        deepIme_ = std::move(ime);
+    }
+    const std::shared_ptr<libime::PinyinIME> &deepIme() const {
+        return deepIme_;
+    }
+
     /// 原始按键串（只有 a–z），日志的 keys 字段。
     const std::string &keys() const { return keys_; }
 
@@ -96,7 +108,8 @@ public:
     const std::vector<CorrectionVariant> &variants() const { return variants_; }
 
     /// 诊断用：目标是否在不设候选上限的解码结果里。
-    /// 会按配对的修键规则再解一遍，不改当前缓存。replay 的 miss 分桶用。
+    /// 解析不过的串也按深度通道的大 n-best 再看一遍，不改当前缓存。
+    /// replay 的 miss 分桶用。
     bool decodesTarget(std::string_view target) const;
 
     /// 会话信号采集与排序器。证据只在内存，随会话清空。
@@ -197,6 +210,10 @@ private:
                     std::vector<Candidate> &out,
                     double *topScore = nullptr,
                     bool requireSyllables = true) const;
+    /// 解析不过的串按更大的 n-best 再解一遍，结果带 correction 与 deep 规则名。
+    /// limit 是取几条：候选列表只追加一页，诊断要看满 n-best。
+    std::vector<Candidate> deepDecode(const std::string &decodeKeys,
+                                      std::size_t limit) const;
     /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
     /// 返回 false，调用方按全拼处理。
     std::string analyzeKeys() const;
@@ -221,6 +238,7 @@ private:
     void insertWhole(const std::vector<Candidate> &whole) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
+    std::shared_ptr<libime::PinyinIME> deepIme_;
     const Corrector *corrector_ = nullptr;
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;

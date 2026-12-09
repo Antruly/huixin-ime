@@ -207,6 +207,7 @@ RoundResult runRound(const std::vector<std::string> &commits,
     for (const auto &keys : commits) {
         auto session = std::make_unique<huixin::PinyinSession>(
             core.ime(), &core.corrector());
+        session->setDeepIme(core.deepIme());
         if (!session->available()) {
             // main 里已检查过 core；走到这里说明会话本身建不起来。
             result.commits = 0;

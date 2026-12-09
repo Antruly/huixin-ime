@@ -162,6 +162,7 @@ private:
 State::State(PinyinCore *core, bool dualTrack, int pageSize)
     : session_(std::make_unique<PinyinSession>(core->ime(),
                                                &core->corrector())) {
+    session_->setDeepIme(core->deepIme());
     session_->setDualTrack(dualTrack);
     session_->setPageSize(pageSize);
     // 表情/符号表全进程一份，只在启动时读盘。

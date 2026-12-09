@@ -192,6 +192,7 @@ CaseResult runCase(const Case &testCase, bool trace,
     auto clock = std::make_shared<VirtualClock>();
     auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), &core.corrector(), clockOf(clock));
+    session->setDeepIme(core.deepIme());
     session->setLearningEnabled(true);
     session->setDualTrack(defaultDual);
     if (!session->available()) {
