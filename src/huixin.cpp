@@ -339,19 +339,27 @@ void Engine::settleLearning(State *state) {
         return;
     }
     auto signals = state->session()->tracker().takeStrongSignals();
-    if (signals.empty()) {
-        return;
+    if (!signals.empty()) {
+        std::vector<LearnedEdge> edges;
+        edges.reserve(signals.size());
+        for (const auto &signal : signals) {
+            LearnedEdge edge;
+            edge.pattern = signal.pattern;
+            edge.target = signal.target;
+            edge.source = signal.source;
+            edges.push_back(std::move(edge));
+        }
+        learner_->endSession(edges);
     }
-    std::vector<LearnedEdge> edges;
-    edges.reserve(signals.size());
-    for (const auto &signal : signals) {
-        LearnedEdge edge;
-        edge.pattern = signal.pattern;
-        edge.target = signal.target;
-        edge.source = signal.source;
-        edges.push_back(std::move(edge));
+    // 干净的选择单独走弱信号：立即入表，每次增量按 1/sqrt(n) 收缩。
+    for (const auto &selection :
+         state->session()->tracker().takeCleanSelections()) {
+        WeakSelection weak;
+        weak.pattern = selection.pattern;
+        weak.target = selection.target;
+        weak.session = selection.session;
+        learner_->noteSelection(weak);
     }
-    learner_->endSession(edges);
 }
 
 void Engine::activate(const fcitx::InputMethodEntry &,

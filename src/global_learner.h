@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -31,6 +32,10 @@ struct LearnConfig {
     std::size_t weakSessions = 3;
     double minConfidence = 0.6;
     double halfLifeDays = 30.0;
+    /// 一次普通选择的起始增量；每多一次按 1/sqrt(n) 收缩。
+    double etaSelect = 0.004;
+    /// 每个 keys 下最多保留几个选择目标。
+    std::size_t maxTargetsPerPattern = 8;
 };
 
 /// 一条会话信号。pattern 是当次解码用的键串。
@@ -38,6 +43,14 @@ struct LearnedEdge {
     std::string pattern;
     std::string target;
     std::string source; // retract / split / retype
+};
+
+/// 一次干净的选择。弱信号，按次数累计，跨会话同一个 session 只算一次。
+struct WeakSelection {
+    std::string pattern;
+    std::string target;
+    /// 会话序号，用来判断是不是同一个会话里的多次选择。
+    std::uint64_t session = 0;
 };
 
 /// 一条已学到的权重，probe 断言用。
@@ -83,6 +96,9 @@ public:
 
     /// 结算本会话：每 (pattern,target) 每会话只计 1，过阈值才写。
     void endSession(const std::vector<LearnedEdge> &edges);
+    /// 一条干净的选择，立即按 1/sqrt(n) 计权重。
+    /// 同一会话里同一 (pattern,target) 只算一次，防止一次输入刷分。
+    void noteSelection(const WeakSelection &selection);
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -116,6 +132,12 @@ private:
         std::chrono::system_clock::time_point last{};
         /// 上次衰减到的时刻；不落盘，读盘时等于 last。
         std::chrono::system_clock::time_point decayedAt{};
+        /// 选择信号的累计次数，1/sqrt(n) 用它。强信号不计。
+        std::size_t picks = 0;
+        /// 上次计入的会话序号；同一会话重复选择不再加增量。
+        std::uint64_t lastSession = 0;
+        /// 是否已有会话序号（读盘时无法知道，按未计过处理）。
+        bool hasSession = false;
     };
 
     std::chrono::system_clock::time_point currentTime() const;
@@ -126,6 +148,7 @@ private:
     bool writeFile(const std::string &text);
     void writeNow();
     void applyCapLocked();
+    void applyPatternCapLocked();
     void rebuildIndexLocked();
     void requestWriteLocked();
     bool hasRowsLocked() const;

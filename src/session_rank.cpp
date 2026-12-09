@@ -4,6 +4,7 @@
 #include <libime/pinyin/pinyinencoder.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <exception>
@@ -40,6 +41,8 @@ constexpr auto kRetypeWindow = std::chrono::seconds(3);
 constexpr auto kRunGap = std::chrono::seconds(3);
 /// 放弃的串保留多久还能配到后续上屏。
 constexpr auto kAbandonWindow = std::chrono::seconds(20);
+/// 待定选择在这么久没被退格打断后转正。
+constexpr auto kSelectionSettle = std::chrono::seconds(5);
 /// 会话空闲上限。
 constexpr auto kSessionIdle = std::chrono::minutes(5);
 /// 连续删除超过这么多字就结束会话。
@@ -784,8 +787,21 @@ void SessionRanker::reset() {
     sourceTotal_ = 0;
 }
 
+namespace {
+
+/// 全局单调的会话序号。跟踪器每开一段会话取一个新号，
+/// 全局学习用「会话 + 目标」去重，不同 app 的跟踪器不会撞号。
+std::atomic<std::uint64_t> nextSessionId{0};
+
+std::uint64_t newSessionId() {
+    return ++nextSessionId;
+}
+
+} // namespace
+
 SessionTracker::SessionTracker(SessionRanker &ranker, SessionClock clock)
-    : ranker_(ranker), clock_(std::move(clock)), lastActivity_(now()) {}
+    : ranker_(ranker), clock_(std::move(clock)),
+      sessionId_(newSessionId()), lastActivity_(now()) {}
 
 std::chrono::steady_clock::time_point SessionTracker::now() const {
     return clock_ ? clock_() : std::chrono::steady_clock::now();
@@ -813,11 +829,57 @@ void SessionTracker::noteActivity() {
     lastActivity_ = now();
     // 新按键之后，退格串要重新算起点。
     backspaceStart_.clear();
+    // 距上次上屏超过 5 秒没有再退格，那段选择已经干净，可以转正。
+    if (!pendingSelections_.empty() &&
+        now() - pendingSince_ >= kSelectionSettle) {
+        settlePendingSelections(true);
+    }
+}
+
+void SessionTracker::settlePendingSelections(bool force) {
+    if (!force && !pendingSelections_.empty() &&
+        now() - pendingSince_ < kSelectionSettle) {
+        // 还没过 5 秒：先记着，不退。
+        return;
+    }
+    // 走到这里说明没有退格 / 删除打断（打断时已经清空），整段转正。
+    for (auto &selection : pendingSelections_) {
+        selection.session = sessionId_;
+        cleanSelections_.push_back(std::move(selection));
+    }
+    pendingSelections_.clear();
+}
+
+void SessionTracker::dirtySelections() {
+    // 退格、删除、改选：这一段不再算干净，整批作废。
+    pendingSelections_.clear();
+}
+
+void SessionTracker::queueSelection(const std::string &pattern,
+                                    const std::string &target,
+                                    std::size_t count, std::size_t index) {
+    if (pattern.empty() || target.empty()) {
+        return;
+    }
+    // 候选只有一条时没得选；选了第 1 条是默认，没有信息量。
+    if (count < 2 || index == 0) {
+        return;
+    }
+    if (pendingSelections_.empty()) {
+        pendingSince_ = now();
+    }
+    CleanSelection selection;
+    selection.pattern = pattern;
+    selection.target = target;
+    selection.session = sessionId_;
+    pendingSelections_.push_back(std::move(selection));
 }
 
 void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
     lastActivity_ = now();
+    // 退格打断本次选择：删缓冲与删已上屏都算，待定选择整批作废。
+    dirtySelections();
     // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
     // 计数是噪声指标；剩下的串记下来，紧接着上屏才算退格重打。
     if (oldKeys.size() > newKeys.size() &&
@@ -847,6 +909,8 @@ void SessionTracker::noteBackspace(std::string_view oldKeys,
 
 void SessionTracker::noteAbandon() {
     lastActivity_ = now();
+    // 放弃缓冲也是打断：这一段的选择不算干净。
+    dirtySelections();
     if (!backspaceStart_.empty()) {
         abandoned_.valid = true;
         abandoned_.keys = backspaceStart_;
@@ -911,10 +975,21 @@ std::vector<StrongSignal> SessionTracker::takeStrongSignals() {
     return out;
 }
 
+std::vector<CleanSelection> SessionTracker::takeCleanSelections() {
+    settlePendingSelections(true);
+    std::vector<CleanSelection> out;
+    out.swap(cleanSelections_);
+    return out;
+}
+
 void SessionTracker::noteCommit(const std::string &text,
-                                const std::string &keys, SourceKind kind) {
+                                const std::string &keys, SourceKind kind,
+                                const SelectionInfo *info) {
     const auto current = now();
     backspaceStart_.clear();
+    // 上一次上屏的待定选择，到这次上屏就定案：中间没有退格 / 删除，算干净。
+    // 有退格 / 删除时 pending 早已被清空，这里只会看到干净的。
+    settlePendingSelections(true);
 
     // 撤回重选：上屏后 5s 内删掉并改选别的词。
     if (retractPending_ && lastCommitValid_ &&
@@ -989,6 +1064,10 @@ void SessionTracker::noteCommit(const std::string &text,
     ranker_.observe(selection);
     // 同一串连着上屏同一个词，给半强度确认；换了词或换了串都不算。
     ranker_.noteRepeat(keys, text);
+    // 干净的选择先挂成待定，别急着进全局权重。
+    if (info) {
+        queueSelection(keys, text, info->count, info->index);
+    }
 
     emitSplit();
 
@@ -1044,6 +1123,8 @@ bool SessionTracker::emitSplit() {
 
 void SessionTracker::noteDelete(std::size_t count) {
     const auto current = now();
+    // 删掉刚上屏的字就是「本次选择不算」，先把待定选择作废。
+    dirtySelections();
     if (deleteRun_ > 0 && current - lastDeleteAt_ > kRetractWindow) {
         deleteRun_ = 0;
     }
@@ -1063,6 +1144,8 @@ void SessionTracker::noteDelete(std::size_t count) {
 
 void SessionTracker::expireIfIdle() {
     if (now() - lastActivity_ >= kSessionIdle) {
+        // 会话结束：没被打断的待定选择一并转正，再清会话证据。
+        settlePendingSelections(true);
         reset();
     }
 }
@@ -1070,6 +1153,10 @@ void SessionTracker::expireIfIdle() {
 void SessionTracker::reset() {
     ranker_.reset();
     strongSignals_.clear();
+    // 会话收尾：够格的待定选择转正，干净的移到 cleanSelections_，
+    // 等全局学习取走。reset 本身不清 cleanSelections_。
+    settlePendingSelections(true);
+    pendingSince_ = {};
     run_ = Run{};
     abandoned_ = Abandoned{};
     backspaceStart_.clear();

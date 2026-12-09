@@ -62,6 +62,13 @@ struct StrongSignal {
     std::string source;
 };
 
+/// 一条已经转正的选择。弱信号，进全局权重。
+struct CleanSelection {
+    std::string pattern;
+    std::string target;
+    /// 会话序号；全局学习同一会话同一对只计一次。
+    std::uint64_t session = 0;
+};
 /// 重排结果，baseIndex 指向基础列表。
 struct RankedIndex {
     std::size_t baseIndex = 0;
@@ -159,6 +166,13 @@ struct RankItem {
     SourceKind source = SourceKind::Full;
 };
 
+/// 上屏时随 text 带上来的候选取值信息。
+/// count 是当次候选条数，index 是选中的页内位置。
+struct SelectionInfo {
+    std::size_t count = 0;
+    std::size_t index = 0;
+};
+
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
 class SessionRanker {
 public:
@@ -247,11 +261,13 @@ public:
     /// 缓冲被放弃（Esc、切走），把退格前的串记为 abandoned。
     void noteAbandon();
     /// 上屏时调用。keys 是本次解码用的串，用来拼 run 的拼音。
+    /// info 非空且候选数 ≥2、选中的不是第 1 条时挂一条待定选择；
+    /// 直到下一次上屏或空闲 5 秒才转正，中途有退格 / 删除就作废。
     void noteCommit(const std::string &text, const std::string &keys,
-                    SourceKind kind);
+                    SourceKind kind, const SelectionInfo *info = nullptr);
     /// 删掉 n 个已上屏字符。连续累计 > 8 就结束会话并清零证据。
     void noteDelete(std::size_t count);
-    /// 有按键动作，刷新空闲计时。
+    /// 有按键动作，刷新空闲计时；到点把待定选择转正。
     void noteActivity();
     /// 重打信号：打错了再改的串上屏。pattern 是最终解码用的串，
     /// target 是上屏文本。replay 从日志的 retype 事件重建。
@@ -261,8 +277,10 @@ public:
     void setApp(std::string_view app);
     /// 结束当前 run（Esc、换行），拆字证据不再跨过它。
     void endRun();
-    /// 会话空闲超时则重置。
+    /// 会话空闲超时则重置；到点时先结算待定选择。
     void expireIfIdle();
+    /// 结算待定选择。force=false 时只有超过 5 秒无退格才转正。
+    void settlePendingSelections(bool force = false);
     void reset();
 
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
@@ -277,6 +295,8 @@ public:
 
     /// 取走门控通过的强信号，取完清空。全局学习用。
     std::vector<StrongSignal> takeStrongSignals();
+    /// 取走已转正的选择，取完清空。全局学习用。
+    std::vector<CleanSelection> takeCleanSelections();
 
 private:
     struct Abandoned {
@@ -303,9 +323,16 @@ private:
     /// 攒一条待结算信号；没有 pattern 或 target 就不收。
     void queueStrong(SignalKind kind, std::string_view pattern,
                      std::string_view target);
+    /// 挂一条待定选择；没跑满门槛（候选 <2、选了第 1 条）就不挂。
+    void queueSelection(const std::string &pattern, const std::string &target,
+                        std::size_t count, std::size_t index);
+    /// 上屏、退格、删除、换串都会让旧选择不再干净。
+    void dirtySelections();
 
     SessionRanker &ranker_;
     SessionClock clock_;
+    /// 本段会话的全局唯一序号，跨跟踪器单调。
+    std::uint64_t sessionId_ = 0;
     Run run_;
     Abandoned abandoned_;
     std::string backspaceStart_;
@@ -331,6 +358,13 @@ private:
 
     std::string app_;
     std::vector<StrongSignal> strongSignals_;
+    /// 待定选择：上屏后先挂着，没被退格打断才转正。
+    std::vector<CleanSelection> pendingSelections_;
+    std::chrono::steady_clock::time_point pendingSince_;
+    /// 已转正的选择，等 settleLearning 取走。
+    std::vector<CleanSelection> cleanSelections_;
+    /// 会话序号；全局学习按它去重。
+    std::uint64_t selectionSession_ = 0;
 };
 
 } // namespace huixin

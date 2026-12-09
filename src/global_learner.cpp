@@ -19,8 +19,9 @@ namespace {
 
 constexpr std::size_t kFlushCommits = 50;
 
-/// 列固定八个。
+/// 列固定八列；第九列 picks 可选，旧文件没有。
 constexpr std::size_t kColumns = 8;
+constexpr std::size_t kColumnsWithPicks = 9;
 
 std::string formatIso(std::chrono::system_clock::time_point tp) {
     const std::time_t secs = std::chrono::system_clock::to_time_t(tp);
@@ -83,6 +84,9 @@ std::string entryKey(std::string_view pattern, std::string_view target) {
     key.append(target);
     return key;
 }
+
+/// 弱选择与强信号共用一张表；读盘时靠这一列区分。
+constexpr const char *kSelectSource = "select";
 
 } // namespace
 
@@ -282,6 +286,49 @@ bool GlobalLearner::undo(const std::string &pattern,
     // 撤销立即落盘，等这一次写完再返回。
     cv_.wait(lock, [this] { return !dirty_ && !writing_; });
     return true;
+}
+
+void GlobalLearner::noteSelection(const WeakSelection &selection) {
+    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(selection.pattern, selection.target);
+    auto [iter, fresh] = entries_.try_emplace(key);
+    Entry &entry = iter->second;
+    if (fresh) {
+        entry.pattern = selection.pattern;
+        entry.target = selection.target;
+        entry.first = now;
+        entry.decayedAt = now;
+    } else {
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (entry.w > 0.0 && days > 0.0) {
+            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        }
+        entry.decayedAt = now;
+    }
+    // 同一会话里同一对只记一次会话数，增量仍按 1/sqrt(n) 每次记。
+    if (!entry.hasSession || entry.lastSession != selection.session) {
+        entry.hasSession = true;
+        entry.lastSession = selection.session;
+        ++entry.sessions;
+    }
+    ++entry.picks;
+    ++entry.nEff;
+    entry.last = now;
+    if (entry.source.empty() || entry.source == kSelectSource) {
+        entry.source = kSelectSource;
+    }
+    const double delta =
+        config_.etaSelect / std::sqrt(static_cast<double>(entry.picks));
+    entry.w = std::min(config_.wMax, entry.w + delta);
+    applyPatternCapLocked();
+    rebuildIndexLocked();
+    requestWriteLocked();
 }
 
 void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
@@ -499,7 +546,8 @@ bool GlobalLearner::reload() {
                 continue;
             }
             const auto fields = splitTabs(line);
-            if (fields.size() != kColumns) {
+            if (fields.size() != kColumns &&
+                fields.size() != kColumnsWithPicks) {
                 ++bad;
                 continue;
             }
@@ -511,6 +559,10 @@ bool GlobalLearner::reload() {
                 entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
                 entry.sessions =
                     static_cast<std::size_t>(std::stoull(fields[4]));
+                if (fields.size() == kColumnsWithPicks) {
+                    entry.picks =
+                        static_cast<std::size_t>(std::stoull(fields[8]));
+                }
             } catch (...) {
                 ++bad;
                 continue;
@@ -638,6 +690,8 @@ std::string GlobalLearner::snapshotLocked() const {
         out += formatIso(entry->last);
         out += '\t';
         out += entry->source;
+        out += '\t';
+        out += std::to_string(entry->picks);
         out += '\n';
     }
     return out;
@@ -703,6 +757,32 @@ void GlobalLearner::applyCapLocked() {
     const std::size_t excess = live.size() - config_.maxEntries;
     for (std::size_t i = 0; i < excess; ++i) {
         entries_.erase(live[i].second);
+    }
+}void GlobalLearner::applyPatternCapLocked() {
+    // 逐 pattern 收口：每个 keys 下最多留 maxTargetsPerPattern 个目标。
+    std::unordered_map<std::string, std::vector<std::string>> groups;
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w > 0.0) {
+            groups[entry.pattern].push_back(key);
+        }
+    }
+    const std::size_t limit = config_.maxTargetsPerPattern;
+    for (auto &[pattern, keys] : groups) {
+        if (keys.size() <= limit) {
+            continue;
+        }
+        std::sort(keys.begin(), keys.end(),
+                  [this](const std::string &a, const std::string &b) {
+                      const Entry &ea = entries_.at(a);
+                      const Entry &eb = entries_.at(b);
+                      if (ea.w != eb.w) {
+                          return ea.w > eb.w;
+                      }
+                      return ea.last > eb.last;
+                  });
+        for (std::size_t i = limit; i < keys.size(); ++i) {
+            entries_.erase(keys[i]);
+        }
     }
 }
 
