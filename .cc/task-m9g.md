@@ -4,7 +4,123 @@ closes: no
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。
 
-## 执行纪律（第 8 轮，先看这一节）
+## 执行纪律（第 13 轮，先看这一节；前 12 轮的轮次与 A 路线全部作废）
+
+本轮**只交判死文档**。`src/`、`tools/`、`tests/`、`CMakeLists.txt` 冻结在 `6927f49` 那一份，不许再动。
+
+第 12 轮（12-10 00:38 起，日志 `.cc/logs/cc-task-m9g.md-1210003851.log`）的失败原因已定位，两条都要避开：
+
+1. **200 轮大半花在仓库外的一次性分析脚本上**。`/tmp` 下的脚本跑到被系统杀掉（工具返回
+   `Exit code 137`），`docs/verification/m9g.md` 一个字没写。本轮不许写 python / awk / heredoc
+   一次性脚本，不许在仓库外建原型或模拟器；唯一裁判是 `./build/huixin-replay`、
+   `./build/huixin-probe`、`./build/huixin-session-probe`、`./build/huixin-perf-probe` 的原始输出。
+2. **每轮都再试一次 A**。第 10（`f764391`）、11、12 三轮交的 `src/`、`tools/`、`tests/` 逐字节相同，
+   `applyDeep()` 仍是段尾逐字槽，收益项零变化。本轮**只走 B**：不再尝试把救回条往前排，
+   把「A 做不到」写成能复查的文档。
+
+顺序：先建文档骨架，再跑测量，跑完一条填一条。文档没落地就算没做完。
+
+### 已核实事实（第 13 轮）
+
+- `origin/main` 是 `e580a6d`，`VERSION=0.2.0`。
+- 深度通道代码在 `6927f49`（基于 `14d5c04`），审查在独立 worktree 复跑过：`./scripts/build.sh` 通过、
+  `--cases` 20/20、perf p99 3.01–3.14 ms、deb 0.1.46、`check-deb` 29/29。
+- 那一份的实测：full `commits=2811 top1=0.968 top3=0.995 miss=16 miss_parse=7 deep_rescue=4`；
+  holdout `commits=545 top1=0.881 top3=0.963 miss=13 deep_rescue=2`。
+- 11 条解析类 miss（键 → 目标）：
+
+```text
+lje → 了巨额      sigjiao → 四个角   smde → 说明的
+doujais → 都就爱上  tiaoydian → 挑一点  duoguimk → 多轨模块
+gogntogn → 个哦概念图哦功能  jaingquang → 景区昂
+fangjlai → 放假来   dygwei → 第一个为   fabyu → 发布于
+```
+
+### 第 1 步（第 15 轮前）：骨架落地
+
+新建 `docs/verification/m9g.md`，四个二级标题，先写「待填」：
+
+- `## 1. 结论`：A 做不到，理由三条（名次上限、约束冲突、比率算术）。
+- `## 2. 原始输出`：本单第 3 步的每一组命令输出，原样贴，不许摘写。
+- `## 3. 11 条矩阵`：11 条解析类 miss 逐条「是否救回 / 最好名次 / 走哪条通道 / 类别」。
+- `## 4. 留给人工`：#183 的门槛怎么办。
+
+提交前自检，空输出就是文档没交：
+
+```bash
+git diff --name-only origin/main -- docs/verification/m9g.md
+```
+
+### 第 2 步（第 40 轮前）：代码落到当前 main 上
+
+当前 `origin/main` 是 `0.2.0`（`e580a6d`），`6927f49` 基于 `14d5c04`。把 `6927f49` 的
+`src/`、`tools/`、`tests/` 搬到工作区（`git checkout 6927f49 -- src tools tests` 即可），
+`VERSION` 从 `0.2.0` 改成 `0.2.1`，只加第三位一次。跑一次 `./scripts/build.sh`。
+
+- 编译过：往下走，代码到此为止。
+- 编译不过：修编译错误最多两次；两次还不过就**整份丢掉代码**，回到干净 main，
+  在 `## 1. 结论` 写明「深度通道搬不到 0.2.0，失败点是什么」，并按第 3 步在干净 main 上跑基线。
+  这条路也算做完。
+
+不论哪条，`applyDeep()` 的落位行为一行不许改。
+
+### 第 3 步（第 50 轮前）：跑测量，原样贴进 `## 2. 原始输出`
+
+```bash
+./scripts/build.sh
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode base
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+    --mode full --weights-dir build/m9-weights
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+    --mode full --weights-dir build/m9-weights --holdout 0.2
+./build/huixin-probe --cases tests/correction/cases.tsv
+./build/huixin-session-probe --cases tests/session/cases.tsv
+./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3
+./scripts/build.sh --deb && ./scripts/check-deb.sh
+```
+
+每组的 `commits=` / `total=` / `p99` 行不许漏。`--cases` 里救回条的名次照实写。
+
+### 第 4 步（第 60 轮前）：把结论写成可复查的三条
+
+`## 1. 结论` 必须回答，每条后面跟一行原始数据：
+
+1. **名次上限**：11 条里救回几条、最好名次是多少、有没有一条进前 3。
+   第 10–12 轮实测是 full `miss=16 miss_parse=7 deep_rescue=4`、holdout `miss=13 deep_rescue=2`，
+   `--cases` 名次 `lje` 23、`smde` 16、`duoguimk` 17、`gogntogn` 19、`fangjlai` 17、`fabyu` 19，
+   0 条 ≤3。本轮复测，数字不同就写新的。
+2. **约束冲突**：这 11 条的键同时是高频合法串的前缀（如 `lje`、`smde`），
+   要它们进前 3 就得压过同键已定位候选；压过就会让 full 逐事件出现变差。给出至少两条
+   具体键的候选对照（`./build/huixin-probe --keys <键>` 前 10 行），说明为什么二者不能同时成立。
+3. **比率算术**：`top1` 的分母是已定位 commit。救回条不在 rank 0 时，
+   `2719/2817=0.9652` 低于门槛 0.967；#183 要的 `miss ≤14` 与 `top1 ≥0.967` 只在救回条
+   全部落 rank 0 时同时成立。把这两个数按本轮实测重算一遍写进去。
+
+`## 4. 留给人工` 给两个可选处置，不要自己关 issue、不要改 #183 的门槛数字：
+
+- 处置一：按判死收尾，#183 由人决定改成「解析类 miss 记入已知缺口」，门槛挪到下一阶段。
+- 处置二：保留门槛，换成补词库（`miss_dict=9` 那批）或改排序权重，需要人先定方向。
+
+## 不许（第 13 轮）
+
+- 不许再交第 10–12 轮那份代码：`applyDeep()` 落位、解码器、`cases.tsv` 一行都不动。
+- 不许改 #183 或本单的门槛数字；不许写「已达标」「基本达标」。
+- 不许在仓库外写脚本、跑临时分析；不许用 python 处理 replay 输出。
+- 不许 `Closes #183`，正文只写 `Refs #183`。
+- 不许动 `VERSION` 第二位，不许打 tag，不许 `git commit` / `git push` / `gh pr create`。
+- 文档、注释、提交信息里不出现代理/IDE 工具名；不许把 `~/.local/share/qingjian/` 下的原始数据入库。
+
+## 预算（第 13 轮）
+
+最多 60 轮，`./scripts/build.sh` 最多 3 次。第 15 轮前文档骨架落地，第 40 轮前代码落定，
+第 50 轮前测量跑完，第 60 轮硬停。到点没写完就按已有数据收尾，把缺哪条写进 `## 1. 结论`，
+不要回头改代码。
+
+---
+
+以下为第 1–12 轮的历史任务描述与审查意见，只用于查证，不再执行；口径冲突时以本节以上为准。
+
+## 执行纪律（第 8 轮，已作废）
 
 本轮**不写新的解码逻辑**，只做核对与收尾；依据是文末「审查意见（PR #199 打回，第 8 轮）」，
 起点是分支 `task/task-m9g-1209174644` 的提交 `3874709`（构建、探针、deb 已核，缺的只是文档与
