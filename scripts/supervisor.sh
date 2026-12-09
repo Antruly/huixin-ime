@@ -116,7 +116,7 @@ for attempt in 1 2 3; do
   state "fixing" "$task" "$issue" "$branch" "" "build-attempt-${attempt}"
   errs=$(tail -40 "$build_log")
   set +e
-  timeout 1200 claude -p "构建失败或交付自检未过，下面是 ./scripts/build.sh 的输出。只修编译/链接与自检报的问题（新文件注册进 CMakeLists、VERSION 升第三位），不要改需求、不要动允许范围之外的文件。修完确保 ./scripts/build.sh 与 ./scripts/check-delivery.sh origin/main 都通过。
+  timeout 1200 claude -p "构建失败或交付自检未过，下面是 ./scripts/build.sh 的输出。只修编译/链接与自检报的问题（新文件注册进 CMakeLists、VERSION 升第三位、缺的 docs/verification 验收文档），不要改需求、不要动允许范围之外的文件。修完确保 ./scripts/build.sh 与 ./scripts/check-delivery.sh origin/main 都通过。
 
 ${errs}" --allowedTools "Read,Write,Edit,Bash" --max-turns 60 --continue \
     --output-format stream-json --verbose >>"$log" 2>&1
