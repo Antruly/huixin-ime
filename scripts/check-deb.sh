@@ -89,15 +89,22 @@ for f in usr/share/fcitx5/addon/huixin.conf \
     fi
 done
 
-# 3. 六个可执行
+# 3. 七个可执行
 for f in huixin-replay huixin-probe huixin-session-probe \
-         huixin-learn-probe huixin-config-probe huixin-settings; do
+         huixin-learn-probe huixin-config-probe huixin-settings huixin-panel; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else
         fail "包含 usr/bin/$f" "清单里没有"
     fi
 done
+
+# 开机自启文件，缺了会话里面板不会自己起来。
+if list_has "./etc/xdg/autostart/huixin-panel.desktop"; then
+    pass "包含 etc/xdg/autostart/huixin-panel.desktop"
+else
+    fail "包含 etc/xdg/autostart/huixin-panel.desktop" "清单里没有"
+fi
 
 # 4. 六档图标，解包后的尺寸要对得上目录名
 for size in 16 22 24 48 128 256; do

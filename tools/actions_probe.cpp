@@ -58,9 +58,10 @@ private:
     std::string committed;
 };
 
-constexpr std::array<const char *, 8> kNames{
-    "huixin-settings", "huixin-phrases", "huixin-symbols", "huixin-emoji",
-    "huixin-fullwidth", "huixin-vkeyboard", "huixin-fuzzy", "huixin-logdir",
+constexpr std::array<const char *, 9> kNames{
+    "huixin-settings", "huixin-phrases",     "huixin-symbols",
+    "huixin-emoji",    "huixin-fullwidth",   "huixin-vkeyboard",
+    "huixin-fuzzy",    "huixin-logdir",      "huixin-panel-toggle",
 };
 
 std::string join(const std::vector<std::string> &argv) {
@@ -178,7 +179,7 @@ int main() {
                                          .actions(fcitx::StatusGroup::InputMethod)
                                          .size()));
 
-    // 快捷键只有两条：Ctrl+; 与 Ctrl+.
+    // 快捷键三条：Ctrl+;、Ctrl+.、Ctrl+Alt+H。
     const int symbols = actions.findByShortcut(
         fcitx::Key(FcitxKey_semicolon, fcitx::KeyStates(fcitx::KeyState::Ctrl)));
     const int emoji = actions.findByShortcut(
@@ -199,6 +200,22 @@ int main() {
           "index=" + std::to_string(shiftColon));
     check("shortcut plain semicolon", plain < 0,
           "index=" + std::to_string(plain));
+
+    // 工具条：Ctrl+Alt+H，缓冲非空也认。
+    const fcitx::Key ctrlAltH(
+        FcitxKey_h, fcitx::KeyStates({fcitx::KeyState::Ctrl,
+                                      fcitx::KeyState::Alt}));
+    const int panel = actions.findByShortcut(ctrlAltH);
+    check("shortcut ctrl+alt+h",
+          panel >= 0 &&
+              actions.nameOf(panel) == "huixin-panel-toggle",
+          "index=" + std::to_string(panel));
+    check("panel toggle ignores buffer",
+          actions.shortcutAction(ctrlAltH, true) == panel &&
+              actions.shortcutAction(ctrlAltH, false) == panel,
+          "empty=" + std::to_string(actions.shortcutAction(ctrlAltH, true)) +
+              " composed=" +
+              std::to_string(actions.shortcutAction(ctrlAltH, false)));
 
     // keyEvent 口径：缓冲非空不认，Shift 不认，其余照常。
     const fcitx::Key ctrlSemi(
@@ -292,6 +309,15 @@ int main() {
 
     check("fuzzy toggle", fuzzyToggles == 1,
           "toggles=" + std::to_string(fuzzyToggles));
+
+    bool panelToggled = false;
+    for (const auto &argv : launched) {
+        if (argv.size() == 2 && argv[0] == "huixin-panel" &&
+            argv[1] == "--toggle") {
+            panelToggled = true;
+        }
+    }
+    check("panel toggle launch", panelToggled, "argv=huixin-panel --toggle");
 
     // 7. 密码框：一个都不许动。
     FakeInputContext secret(icManager);
