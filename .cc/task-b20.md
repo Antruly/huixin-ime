@@ -90,3 +90,54 @@
 ### 预算
 
 最多 6 轮，构建最多 2 次。第 1 轮内先落文档骨架。
+
+## 第 3 轮（审查打回，只补 URL 那条路）
+
+### 背景
+
+第 2 轮 PR #241（`9f156ce`，代码与第 1 轮 `480d325` 逐字节相同）自动项全过：
+build、smartpunct 33/33、punct 75/75、config 15/15、session 30/30、deb 0.2.1、
+check-deb 29/29、replay full 0.968 / holdout 0.881。
+
+打回只有一条，在 issue #237 第 3 条（URL 里的标点）：
+
+- `inUrl()` 要求尾巴里出现 `://`，但 `contextTail` 只在 13 处追加
+  （`grep -n appendContextTail src/huixin.cpp`）：候选、联想、标点本身、数字键、
+  空格、回车、大写字母。
+- `/` `&` `=` 不在标点表里，直通应用，**一个字符都不进尾巴**，所以引擎能拼出的
+  尾巴最多是 `https:`，`://` 永远不出现，URL 规则在真机上不可达。
+- 实测（直接调 `punctuationForKey`，`previous` 取引擎真能给的值）：
+  `prev=https:` `key=.` → `。`；`prev=http://x` `key=.` → `.`。
+  探针那条 `prev=http://example` 是手填了引擎造不出来的尾巴。
+- `prev=HTTP` `key=:` → `:` 走的是「字母后只认 `; , . :`」，结果对，别动。
+
+### 要做
+
+1. `keyEvent` 末尾「没接住的键原样交给客户端」那段：无修饰键时可打印 ASCII 字符
+   （至少 `/ & =`，同类字符一并处理）追加进 `contextTail`，语法用 `key.sym()`
+   判范围即可，不要为几个字符建大表。
+2. 把「按键 → 尾巴追加」抽成一个能直接调的小函数（`src/huixin.cpp` 里的
+   `appendContextTail` 旁边即可），不要只为探针加 `#ifdef`。
+3. `huixin-smartpunct-probe` 加一组顺序断言：`http` → `:` → `/` → `/` → `x` → `.`，
+   每步经这个函数追加，最后一步断言输出 `.`；再来一组 `https` 同上，以及
+   「空白之后再按 `.` 回全角」。断言行沿用 `smart: prev=… key=… out=… ok=1`。
+4. `docs/verification/b20.md` §4.1 第 3 条按新证据重判，§4.3 只留探针真证不了的
+   （引擎里 keyEvent 的接线）；四节结构别动。
+5. `VERSION` 第三位 +1（现在是 0.2.1）。
+
+### 不许
+
+- 不许动第 1 轮的判定规则表与其它场景行为（数字、字母、退格还原、开关）；
+- 不许改 `Punctuation` 与 `SmartPunctuation` 的默认值；
+- 不许在 `keyEvent` 里加容器分配或文件 IO；
+- 不许把探针手填 tail 当证据写进 §4。
+
+### 交付物
+
+- 直通 ASCII 进尾巴的实现 + 顺序断言原始输出；
+- 四节齐全的 `docs/verification/b20.md`，§4.1 第 3 条有可复现证据；
+- PR 正文「验证」段非空。
+
+### 预算
+
+最多 4 轮，构建最多 2 次。第 1 轮内先把尾巴追加与顺序断言落地。
