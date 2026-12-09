@@ -95,7 +95,15 @@ $ ./scripts/build.sh
 
 ## 4. 结论
 
-CI 四项应全绿：`build (ubuntu-22.04)`、`build (ubuntu-24.04)`、`lint`、`version-bump`。
+CI 四项全绿（PR #174，run 48211738925）：
+
+```
+build (ubuntu-22.04)	pass	1m5s
+build (ubuntu-24.04)	pass	1m51s
+lint	pass	4s
+version-bump	pass	13s
+```
+
 本次只改 `docs/` 与 `.github/workflows/ci.yml`，不触发 version-bump 的代码路径要求。
 
 逐条核对：
