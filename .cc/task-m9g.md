@@ -11,9 +11,12 @@
    然后跑一次 `./scripts/build.sh`。
 2. 落地位置：深度解码的候选要在 `candidates()` 里并入 `cache_`，位置在 `base_ = cache_;`
    （约 `src/pinyin_core.cpp:682`）之前；不要像短语那样接在 `rerank()` 之后，那样只有 rank≥21。
-   新候选写成 `Candidate{text, true, false, kDeepRule, keys_, {}}`，`source` 记用户敲的串，
+   新候选写成 `Candidate{text, true, false, <规则名>, keys_, {}}`，`<规则名>` 按「要做」第 2 条
+   自己定义常量（现有代码里没有现成的深度解码规则名，照 `src/pinyin_core.cpp:670`
+   `Candidate{target, false, false, "", keys_, {}}` 的写法起步），`source` 记用户敲的串，
    让 `classifySource()` 当纠正项给它打分，它才有机会落 0–2 名。
-3. 第 60 轮前 `contain` 用例全过，第 120 轮前 `docs/verification/m9g.md` 写完，第 150 轮停。
+3. 第 120 轮前 `contain` 用例全过（`## 预算` 同口径），第 150 轮前 `docs/verification/m9g.md`
+   写完，第 160 轮硬停。
 4. 不许在仓库外写模拟器、脚本或原型，也不许用临时目录；唯一裁判是
    `./build/huixin-replay` 与 `./build/huixin-probe` 的原始输出。
 5. 实测救回条最好也只到 rank≥3 时，把名次分布如实写进 `## 4. 结论`，不许为凑门槛改判据。
