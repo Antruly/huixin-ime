@@ -132,6 +132,14 @@ msg=$(mktemp)
   grep -E "Built target|Linking" "$build_log" | tail -2 || true
 } >"$msg"
 git add -A -- . ':(exclude).cc'
+# 代理可能一条改动都没产出（任务已完成、文件已存在、或它空转）。这时 `git commit`
+# 会以 1 退出，`set -e` 直接把脚本带走，队列行不删、failed.txt 也不写，driver 下一轮
+# 又捞到同一行，成了每两分钟烧一次代理的死循环（#170 就是这么冒出来的重复 PR）。
+# 必须先判空再提交，走 fail 出队。
+if git diff --cached --quiet; then
+  git switch -q "$BASE_BRANCH"
+  fail "$task" "$issue" "$subject" "代理未产出改动（工作区无改动）" "$log"
+fi
 git commit -q -F "$msg"
 sha=$(git rev-parse --short HEAD)
 
