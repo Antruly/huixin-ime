@@ -46,3 +46,47 @@
 - 不许碰用户桌面；不许 git commit / push / 开 PR / 合 PR
 - `keyEvent` 里不许文件 IO
 - `VERSION` 第三位 +1
+
+## 第 2 轮（审查打回，只排文档与结论）
+
+### 背景
+
+第 1 轮 PR #239（分支 `task/task-b20-1210031706`，commit `480d325`）的代码与指标复核全过：
+
+- `./scripts/build.sh` 通过；
+- `huixin-smartpunct-probe` 33/33、`huixin-punct-probe` 75/75、`huixin-config-probe` 15/15；
+- `huixin-session-probe --cases` 30/30、`huixin-actions-probe` 31/31、`huixin-retop-probe` 7/7、`huixin-assoc-probe` 14/14；
+- replay full（用 main 的 `build/m9-weights` 权重）`commits=2811 top1=0.968 top3=0.995 miss=20`，holdout `top1=0.881`，base 与 session 模式与 main 逐行相同；
+- deb `0.2.1`，`check-deb` 29/29。
+
+打回原因只在交付记录：`docs/verification/b20.md` 没有按 `docs/DEVELOPMENT-PROCESS.md`
+§8.2 / §8.4 分节，supervisor 抽不到原始输出，PR 正文「验证」段整段是空的；文档也没有逐条结论。
+
+### 要做
+
+1. 代码原样取第 1 轮，**不要重写实现**：
+   `git checkout origin/task/task-b20-1210031706 -- src tools tests CMakeLists.txt VERSION docs/verification/b20.md`，
+   VERSION 保持 `0.2.1`。
+2. `docs/verification/b20.md` 改成四节（照 `docs/verification/b18.md`）：
+   - `## 1. 改了什么`
+   - `## 2. 命令`
+   - `## 3. 原始输出`：构建、smartpunct、punct、config、replay full 与 holdout、deb + check-deb 的原始输出整段贴，不要只留 tail 两三行；
+   - `## 4. 结论`：逐条对 issue #237 的 5 条用户要求与 4 条验收硬指标给判定，每条写明证据来自第 3 节哪一段。
+   第 3 节标题必须一字不差 `## 3. 原始输出`，supervisor 按这个标题抽 PR 正文。
+3. 第 4 节里把「引擎侧尾巴记录（数字键、大写字母、空格、回车直通后仍记得到）」标成
+   **探针未覆盖、待人工**，写清人工怎么打字验证。
+
+### 不许
+
+- 改实现、改 VERSION 第二位、夹带 `.cc/` 运行态文件；
+- 文档里写 `/tmp`、缓存目录或带工具名的路径。
+
+### 交付物
+
+- 四节齐全的 `docs/verification/b20.md`；
+- `huixin-smartpunct-probe`、`huixin-punct-probe`、`huixin-config-probe`、replay、`check-deb` 的原始输出；
+- PR 正文「验证」段非空。
+
+### 预算
+
+最多 6 轮，构建最多 2 次。第 1 轮内先落文档骨架。
