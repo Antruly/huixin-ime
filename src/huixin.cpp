@@ -178,7 +178,12 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
             [bigram](std::string_view previous, std::string_view candidate) {
                 return bigram->score(previous, candidate);
             });
+        session_->setContextPredict([bigram](std::string_view previous) {
+            return bigram->predict(previous, 6);
+        });
     }
+    // 简拼补词要判定首字母，表在 PinyinCore 构造时已建好。
+    session_->setInitialMasks(&core->initialMasks());
 }
 
 void State::resetLogState() {

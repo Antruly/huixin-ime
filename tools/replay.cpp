@@ -1367,6 +1367,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
     huixin::PinyinSession session(core.ime(), &core.corrector(),
                                   clockOf(clock));
     session.setLearningEnabled(true);
+    session.setInitialMasks(&core.initialMasks());
     if (learner) {
         session.setGlobalLookup([&learner](std::string_view pattern,
                                            std::string_view target) {
@@ -1426,6 +1427,9 @@ int runSession(const std::vector<Event> &events, const Options &options,
                              std::string_view candidate) {
                         return bigram->score(previous, candidate);
                     });
+                session.setContextPredict([bigram](std::string_view previous) {
+                    return bigram->predict(previous, 6);
+                });
             }
         }
     }
@@ -1496,14 +1500,15 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 const bool any = std::any_of(
                     scores.begin(), scores.end(),
                     [](const huixin::RankedIndex &row) {
-                        return row.context > 0.0;
+                        return row.context > huixin::SessionRanker::kContextNeutral;
                     });
                 if (any) {
                     ++stats.bigramHits;
                 }
                 if (rank >= 0 &&
                     static_cast<std::size_t>(rank) < scores.size() &&
-                    scores[static_cast<std::size_t>(rank)].context > 0.0) {
+                    scores[static_cast<std::size_t>(rank)].context >
+                        huixin::SessionRanker::kContextNeutral) {
                     ++stats.bigramTargetHits;
                 }
             }

@@ -131,6 +131,106 @@ std::size_t sentenceEnd(const libime::SentenceResult &result) {
     return result.sentence().back()->to()->index();
 }
 
+/// UTF-8 码点切片，空串返回空。
+std::vector<std::string_view> utf8Units(std::string_view text) {
+    std::vector<std::string_view> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[pos]);
+        std::size_t length = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        length = std::min(length, text.size() - pos);
+        out.push_back(text.substr(pos, length));
+        pos += length;
+    }
+    return out;
+}
+
+/// 从词库建单字声母表：键格式是「编码拼音 + ! + 词」。
+/// 只收单字词，一次约 11ms，构造时跑一遍，按键路径不再建表。
+InitialMasks buildInitialMasks(const libime::PinyinIME &ime) {
+    InitialMasks result;
+    const auto *dict = ime.dict();
+    if (dict == nullptr) {
+        return result;
+    }
+    const auto *trie = dict->trie(libime::PinyinDictionary::SystemDict);
+    if (trie == nullptr) {
+        return result;
+    }
+    trie->foreach([&result, trie](float, std::size_t len, std::uint64_t pos) {
+        std::string key;
+        trie->suffix(key, len, pos);
+        const auto bang = key.find('!');
+        if (bang == std::string::npos) {
+            return true;
+        }
+        const std::string word = key.substr(bang + 1);
+        if (word.size() < 2) {
+            return true;
+        }
+        const auto lead = static_cast<unsigned char>(word.front());
+        std::size_t bytes = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            bytes = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            bytes = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            bytes = 4;
+        } else {
+            return true;
+        }
+        if (word.size() != bytes) {
+            return true;
+        }
+        std::string pinyin;
+        try {
+            pinyin = libime::PinyinEncoder::decodeFullPinyin(
+                key.substr(0, bang));
+        } catch (const std::exception &) {
+            return true;
+        }
+        if (pinyin.empty()) {
+            return true;
+        }
+        const char initial = pinyin.front();
+        if (initial < 'a' || initial > 'z') {
+            return true;
+        }
+        result[word] |= 1u << (initial - 'a');
+        return true;
+    });
+    return result;
+}
+
+/// 词的每个字都按 keys 里对应的字母起头，才算这条简拼能打出来。
+bool matchesInitials(std::string_view word, std::string_view keys,
+                     const InitialMasks &masks) {
+    const auto units = utf8Units(word);
+    if (units.empty() || units.size() != keys.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < units.size(); ++i) {
+        const char key = keys[i];
+        if (key < 'a' || key > 'z') {
+            return false;
+        }
+        const auto iter = masks.find(std::string(units[i]));
+        if (iter == masks.end() ||
+            (iter->second & (1u << (key - 'a'))) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+
 /// 候选路径上只要有一段是纠错出来的，就认为整条是纠错候选。
 bool hasCorrection(const libime::SentenceResult &result) {
 #ifdef HUIXIN_HAS_PINYIN_CORRECTION
@@ -186,6 +286,11 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     } catch (const std::exception &e) {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
         ime_.reset();
+    }
+    // 单字声母表在构造时建好，上下文补词只查内存。
+    if (ime_) {
+        initialMasks_ = buildInitialMasks(*ime_);
+        FCITX_INFO() << "单字声母表: " << initialMasks_.size() << " 字";
     }
     loadBigram();
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
@@ -672,6 +777,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                     learnedOrigin.end());
             }
         }
+        // 上下文补词：简拼下语言模型常给不出目标，按上文预测补进来。
+        injectContext(decodeKeys, seen);
         // 修正候选加上原始串可能超过总上限，截断。模糊音开着时上限放宽 1.5 倍。
         const std::size_t limit =
             fuzzy_.any() ? kMaxFuzzyCandidates : kMaxTotalCandidates;
@@ -916,6 +1023,49 @@ void PinyinSession::insertWhole(const std::vector<Candidate> &whole) const {
     cache_ = std::move(front);
     originIndex_ = std::move(frontOrigin);
     ranked_ = std::move(frontScores);
+}
+
+void PinyinSession::injectContext(
+    const std::string &decodeKeys,
+    std::unordered_set<std::string> &seen) const {
+    // 密码框等场景学习关着，上下文也不参与候选组装。
+    if (!learning_ || !contextPredict_ || initialMasks_ == nullptr ||
+        decodeKeys.empty()) {
+        return;
+    }
+    const std::string &previous = tracker_.lastCommittedText();
+    // 上下文只在本输入框上次上屏之后有效；失焦时 tracker 会清掉。
+    if (previous.empty()) {
+        return;
+    }
+    // 全拼串交给语言模型，不在此处插队。简拼串才需要补。
+    if (Corrector::isValidPinyin(decodeKeys) || decodeKeys.size() > 16) {
+        return;
+    }
+    std::vector<Candidate> front;
+    std::vector<std::size_t> origin;
+    for (const auto &word : contextPredict_(previous)) {
+        if (front.size() >= 3) {
+            break;
+        }
+        if (word.empty() ||
+            !matchesInitials(word, decodeKeys, *initialMasks_)) {
+            continue;
+        }
+        if (!seen.insert(word).second) {
+            continue;
+        }
+        Candidate candidate;
+        candidate.text = word;
+        candidate.source = keys_;
+        front.push_back(std::move(candidate));
+        origin.push_back(kCorrectionItem);
+    }
+    if (front.empty()) {
+        return;
+    }
+    cache_.insert(cache_.begin(), front.begin(), front.end());
+    originIndex_.insert(originIndex_.begin(), origin.begin(), origin.end());
 }
 
 bool PinyinSession::decodesTarget(std::string_view target) const {
