@@ -1,0 +1,36 @@
+# 任务：任务单约定与模板（cc-convention，Closes #175）
+
+## 背景
+
+上一轮 `task-doc-hygiene` 被记为「代理未产出改动」而失败：代理自己 commit/push/开了 PR #174，supervisor 看到工作区干净就判失败、把任务出队；交付本身后来照样合了，但白跑一轮，失败记录也误导。
+
+结论：任务单没写清「谁提交」。supervisor 的流程固定是：代理只改工作区 → supervisor 跑构建门禁 → supervisor 提交、推分支、开 PR。任务单只写要改什么、要贴什么证据。
+
+## 要做的三件事
+
+1. `docs/DEVELOPMENT-PROCESS.md` 新增一节「8. 任务单约定」（放在 `## 7. 当前队列` 之后），逐条写：
+   - 代理只改工作区文件，**不执行** `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`；
+   - 分支名、提交信息、PR 正文由 supervisor 生成，PR 正文自动摘验收文档的 `## 3. 原始输出`；
+   - 任务单必须给轮次预算和构建次数上限；
+   - 验收文档路径按「任务文件名去掉 `task-` 前缀」对应到 `docs/verification/`。
+2. 新增 `.cc/TEMPLATE.md`，按现存任务单的结构给骨架：标题（`# 任务：…`）、`## 背景`、`## 已核实事实`、`## 要做`、`## 不许`、`## 交付物`、`## 预算`。`## 交付物` 里明确一句：不要提交、不要推送、不要开 PR，改完保持工作区有改动即可。
+3. 不改任何已有 `.cc/task-*.md`、`.cc/queue.txt`；不改 `scripts/`、`src/`、`data/`、`assets/`、`VERSION`。
+
+## 不许
+
+- 不要提交、不要推送、不要开 PR。
+- 不改历史验收文档与既有任务单。
+- 文档、注释里不出现代理/IDE 工具名。
+
+## 交付物
+
+- 上述两处改动（一节 + 一个模板文件）。
+- `docs/verification/cc-convention.md`，含 `## 3. 原始输出`：
+  - `git grep -n '不执行' -- docs/DEVELOPMENT-PROCESS.md .cc/TEMPLATE.md` 的原始输出；
+  - `./scripts/build.sh` 末尾 8 行；
+  - `git diff --stat origin/main`。
+- `## 4. 结论` 一节逐条核对验收点。
+
+## 预算
+
+最多 40 轮，构建最多 1 次。
