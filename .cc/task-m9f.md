@@ -1,59 +1,100 @@
-你在仓库 ~/dev/huixin-ime 里工作。先读 `AGENTS.md`、`.github/issues/M9.md`、`docs/verification/m9d.md`、
-`docs/verification/b8.md` 的 §6、`scripts/check-deb.sh`。
+## 背景
 
-closes: no
+M9 达标后（`docs/verification/m9.md`）唯一没动的召回缺口是 `miss=20`：`miss_parse=11`、`miss_dict=9`。
+`miss_parse` 的 11 条都是能看懂的真实敲错（缺元音、相邻键、重复键），却因为「严格切分不过就不解码」
+被整条丢掉。用户在真机上打错一个字母就整句没有候选，比排序错更伤体验。
 
-# 任务：M9 收口——在当前 main 复测硬指标，写 `docs/verification/m9.md`
+这一单只做这一条：让解析类 miss 进纠错通道。不动排序权重、不动 UI。
 
-## 已核实（2026-12-09 09:30，main `0c376cf`，VERSION 0.1.41，别再重测、别推翻）
-
-本机实测原始输出如下，直接搬进文档即可，但**提交前要在你自己的分支上再跑一遍**确认没漂：
+## 实测基线（2026-12-09，main `590171e`，VERSION `0.1.41`）
 
 ```
-$ ./build/huixin-import --from ~/.local/share/qingjian/learning --to build/m9-final-weights
-weights=2167 weights_skipped=0 bad_lines=0 ngram=4241 ngram_bad_lines=0
-
-$ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode base
-commits=2727 top1=0.772 top3=0.948 mrr=0.861 avg_rank=0.530 miss=104
-
 $ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-    --mode full --weights-dir build/m9-final-weights
+    --mode full --weights-dir build/m9-weights
 commits=2811 top1=0.967 top3=0.995 mrr=0.982 avg_rank=0.052 miss=20
 miss_parse=11 miss_dict=9 miss_truncated=0
-
-$ ./build/huixin-replay ... --mode full --weights-dir build/m9-final-weights --holdout 0.2
-rebuilt_weights=1048
-commits=545 top1=0.881 top3=0.963 mrr=0.924 avg_rank=0.325 miss=15
+raw=97 hit=97
+other=8 hit=3
+retype=189 retract=17
 ```
 
-#53 的硬指标 `top1>=0.85 top3>=0.95 avg_rank<=0.35 miss<=54`、留出段 `top1>=0.80`
-在 full 口径上全部满足；`base` 只作无权重对照，不参与达标判定。
+`HUIXIN_DEBUG_MISS=1` 打出的 11 条 `miss_parse`（键 → 目标）：
 
-## 改什么
+```
+lje → 了巨额      sigjiao → 四个角   smde → 说明的
+doujais → 都就爱上  tiaoydian → 挑一点  duoguimk → 多轨模块
+gogntogn → 个哦概念图哦功能  jaingquang → 景区昂
+fangjlai → 放假来   dygwei → 第一个为   fabyu → 发布于
+```
 
-只新增 **`docs/verification/m9.md`** 一个文件。不碰 `src/`、`data/`、`assets/`、`CMakeLists.txt`，
-不动 `VERSION`（纯文档交付，CI 的 version-bump 不要求）。
+## 已核实事实
 
-文档结构（照 `docs/verification/m9d.md` 的写法）：
+- 严格切分在 `src/correction.cpp:171` `Corrector::isValidPinyin()`，实现是 `splitValid()`
+  （`src/correction.cpp:188`，逐音节可达性 DP，syllables() 查表）。过不了就 `false`。
+- 解码入口 `src/pinyin_core.cpp:459` `PinyinSession::decodeInto()`：
+  `if (requireSyllables && !Corrector::isValidPinyin(keys)) return;`——整串直接不解码。
+  同文件 `:494` `decodeFuzzy()` 也对变体做同样检查。
+- 纠错变体在 `src/correction.cpp:229` `Corrector::variants()`：规则有 delete / insert /
+  neighbor，`kMaxVariants=3`，且要求变体自己 `isValidPinyin`。`shouldRepair()`（`:214`）
+  在串长 <3 时禁用规则。
+- `splitValid()` 只做「真实音节拼起来」的判定，不含任何容错：缺一个字母（`sigjiao` 缺 `e`）、
+  多一个字母（`doujais`）、邻键（`jaingquang` 的 `a/i`）都判 false。
+- 修完必须不回退 M9 的硬指标，阈值见下。
 
-1. **§1 口径**：语料路径、分母怎么算（`commits` 随日志增长，不写死）、`base` 与 `full` 的区别、
-   `--weights-dir` 只在 full 生效、留出集怎么切（按时间 80/20）。
-2. **§2 命令**：逐条可复制的命令，路径只用仓库内相对路径或 `~/.local/share/qingjian/...`。
-3. **§3 原始输出**：导入、base、full、holdout、`./build/huixin-session-probe --cases tests/session/cases.tsv`、
-   `./build/huixin-perf-probe`（要 p99 行）、`./scripts/check-deb.sh build/*.deb`（要 `total=` 行）
-   各一段代码块，原样贴，不许改写数字。
-4. **§4 指标对照表**：#53 每项指标 / 阈值 / 实测 / 结论，逐项一行。
-5. **§5 已知限制**：`miss=20` 的构成（`miss_parse=11` `miss_dict=9`）、
-   holdout 段 top1 0.881 与全量 0.967 的差距来源（样本量 + 重建权重），不美化。
-6. **§6 留给人工**：真机验收清单（装 deb、重启会话、实际打一段字看候选顺序），
-   并列出 `docs/verification/b8.md` §6 里四个按钮「只有条上反馈、没有真正上屏」的降级——
-   这一条要人决定改需求还是换方案，写清楚，不要替人拍板。
+## 要做
 
-## 硬要求
+1. 让解析类的串也能解码，而不是整条丢弃。至少覆盖三类敲错：漏打一个元音、多打一个字母、
+   相邻键替换。做法自选（放宽 `splitValid` 的可达性、或在 `decodeInto` 里用 `variants()`
+   的结果代替直接 return），但必须满足：
+   - 合法拼音串的解码路径与现在逐字节相同（`variants()` 已有「合法就不动」的底线，别破坏）；
+   - 命中纠错通道的候选要带现有标记，用户能看出这是补出来的；
+   - 单条按键的额外开销仍要满足 p99 ≤ 8 ms。
+2. 给纠错层补用例：在 `tests/correction/cases.tsv` 里追加行，覆盖上面 11 条中至少 6 条
+   （含 `sigjiao`、`doujais`、`jaingquang`），要求目标文本出现在候选里；再加 3 条
+   **故意不可能**的随机串，断言不崩、不只给逐字结果。已有行一行都不许改。
+3. 不改任何现有用例的期望值（`tests/` 下已有断言一律保持原样，只能新增）。
 
-- 文档里**不得出现**会话缓存目录（`/tmp/...`、带工具名的路径）；测试命令要么内联，要么脚本已入库。
-- **不许新增临时脚本**凑证据；需要多步就写成代码块里的多行命令。
-- 不写「应该」「大概」；每个数字后面都要能指到上面某段原始输出。
-- PR 正文：标题 `docs(m9): 收口复测与验收记录`，正文贴构建日志末尾 + §3 的原始输出整段，
-  `Refs #53`（**不要**写 `Closes #53`，阶段 issue 由人做完真机验收再关）。
-- 提交署名 `zhuweiye <61441059+Antruly@users.noreply.github.com>`。
+## 不许
+
+- 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
+- 不针对评测集调参：不许把上面 11 条的具体键值写进权重表、typo 表或特判分支。
+  只许改通用的切分/纠错规则。
+- 不改 与本题无关的文件；不动 UI（`panel`、`settings`）。
+- 不降低任何现有阈值、不删用例。
+- 文档、注释、提交信息里不出现代理/IDE 工具名。
+
+## 验收（原始输出贴进 `docs/verification/m9f.md` 的 `## 3. 原始输出`）
+
+```bash
+./scripts/build.sh
+./build/huixin-probe --cases tests/correction/cases.tsv
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode base
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+    --mode full --weights-dir build/m9-weights
+./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+    --mode full --weights-dir build/m9-weights --holdout 0.2
+./build/huixin-session-probe --cases tests/session/cases.tsv
+./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3
+```
+
+门槛（相对上面基线，只许更好）：
+
+| 指标 | 要求 |
+|---|---|
+| full `miss` | ≤ 14（基线 20，至少要救回 6 条解析类） |
+| full `miss_parse` | ≤ 5（基线 11） |
+| full `top1` | ≥ 0.967（不许回退） |
+| full `top3` | ≥ 0.995 |
+| holdout `top1` | ≥ 0.881（不许回退） |
+| session-probe | 15/15 |
+| p99 | ≤ 8 ms |
+
+`miss_dict`（词库缺口，如 `dinshi` → 但是）不在本单范围，数字不许变差即可。
+
+## 预算
+
+- 最多 200 轮、`./scripts/build.sh` 最多 3 次（第 3 次仍不过就交半成品）。
+- 前 20 轮只读：`src/correction.cpp`、`src/correction.h`、`src/pinyin_core.cpp`
+  （只看 `decodeInto` / `decodeFuzzy` / 候选拼装），不要全仓乱翻。
+- 一单一个指标：只动召回，不顺手改排序打分。
+
