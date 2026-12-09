@@ -2,6 +2,14 @@
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本轮是第 4 轮，上一轮 PR #229（提交 `f8ee8b9`）打回。
 
+## 起点
+
+本轮不是从 main 重写。第 3 轮的代码在 `origin/task/task-b17-1210012615` 的 `f8ee8b9`（基于 `e580a6d`，
+`VERSION=0.2.1`）：`kContextWeight` 与上下文归一化、`keysMatchPinyin`、`tools/context_probe.cpp`、
+`docs/verification/b17.md` 全在那一份里，main 上没有。先 `git fetch origin task/task-b17-1210012615`，
+把该提交的改动落到工作区，再 rebase 到 `origin/main`（main 在其后只有 `.cc/`、`docs/` 两笔提交 #226、#230，
+冲突按 main 版保留新任务单）。只改下面这一处回归，不重写上下文打分。
+
 ## 背景
 
 上一轮把 `dal` / `dl` 两条验收做通了，回放、打包、探针全过，但引入一处用户可感知回归：
@@ -11,7 +19,8 @@
 
 ## 已核实事实
 
-- `origin/main` 当前 `VERSION=0.2.0`；本轮从 `0.2.0` 改成 `0.2.1`（只动第三位）。
+- `VERSION` 以开分支时的 `origin/main` 为准，只把第三位 +1：本轮起点 `0.2.0` → `0.2.1`；
+  若 m9g 先合并、main 已是 `0.2.1`，则改成 `0.2.2`（第二位不动）。
 - 上一轮（`f8ee8b9`）审查时本机实测，全部可复现：构建通过；`huixin-context-probe`
   自造夹具 `total=3 pass=3`、真实 ngram `total=3 pass=3`；replay base `top1=0.772 top3=0.948`、
   session `top1=0.796 top3=0.950`、full `top1=0.973 top3=0.997`、holdout `top1=0.881 top3=0.963`；
