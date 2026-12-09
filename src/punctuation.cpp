@@ -157,6 +157,78 @@ bool asciiLetter(std::uint32_t ch) {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
 }
 
+/// 这一行从行首到光标是否在写代码：只有 0x20–0x7e 的可见 ASCII 与制表符，
+/// 至少有一个非空白字符。任何非 ASCII 字节（汉字、中文标点、其它文字）
+/// 一律判成不是代码行。
+bool allAscii(std::string_view line) {
+    bool content = false;
+    for (const char ch : line) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte >= 0x80) {
+            return false;
+        }
+        if (byte == ' ' || byte == '\t') {
+            continue;
+        }
+        if (byte < 0x21 || byte > 0x7e) {
+            return false;
+        }
+        content = true;
+    }
+    return content;
+}
+
+/// 光标前的这一行：取文本里最后一个换行之后的部分。
+/// 拿不到 surroundingText 时用它把尾巴退化成当前行。
+std::string_view currentLine(std::string_view previous) {
+    const auto newline = previous.find_last_of('\n');
+    return newline == std::string_view::npos ? previous
+                                             : previous.substr(newline + 1);
+}
+
+/// 代码行里一律半角的八个键。`?` `!` 不在内：代码里也少见，保持全角。
+/// `{` `}` 不经标点表，本来就直通半角。
+char codeChar(fcitx::KeySym sym) {
+    switch (sym) {
+    case FcitxKey_comma:
+        return ',';
+    case FcitxKey_period:
+        return '.';
+    case FcitxKey_semicolon:
+        return ';';
+    case FcitxKey_colon:
+        return ':';
+    case FcitxKey_parenleft:
+        return '(';
+    case FcitxKey_parenright:
+        return ')';
+    case FcitxKey_bracketleft:
+        return '[';
+    case FcitxKey_bracketright:
+        return ']';
+    default:
+        break;
+    }
+    return 0;
+}
+
+/// 这次的「当前行」：优先用调用方从 surroundingText 截的可见文本；
+/// 拿不到就退化为会话尾巴里最后一个换行之后的部分。
+std::string_view contextLine(const PunctuationContext &context) {
+    return currentLine(context.hasLine ? context.line : context.previous);
+}
+
+/// 在写代码的行。退化时尾巴行尾是空白就不算：b20 的「空白即断句」
+/// 要保留，`prev=abc ` 仍按全角。
+bool codeLine(const PunctuationContext &context) {
+    const std::string_view line = contextLine(context);
+    if (!context.hasLine && !line.empty() &&
+        (line.back() == ' ' || line.back() == '\t')) {
+        return false;
+    }
+    return allAscii(line);
+}
+
 } // namespace
 
 std::optional<std::string> mapPunctuation(const fcitx::Key &key) {
@@ -247,12 +319,20 @@ punctuationForKey(const fcitx::Key &key, bool composing,
     }
     PunctuationHit hit;
     hit.commitFirst = composing;
-    const bool halfwidth = context.smart && !context.preferFullWidth &&
-                           !punctuationScenario(key, context.previous).empty();
-    if (halfwidth) {
-        if (const PunctuationRule *rule = ruleOf(key.sym())) {
-            hit.text = std::string(1, rule->ascii);
+    if (context.smart && !context.preferFullWidth) {
+        // 代码行判定只加不压：整行可见文本是 ASCII 就给半角。
+        // 行里有汉字 / 中文标点时它不发声，回落到下面 b20 的尾巴规则，
+        // 行级判定不能把中文句子里的 `3.14`、中文行里的 URL 冒号压成全角。
+        if (codeChar(key.sym()) != 0 && codeLine(context)) {
+            hit.text = std::string(1, codeChar(key.sym()));
             return hit;
+        }
+        // 尾巴规则：URL / scheme / 数字 / 英文。
+        if (!punctuationScenario(key, context.previous).empty()) {
+            if (const PunctuationRule *rule = ruleOf(key.sym())) {
+                hit.text = std::string(1, rule->ascii);
+                return hit;
+            }
         }
     }
     hit.text = std::move(*text);

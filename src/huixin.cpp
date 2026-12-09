@@ -9,6 +9,7 @@
 #include <fcitx/inputcontext.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
+#include <fcitx-utils/cutf8.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -22,6 +23,7 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -81,6 +83,32 @@ void popContextTail(State *state) {
     if (!tail.empty()) {
         tail.pop_back();
     }
+}
+
+/// 光标前这一行，用于判「在写代码」。只在客户端支持 surroundingText 时取。
+/// 只借用客户端缓存里的字节，不复制整行，keyEvent 里可以调。
+std::optional<std::string_view>
+lineBeforeCursor(const fcitx::InputContext *inputContext) {
+    if (!inputContext->capabilityFlags().test(
+            fcitx::CapabilityFlag::SurroundingText)) {
+        return std::nullopt;
+    }
+    const fcitx::SurroundingText &surrounding = inputContext->surroundingText();
+    if (!surrounding.isValid()) {
+        return std::nullopt;
+    }
+    const std::string &text = surrounding.text();
+    const unsigned int cursor = surrounding.cursor();
+    const char *begin = text.c_str();
+    // cursor 以字符计；越界就退化为尾巴，别让 nth_char 走出字符串。
+    if (cursor > fcitx_utf8_strnlen(begin, text.size())) {
+        return std::nullopt;
+    }
+    const char *end = fcitx_utf8_get_nth_char(begin, cursor);
+    const std::string_view before(begin, static_cast<std::size_t>(end - begin));
+    const auto newline = before.find_last_of('\n');
+    return newline == std::string_view::npos ? before
+                                             : before.substr(newline + 1);
 }
 
 /// 记一条会话词对，超上限从最旧的开始丢。
@@ -977,11 +1005,14 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     // 中文标点：缓冲非空先把首选上屏，再输标点。
-    // SmartPunctuation 打开时按已上屏文本的尾巴决定半角还是全角。
+    // SmartPunctuation 打开时按本行 / 已上屏文本的尾巴决定半角还是全角。
     // [ ] 从这里起归标点，翻页只剩 - / = 与 PageUp / PageDown。
     if (config_.Punctuation.value()) {
         if (mapPunctuation(key)) {
-            if (!session->empty()) {
+            // 缓冲非空时这一键会先上屏候选，surroundingText 还停在上一帧，
+            // 不能拿它判代码行；让判定层用刚更新过的尾巴。
+            const bool wasComposing = !session->empty();
+            if (wasComposing) {
                 // 复用候选上屏，日志与学习信号照常记。
                 commitCandidate(inputContext, state, 0);
             }
@@ -992,6 +1023,16 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             PunctuationContext context;
             context.previous = state->contextTail;
+            // 行级代码判定：优先用客户端 surroundingText 的光标前行。
+            // 拿不到就让判定层退化为会话尾巴里的当前行。
+            const auto surroundingLine =
+                !wasComposing && loggable(inputContext)
+                    ? lineBeforeCursor(inputContext)
+                    : std::nullopt;
+            if (surroundingLine && !surroundingLine->empty()) {
+                context.line = *surroundingLine;
+                context.hasLine = true;
+            }
             context.smart = config_.SmartPunctuation.value();
             const std::string scenario =
                 context.smart

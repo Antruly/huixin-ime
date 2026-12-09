@@ -37,6 +37,10 @@ std::optional<std::string> mapPunctuation(const fcitx::Key &key);
 /// 还没上屏的拼音缓冲不参与判定。
 struct PunctuationContext {
     std::string_view previous;
+    /// 光标所在的这一行（不含换行），由调用方从 surroundingText 截取。
+    /// hasLine 为 false 时按 previous 退化为尾巴里的当前行。
+    std::string_view line;
+    bool hasLine = false;
     /// SmartPunctuation 开关。
     bool smart = false;
     /// 同一场景退格删掉过半角标点，这次改回全角。
@@ -48,7 +52,10 @@ struct PunctuationContext {
 std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
                                                 bool composing);
 
-/// 带情境的判定。smart 打开时按 previous 的尾巴给半角，其余照旧全角。
+/// 带情境的判定。smart 打开时先看 codeLine：整行可见文本都是 ASCII
+/// 就按代码行给半角，不看尾巴；行里有汉字 / 中文标点时立刻回全角。
+/// 没有可见行（拿不到 surroundingText）才退化为按 previous 的尾巴判。
+/// preferFullWidth（刚被退格删过半角）优先于以上所有。
 std::optional<PunctuationHit>
 punctuationForKey(const fcitx::Key &key, bool composing,
                   const PunctuationContext &context);
