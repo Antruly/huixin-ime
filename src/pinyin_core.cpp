@@ -847,16 +847,10 @@ void PinyinSession::rerank() const {
     std::vector<RankItem> items;
     items.reserve(base_.size());
     for (const auto &candidate : base_) {
-        RankItem item{
+        items.push_back(RankItem{
             candidate.text,
             classifySource(candidate.source, utf8CharCount(candidate.text),
-                           candidate.correction, candidate.sentence)};
-        // 深度候选固定 0 分：它顶替的是逐字槽，没有正向证据时
-        // 不参与排序，原有候选之间的相对名次保持不变。
-        if (candidate.rule == kDeepRule) {
-            item.base = 0.0;
-        }
-        items.push_back(item);
+                           candidate.correction, candidate.sentence)});
     }
     ranked_ = ranker_.rank(items, keys_, tracker_.lastCommittedText());
     if (ranked_.size() != base_.size()) {
