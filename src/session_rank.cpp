@@ -244,10 +244,13 @@ std::size_t wordLevel(std::string_view context0, std::string_view context1) {
 
 bool BigramModel::load(const std::string &path) {
     rows_.clear();
-    byFirst_.clear();
     byContextLast_.clear();
     contextTotals_.clear();
     charCounts_.clear();
+    words_.clear();
+    byLastWord_.clear();
+    byLastTwoWords_.clear();
+    maxWordBytes_ = 0;
     if (path.empty()) {
         return false;
     }
@@ -255,6 +258,13 @@ bool BigramModel::load(const std::string &path) {
     if (!input) {
         return false;
     }
+    const auto addWord = [this](const std::string &word) {
+        if (word.empty()) {
+            return;
+        }
+        words_.insert(word);
+        maxWordBytes_ = std::max(maxWordBytes_, word.size());
+    };
     std::string line;
     while (std::getline(input, line)) {
         if (!line.empty() && line.back() == '\r') {
@@ -299,13 +309,103 @@ bool BigramModel::load(const std::string &path) {
         const std::size_t index = rows_.size();
         const std::string first(firstUnit(row.next));
         const std::string last(lastUnits(row.context1, 1));
+        byFirst_[first].push_back(index);
         contextTotals_[contextKey(row.context0, row.context1)] += count;
         charCounts_[last + '\x1f' + first] += count;
+        addWord(row.context1);
+        addWord(row.next);
+        if (!row.context0.empty()) {
+            addWord(row.context0);
+            auto &stats = byLastTwoWords_[row.context0 + "\t" + row.context1];
+            stats.nextCounts[row.next] += count;
+            stats.maxCount = std::max(stats.maxCount,
+                                      stats.nextCounts[row.next]);
+        }
+        auto &stats = byLastWord_[row.context1];
+        stats.nextCounts[row.next] += count;
+        stats.maxCount = std::max(stats.maxCount, stats.nextCounts[row.next]);
         rows_.push_back(std::move(row));
-        byFirst_[first].push_back(index);
         byContextLast_[last].push_back(index);
     }
     return true;
+}
+
+std::vector<std::string>
+BigramModel::tailWords(std::string_view previous) const {
+    std::vector<std::string> out;
+    if (previous.empty() || words_.empty()) {
+        return out;
+    }
+    // 码点边界，倒着切不会切进 UTF-8 中间。
+    std::vector<std::size_t> bounds;
+    bounds.push_back(0);
+    for (std::size_t i = 1; i < previous.size(); ++i) {
+        if ((static_cast<unsigned char>(previous[i]) & 0xC0) != 0x80) {
+            bounds.push_back(i);
+        }
+    }
+    bounds.push_back(previous.size());
+    std::size_t end = bounds.size() - 1;
+    while (end > 0 && out.size() < 2) {
+        std::size_t start = end;
+        // 从最长的候选往前试：最大匹配。
+        for (std::size_t i = end; i > 0; --i) {
+            const std::size_t begin = bounds[i - 1];
+            if (previous.size() - begin > maxWordBytes_) {
+                break;
+            }
+            if (words_.contains(std::string(previous.substr(begin)))) {
+                start = i - 1;
+            }
+        }
+        if (start == end) {
+            break;
+        }
+        out.emplace_back(previous.substr(bounds[start]));
+        end = start;
+    }
+    return out;
+}
+
+std::vector<std::string>
+BigramModel::contextKeys(std::string_view previous) const {
+    std::vector<std::string> keys;
+    if (previous.empty() || rows_.empty()) {
+        return keys;
+    }
+    auto words = tailWords(previous);
+    if (words.empty()) {
+        // 切不出词就退到末 1–2 字，直接当上下文键查。
+        words.push_back(lastUnits(previous, 1));
+        words.push_back(lastUnits(previous, 2));
+        words.erase(std::remove(words.begin(), words.end(), std::string()),
+                    words.end());
+    }
+    keys = std::move(words);
+    return keys;
+}
+
+std::vector<NextWord>
+BigramModel::successorsOf(std::string_view key) const {
+    std::vector<NextWord> out;
+    if (key.empty()) {
+        return out;
+    }
+    const auto iter = byLastWord_.find(std::string(key));
+    if (iter == byLastWord_.end()) {
+        return out;
+    }
+    out.reserve(iter->second.nextCounts.size());
+    for (const auto &[word, count] : iter->second.nextCounts) {
+        out.push_back(NextWord{word, count});
+    }
+    std::sort(out.begin(), out.end(), [](const NextWord &a, const NextWord &b) {
+        if (a.count != b.count) {
+            return a.count > b.count;
+        }
+        return a.word < b.word;
+    });
+    return out;
 }
 
 double BigramModel::score(std::string_view previous,
@@ -319,33 +419,64 @@ double BigramModel::score(std::string_view previous,
     }
     const std::string first(firstUnit(candidate));
     const auto iter = byFirst_.find(first);
-    if (iter == byFirst_.end()) {
-        return 0.0;
-    }
+    // 二阶链不一定从首字起跳，条目不命中时不能提前返回。
     double best = 0.0;
     bool enough = false;
-    for (const std::size_t index : iter->second) {
-        const Row &row = rows_[index];
-        if (!candidate.starts_with(row.next)) {
-            continue;
+    if (iter != byFirst_.end()) {
+        for (const std::size_t index : iter->second) {
+            const Row &row = rows_[index];
+            // 只认整词相等。按前缀会把「大量」「打来」这类以「打」
+            // 开头的候选全部抬到和「打」同分，等于没做预测。
+            if (candidate != row.next) {
+                continue;
+            }
+            if (!contextMatches(tail, row.context0, row.context1)) {
+                continue;
+            }
+            enough = true;
+            const std::size_t level = wordLevel(row.context0, row.context1);
+            const auto totalIter =
+                contextTotals_.find(contextKey(row.context0, row.context1));
+            const double total =
+                totalIter == contextTotals_.end()
+                    ? 1.0
+                    : static_cast<double>(totalIter->second);
+            const double prob =
+                std::min(1.0, static_cast<double>(row.count) / total);
+            // 长者优先：长度独占 0.20 一档，四词封顶；同长度再比条件概率。
+            const double value =
+                0.15 + 0.20 * static_cast<double>(level) + 0.05 * prob;
+            best = std::max(best, value);
         }
-        if (!contextMatches(tail, row.context0, row.context1)) {
-            continue;
+    }
+    // 二阶：前文 → 中间词 → 候选，两跳次数取几何平均。
+    // `然后 → 打` 与 `打 → 了` 接成 `然后 + 打了`，与一阶同一标尺。
+    const auto keys = contextKeys(tail);
+    for (const auto &key : keys) {
+        for (const auto &middle : successorsOf(key)) {
+            if (middle.word.empty() || !candidate.starts_with(middle.word)) {
+                continue;
+            }
+            for (const auto &last : successorsOf(middle.word)) {
+                if (last.word.empty()) {
+                    continue;
+                }
+                const std::string_view rest =
+                    candidate.substr(middle.word.size());
+                if (rest.empty() || !rest.starts_with(last.word)) {
+                    continue;
+                }
+                const double joined =
+                    SessionRanker::kContextChainWeight *
+                    std::sqrt(static_cast<double>(middle.count) *
+                              static_cast<double>(last.count));
+                // 折到一阶同一标尺：两跳最多算到 3 词档。
+                const double value = std::min(1.0, 0.15 + 0.20 * 3.0 +
+                                                      0.05 * joined);
+                best = std::max(best, value);
+                enough = true;
+            }
         }
-        enough = true;
-        const std::size_t level = wordLevel(row.context0, row.context1);
-        const auto totalIter =
-            contextTotals_.find(contextKey(row.context0, row.context1));
-        const double total =
-            totalIter == contextTotals_.end()
-                ? 1.0
-                : static_cast<double>(totalIter->second);
-        const double prob =
-            std::min(1.0, static_cast<double>(row.count) / total);
-        // 长者优先：长度独占 0.20 一档，四词封顶；同长度再比条件概率。
-        const double value =
-            0.15 + 0.20 * static_cast<double>(level) + 0.05 * prob;
-        best = std::max(best, value);
     }
     if (enough) {
         return best;
@@ -358,6 +489,51 @@ double BigramModel::score(std::string_view previous,
     }
     // 低于词级任何一档，避免字级压过词级。
     return std::min(0.30, static_cast<double>(chars->second) / 10.0);
+}
+
+std::vector<NextWord>
+BigramModel::successors(std::string_view previous) const {
+    std::vector<NextWord> out;
+    if (previous.empty() || rows_.empty()) {
+        return out;
+    }
+    const auto keys = contextKeys(previous);
+    if (keys.empty()) {
+        return out;
+    }
+    // 前两词的精确搭配优先；没有再退到末词。两处结果取并集，
+    // 同一后词取较大次数，免得长前文压掉真实存在的短搭配。
+    std::unordered_map<std::string, std::uint64_t> merged;
+    if (keys.size() >= 2) {
+        const auto iter = byLastTwoWords_.find(keys[1] + "\t" + keys[0]);
+        if (iter != byLastTwoWords_.end()) {
+            for (const auto &[word, count] : iter->second.nextCounts) {
+                auto &slot = merged[word];
+                slot = std::max(slot, count);
+            }
+        }
+    }
+    for (const auto &key : keys) {
+        const auto iter = byLastWord_.find(key);
+        if (iter == byLastWord_.end()) {
+            continue;
+        }
+        for (const auto &[word, count] : iter->second.nextCounts) {
+            auto &slot = merged[word];
+            slot = std::max(slot, count);
+        }
+    }
+    out.reserve(merged.size());
+    for (const auto &[word, count] : merged) {
+        out.push_back(NextWord{word, count});
+    }
+    std::sort(out.begin(), out.end(), [](const NextWord &a, const NextWord &b) {
+        if (a.count != b.count) {
+            return a.count > b.count;
+        }
+        return a.word < b.word;
+    });
+    return out;
 }
 
 std::vector<std::pair<std::string, std::uint64_t>>
@@ -744,7 +920,8 @@ std::size_t SessionRanker::retopCount() const {
 
 std::vector<RankedIndex> SessionRanker::rank(
     const std::vector<RankItem> &items, std::string_view pattern,
-    std::string_view previous) const {
+    std::string_view previous,
+    const std::vector<bool> &eligible) const {
     std::vector<RankedIndex> out;
     out.reserve(items.size());
     if (items.empty()) {
@@ -783,10 +960,15 @@ std::vector<RankedIndex> SessionRanker::rank(
         }
     }
     // 上下文逐条算；顺带决定是否要重排。
+    // 资格位为假的候选不加分；资格位对不上就整体按合格处理。
+    const bool hasEligible = eligible.size() == items.size();
     std::vector<double> contexts(items.size(), 0.0);
     bool anyContext = false;
     if (contextLookup_ && !previous.empty()) {
         for (std::size_t i = 0; i < items.size(); ++i) {
+            if (hasEligible && !eligible[i]) {
+                continue;
+            }
             const double value = std::clamp(
                 contextLookup_(previous, items[i].text), 0.0, 1.0);
             contexts[i] = value;

@@ -102,6 +102,9 @@ constexpr double kEmojiScore = 900.0;
 /// 双轨下会话最优要压过通用最优所需的最小 B_sess。
 constexpr double kDualMinSession = 0.25;
 
+/// 上下文补词一次最多插几条。先过滤再截断，取上文里最可能的几条。
+constexpr std::size_t kMaxContextCandidates = 3;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -129,6 +132,261 @@ std::size_t sentenceEnd(const libime::SentenceResult &result) {
         return 0;
     }
     return result.sentence().back()->to()->index();
+}
+
+/// UTF-8 码点切片，空串返回空。
+std::vector<std::string_view> utf8Units(std::string_view text) {
+    std::vector<std::string_view> out;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[pos]);
+        std::size_t length = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        length = std::min(length, text.size() - pos);
+        out.push_back(text.substr(pos, length));
+        pos += length;
+    }
+    return out;
+}
+
+/// 带引号的拼音串按 ' 分音节。空音节跳过；非字母返回空。
+std::vector<std::string> splitPinyin(std::string_view pinyin) {
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start <= pinyin.size()) {
+        const auto quote = pinyin.find('\'', start);
+        const auto end = quote == std::string_view::npos ? pinyin.size()
+                                                         : quote;
+        if (end > start) {
+            std::string syllable(pinyin.substr(start, end - start));
+            for (const char c : syllable) {
+                if (c < 'a' || c > 'z') {
+                    return {};
+                }
+            }
+            out.push_back(std::move(syllable));
+        }
+        if (quote == std::string_view::npos) {
+            break;
+        }
+        start = quote + 1;
+    }
+    return out;
+}
+
+/// 从词库建单字读音表与按首字索引的词形表：键格式是「编码拼音 + ! + 词」。
+/// 一次约 40ms，构造时跑一遍，按键路径只查内存。
+void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
+                       WordIndex &index) {
+    const auto *dict = ime.dict();
+    if (dict == nullptr) {
+        return;
+    }
+    const auto *trie = dict->trie(libime::PinyinDictionary::SystemDict);
+    if (trie == nullptr) {
+        return;
+    }
+    // 同一首字下同一词可能有多音读法；按「词 + 读法」去重，读法都留下。
+    std::unordered_map<std::string, std::unordered_set<std::string>> seen;
+    trie->foreach([&chars, &index, &seen, trie](float, std::size_t len,
+                                               std::uint64_t pos) {
+        std::string key;
+        trie->suffix(key, len, pos);
+        const auto bang = key.find('!');
+        if (bang == std::string::npos) {
+            return true;
+        }
+        const std::string word = key.substr(bang + 1);
+        const auto units = utf8Units(word);
+        if (units.empty()) {
+            return true;
+        }
+        std::string pinyin;
+        try {
+            pinyin = libime::PinyinEncoder::decodeFullPinyin(
+                key.substr(0, bang));
+        } catch (const std::exception &) {
+            return true;
+        }
+        if (pinyin.empty()) {
+            return true;
+        }
+        if (units.size() == 1) {
+            chars[word].push_back(std::move(pinyin));
+            return true;
+        }
+        // 补词只认 2–4 字的短词：再长基本是成语，简拼补进来噪声大。
+        if (units.size() > 4) {
+            return true;
+        }
+        const std::string first(units.front());
+        if (!seen[first].insert(word + "\x1f" + pinyin).second) {
+            return true;
+        }
+        index[first].push_back(WordForm{word, std::move(pinyin)});
+        return true;
+    });
+}
+
+/// 按键串能否按顺序吃掉这段拼音：每个音节至少吃一个键，吃掉的键必须是
+/// 该音节拼音的前缀，键要正好分完。`dal` 能匹配 `da'le`（da + l）。
+bool keysMatchPinyin(std::string_view keys, std::string_view pinyin) {
+    const auto syllables = splitPinyin(pinyin);
+    if (syllables.empty() || keys.empty()) {
+        return false;
+    }
+    // f[i][pos]：前 i 个音节正好吃掉前 pos 个按键。
+    std::vector<std::vector<bool>> reach(syllables.size() + 1,
+                                         std::vector<bool>(keys.size() + 1,
+                                                           false));
+    reach[0][0] = true;
+    for (std::size_t i = 0; i < syllables.size(); ++i) {
+        const std::string &syllable = syllables[i];
+        const std::size_t need = syllables.size() - i - 1;
+        for (std::size_t pos = 0; pos < keys.size(); ++pos) {
+            if (!reach[i][pos]) {
+                continue;
+            }
+            const std::size_t limit = std::min(syllable.size(),
+                                               keys.size() - pos);
+            for (std::size_t take = 1; take <= limit; ++take) {
+                // 剩下的键要够后面每个音节至少一个。
+                if (keys.size() - (pos + take) < need) {
+                    break;
+                }
+                if (keys.substr(pos, take) !=
+                    std::string_view(syllable).substr(0, take)) {
+                    break;
+                }
+                reach[i + 1][pos + take] = true;
+            }
+        }
+    }
+    return reach[syllables.size()][keys.size()];
+}
+
+/// 一个词的候选读音：单字查字表，词查词形表。
+std::vector<std::string> wordPinyin(std::string_view word,
+                                    const PinyinOfChar &chars,
+                                    const WordIndex *index) {
+    std::vector<std::string> out;
+    const auto units = utf8Units(word);
+    if (units.empty()) {
+        return out;
+    }
+    if (units.size() == 1) {
+        const auto iter = chars.find(std::string(units.front()));
+        if (iter != chars.end()) {
+            out = iter->second;
+        }
+        return out;
+    }
+    if (index == nullptr) {
+        return out;
+    }
+    const auto iter = index->find(std::string(units.front()));
+    if (iter == index->end()) {
+        return out;
+    }
+    for (const auto &form : iter->second) {
+        if (form.text == word) {
+            out.push_back(form.pinyin);
+        }
+    }
+    return out;
+}
+
+/// 候选文本能否整串吃完按键：逐字查读音，每个音节至少吃一键、键正好
+/// 分完。逐字取读音，多音字各试一遍。只看读音，
+/// 不看词条：`打了` 不是词条，但 `da` + `le` 能吃完 `dale`。
+bool textConsumesKeys(std::string_view text, std::string_view keys,
+                      const PinyinOfChar &chars) {
+    if (text.empty() || keys.empty()) {
+        return false;
+    }
+    std::vector<std::vector<std::string>> perChar;
+    for (const auto unit : utf8Units(text)) {
+        const auto iter = chars.find(std::string(unit));
+        if (iter == chars.end() || iter->second.empty()) {
+            return false;
+        }
+        perChar.push_back(iter->second);
+    }
+    // 逐字读音拼成整串读法。多音字只取各字读音的全组合会爆炸，
+    // 按键串不长，按字节位置做可达性判定，每字读法都试。
+    std::vector<std::vector<bool>> reach(keys.size() + 1,
+                                         std::vector<bool>(perChar.size() + 1,
+                                                           false));
+    reach[0][0] = true;
+    for (std::size_t i = 0; i < perChar.size(); ++i) {
+        const std::size_t need = perChar.size() - i - 1;
+        for (std::size_t pos = 0; pos <= keys.size(); ++pos) {
+            if (!reach[pos][i]) {
+                continue;
+            }
+            for (const auto &pinyin : perChar[i]) {
+                if (pinyin.empty()) {
+                    continue;
+                }
+                const std::size_t limit =
+                    std::min(pinyin.size(), keys.size() - pos);
+                for (std::size_t take = 1; take <= limit; ++take) {
+                    if (keys.size() - (pos + take) < need) {
+                        break;
+                    }
+                    if (keys.substr(pos, take) !=
+                        std::string_view(pinyin).substr(0, take)) {
+                        break;
+                    }
+                    reach[pos + take][i + 1] = true;
+                }
+            }
+        }
+    }
+    return reach[keys.size()][perChar.size()];
+}
+
+/// 候选词（单字或词形）能否被按键串打出来。
+bool matchesKeys(std::string_view word, std::string_view keys,
+                 const PinyinOfChar &chars, const WordIndex *index) {
+    if (word.empty() || keys.empty()) {
+        return false;
+    }
+    for (const auto &pinyin : wordPinyin(word, chars, index)) {
+        if (keysMatchPinyin(keys, pinyin)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 两个词接起来（如「打」+「了」）能否被按键串打出来。
+/// 词库没有「打了」这个词条，但两个真实后词可以接成这条候选。
+bool matchesJoinedKeys(std::string_view head, std::string_view tail,
+                       std::string_view keys, const PinyinOfChar &chars,
+                       const WordIndex *index) {
+    const auto headPinyin = wordPinyin(head, chars, index);
+    const auto tailPinyin = wordPinyin(tail, chars, index);
+    if (headPinyin.empty() || tailPinyin.empty()) {
+        return false;
+    }
+    for (const auto &first : headPinyin) {
+        for (const auto &second : tailPinyin) {
+            std::string joined = first;
+            joined.push_back('\'');
+            joined += second;
+            if (keysMatchPinyin(keys, joined)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 /// 候选路径上只要有一段是纠错出来的，就认为整条是纠错候选。
@@ -186,6 +444,17 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     } catch (const std::exception &e) {
         FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
         ime_.reset();
+    }
+    // 单字读音表与词形表在构造时建好，上下文补词只查内存。
+    if (ime_) {
+        buildDictionaries(*ime_, charPinyin_, wordIndex_);
+        std::size_t words = 0;
+        for (const auto &[first, forms] : wordIndex_) {
+            (void)first;
+            words += forms.size();
+        }
+        FCITX_INFO() << "单字读音表: " << charPinyin_.size() << " 字，词形 "
+                     << words << " 条";
     }
     loadBigram();
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
@@ -533,6 +802,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         base_.clear();
         originIndex_.clear();
         ranked_.clear();
+        contextEligible_.clear();
         phraseCount_ = 0;
         cacheValid_ = true;
         return cache_;
@@ -680,6 +950,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                     learnedOrigin.end());
             }
         }
+        // 上下文补词：简拼下语言模型常给不出目标，按上文预测补进来。
+        injectContext(decodeKeys, seen);
         // 本会话刚拼出的整串：全局权重可能还没写回，同串输入先把整串补上。
         // 排序器已经给它打了置顶，候选在不在列表里决定第一条是不是它。
         if (learning_) {
@@ -699,6 +971,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);
+        }
+        // 读音表没接上就判不了，全部按有资格处理，保持旧行为。
+        contextEligible_.clear();
+        if (charPinyin_ != nullptr) {
+            contextEligible_.assign(cache_.size(), false);
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                contextEligible_[i] =
+                    textConsumesKeys(cache_[i].text, decodeKeys, *charPinyin_);
+            }
         }
         base_ = cache_;
         rerank();
@@ -766,7 +1047,8 @@ void PinyinSession::rerank() const {
             classifySource(candidate.source, utf8CharCount(candidate.text),
                            candidate.correction, candidate.sentence)});
     }
-    ranked_ = ranker_.rank(items, keys_, tracker_.contextText());
+    ranked_ = ranker_.rank(items, keys_, tracker_.contextText(),
+                            contextEligible_);
     if (ranked_.size() != base_.size()) {
         return;
     }
@@ -951,6 +1233,96 @@ void PinyinSession::insertWhole(const std::vector<Candidate> &whole) const {
     cache_ = std::move(front);
     originIndex_ = std::move(frontOrigin);
     ranked_ = std::move(frontScores);
+}
+
+void PinyinSession::injectContext(
+    const std::string &decodeKeys,
+    std::unordered_set<std::string> &seen) const {
+    // 密码框等场景学习关着，上下文也不参与候选组装。
+    if (!learning_ || !contextPredict_ || charPinyin_ == nullptr ||
+        decodeKeys.empty()) {
+        return;
+    }
+    const std::string &previous = tracker_.lastCommittedText();
+    // 上下文只在本输入框上次上屏之后有效；失焦时 tracker 会清掉。
+    if (previous.empty()) {
+        return;
+    }
+    // 全拼串交给语言模型，不在此处插队。简拼串才需要补。
+    if (Corrector::isValidPinyin(decodeKeys) || decodeKeys.size() > 16) {
+        return;
+    }
+    // 先按 (上文, 按键) 过滤再截断：上文的后词可能有几十个，
+    // `打` 在真实数据里排第 25，先截断就永远拿不到。
+    std::vector<std::string> picked;
+    const auto push = [&picked, &seen](const std::string &word) {
+        if (word.empty() || picked.size() >= kMaxContextCandidates) {
+            return;
+        }
+        if (!seen.insert(word).second) {
+            return;
+        }
+        picked.push_back(word);
+    };
+    // 一个前文之后的词：完整词直接过滤。不再把单字后词按词库展开成
+    // 「首字相同的任意词」：那些词在 ngram 里没有搭配证据，补进来只会
+    // 挤掉真正预测到的词（实测 `dl` 被「带了 / 带泪 / 带类」占满）。
+    // 单字后词由下面的二阶链续接，仍走同一套按键匹配。
+    const auto takeFrom = [&](const std::vector<NextWord> &rows,
+                              std::string_view keys) {
+        for (const auto &row : rows) {
+            if (picked.size() >= kMaxContextCandidates) {
+                break;
+            }
+            if (matchesKeys(row.word, keys, *charPinyin_, wordIndex_)) {
+                push(row.word);
+            }
+        }
+    };
+    takeFrom(contextPredict_(previous), decodeKeys);
+    // 真实数据里往往只有「然后→打」这样的单字后词，`dal` 的 `d`
+    // 对应这个单字。用「打」续接再枚举下一词，剩余按键继续过滤。
+    // 先按字过滤、再按按键匹配、最后才截断：`打` 在真实前文里排第 25，
+    // 截断后边就永远取不到。
+    if (picked.size() < kMaxContextCandidates && decodeKeys.size() > 1) {
+        for (const auto &row : contextPredict_(previous)) {
+            if (picked.size() >= kMaxContextCandidates) {
+                break;
+            }
+            if (utf8Units(row.word).size() != 1) {
+                continue;
+            }
+            // 有两种落法：整个按键留给这个单字（不会通过上面整词匹配
+            // 的才会走到这里），或首键对应它、剩下的键找它的后词。
+            for (const auto &next : contextPredict_(row.word)) {
+                if (picked.size() >= kMaxContextCandidates) {
+                    break;
+                }
+                const std::string joined = row.word + next.word;
+                if (!matchesJoinedKeys(row.word, next.word, decodeKeys,
+                                       *charPinyin_, wordIndex_)) {
+                    continue;
+                }
+                push(joined);
+            }
+        }
+    }
+    if (picked.empty()) {
+        return;
+    }
+    std::vector<Candidate> front;
+    std::vector<std::size_t> origin;
+    front.reserve(picked.size());
+    origin.reserve(picked.size());
+    for (auto &word : picked) {
+        Candidate candidate;
+        candidate.text = std::move(word);
+        candidate.source = keys_;
+        front.push_back(std::move(candidate));
+        origin.push_back(kCorrectionItem);
+    }
+    cache_.insert(cache_.begin(), front.begin(), front.end());
+    originIndex_.insert(originIndex_.begin(), origin.begin(), origin.end());
 }
 
 bool PinyinSession::decodesTarget(std::string_view target) const {
