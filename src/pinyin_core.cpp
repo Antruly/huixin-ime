@@ -76,6 +76,18 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 解析类串的深度解码：n-best 放宽到这么多，让浅层漏掉的句子进来。
+/// 直接调解码器，不动共享 IME 的 n-best 设置。
+constexpr std::size_t kDeepNBest = 64;
+
+/// 深度解码最多补几条整句。只填原串候选段尾部的逐字槽，
+/// 前面的词与整句一个都不挪。
+constexpr std::size_t kMaxDeepCandidates = 5;
+
+/// 深度解码候选的规则名。与 typo / swap / delete / insert / neighbor
+/// 并列，表示这条是放宽 n-best 后重新解码出来的句子。
+const char *const kDeepRule = "deep";
+
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
@@ -519,6 +531,91 @@ void PinyinSession::decodeFuzzy(const std::string &variant,
     }
 }
 
+std::vector<DeepItem>
+PinyinSession::deepDecode(const std::string &decodeKeys) const {
+    std::vector<DeepItem> out;
+    if (!ime_ || decodeKeys.empty() ||
+        decodeKeys.size() > kMaxRepairableKeys) {
+        return out;
+    }
+    // 直接走解码器，不改共享 IME 的 n-best 状态，免得作废所有缓冲。
+#ifdef HUIXIN_HAS_PINYIN_CORRECTION
+    auto graph = libime::PinyinEncoder::parseUserPinyin(
+        decodeKeys, ime_->correctionProfile().get(), ime_->fuzzyFlags());
+#else
+    auto graph =
+        libime::PinyinEncoder::parseUserPinyin(decodeKeys, ime_->fuzzyFlags());
+#endif
+    libime::Lattice lattice;
+    if (!ime_->decoder()->decode(lattice, graph, kDeepNBest,
+                                 ime_->model()->beginState())) {
+        return out;
+    }
+    // 解码器的句子按得分降序，名次就是这里的下标。
+    out.reserve(std::min(kDeepNBest, lattice.sentenceSize()));
+    for (std::size_t i = 0; i < kDeepNBest && i < lattice.sentenceSize();
+         ++i) {
+        std::string text = lattice.sentence(i).toString();
+        if (text.empty()) {
+            continue;
+        }
+        out.push_back(DeepItem{std::move(text)});
+    }
+    return out;
+}
+
+void PinyinSession::applyDeep(const std::string &decodeKeys,
+                              std::size_t originCount,
+                              std::unordered_set<std::string> &seen,
+                              std::vector<Candidate> &out) const {
+    const auto deep = deepDecode(decodeKeys);
+    if (deep.empty() || !context_) {
+        return;
+    }
+    // 原串候选是 originIndex_ 小于 originCount 的连续一段。
+    std::size_t begin = 0;
+    while (begin < out.size() && originIndex_[begin] >= originCount) {
+        ++begin;
+    }
+    std::size_t end = begin;
+    while (end < out.size() && originIndex_[end] < originCount) {
+        ++end;
+    }
+    if (end <= begin) {
+        return;
+    }
+    // 逐字候选垫在段尾，占着整句的位置。从段尾往前找单字槽，
+    // 整句按解码名次填进这些槽：前面的词与整句一个都不挪，
+    // 整段长度不变。碰到多字候选就停，已定位的多字目标不受影响。
+    std::vector<std::size_t> slots;
+    for (std::size_t i = end; i > begin && slots.size() < kMaxDeepCandidates;
+         --i) {
+        const std::size_t at = i - 1;
+        if (originIndex_[at] >= originCount) {
+            continue;
+        }
+        if (utf8CharCount(out[at].text) != 1) {
+            break;
+        }
+        slots.push_back(at);
+    }
+    if (slots.empty()) {
+        return;
+    }
+    // 解码第 0 名就是段首那条，已经出现过，会被 seen 挡掉；
+    // 从第 1 名开始，按解码名次依次填进从后往前的槽。
+    std::size_t added = 0;
+    for (std::size_t j = 1; j < deep.size() && added < slots.size(); ++j) {
+        if (!seen.insert(deep[j].text).second) {
+            continue;
+        }
+        const std::size_t at = slots[added];
+        out[at] = Candidate{deep[j].text, true, false, kDeepRule, keys_, {}};
+        originIndex_[at] = kCorrectionItem;
+        ++added;
+    }
+}
+
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (!context_) {
         cache_.clear();
@@ -671,6 +768,16 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 originIndex_.insert(originIndex_.begin(), learnedOrigin.begin(),
                                     learnedOrigin.end());
             }
+        }
+        // 解析类串：主路径照常解码，但浅层 n-best 只给近邻句子，
+        // 目标句常常落在 20 名之外。深度解码按同一张图再取一遍 n-best，
+        // 填进原串候选段尾部的逐字槽：整句替换单字，
+        // 前面的词与整句一个都不挪。一起进 rerank() 的池子。
+        // 放在学习目标之后：学习目标已经占位并进了 seen，不被这里挤掉。
+        // 合法串不进这条通道，解码路径逐字节不变。
+        if (corrector_ && !Corrector::isValidPinyin(decodeKeys) &&
+            decodeKeys.size() <= kMaxRepairableKeys) {
+            applyDeep(decodeKeys, results.size(), seen, cache_);
         }
         // 修正候选加上原始串可能超过总上限，截断。模糊音开着时上限放宽 1.5 倍。
         const std::size_t limit =
@@ -953,6 +1060,16 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
     if (decodeHas(converts() ? converted_ : keys_)) {
         return true;
     }
+    // 解析类串按候选通道同一条深度解码再判一次，救回的句子也算可解。
+    const std::string decodeKeys = converts() ? converted_ : keys_;
+    if (!Corrector::isValidPinyin(decodeKeys) &&
+        decodeKeys.size() <= kMaxRepairableKeys) {
+        for (const auto &item : deepDecode(decodeKeys)) {
+            if (item.text == target) {
+                return true;
+            }
+        }
+    }
     if (converts()) {
         // 双拼原始键也当简拼试一遍，与候选列表的补充路径一致。
         if (decodeHas(keys_)) {
@@ -990,6 +1107,9 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     const bool sentence = cache_[idx].sentence;
     const bool phrase = cache_[idx].phrase;
     const bool emoji = cache_[idx].emoji;
+    // 深度候选不记证据：它来自放宽后的 n-best，记进去会抬高 Correction
+    // 来源占比，改动同一会话里其他候选的顺序。
+    const bool deep = cache_[idx].rule == kDeepRule;
     bool done = true;
     if (origin == kPhraseItem || origin == kEmojiItem) {
         // 短语、表情、符号整段上屏，不改拼音缓冲；由调用方在整段结束后清掉。
@@ -1031,8 +1151,8 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (complete) {
         *complete = done;
     }
-    // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习。
-    if (learning_ && done && !text.empty() && !phrase && !emoji) {
+    // 部分上屏不算一次选词证据，只有整段选完才记。短语、表情与深度候选不进学习。
+    if (learning_ && done && !text.empty() && !phrase && !emoji && !deep) {
         tracker_.noteCommit(text, chosenKeys,
                             classifySource(chosenKeys,
                                            utf8CharCount(text), corrected,
