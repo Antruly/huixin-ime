@@ -1367,6 +1367,8 @@ int runSession(const std::vector<Event> &events, const Options &options,
     huixin::PinyinSession session(core.ime(), &core.corrector(),
                                   clockOf(clock));
     session.setLearningEnabled(true);
+    session.setCharPinyin(&core.charPinyin());
+    session.setWordIndex(&core.wordIndex());
     if (learner) {
         session.setGlobalLookup([&learner](std::string_view pattern,
                                            std::string_view target) {
@@ -1426,6 +1428,9 @@ int runSession(const std::vector<Event> &events, const Options &options,
                              std::string_view candidate) {
                         return bigram->score(previous, candidate);
                     });
+                session.setContextPredict([bigram](std::string_view previous) {
+                    return bigram->successors(previous);
+                });
             }
         }
     }
