@@ -114,3 +114,16 @@ autostart、tsv）、`check-deb` 的 `total=` 行；说明引擎→面板走 soc
 8. CI 四项绿（22.04/24.04 都要装 `qtbase5-dev` 后编过、deb 里有 panel）
 
 真机拖动、切输入法显隐、`--toggle` 由人验收，PR 里注明「待人工」。
+
+## 上一次打回（PR #165）的硬要求
+
+上一版代码与指标全过（build、deb 28/28、replay 逐行相同、selftest、actions-probe 31/31、CI 四项绿），
+只因证据本身不合格被打回。这两条这次必须满足：
+
+1. **证据里不许出现带工具名的路径**。`huixin-actions-probe` 的输出会带上临时目录，
+   会话缓存目录正好含代理工具名（`~/.` 开头、`cache/scratch`），既违反仓库硬规则，也活在会被清掉的目录里。
+   跑探针前先 `export TMPDIR=/tmp`，粘出来的三条 `path=` 必须是 `/tmp/huixin-actions-probe/...`。
+   PR 正文里同样这几行也要一起换。
+2. **测试脚本要能被人重跑**。`docs/verification/b8.md` 里「单实例转发」「引擎→面板通知」两节的证据
+   不能只引用 `/tmp` 下的脚本名，必须把那两个测试程序的完整源码贴进对应小节
+   （不必入库成独立文件），让人照着就能跑出同样的输出。
