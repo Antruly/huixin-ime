@@ -374,6 +374,16 @@ install(FILES data/typos.tsv
 install(FILES data/emoji.tsv data/symbols.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
+# 会心主题：fcitx5 从 share/fcitx5/themes/<名字>/theme.conf 读。
+# 候选窗仍由 fcitx5 画，这里只给配色、边距和圆角背景图。
+install(DIRECTORY data/themes/huixin
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/themes
+        FILES_MATCHING PATTERN "*.conf" PATTERN "*.svg" PATTERN "*.png")
+
+# 一键切换脚本。只改 ~/.config/fcitx5/conf/classicui.conf 的 Theme= 一行。
+install(PROGRAMS tools/huixin-theme
+        DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 foreach(size 16 22 24 48 128 256)
   install(FILES assets/icons/png/huixin-${size}.png
           DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps

@@ -81,13 +81,30 @@ else
 fi
 for f in usr/share/fcitx5/addon/huixin.conf \
          usr/share/fcitx5/inputmethod/huixin.conf \
-         usr/share/huixin/typos.tsv; do
+         usr/share/huixin/typos.tsv \
+         usr/share/fcitx5/themes/huixin/theme.conf \
+         usr/bin/huixin-theme; do
     if list_has "./$f"; then
         pass "包含 $f"
     else
         fail "包含 $f" "清单里没有"
     fi
 done
+
+# 主题文件得真能读，不然 classicui 回落到默认主题。
+theme_conf="$root_dir/usr/share/fcitx5/themes/huixin/theme.conf"
+if [ -r "$theme_conf" ] && grep -qx 'Name=Huixin' "$theme_conf"; then
+    pass "主题 theme.conf 可读且 Name=Huixin"
+else
+    fail "主题 theme.conf 可读且 Name=Huixin" "文件缺失或没有该行"
+fi
+
+# 切换脚本要可执行，装上才能直接跑。
+if [ -x "$root_dir/usr/bin/huixin-theme" ]; then
+    pass "usr/bin/huixin-theme 可执行"
+else
+    fail "usr/bin/huixin-theme 可执行" "没有执行位"
+fi
 
 # 3. 十个可执行
 for f in huixin-replay huixin-probe huixin-session-probe \

@@ -80,7 +80,8 @@ inline constexpr std::string_view kSmartPreeditMark = "⌥";
 std::string smartPreedit(std::string_view preedit);
 
 /// 备用候选序号后的标记，与联想、撤销标记同一套拼法。
-inline constexpr std::string_view kSmartBadge = "备";
+/// 与 b43 的 preedit 标记同一个符号：候选列里不再出现汉字「备」。
+inline constexpr std::string_view kSmartBadge = "⌥";
 
 /// 空闲这么久且备用集非空，`↑` 才切换。
 inline constexpr auto kSmartIdleTrigger = std::chrono::milliseconds(3000);
