@@ -20,9 +20,10 @@ constexpr auto kRestoreEscalateWindow = std::chrono::minutes(2);
 
 /// 一个场景被退格删掉标点的记录。放在 State 里，只在会话内有效。
 struct RestoreMark {
-    /// 窗口内被退格删掉的次数；2 表示已升到会话级。
+    /// 窗口内被退格删掉的全角次数；2 表示已升到会话级。
+    /// 删半角不进这个计数。
     int deletes = 0;
-    /// 最近一次被删的时间，用来判 2 分钟窗口。
+    /// 最近一次删掉全角的时间，用来判 2 分钟窗口。
     std::chrono::steady_clock::time_point lastDelete;
     /// 还有一次「下次同场景用全角」没用掉。
     bool once = false;
@@ -31,12 +32,14 @@ struct RestoreMark {
 /// 标点还原档位。Session 一直生效到会话结束；Once 用完即清。
 enum class RestoreLevel { None, Once, Session };
 
-/// 退格删掉了刚上屏的标点。半角是窗口内的第一次，记 Once；
-/// 同一场景 2 分钟内第二次被删就升到 Session，之后一直全角。
-/// 窗口外的第一下重新按 Once 算。`term::` 不参与，中文上文本就全角。
+/// 退格删掉了刚上屏的标点。
+/// 删半角 = 「我要全角」：记一次 Once，只让下一次全角，不计入升级。
+/// 删全角 = 撤销这次例外：第一次删清掉 Once 回默认判定；同一场景
+/// 2 分钟内第二次删全角才升到 Session；Session 档被删一次就整条清掉。
+/// 窗口外的第一下重新按第一次算。`term::` 不参与，中文上文本就全角。
 void notePunctuationDelete(
     std::unordered_map<std::string, RestoreMark> &marks,
-    std::string_view scenario, bool halfWidth,
+    std::string_view scenario, bool fullWidth,
     std::chrono::steady_clock::time_point now);
 
 /// 这一键的还原档位。Once 取走即清空，Session 保留到会话结束。

@@ -318,8 +318,8 @@ int main() {
         check("punct next dot back to halfwidth", halfAgain == ".",
               "out=" + halfAgain);
 
-        // 5. 同场景连续两次删掉**半角**标点：升到会话级，之后一直全角。
-        // 删掉一次性还原出的全角不算信号，这里第二次删的是半角。
+        // 5. 同场景 2 分钟内删掉两次**全角**：升到会话级，之后一直全角。
+        // 删半角只是「我要全角」，只让下一次全角，不计入升级次数。
         state->contextTail.clear();
         state->restoreMarks.clear();
         state->punctPending = false;
@@ -330,12 +330,17 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string once = inputContext.take();
-        // 删掉刚才那次全角：只撤掉这次例外，不升级。
+        // 删掉刚才那次全角：只撤掉这次例外，回半角。
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         inputContext.take();
-        // 再来一次半角，删掉它才是窗口内的第二下。
         press(engine, entry, inputContext, FcitxKey_period);
         inputContext.take();
+        // 再来一次半角，删掉它拿到下一次全角。
+        press(engine, entry, inputContext, FcitxKey_BackSpace);
+        inputContext.take();
+        press(engine, entry, inputContext, FcitxKey_period);
+        const std::string onceAgain = inputContext.take();
+        // 删掉这个全角：窗口内第二次删全角，升会话级。
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         inputContext.take();
         press(engine, entry, inputContext, FcitxKey_Return);
@@ -349,8 +354,9 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string keep = inputContext.take();
         check("punct second delete upgrades to session",
-              once == "。" && session == "。",
-              "once=" + once + " session=" + session);
+              once == "。" && onceAgain == "。" && session == "。",
+              "once=" + once + " onceAgain=" + onceAgain +
+                  " session=" + session);
         check("punct session level keeps fullwidth", keep == "。",
               "out=" + keep);
 
@@ -456,7 +462,7 @@ int main() {
               "first=" + onceFirst + " restored=" + onceRestored +
                   " next=" + onceNext + " keep=" + onceKeep);
 
-        // 10. 会话级只对同一场景：数字场景连删两次半角升级后，
+        // 10. 会话级只对同一场景：数字场景窗口内连删两次全角升级后，
         // 数字仍全角；同一会话里英文分号仍半角、中文分号仍全角。
         resetLine(engine, entry, inputContext);
         press(engine, entry, inputContext,
@@ -466,10 +472,17 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         press(engine, entry, inputContext, FcitxKey_period);
         inputContext.take();
+        // 第一次删全角。
         press(engine, entry, inputContext, FcitxKey_BackSpace);
+        inputContext.take();
         press(engine, entry, inputContext, FcitxKey_period);
         inputContext.take();
         press(engine, entry, inputContext, FcitxKey_BackSpace);
+        press(engine, entry, inputContext, FcitxKey_period);
+        inputContext.take();
+        // 第二次删全角：升到会话级。
+        press(engine, entry, inputContext, FcitxKey_BackSpace);
+        inputContext.take();
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string stickyDigit = inputContext.take();
         press(engine, entry, inputContext, FcitxKey_Return);

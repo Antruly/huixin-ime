@@ -49,13 +49,20 @@ struct Session {
     }
 
     /// 退格删掉刚上屏的标点。halfWidth 表示删的是半角标点。
+    /// 判定层只认「删的是不是全角」，所以这里取反传进去。
     void backspace(const fcitx::Key &key, std::string_view previous,
                    bool halfWidth = true) {
         huixin::notePunctuationDelete(marks, scenario(key, previous),
-                                      halfWidth, now);
+                                      !halfWidth, now);
     }
 
     void advance(std::chrono::seconds seconds) { now += seconds; }
+
+    /// 按引擎的顺序记一次删除：场景是按键当时算的，不是删除时按新尾巴
+    /// 重算（删掉 `。` 之后尾巴已经不以标点结尾了）。
+    void backspaceScenario(std::string_view name, bool halfWidth) {
+        huixin::notePunctuationDelete(marks, name, !halfWidth, now);
+    }
 
     std::string press(const fcitx::Key &key, std::string_view previous) {
         huixin::PunctuationContext context;
@@ -283,17 +290,26 @@ int main() {
                other == ";");
     }
     {
-        // 同一场景连续两次「删掉 → 重打」：升到会话级。
+        // 同一场景 2 分钟内删掉两次**全角**结果：升到会话级。
+        // 删半角只是「我要全角」，不计入升级；删全角才是撤销这次例外。
         Session bs;
         const fcitx::Key dot(symOf("."));
         bs.press(dot, "3");
         bs.backspace(dot, "3");
         const std::string once = bs.press(dot, "3");
         bs.backspace(dot, "3", false);
+        // 第一次删全角：撤掉 Once，下次回常态判定。
+        const std::string afterFull = bs.press(dot, "3");
+        bs.backspace(dot, "3");
+        const std::string onceAgain = bs.press(dot, "3");
+        bs.backspace(dot, "3", false);
+        // 窗口内第二次删全角：升到会话级。
         const std::string session = bs.press(dot, "3");
-        report("smart: bs2 prev=3 key=. once=" + once +
+        report("smart: bs2 prev=3 key=. once=" + once + " afterFull=" +
+                   afterFull + " onceAgain=" + onceAgain +
                    " session=" + session,
-               once == "。" && session == "。");
+               once == "。" && afterFull == "." && onceAgain == "。" &&
+                   session == "。");
         const std::string keep = bs.press(dot, "3");
         report("smart: bs2keep prev=3 key=. out=" + keep, keep == "。");
         // 数字场景升级不影响 letter 场景。
@@ -448,6 +464,123 @@ int main() {
         const std::string out =
             off.pressLine(fcitx::Key(symOf(";")), "", "int a = f(x");
         report("off: code key=; out=" + out, out == "；");
+    }
+
+    // 多段小数与还原可逆。按引擎的顺序走：按键 → 上屏 → 尾巴追加；
+    // 退格 → 按按键当时的场景记一次删除 → 尾巴弹掉一个字符。
+    const fcitx::Key dot(symOf("."));
+    const auto pressAppend = [](Session &s, std::string &tail,
+                                    const fcitx::Key &key,
+                                    std::string &scenarioOut) {
+        scenarioOut = huixin::punctuationScenario(key, tail);
+        const std::string out = s.press(key, tail);
+        huixin::appendTail(tail, out);
+        return out;
+    };
+    const auto popChar = [](std::string &tail) {
+        while (!tail.empty() &&
+               (static_cast<unsigned char>(tail.back()) & 0xC0) == 0x80) {
+            tail.pop_back();
+        }
+        if (!tail.empty()) {
+            tail.pop_back();
+        }
+    };
+    // 逐键打 keys，`.` 走标点判定并把上屏结果接回尾巴，其余字符直接进尾巴。
+    const auto typeDigits = [&dot, &pressAppend](Session &s, std::string &tail,
+                                                 std::string_view keys) {
+        std::string out;
+        for (const char c : keys) {
+            if (c == '.') {
+                std::string scenarioName;
+                const std::string hit =
+                    pressAppend(s, tail, dot, scenarioName);
+                out += hit;
+            } else {
+                huixin::appendTail(tail, std::string_view(&c, 1));
+                out.push_back(c);
+            }
+        }
+        return out;
+    };
+    {
+        Session multi;
+        std::string tail;
+        const std::string out = typeDigits(multi, tail, "11.2424.23.123.");
+        report("multi: keys=11.2424.23.123. out=" + out,
+               out == "11.2424.23.123.");
+    }
+    {
+        Session multi;
+        std::string tail;
+        const std::string out = typeDigits(multi, tail, "3.14.15");
+        report("multi2: keys=3.14.15 out=" + out, out == "3.14.15");
+    }
+    {
+        // 刚删掉句号：尾巴仍是 `1`，再按 `.` 必须按常态判成小数点。
+        Session rev;
+        std::string tail = "1";
+        std::string scenarioName;
+        const std::string first = pressAppend(rev, tail, dot, scenarioName);
+        const std::string next = rev.press(dot, tail);
+        report("rev1: keys=1. → 点 → out=" + next,
+               first == "." && next == ".");
+    }
+    {
+        // 自然路径：删半角 → 得到「。」→ 删掉这个「。」→ 下一次回小数点。
+        Session rev;
+        std::string tail = "1";
+        std::string scenarioName;
+        const std::string first = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, true);
+        popChar(tail);
+        const std::string once = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, false);
+        popChar(tail);
+        const std::string next = rev.press(dot, tail);
+        report("rev2: keys=1. bs=1（删掉句号）→ 点 → out=" + next,
+               first == "." && once == "。" && next == ".");
+    }
+    {
+        // 连续两次删掉全角 → 会话级；再删掉这个全角一次 → 回小数点。
+        Session rev;
+        std::string tail = "1";
+        std::string scenarioName;
+        pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, true);
+        popChar(tail);
+        const std::string once = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, false);
+        popChar(tail);
+        pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, true);
+        popChar(tail);
+        pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, false);
+        popChar(tail);
+        const std::string sticky = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, false);
+        popChar(tail);
+        const std::string back = rev.press(dot, tail);
+        report("rev3: 连续两次删掉全角结果 → 全角；再删一次 → 回到小数点",
+               once == "。" && sticky == "。" && back == ".");
+    }
+    {
+        // 从 Once 出的「。」删一次就回半角，不许先预置会话档。
+        Session rev;
+        std::string tail = "1";
+        std::string scenarioName;
+        const std::string first = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, true);
+        popChar(tail);
+        const std::string once = pressAppend(rev, tail, dot, scenarioName);
+        rev.backspaceScenario(scenarioName, false);
+        popChar(tail);
+        const std::string next = pressAppend(rev, tail, dot, scenarioName);
+        const std::string again = rev.press(dot, tail);
+        report("rev4: keys=1. bs=1（删掉半角）→ 点（得到全角）→ bs=1（删掉这个全角）→ 点 → out=" +
+                   next,
+               first == "." && once == "。" && next == "." && again == ".");
     }
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
