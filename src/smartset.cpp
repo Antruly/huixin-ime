@@ -149,6 +149,15 @@ double languageModelFrequency(const libime::PinyinIME &ime,
     return std::clamp(value, 0.0, 1.0);
 }
 
+std::string smartPreedit(std::string_view preedit) {
+    if (preedit.empty()) {
+        return {};
+    }
+    std::string out(preedit);
+    out += kSmartPreeditMark;
+    return out;
+}
+
 void SmartController::reset() {
     active_ = false;
     words_.clear();

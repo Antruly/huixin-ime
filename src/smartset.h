@@ -72,8 +72,12 @@ inline constexpr double kSmartSimilarityWeight = 0.1;
 /// 一次最多展示几条备用候选。条数按实际来源走，不补齐到页大小。
 inline constexpr std::size_t kSmartMaxWords = 12;
 
-/// 备用模式时 preedit 末尾的标记。
-inline constexpr std::string_view kSmartPreeditMark = "·备";
+/// 备用模式时 preedit 末尾的标记。用符号而不用汉字「备」，
+/// 免得和候选字混读；只占一个字符宽，改这里即可全局换。
+inline constexpr std::string_view kSmartPreeditMark = "⌥";
+
+/// 备用模式的 preedit：原串后直接贴标记，中间不加空格。
+std::string smartPreedit(std::string_view preedit);
 
 /// 备用候选序号后的标记，与联想、撤销标记同一套拼法。
 inline constexpr std::string_view kSmartBadge = "备";

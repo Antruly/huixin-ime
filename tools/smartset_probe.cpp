@@ -2,7 +2,9 @@
 // 直接驱动 SmartController，用虚拟时间推进空闲与超时，不建 InputContext、
 // 不睡真实时间。主候选来自真实拼音会话，词形与词频来自内存词库与语言模型；
 // 学过的目标用钩子模拟，全局学习用临时目录里的学习器验证。
-// 逐行打印 `smart: ... ok=0|1`，末行 total=<n> pass=<n> fail=<n>。
+// preedit 标记用 huixin::smartPreedit 断言，与引擎面板走同一个函数。
+// 逐行打印 `smart: ... ok=0|1` / `mark: ... ok=0|1`，
+// 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库不可用。
 
 #include "../src/global_learner.h"
@@ -80,6 +82,26 @@ huixin::SmartInput inputFor(huixin::PinyinSession &session) {
     return input;
 }
 
+/// 与引擎 updateUI 同一判定：备用模式且集非空才贴标记，否则原样。
+std::string markedPreedit(const huixin::SmartController &smart,
+                          std::string_view base) {
+    if (smart.active() && !smart.words().empty()) {
+        return huixin::smartPreedit(base);
+    }
+    return std::string(base);
+}
+
+/// 标记必须只占一个字符：数首字节，不是 UTF-8 续字节就算一个。
+bool singleChar(std::string_view mark) {
+    std::size_t chars = 0;
+    for (const char c : mark) {
+        if ((static_cast<unsigned char>(c) & 0xC0) != 0x80) {
+            ++chars;
+        }
+    }
+    return chars == 1;
+}
+
 } // namespace
 
 int main() {
@@ -104,12 +126,25 @@ int main() {
     smart.noteAction(t0);
 
     const huixin::SmartInput input = inputFor(session);
+    const std::string basePreedit = session.preedit();
+
+    // 标记只在备用模式且集非空时贴上去；未激活时原样。
+    const auto markPreedit = [&smart, &basePreedit]() {
+        return markedPreedit(smart, basePreedit);
+    };
 
     // 1. 空闲 3.5 s 且备用集非空：进备用模式。
     const bool upIdle = smart.handleUp(input, t0 + std::chrono::milliseconds(3500));
     report("smart: keys=" + keys + " idle=3500 set=" + flag(smart.active()) +
                " size=" + std::to_string(smart.words().size()),
            upIdle && smart.active() && !smart.words().empty());
+
+    // 1b. 激活时 preedit 贴符标，直接跟着原串，不加空格。
+    const std::string activePreedit = markPreedit();
+    report("mark: idle=3500 preedit=" + activePreedit,
+           activePreedit == basePreedit + std::string(huixin::kSmartPreeditMark) &&
+               singleChar(huixin::kSmartPreeditMark) &&
+               activePreedit.find(' ') == std::string::npos);
 
     // 2. 备用集里有学过但主候选没有的「吉安」。
     report("smart: keys=" + keys +
@@ -134,6 +169,25 @@ int main() {
     report("smart: keys=" + keys + " timeout=10500 set=" +
                flag(smart.active()),
            entered && !smart.active());
+
+    // 4b. 退出后标记必须清干净：preedit 与原串逐字节相同；
+    // `↓` 退回也要一样干净。
+    const std::string exitPreedit = markPreedit();
+    smart.noteAction(t0 + std::chrono::milliseconds(19000));
+    smart.handleUp(input, t0 + std::chrono::milliseconds(22500));
+    const bool reentered = smart.active();
+    smart.handleDown();
+    const std::string downPreedit = markPreedit();
+    report("mark: exit timeout=10500 preedit=" + exitPreedit,
+           exitPreedit == basePreedit && !smart.active());
+    report("mark: exit down preedit=" + downPreedit,
+           reentered && downPreedit == basePreedit);
+
+    // 4c. 未激活（主候选路径）：不出现任何标记。
+    report("mark: none normal preedit=" + basePreedit,
+           basePreedit == keys &&
+               basePreedit.find(huixin::kSmartPreeditMark) ==
+                   std::string::npos && !smart.active());
 
     // 5. 备用集为空：不硬凑，不进备用模式。
     huixin::SmartController empty;
