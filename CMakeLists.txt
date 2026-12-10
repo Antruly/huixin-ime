@@ -303,6 +303,21 @@ target_compile_options(huixin-key-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-key-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 撇号分词与跨形态复用探针：起真实 Engine，验证学过 ji'an 后 jian 也能补上目标。
+add_executable(huixin-split-probe
+  tools/split_probe.cpp
+  src/huixin.cpp
+  src/log.cpp
+  src/panel_notify.cpp
+)
+target_link_libraries(huixin-split-probe PRIVATE huixin-core Fcitx5::Core
+                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
+target_compile_definitions(huixin-split-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+target_compile_options(huixin-split-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-split-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 悬浮工具条：独立进程，只链 Qt5 Widgets / DBus。
 # 主插件与各探针都不链 Qt，面板挂了不影响 fcitx5。
 add_executable(huixin-panel

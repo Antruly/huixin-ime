@@ -77,6 +77,8 @@ struct UnlearnResult {
 using SystemClock = std::function<std::chrono::system_clock::time_point()>;
 
 /// 跨会话权重表：熵门控、半衰期、上限、撤销、原子落盘。
+/// pattern 一律按去掉音节分隔符的写法存：`ji'an → 吉安` 与 `jian → 吉安`
+/// 是同一条，读回时两种写法都能命中。切分本身不受影响。
 /// 关闭时构造不建目录、不起线程，所有方法都是空操作。
 class GlobalLearner {
 public:

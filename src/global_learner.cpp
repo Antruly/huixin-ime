@@ -1,5 +1,7 @@
 #include "global_learner.h"
 
+#include "pinyin_core.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -78,8 +80,10 @@ bool isWeakSource(std::string_view source) {
     return source == "retype" || source == "select";
 }
 
+/// 表键：pattern 先归一到无分隔符写法，`ji'an` 与 `jian` 落到同一条。
+/// 归一只动键串里的分隔符，不改切分，也不改目标文本。
 std::string entryKey(std::string_view pattern, std::string_view target) {
-    std::string key(pattern);
+    std::string key = stripKeySeparators(pattern);
     key.push_back('\t');
     key.append(target);
     return key;
@@ -341,7 +345,7 @@ UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
     // 抑制是同一个半衰期下的普通条目，不是永久拉黑。
     auto &slot = suppress_[key];
     if (slot.pattern.empty()) {
-        slot.pattern = pattern;
+        slot.pattern = stripKeySeparators(pattern);
         slot.target = target;
         slot.first = now;
         slot.source = std::string(kSuppressSource);
@@ -390,7 +394,7 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {    if (!enab
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
-        entry.pattern = selection.pattern;
+        entry.pattern = stripKeySeparators(selection.pattern);
         entry.target = selection.target;
         entry.first = now;
         entry.decayedAt = now;
@@ -441,7 +445,7 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
-        entry.pattern = pattern;
+        entry.pattern = stripKeySeparators(pattern);
         entry.target = target;
         entry.first = now;
         entry.decayedAt = now;
@@ -502,7 +506,7 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
         auto [iter, fresh] = entries_.try_emplace(key);
         Entry &entry = iter->second;
         if (fresh) {
-            entry.pattern = edge.pattern;
+            entry.pattern = stripKeySeparators(edge.pattern);
             entry.target = edge.target;
             entry.first = now;
             entry.decayedAt = now;
@@ -525,7 +529,7 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
             entry.source = edge.source;
         }
         touched.push_back(key);
-        touchedPatterns.insert(edge.pattern);
+        touchedPatterns.insert(stripKeySeparators(edge.pattern));
     }
     if (touched.empty()) {
         return;
@@ -751,7 +755,7 @@ bool GlobalLearner::reload() {
                 continue;
             }
             Entry entry;
-            entry.pattern = fields[0];
+            entry.pattern = stripKeySeparators(fields[0]);
             entry.target = fields[1];
             try {
                 entry.w = std::stod(fields[2]);
@@ -776,12 +780,42 @@ bool GlobalLearner::reload() {
                 continue;
             }
             const std::string key = entryKey(entry.pattern, entry.target);
+            // 旧文件里同一条可能有两种写法（`ji'an` 与 `jian`）。归一后
+            // 撞到同一个键就并成一条：次数取大，首末时间保留最宽的范围。
+            auto merge = [&key](std::unordered_map<std::string, Entry> &table,
+                                Entry incoming) {
+                auto [iter, fresh] =
+                    table.try_emplace(key, std::move(incoming));
+                if (fresh) {
+                    return;
+                }
+                Entry &kept = iter->second;
+                if (incoming.nEff > kept.nEff) {
+                    kept.nEff = incoming.nEff;
+                    kept.picks = incoming.picks;
+                }
+                kept.sessions = std::max(kept.sessions, incoming.sessions);
+                kept.w = std::max(kept.w, incoming.w);
+                // 强来源优先：拼装与重打比选择更能代表用户意图，
+                // 合并后不该因为撞键顺序丢掉提位资格。
+                if (isWeakSource(kept.source) &&
+                    !isWeakSource(incoming.source)) {
+                    kept.source = incoming.source;
+                }
+                if (incoming.first < kept.first) {
+                    kept.first = incoming.first;
+                }
+                if (incoming.last > kept.last) {
+                    kept.last = incoming.last;
+                    kept.decayedAt = incoming.last;
+                }
+            };
             if (isSuppressSource(entry.source)) {
                 if (entry.w >= kSuppressFloor) {
-                    loadedSuppress[key] = std::move(entry);
+                    merge(loadedSuppress, std::move(entry));
                 }
             } else {
-                loaded[key] = std::move(entry);
+                merge(loaded, std::move(entry));
             }
         }
         if (!input.eof() && input.bad()) {
@@ -803,7 +837,7 @@ std::vector<std::string>
 GlobalLearner::targets(std::string_view pattern) const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> out;
-    const auto iter = byPattern_.find(std::string(pattern));
+    const auto iter = byPattern_.find(stripKeySeparators(pattern));
     if (iter == byPattern_.end()) {
         return out;
     }
