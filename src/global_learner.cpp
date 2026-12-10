@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <unordered_set>
@@ -389,6 +390,119 @@ bool GlobalLearner::undo(const std::string &pattern,
     // 撤销立即落盘，等这一次写完再返回。
     cv_.wait(lock, [this] { return !dirty_ && !writing_; });
     return true;
+}
+
+std::string GlobalLearner::dump() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return snapshotLocked();
+}
+
+GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
+    ImportStats stats;
+    if (path_.empty()) {
+        return stats;
+    }
+    std::istringstream input{std::string(text)};
+    std::string line;
+    // 先解析到临时表，全读完再进锁合并：坏行只影响自己，不半途改内存。
+    std::vector<Entry> incoming;
+    while (std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabs(line);
+        if (fields.size() != kColumns &&
+            fields.size() != kColumnsWithPicks) {
+            ++stats.bad;
+            continue;
+        }
+        Entry entry;
+        entry.pattern = stripKeySeparators(fields[0]);
+        entry.target = fields[1];
+        try {
+            entry.w = std::stod(fields[2]);
+            entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
+            entry.sessions =
+                static_cast<std::size_t>(std::stoull(fields[4]));
+            if (fields.size() == kColumnsWithPicks) {
+                entry.picks =
+                    static_cast<std::size_t>(std::stoull(fields[8]));
+            }
+        } catch (...) {
+            ++stats.bad;
+            continue;
+        }
+        entry.first = parseIso(fields[5]);
+        entry.last = parseIso(fields[6]);
+        entry.decayedAt = entry.last;
+        entry.source = fields[7];
+        if (entry.pattern.empty() || entry.target.empty() ||
+            entry.w <= 0.0) {
+            ++stats.bad;
+            continue;
+        }
+        incoming.push_back(std::move(entry));
+    }
+
+    std::unique_lock<std::mutex> lock(mutex_);
+    bool changed = false;
+    for (auto &entry : incoming) {
+        const std::string key = entryKey(entry.pattern, entry.target);
+        // 抑制条目进抑制表，其余进正向表；两类同键互不影响。
+        const bool suppressRow = isSuppressSource(entry.source);
+        if (suppressRow && entry.w < kSuppressFloor) {
+            // 与 reload 一致：低于地板的抑制条目直接当没有，不算坏行。
+            continue;
+        }
+        auto &table = suppressRow ? suppress_ : entries_;
+        const auto iter = table.find(key);
+        if (iter == table.end()) {
+            table.emplace(key, std::move(entry));
+            ++stats.added;
+            changed = true;
+            continue;
+        }
+        Entry &kept = iter->second;
+        // 同键合并：本机记录优先，source 不换；数值取大，时间取宽。
+        if (entry.nEff > kept.nEff) {
+            kept.nEff = entry.nEff;
+        }
+        kept.picks = std::max(kept.picks, entry.picks);
+        kept.sessions = std::max(kept.sessions, entry.sessions);
+        kept.w = std::max(kept.w, entry.w);
+        // 解析失败的时间是 epoch，当没有；否则保留更早的 first。
+        const bool keptNoFirst = kept.first.time_since_epoch().count() == 0;
+        const bool entryHasFirst =
+            entry.first.time_since_epoch().count() != 0;
+        if (entryHasFirst && (keptNoFirst || entry.first < kept.first)) {
+            kept.first = entry.first;
+        }
+        if (entry.last > kept.last) {
+            kept.last = entry.last;
+            kept.decayedAt = entry.last;
+        }
+        ++stats.merged;
+        changed = true;
+    }
+    if (!changed) {
+        return stats;
+    }
+    rebuildIndexLocked();
+    // 导入立刻落盘，不等节流：用户要的就是「搬过来就在」。
+    if (running_) {
+        dirty_ = true;
+        cv_.notify_one();
+        cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+    } else {
+        const std::string outText = snapshotLocked();
+        dirty_ = false;
+        lock.unlock();
+        writeFile(outText);
+    }
+    return stats;
 }
 
 UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
