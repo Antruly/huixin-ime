@@ -218,6 +218,12 @@ int main() {
         expectDigit("3", ";", ";", digit);
         expectDigit("3", ".", ".", digit);
         expectDigit("3", ",", ",", digit);
+        // 多位数字与汉字前缀：行级判定不发声时全看尾巴。
+        expect("", "11", ".", ".", digit);
+        expect("", "中文3", ".", ".", digit);
+        // 刚上屏过小数点：尾巴是 `3.`，再打一次仍是数字场景。
+        expect("", "3.", ".", ".", digit);
+        expectScenario("3.", ".", "digit:.", digit);
         // 场景仍叫 `digit:`，退格还原按同一个键记。
         expectScenario("3", ":", "digit::", digit);
         // 行里有汉字：b21 的行级判定不发声，只有 digit 分支能判半角。
