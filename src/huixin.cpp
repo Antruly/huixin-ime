@@ -1029,9 +1029,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             const std::string keys = session->keys();
             if (!text.empty()) {
                 // 撤销本身不算一次选词：不挂撤回、不作负面样本。
-                session->unlearn(keys, text);
-                state->halfPunctPending = false;
-                updateUI(inputContext);
+                // 冷却中或本次输入已撤满：键照样吞下，但界面不动；
+                // 把 Delete 放给应用会删掉输入框里已有的字。
+                if (session->unlearnAllowed()) {
+                    session->unlearn(keys, text);
+                    state->halfPunctPending = false;
+                    updateUI(inputContext);
+                }
                 keyEvent.filterAndAccept();
                 return;
             }

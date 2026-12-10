@@ -12,6 +12,9 @@
 //   unlearn: global keys=<k> word=<t> had_weight=<0|1> suppressed=<0|1> ok=<0|1>
 //   unlearn: suppress before=<x> after_decay=<x> ok=<0|1>
 //   unlearn: engine keys=<k> word=<t> badge=<x> rank_after=<n> ok=<0|1>
+//   unlearn: cooldown blocked=<0|1> ok=<0|1>
+//   unlearn: cap blocked=<0|1> used=<n> ok=<0|1>
+//   unlearn: reset after_commit count=<n> ok=<0|1>
 //   unlearn: no_candidate delete_passthrough=<0|1> ok=<0|1>
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用。
@@ -263,6 +266,107 @@ void runGlobal(const std::filesystem::path &root) {
                !learner.find("zg", "这个").has_value());
 }
 
+/// 场景三：1 秒冷却。0.5 秒内第二次 Delete 不生效，过了冷却才放行。
+void runCooldown(huixin::PinyinCore &core) {
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock);
+    if (!session->available()) {
+        return;
+    }
+    if (!session->type("zg") || session->candidates().size() < 2) {
+        report("unlearn: cooldown blocked=0 ok=0", false);
+        return;
+    }
+    session->unlearn(session->keys(), session->candidates()[0].text);
+    const int usedAfterFirst = session->unlearnUsed();
+
+    // 0.5 秒后再按 Delete：冷却挡下，候选序与标记都不动。
+    clock->advance(500);
+    const std::string second = session->candidates()[1].text;
+    const long before = rankOf(*session, second);
+    session->unlearn(session->keys(), second);
+    const long after = rankOf(*session, second);
+    const bool blocked = session->unlearnUsed() == usedAfterFirst &&
+                         !session->suppressed("zg", second) && before == after;
+
+    // 再等 0.6 秒（距上次有效撤销 1.1 秒），同一目标这次能撤。
+    clock->advance(600);
+    session->unlearn(session->keys(), second);
+    const bool passed = session->unlearnUsed() == usedAfterFirst + 1 &&
+                        session->suppressed("zg", second);
+    const bool ok = usedAfterFirst == 1 && blocked && passed;
+    report("unlearn: cooldown blocked=" + std::to_string(blocked ? 1 : 0),
+           ok);
+}
+
+/// 场景四：单次输入最多撤 3 个，第 4 次无动作。
+void runCap(huixin::PinyinCore &core) {
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock);
+    if (!session->available() || !session->type("zg") ||
+        session->candidates().size() < 4) {
+        report("unlearn: cap blocked=0 used=0 ok=0", false);
+        return;
+    }
+    // 先把下手的 4 条文本取下来：撤销会重排，之后按文本找不回去。
+    std::vector<std::string> texts;
+    for (std::size_t i = 0; i < 4; ++i) {
+        texts.push_back(session->candidates()[i].text);
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (i > 0) {
+            clock->advance(1100);
+        }
+        session->unlearn(session->keys(), texts[i]);
+    }
+    clock->advance(1100);
+    session->unlearn(session->keys(), texts[3]);
+    const bool blocked = session->unlearnUsed() == 3 &&
+                         !session->suppressed("zg", texts[3]);
+    const bool ok = blocked && session->suppressed("zg", texts[0]) &&
+                    session->suppressed("zg", texts[1]) &&
+                    session->suppressed("zg", texts[2]);
+    report("unlearn: cap blocked=" + std::to_string(blocked ? 1 : 0) +
+               " used=" + std::to_string(session->unlearnUsed()),
+           ok);
+}
+
+/// 场景五：整段上屏后撤销额度复位，下一串可以再撤 3 个。
+void runResetAfterCommit(huixin::PinyinCore &core) {
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock);
+    if (!session->available() || !session->type("zg") ||
+        session->candidates().empty()) {
+        report("unlearn: reset after_commit count=-1 ok=0", false);
+        return;
+    }
+    session->unlearn(session->keys(), session->candidates()[0].text);
+    const int usedBeforeCommit = session->unlearnUsed();
+    // 上屏一次：组句结束，额度清零。
+    std::string text;
+    const bool committed = session->select(0, text) && !text.empty();
+    session->clear();
+    const int afterCommit = session->unlearnUsed();
+
+    // 重新起串，冷却与额度都从零算：连撤 3 个都能过。
+    bool usable = session->type("zg") && session->candidates().size() >= 3;
+    for (std::size_t i = 0; usable && i < 3; ++i) {
+        if (i > 0) {
+            clock->advance(1100);
+        }
+        usable = !session->candidates().empty();
+        if (usable) {
+            session->unlearn(session->keys(), session->candidates()[0].text);
+        }
+    }
+    const int used = session->unlearnUsed();
+    const bool ok = usedBeforeCommit == 1 && committed && afterCommit == 0 &&
+                    usable && used == 3;
+    report("unlearn: reset after_commit count=" +
+               std::to_string(afterCommit),
+           ok);
+}
+
 /// 探针自己的输入框，只记上屏文本。
 class FakeInputContext final : public fcitx::InputContext {
 public:
@@ -389,6 +493,9 @@ int main() {
 
     runSessionPin(core);
     runOtherKeys(core);
+    runCooldown(core);
+    runCap(core);
+    runResetAfterCommit(core);
     runGlobal(root);
 
     // Engine 段：所有 XDG 目录指向临时目录，学习打开。

@@ -8,6 +8,7 @@
 #include "session_rank.h"
 #include "shuangpin.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -178,10 +179,20 @@ public:
 
     /// 删除 n 个已上屏字符，走整句删除判定。
     void deleteCommitted(std::size_t count);
+    /// 单次输入最多撤销的候选数。
+    static constexpr int kUnlearnMaxPerInput = 3;
+    /// 两次有效撤销之间的最短间隔。
+    static constexpr std::chrono::milliseconds kUnlearnCooldown{1000};
+    /// 当前是否还能撤销：学习开、没撤满、不在冷却里。
+    /// 按键层据此判断吞键后要不要刷新界面；不要直接调 unlearn 试。
+    bool unlearnAllowed() const;
     /// 候选上按 Delete：撤销 (keys, text)。会话证据与置顶立即清掉，
     /// 全局入口由调用方接上。返回会话里是否真清掉了东西。
+    /// 冷却中或已撤满时直接返回 false，不动任何状态。
     /// 撤销不算学习信号，不进证据。
     bool unlearn(const std::string &pattern, const std::string &text);
+    /// 本次输入已撤销的次数，probe 用。
+    int unlearnUsed() const { return unlearnUsed_; }
     /// 全局抑制钩子，撤销时由调用方设置；空时不写全局抑制。
     void setUnlearnHook(
         std::function<void(std::string_view, std::string_view)> hook) {
@@ -291,6 +302,10 @@ private:
     /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
     void injectContext(const std::string &decodeKeys,
                        std::unordered_set<std::string> &seen) const;
+    /// 当前时刻；没有注入时钟时取 steady_clock。
+    std::chrono::steady_clock::time_point now() const;
+    /// 撤销防误触状态清零：上屏、会话结束各调一次。
+    void resetUnlearnGuard();
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;
@@ -302,6 +317,8 @@ private:
     std::string assemblyText_;
     /// 本会话拼装完成的整串：keys → 完整文本，补齐候选用。
     std::unordered_map<std::string, std::string> assembledTargets_;
+    /// 会话时钟；ranker 与 tracker 各持一份同一来源的拷贝。
+    SessionClock clock_;
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
     ContextPredict contextPredict_;
@@ -314,6 +331,10 @@ private:
     const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
     bool dualTrack_ = false;
+    /// 撤销防误触状态：本串已撤几次、上一次有效撤销的时刻。
+    int unlearnUsed_ = 0;
+    bool hasUnlearn_ = false;
+    std::chrono::steady_clock::time_point lastUnlearnAt_{};
     FuzzyOptions fuzzy_;
     int pageSize_ = 5;
     Scheme shuangpin_ = Scheme::None;
