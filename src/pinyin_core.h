@@ -285,11 +285,13 @@ public:
 private:
     /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
     /// requireSyllables=false 时放行切不出音节的串，简拼补充候选要它。
+    /// scores 非空时逐条回传 libime 句子分，与 out 追加的部分一一对应。
     void decodeInto(const std::string &keys, bool correction,
                     const std::string &rule,
                     std::vector<Candidate> &out,
                     double *topScore = nullptr,
-                    bool requireSyllables = true) const;
+                    bool requireSyllables = true,
+                    std::vector<float> *scores = nullptr) const;
     /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
     /// 返回 false，调用方按全拼处理。
     std::string analyzeKeys() const;
