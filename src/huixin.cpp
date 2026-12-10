@@ -1090,20 +1090,25 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                     ? punctuationScenario(key, context.previous)
                     : std::string();
             // 会话级一直全角；Once 取走即清空，这一下用完就回半角。
-            context.preferFullWidth =
-                takeRestoreLevel(state->restoreMarks, scenario) !=
-                RestoreLevel::None;
+            const RestoreLevel level =
+                takeRestoreLevel(state->restoreMarks, scenario);
+            context.preferFullWidth = level != RestoreLevel::None;
             auto hit = punctuationForKey(key, false, context);
             if (hit) {
                 inputContext->commitString(hit->text);
+                // 上屏的标点一律进尾巴：客户端确实多了这个字符，退格时
+                // 按一个字符弹掉，下一键才判得准。
                 appendContextTail(state, hit->text);
                 // 标点进上下文尾巴：后面的词只在断点之后取上文。
                 state->session()->tracker().noteContext(hit->text);
                 // 记下这次上屏的标点：退格删掉它就按场景记还原。
+                // 只认半角：删掉全角（包括一次性还原出来的这一次）不是
+                // 「我要半角」，若算成第二下会直接升到会话级，小数点就
+                // 永久粘住了。
                 const bool halfwidth =
                     hit->text.size() == 1 &&
                     static_cast<unsigned char>(hit->text[0]) < 0x80;
-                state->punctPending = !scenario.empty();
+                state->punctPending = !scenario.empty() && halfwidth;
                 state->punctScenario = scenario;
                 state->punctHalfwidth = halfwidth;
                 state->punctAt = now;

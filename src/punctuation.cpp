@@ -174,6 +174,34 @@ bool asciiLetter(std::uint32_t ch) {
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
 }
 
+/// 最后一个 UTF-8 字符的起始字节位置；空串返回 npos。
+std::size_t lastCharStart(std::string_view text) {
+    if (text.empty()) {
+        return std::string_view::npos;
+    }
+    std::size_t start = text.size() - 1;
+    while (start > 0 &&
+           (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    return start;
+}
+
+/// 末尾那位若是刚上屏的半角标点，它前面那位是不是数字。
+/// `3.` 之后再打 `.` 仍算数字场景；退格还原只影响一次，不能把
+/// 小数点粘死。中文标点（`。` `，` `；` `：`）不在此列。
+bool punctBeforeDigit(std::string_view text) {
+    const std::size_t start = lastCharStart(text);
+    if (start == std::string_view::npos || start == 0) {
+        return false;
+    }
+    const char last = text[start];
+    if (last != '.' && last != ',' && last != ';' && last != ':') {
+        return false;
+    }
+    return asciiDigit(lastChar(text.substr(0, start)));
+}
+
 /// 这一行从行首到光标是否在写代码：只有 0x20–0x7e 的可见 ASCII 与制表符，
 /// 至少有一个非空白字符。任何非 ASCII 字节（汉字、中文标点、其它文字）
 /// 一律判成不是代码行。
@@ -299,13 +327,20 @@ std::string punctuationScenario(const fcitx::Key &key,
         return std::string("term:") + keyChar;
     }
     const std::uint32_t last = lastChar(previous);
+    const bool digitKey = sym == FcitxKey_period || sym == FcitxKey_comma ||
+                          sym == FcitxKey_colon ||
+                          sym == FcitxKey_semicolon;
     if (asciiDigit(last)) {
         // 数字后面 `:` `;` 也半角：时间、编号。
-        if (sym == FcitxKey_period || sym == FcitxKey_comma ||
-            sym == FcitxKey_colon || sym == FcitxKey_semicolon) {
+        if (digitKey) {
             return std::string("digit:") + keyChar;
         }
         return {};
+    }
+    // 末尾是上一个半角标点、再往前是数字：`3.` `1,` 之后仍是数字场景。
+    // 一次性还原只让下一次全角，这一次删掉后还得回到半角。
+    if (digitKey && punctBeforeDigit(previous)) {
+        return std::string("digit:") + keyChar;
     }
     if (asciiLetter(last)) {
         // 只认这四个键；其它标点不激进，保持全角。
@@ -346,7 +381,8 @@ punctuationForKey(const fcitx::Key &key, bool composing,
             hit.text = std::string(1, codeChar(key.sym()));
             return hit;
         }
-        // 尾巴规则：URL / scheme / 数字 / 英文。
+        // 尾巴规则：URL / scheme / 数字 / 英文。行级判定只加不压，
+        // 行里有汉字时仍按已上屏尾巴判。
         if (!punctuationScenario(key, context.previous).empty()) {
             if (const PunctuationRule *rule = ruleOf(key.sym())) {
                 hit.text = std::string(1, rule->ascii);
