@@ -161,6 +161,13 @@ target_compile_options(huixin-learn-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-learn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 简拼候选夹具：--list 逐串取前两条并与基线比对；--weights 验学习通道。
+add_executable(huixin-jianpin-probe tools/jianpin_probe.cpp)
+target_link_libraries(huixin-jianpin-probe PRIVATE huixin-core)
+target_compile_options(huixin-jianpin-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-jianpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 设置项验收工具：--conf / --set / --get / --cases，只写 build/ 下。
 add_executable(huixin-config-probe tools/config_probe.cpp tools/config_keys.cpp)
 target_link_libraries(huixin-config-probe PRIVATE huixin-core Fcitx5::Config)
