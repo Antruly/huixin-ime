@@ -105,6 +105,12 @@ constexpr double kDualMinSession = 0.25;
 /// 上下文补词一次最多插几条。先过滤再截断，取上文里最可能的几条。
 constexpr std::size_t kMaxContextCandidates = 3;
 
+/// 简拼补档一次最多追加几条。低频词只补不退：排序交给学习。
+/// 同键词形可达几百条（my 键 430 条），系统词库这一档的 trie 概率恒为 0，
+/// 同键内只能按文本排；实测「木有」是 my 键第 119 条补档，8 条名额够不到。
+/// 名额按「一页 9 条、翻十几页」放宽到 128，作为尾部补档的上限。
+constexpr std::size_t kMaxAbbrevSupplements = 128;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -183,7 +189,7 @@ std::vector<std::string> splitPinyin(std::string_view pinyin) {
 /// 从词库建单字读音表与按首字索引的词形表：键格式是「编码拼音 + ! + 词」。
 /// 一次约 40ms，构造时跑一遍，按键路径只查内存。
 void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
-                       WordIndex &index) {
+                       WordIndex &index, AbbrevIndex &abbrev) {
     const auto *dict = ime.dict();
     if (dict == nullptr) {
         return;
@@ -194,8 +200,8 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
     }
     // 同一首字下同一词可能有多音读法；按「词 + 读法」去重，读法都留下。
     std::unordered_map<std::string, std::unordered_set<std::string>> seen;
-    trie->foreach([&chars, &index, &seen, trie](float, std::size_t len,
-                                               std::uint64_t pos) {
+    trie->foreach([&chars, &index, &abbrev, &seen,
+                   trie](float prob, std::size_t len, std::uint64_t pos) {
         std::string key;
         trie->suffix(key, len, pos);
         const auto bang = key.find('!');
@@ -229,9 +235,31 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
         if (!seen[first].insert(word + "\x1f" + pinyin).second) {
             return true;
         }
+        // 简拼补档：音节首字母串，如 yigu → yg。音节数与字数不一致的
+        // 读法（少数字词混写例外）不参与，免得缩写出错位。
+        const auto syllables = splitPinyin(pinyin);
+        if (syllables.size() == units.size()) {
+            std::string key;
+            key.reserve(syllables.size());
+            for (const auto &syllable : syllables) {
+                key.push_back(syllable.front());
+            }
+            abbrev[key].push_back(AbbrevForm{word, pinyin, prob});
+        }
         index[first].push_back(WordForm{word, std::move(pinyin)});
         return true;
     });
+    // 同键内按词频降序、文本升序，构造后不再改。
+    for (auto &[key, forms] : abbrev) {
+        (void)key;
+        std::stable_sort(forms.begin(), forms.end(),
+                         [](const AbbrevForm &a, const AbbrevForm &b) {
+                             if (a.prob != b.prob) {
+                                 return a.prob > b.prob;
+                             }
+                             return a.text < b.text;
+                         });
+    }
 }
 
 /// 按键串能否按顺序吃掉这段拼音：每个音节至少吃一个键，吃掉的键必须是
@@ -458,14 +486,19 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     }
     // 单字读音表与词形表在构造时建好，上下文补词只查内存。
     if (ime_) {
-        buildDictionaries(*ime_, charPinyin_, wordIndex_);
+        buildDictionaries(*ime_, charPinyin_, wordIndex_, abbrevIndex_);
         std::size_t words = 0;
         for (const auto &[first, forms] : wordIndex_) {
             (void)first;
             words += forms.size();
         }
+        std::size_t abbrevKeys = 0;
+        for (const auto &[key, forms] : abbrevIndex_) {
+            (void)key;
+            abbrevKeys += forms.size();
+        }
         FCITX_INFO() << "单字读音表: " << charPinyin_.size() << " 字，词形 "
-                     << words << " 条";
+                     << words << " 条，简拼索引 " << abbrevKeys << " 条";
     }
     loadBigram();
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
@@ -1060,6 +1093,38 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         if (!whole.empty()) {
             insertWhole(whole);
+        }
+
+        // 简拼补档：首字母串交给 libime 只出前若干条，同键低频词进不了表。
+        // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
+        // 不插到任何已有候选之前，也不参与 rerank() 加分，排序交给学习。
+        if (abbrevIndex_ != nullptr && keys_.size() >= 2 && keys_.size() <= 6 &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !Corrector::isValidPinyin(keys_)) {
+            const auto forms = abbrevIndex_->find(keys_);
+            if (forms != abbrevIndex_->end()) {
+                std::unordered_set<std::string> present;
+                present.reserve(cache_.size() + forms->second.size());
+                for (const auto &candidate : cache_) {
+                    present.insert(candidate.text);
+                }
+                std::size_t added = 0;
+                for (const auto &form : forms->second) {
+                    if (added >= kMaxAbbrevSupplements) {
+                        break;
+                    }
+                    if (!present.insert(form.text).second) {
+                        continue;
+                    }
+                    cache_.push_back(Candidate{form.text, false, false, "",
+                                               keys_, {}});
+                    originIndex_.push_back(kCorrectionItem);
+                    RankedIndex score;
+                    score.baseIndex = kCorrectionItem;
+                    ranked_.push_back(score);
+                    ++added;
+                }
+            }
         }
     }
     return cache_;

@@ -245,6 +245,7 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
     // 上下文补词要判定读音，单字表与词形表在 PinyinCore 构造时已建好。
     session_->setCharPinyin(&core->charPinyin());
     session_->setWordIndex(&core->wordIndex());
+    session_->setAbbrevIndex(&core->abbrevIndex());
 }
 
 void State::resetLogState() {
