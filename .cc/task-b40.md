@@ -11,6 +11,8 @@ PLAN §3.1 第 3 条要求学习数据「可逐条删」，现在只能手工编
 
 - `origin/main` = `dbaec9d`，`VERSION` = `0.2.16`。
 - `tools/settings.cpp`：退出码常量 `kExitOk=0`、`kExitFail=1`、`kExitUsage=2`（第 33–35 行）；
+  issue #322 第 2 条另要「`learn drop` 找不到返回 `4`」，本轮按 issue 加一个
+  `kExitNotFound=4`，只给这一处用；
   自检入口 `selftest()`（第 735 行，用 `mkdtemp` 造临时目录）；`usage()`（第 1072 行）；
   子命令分派在 `main()`（第 1120 行）；同形状的样例是 `runPhrase()`（第 1086 行）。
 - 学习数据路径：`GlobalLearner::configFromEnv()`（`src/global_learner.cpp:120`）——
@@ -38,11 +40,13 @@ PLAN §3.1 第 3 条要求学习数据「可逐条删」，现在只能手工编
    线程只在 `dirty_` 为真时写盘，所以只读命令不会改 `weights.tsv`；
    验收文档里要贴 `learn list` 前后 `stat -c %Y` 相同的证据。
 3. **`learn drop <pattern> <target>`**：调 `GlobalLearner::undo()`，打印 `removed=<0|1>`；
-   删到返回 `kExitOk`（0），没这条返回 `kExitFail`（1），用法错误返回 `kExitUsage`（2）。
-   现有分派只有这三个退出码，不新造第四个。
+   删到返回 `kExitOk`（0），**没这条返回 `4`**（issue #322 第 2 条明写「找不到返回 4」），
+   参数个数不对返回 `kExitUsage`（2）。`4` 只给 `learn drop` 找不到条目用，不要扩散到
+   别的子命令；`tools/settings.cpp` 头部的退出码注释、`usage()` 与验收文档 §4 都要写清
+   0 / 2 / 4 的分工（旧的 1 仍表示取值或 IO 失败，不受影响）。
 4. **`--selftest` 增三条**（不动旧 16 条）：临时目录里空表 `learn list` 打出 `total=0` 且退出码 0；
    写两条（不同 `w`）后 `learn list` 顺序按 `w` 降序；`learn drop` 之后 `learn list` 少一条、
-   再删同一条返回 `kExitFail`。
+   再删同一条返回 `4`（不是 1）。
 5. **`usage()` 补三行**：`learn list [--limit N]`、`learn drop <缩写> <词>`，并说明只读/写盘差别。
 6. `VERSION` 第三位 +1：按开工时 `origin/main` 上的值加一（写单时 `0.2.16`；
    若期间别的单先合入，按实际值递增，不许写更小的数）。
@@ -61,10 +65,10 @@ PLAN §3.1 第 3 条要求学习数据「可逐条删」，现在只能手工编
   三条自检、`VERSION`。
 - `docs/verification/b40.md`，必须有 `## 3. 原始输出`：
   - 临时数据根里 `huixin-settings learn list`（空表）、写两条后 `learn list`、
-    `learn drop` 后 `learn list`、再 drop 同一条的退出码；
+    `learn drop` 后 `learn list`、再 drop 同一条的退出码（必须是 `4`）；
   - `huixin-settings --selftest` 的末行 `total=/pass=/fail=`（含新增三条）；
   - `./scripts/build.sh` 末尾 8 行。
-- `## 4. 结论` 逐条写：三条新断言是否全过、列序与格式、空表与缺条目的退出码。
+- `## 4. 结论` 逐条写：三条新断言是否全过、列序与格式、空表退出码 0 与缺条目退出码 4。
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
