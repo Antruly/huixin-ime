@@ -61,6 +61,8 @@ add_library(huixin-core STATIC
   src/session_rank.h
   src/shuangpin.cpp
   src/shuangpin.h
+  src/smartset.cpp
+  src/smartset.h
 )
 target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
                       Fcitx5::Core Threads::Threads)
@@ -131,6 +133,16 @@ target_compile_definitions(huixin-session-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-session-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 备用候选集探针：虚拟时间驱动 SmartController，不建输入框、不睡真实时间。
+add_executable(huixin-smartset-probe tools/smartset_probe.cpp)
+target_link_libraries(huixin-smartset-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-smartset-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-smartset-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-smartset-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 重打置顶探针：一次重打即置顶、过期回落、不跨串、关掉时的兜底。
 add_executable(huixin-retop-probe tools/retop_probe.cpp)

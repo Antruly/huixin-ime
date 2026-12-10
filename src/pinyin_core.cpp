@@ -305,7 +305,7 @@ std::vector<std::string> wordPinyin(std::string_view word,
 /// 候选文本能否整串吃完按键：逐字查读音，每个音节至少吃一键、键正好
 /// 分完。逐字取读音，多音字各试一遍。只看读音，
 /// 不看词条：`打了` 不是词条，但 `da` + `le` 能吃完 `dale`。
-bool textConsumesKeys(std::string_view text, std::string_view keys,
+bool consumesKeysImpl(std::string_view text, std::string_view keys,
                       const PinyinOfChar &chars) {
     if (text.empty() || keys.empty()) {
         return false;
@@ -419,6 +419,11 @@ std::string stripKeySeparators(std::string_view keys) {
         }
     }
     return out;
+}
+
+bool textConsumesKeys(std::string_view text, std::string_view keys,
+                      const PinyinOfChar &chars) {
+    return consumesKeysImpl(text, keys, chars);
 }
 
 PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
@@ -1008,7 +1013,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             contextEligible_.assign(cache_.size(), false);
             for (std::size_t i = 0; i < cache_.size(); ++i) {
                 contextEligible_[i] =
-                    textConsumesKeys(cache_[i].text, decodeKeys, *charPinyin_);
+                    consumesKeysImpl(cache_[i].text, decodeKeys, *charPinyin_);
             }
         }
         base_ = cache_;
