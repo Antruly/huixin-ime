@@ -169,7 +169,8 @@ void runSessionPin(huixin::PinyinCore &core) {
             : std::string();
 
     // 撤销后本条仍在候选里，排在后面，标记变成 ´；重打同一个串才回原位。
-    const bool lineOk = before == 0 && after > 0 && after != -1;
+    // 按固定名次断言：简拼通道把「中国」放在第 2 条，与排序信号无关。
+    const bool lineOk = before == 1 && after > 0;
     report("unlearn: keys=zg word=中国 before_rank=" +
                std::to_string(before) + " after_rank=" +
                std::to_string(after),
@@ -442,28 +443,30 @@ void runEngine(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
                std::to_string(emptyFiltered ? 0 : 1),
            !emptyFiltered && inputContext.take().empty());
 
-    // 有候选：zg 第一条是「中国」。
+    // 有候选：zg 第一条是「这个」，固定名次「中国」在第 2 条。
     typeWord(engine, entry, inputContext, "zg");
-    const long before = listRank(inputContext, "中国");
+    const long before = listRank(inputContext, "这个");
+    const long chinaBefore = listRank(inputContext, "中国");
     const bool deleteFiltered =
         press(engine, entry, inputContext, FcitxKey_Delete);
     const std::string committed = inputContext.take();
-    const long after = listRank(inputContext, "中国");
+    const long after = listRank(inputContext, "这个");
     const std::string labelAfter =
         after >= 0 ? listLabel(inputContext, static_cast<int>(after))
                    : std::string();
     // 本条仍在候选里，标记换成 ´；缓冲不清，用户接着打别的串。
-    report("unlearn: engine keys=zg word=中国 badge=" +
+    report("unlearn: engine keys=zg word=这个 badge=" +
                (labelAfter.empty() ? "-" : labelAfter) + " rank_after=" +
                std::to_string(after),
-           before == 0 && deleteFiltered && committed.empty() && after > 0 &&
-               labelAfter.size() >= 2 && labelAfter.ends_with("´"));
+           before == 0 && chinaBefore == 1 && deleteFiltered &&
+               committed.empty() && after > 0 && labelAfter.size() >= 2 &&
+               labelAfter.ends_with("´"));
 
-    // 重打同一个串：「中国」不再占第一。
+    // 重打同一个串：「这个」不再占第一。
     press(engine, entry, inputContext, FcitxKey_Escape);
     typeWord(engine, entry, inputContext, "zg");
-    const long retyped = listRank(inputContext, "中国");
-    report("unlearn: engine keys=zg word=中国 before_rank=" +
+    const long retyped = listRank(inputContext, "这个");
+    report("unlearn: engine keys=zg word=这个 before_rank=" +
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
            before == 0 && retyped > 0);

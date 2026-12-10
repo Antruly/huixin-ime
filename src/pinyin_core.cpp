@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +73,16 @@ constexpr std::size_t kPerVariantCandidates = 5;
 /// 整串切不出音节时，裸串（英文/缩写）在尾部时的目标位置。
 /// 前三名不动，头部顺序不受影响。
 constexpr std::size_t kLiteralPosition = 3;
+
+/// 简拼通道至少这么长才看。单键还没成串，候选一律是首字母扩散。
+constexpr std::size_t kMinAbbrevKeys = 2;
+
+/// 简拼通道的展开位次只处理一类偏差：前两条同为二字词，且第一条
+/// 读音比按键多藏的字母比第二条至少多这么多。也就是「少按键、长读音」
+/// 压住了「短读音」。只换这一对，其余名次一律不动。
+/// 整表线性扣分会把 holdout 拖下去，见 docs/verification/b27.md。
+constexpr std::size_t kAbbrevSwapChars = 2;
+constexpr std::size_t kAbbrevSwapLetterGap = 3;
 
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
@@ -350,6 +361,17 @@ bool textConsumesKeys(std::string_view text, std::string_view keys,
         }
     }
     return reach[keys.size()][perChar.size()];
+}
+
+/// 读音里的字母数，省掉音节分隔符。
+std::size_t pinyinLetters(std::string_view pinyin) {
+    std::size_t letters = 0;
+    for (const char c : pinyin) {
+        if (c >= 'a' && c <= 'z') {
+            ++letters;
+        }
+    }
+    return letters;
 }
 
 /// 候选词（单字或词形）能否被按键串打出来。
@@ -999,6 +1021,43 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);
+        }
+        // 简拼通道的展开偏差：解码层只按整词概率排，不按「藏了多少字母」收费，
+        // 于是少按键、长读音的词会压住短读音的词。只处理定位到的那一类：
+        // 前两条同为二字词，第一条比第二条至少多藏 kAbbrevSwapLetterGap 个
+        // 字母。换掉这一对，其余候选名次一律不动。合法全拼不进来。
+        // 学习关掉时也不动：replay base 的口径是词库原始顺序。
+        if (learning_ && cache_.size() >= 2 &&
+            decodeKeys.size() >= kMinAbbrevKeys &&
+            !Corrector::isValidPinyin(decodeKeys) &&
+            utf8CharCount(cache_[0].text) == kAbbrevSwapChars &&
+            utf8CharCount(cache_[1].text) == kAbbrevSwapChars) {
+            // 读音取解码路径上的那一套：候选本身就来自这些结果。
+            // 补词、学过的目标没有解码路径，不参与这个判断。
+            const auto hiddenOf = [this, &results,
+                                   &decodeKeys](std::size_t slot)
+                -> std::optional<std::size_t> {
+                const std::size_t origin = originIndex_[slot];
+                if (origin >= results.size()) {
+                    return std::nullopt;
+                }
+                // 22.04 的 libime 只有按序列取读音的重载，按下标传。
+                const std::string pinyin =
+                    context_->candidateFullPinyin(origin);
+                if (!keysMatchPinyin(decodeKeys, pinyin)) {
+                    return std::nullopt;
+                }
+                const std::size_t letters = pinyinLetters(pinyin);
+                return letters > decodeKeys.size()
+                           ? letters - decodeKeys.size()
+                           : std::size_t{0};
+            };
+            const auto first = hiddenOf(0);
+            const auto second = hiddenOf(1);
+            if (first && second && *first >= *second + kAbbrevSwapLetterGap) {
+                std::swap(cache_[0], cache_[1]);
+                std::swap(originIndex_[0], originIndex_[1]);
+            }
         }
         // 读音表没接上就判不了，全部按有资格处理，保持旧行为。
         contextEligible_.clear();
