@@ -217,8 +217,8 @@ inline constexpr std::string_view kAssocBadge = "↳";
 /// 该词仍在候选里，重打同一个串就能再选。
 inline constexpr std::string_view kUndoBadge = "´";
 
-/// 数字选词键只到 5；再靠后的位置不编序号。
-inline constexpr std::size_t kCandidateKeyCount = 5;
+/// 数字选词键到 9；再靠后的位置不编序号，与 selectionKeys() 一致。
+inline constexpr std::size_t kCandidateKeyCount = 9;
 
 /// 已学目标补进候选时的落位，从 0 起。第 1 条留给解码原序：
 /// 学过不等于默认，只保证落在前 2。累计够次数的目标由全局提位再往前挪。
@@ -227,6 +227,9 @@ inline constexpr std::size_t kLearnedInsertPosition = 1;
 /// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1模`。
 /// index 是页内位置（从 0 起），超出数字选词范围时只留标记。
 std::string candidateLabel(std::size_t index, std::string_view badge);
+
+/// 标记收成一个字，序号列才放得下；未知标记原样保留。
+std::string_view compactBadge(std::string_view badge);
 
 /// 上屏后按上文给下一词。先查最后一个字，命中不足再退到两个字；
 /// 全局表与会话历史合并，同词取最大次数，次数不足 2 的不出。

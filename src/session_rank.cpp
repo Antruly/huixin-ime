@@ -671,7 +671,7 @@ std::string_view compactBadge(std::string_view badge) {
 }
 
 std::string candidateLabel(std::size_t index, std::string_view badge) {
-    // 数字键只到 5；再靠后的位置不显示序号，免得给出按不出来的数字。
+    // 数字键到 9；再靠后的位置不显示序号，免得给出按不出来的数字。
     std::string label;
     if (index < kCandidateKeyCount) {
         label = std::to_string(index + 1);

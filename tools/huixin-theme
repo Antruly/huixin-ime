@@ -1,0 +1,224 @@
+#!/usr/bin/env bash
+# huixin-theme：会心配色的 fcitx5 主题开关。
+#
+#   huixin-theme            打印当前 fcitx5 全局主题名
+#   huixin-theme install    检查包里的主题文件，列出路径与文件
+#   huixin-theme on         全局主题切到 huixin，原主题记到 theme.prev
+#   huixin-theme off        按 theme.prev 恢复原主题
+#
+# 只改 classicui.conf 里的 Theme= 一行，不碰其它键。
+# 本脚本不重启输入法，不调用 fcitx5 / dpkg / apt / systemctl；
+# 改完按提示自己执行 fcitx5 -rd。
+#
+# 测试用环境变量（正常使用不需要）：
+#   HUIXIN_THEME_DIR  覆盖系统主题目录，默认 /usr/share/fcitx5/themes/huixin
+#   XDG_CONFIG_HOME   覆盖用户配置根目录，默认 ~/.config
+
+set -u
+
+theme_name=huixin
+system_theme_dir=${HUIXIN_THEME_DIR:-/usr/share/fcitx5/themes/$theme_name}
+config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
+data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+conf=${config_home}/fcitx5/conf/classicui.conf
+backup=${config_home}/huixin/theme.prev
+
+usage() {
+    cat <<'EOF'
+用法: huixin-theme [install|on|off]
+
+  （无参数）  打印当前 fcitx5 全局主题，形如 theme=default
+  install     检查会心主题是否已安装，输出路径与文件清单
+  on          把全局主题切到 huixin，原主题备份到 theme.prev
+  off         从 theme.prev 恢复原主题
+EOF
+}
+
+# 读一个键。文件不存在或没有该键时给默认值。
+# 只认顶层键；同名的段内键不会被读到。
+conf_value() {
+    local file=$1 key=$2 fallback=$3
+    if [ ! -f "$file" ]; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    awk -v k="$key" -v d="$fallback" '
+        /^[ \t]*\[/ { in_section = 1 }
+        !in_section && $0 ~ "^[ \t]*" k "[ \t]*=" {
+            v = $0
+            sub("^[ \t]*" k "[ \t]*=", "", v)
+            sub(/[ \t\r]+$/, "", v)
+            gsub(/^"|"$/, "", v)
+            found = v
+        }
+        END { if (found != "") print found; else print d }
+    ' "$file"
+}
+
+# 只改 Theme= 一行。原有其它键、注释、段顺序一律保留。
+# 原来没有该键时插在第一个段头之前；没有段就追加到文件末尾。
+write_theme() {
+    local value=$1 tmp dir
+    dir=$(dirname "$conf")
+    mkdir -p "$dir" || return 1
+    tmp=$(mktemp "${dir}/.classicui.conf.XXXXXX") || return 1
+    if [ -f "$conf" ]; then
+        awk -v v="$value" '
+            BEGIN { emitted = 0 }
+            /^[ \t]*\[/ {
+                if (!emitted) { print "Theme=" v; emitted = 1 }
+            }
+            /^[ \t]*Theme[ \t]*=/ {
+                if (!emitted) { print "Theme=" v; emitted = 1 }
+                next
+            }
+            { print }
+            END { if (!emitted) print "Theme=" v }
+        ' "$conf" >"$tmp" || { rm -f "$tmp"; return 1; }
+    else
+        printf 'Theme=%s\n' "$value" >"$tmp" || { rm -f "$tmp"; return 1; }
+    fi
+    cat "$tmp" >"$conf" || { rm -f "$tmp"; return 1; }
+    rm -f "$tmp"
+}
+
+# 主题是否装好：系统目录，或用户目录 ~/.local/share/fcitx5/themes/huixin。
+theme_file() {
+    local dir
+    for dir in "$system_theme_dir" \
+               "${data_home}/fcitx5/themes/${theme_name}"; do
+        if [ -r "${dir}/theme.conf" ]; then
+            printf '%s\n' "${dir}/theme.conf"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# fcitx5 5.1 起有「跟随系统深浅色」；开着时 Theme 被 DarkTheme 取代。
+# 只用于提示，不替用户改这一项。
+dark_enabled() {
+    local value
+    value=$(conf_value "$conf" UseDarkTheme False)
+    case "$value" in
+        True|true|1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+effective_theme() {
+    local name
+    name=$(conf_value "$conf" Theme default)
+    if dark_enabled; then
+        conf_value "$conf" DarkTheme default-dark
+        return 0
+    fi
+    printf '%s\n' "$name"
+}
+
+cmd_show() {
+    printf 'theme=%s\n' "$(effective_theme)"
+    if dark_enabled; then
+        printf 'note=UseDarkTheme=True，实际按 DarkTheme 取值；需要会心主题请先关掉这一项\n'
+    fi
+}
+
+cmd_install() {
+    local file missing=0
+    printf 'theme-dir=%s\n' "$system_theme_dir"
+    if [ -r "${system_theme_dir}/theme.conf" ]; then
+        printf 'theme.conf=%s ok=1\n' "${system_theme_dir}/theme.conf"
+    else
+        printf 'theme.conf=%s ok=0\n' "${system_theme_dir}/theme.conf"
+        missing=1
+    fi
+    if [ -d "$system_theme_dir" ]; then
+        # theme.conf 上面已单独报过，这里只列其余文件。
+        for file in "$system_theme_dir"/*; do
+            [ -f "$file" ] || continue
+            [ "$(basename "$file")" = "theme.conf" ] && continue
+            if [ -r "$file" ]; then
+                printf 'file=%s ok=1\n' "$(basename "$file")"
+            else
+                printf 'file=%s ok=0\n' "$(basename "$file")"
+                missing=1
+            fi
+        done
+    fi
+    if [ "$missing" -ne 0 ]; then
+        printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/huixin 放到 %s\n' \
+            "$system_theme_dir"
+        return 3
+    fi
+    return 0
+}
+
+cmd_on() {
+    local current found dir
+    found=$(theme_file) || {
+        printf 'error=找不到主题文件 %s/theme.conf\n' "$system_theme_dir" >&2
+        printf 'hint=先装 huixin-ime 包，或把 data/themes/huixin 放到该目录\n' >&2
+        return 3
+    }
+    current=$(conf_value "$conf" Theme default)
+    # 只在第一次切换时记原值，连续 on 不覆盖备份。
+    if [ "$current" != "$theme_name" ]; then
+        dir=$(dirname "$backup")
+        mkdir -p "$dir" || return 1
+        printf '%s\n' "$current" >"$backup" || return 1
+    fi
+    write_theme "$theme_name" || return 1
+    printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+    printf 'config=%s\n' "$conf"
+    printf 'theme-file=%s\n' "$found"
+    if [ -f "$backup" ]; then
+        printf 'prev=%s\n' "$(cat "$backup")"
+    fi
+    if dark_enabled; then
+        printf 'warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme\n'
+    fi
+    printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+}
+
+cmd_off() {
+    local prev
+    if [ ! -f "$backup" ]; then
+        printf 'error=没有备份 %s\n' "$backup" >&2
+        printf 'hint=先执行 huixin-theme on 才会记下原来的主题\n' >&2
+        return 4
+    fi
+    # 备份只存主题名一行，不是键值对。
+    prev=$(sed -n '1{s/[[:space:]]*$//;p;}' "$backup")
+    if [ -z "$prev" ]; then
+        printf 'error=备份文件为空 %s\n' "$backup" >&2
+        return 4
+    fi
+    write_theme "$prev" || return 1
+    printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+    printf 'config=%s\n' "$conf"
+    printf 'restored=%s\n' "$prev"
+    printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+}
+
+case "${1:-}" in
+    "")
+        cmd_show
+        ;;
+    install)
+        cmd_install
+        ;;
+    on)
+        cmd_on
+        ;;
+    off)
+        cmd_off
+        ;;
+    -h|--help|help)
+        usage
+        ;;
+    *)
+        printf 'error=未知参数 %s\n' "$1" >&2
+        usage >&2
+        exit 2
+        ;;
+esac

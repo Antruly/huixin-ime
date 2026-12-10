@@ -14,6 +14,7 @@
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx-utils/log.h>
+#include <fcitx-utils/textformatflags.h>
 
 #include <algorithm>
 #include <chrono>
@@ -194,14 +195,16 @@ public:
           state_(state), index_(index), correction_(correction),
           assoc_(assoc), smart_(smart) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
-        // 前 5 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
-        // `1. ` 不一致，但和带标记的候选同一套样式；数字键只到 5，
+        // 前 9 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
+        // `1. ` 不一致，但和带标记的候选同一套样式；数字键到 9，
         // 再靠后的位置不编序号。序号按页内位置算，与选词键一致。
+        // 标签加粗：主题里序号与正文同色，靠字重区分（`CandidateLabelColor`）。
         const std::size_t position =
             pageSize > 0 ? index % pageSize : index;
         const std::string label = candidateLabel(position, badge);
         if (!label.empty()) {
-            setCustomLabel(fcitx::Text(label));
+            setCustomLabel(
+                fcitx::Text(label, fcitx::TextFormatFlag::Bold));
         }
     }
 
