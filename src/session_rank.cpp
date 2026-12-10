@@ -1194,6 +1194,13 @@ std::vector<RankedIndex> SessionRanker::rank(
                        row);
         }
     }
+    // 会话证据换位：前两条分差不到 0.05 时，有会话加成的第二条本该在前。
+    // 只在「第一条会话项为 0、第二条为正」这一格生效：其余组合一条不动；
+    // 交换只碰前两位，所以命中的事件最多从第 2 升到第 1，不会掉出前二。
+    if (out.size() > 1 && out[0].session <= 0.0 && out[1].session > 0.0 &&
+        out[0].score - out[1].score < 0.05 - 1e-9) {
+        std::swap(out[0], out[1]);
+    }
     return out;
 }
 
