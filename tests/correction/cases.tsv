@@ -16,3 +16,16 @@ shi	shi	baseline
 ni	ni	baseline
 hao	hao	baseline
 zhongguo	zhongguo	baseline
+
+# 串尾漏 g：补 g 首条进候选 0
+din	ding	repair
+yidin	yiding	repair
+quedin	queding	repair
+den	deng	repair
+zhenchang	zhengchang	repair
+
+# 合法串不因补 g 改首条
+ren	ren	baseline
+men	men	baseline
+san	san	baseline
+ding	ding	baseline

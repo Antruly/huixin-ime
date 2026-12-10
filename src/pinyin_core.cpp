@@ -7,6 +7,7 @@
 #include <libime/pinyin/pinyincontext.h>
 #include <libime/pinyin/pinyindecoder.h>
 #include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinencoder.h>
 #include <libime/pinyin/pinyinime.h>
 
 // 纠错档从 libime 1.1.7 才有；老的 1.0.x 上只用内置邻键表。
@@ -75,6 +76,106 @@ constexpr std::size_t kLiteralPosition = 3;
 
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
+
+/// 补 g 解码只处理这么长的串，口径与规则修键一致。
+constexpr std::size_t kMaxCodaKeys = 16;
+
+/// 补 g 解码最多并入几条候选。只并首条：补 g 是漏键补全，
+/// 原串的其余候选仍按原序在后，多并会把合法串的首条顶下去。
+constexpr std::size_t kCodaCandidates = 1;
+
+/// 补 g 侧首条并入的门槛：原串读音与按键等长、且补后侧是单个字时，
+/// 等于拿一个同音字顶掉原串的第一条，风险最高，要求明显领先（3.5）。
+/// 其余情形 2.0 就够：`zhenchang` 2.45、`zhenshifabu` 2.43、`den` 3.61
+/// 通过；`zhenshu` 1.72、`bin` 2.64 不通过，合法串的首条不因猜测被顶掉。
+/// 门槛只决定并或不并，不进得分。
+constexpr double kCodaLead = 2.0;
+constexpr double kCodaLeadSingle = 3.5;
+
+/// 串尾漏 g 的补全：`n` 后接辅音（`g` 除外）只能是 `ng`，所以每个这样的
+/// `n` 后面补一个 `g`；串末的 `n` 同样按漏 `g` 补（前一位已经是 `g` 的不补）。
+/// 这不是纠错，是漏键补全。
+bool hasCodaGap(std::string_view keys) {
+    if (keys.size() < 2 || keys.size() > kMaxCodaKeys) {
+        return false;
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const char c = keys[i];
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+        if (c != 'n') {
+            continue;
+        }
+        // 下一个是元音或 g，说明这个 n 是下一音节的声母或已经是 ng。
+        if (i + 1 < keys.size()) {
+            const char next = keys[i + 1];
+            if (next == 'a' || next == 'e' || next == 'i' || next == 'o' ||
+                next == 'u' || next == 'v' || next == 'g') {
+                continue;
+            }
+            return true;
+        }
+        // 串末 n：前一位是 g 说明已经是 ng，不补。
+        return i == 0 || keys[i - 1] != 'g';
+    }
+    return false;
+}
+
+/// 原串首条是否把按键用完还差一截：候选的完整读音比用户敲的字母多，
+/// 说明这一条是被逼着凑出来的（`din` 的「地暖 di'nuan」只敲了 din）。
+/// 这种情形补出来的 g 才是漏键；原串读音与按键等长的（`zhenshu`、
+/// `bin`）不算漏，只看分数是否明显领先。
+bool topPartiallyConsumes(const libime::SentenceResult &result,
+                          std::string_view keys) {
+    std::size_t typed = 0;
+    for (const char c : keys) {
+        if (c >= 'a' && c <= 'z') {
+            ++typed;
+        }
+    }
+    std::size_t spelled = 0;
+    for (const auto *node : result.sentence()) {
+        if (node->word().empty()) {
+            continue;
+        }
+        const auto *pinyinNode =
+            static_cast<const libime::PinyinLatticeNode *>(node);
+        const std::string decoded = libime::PinyinEncoder::decodeFullPinyin(
+            pinyinNode->encodedPinyin());
+        for (const char c : decoded) {
+            if (c >= 'a' && c <= 'z') {
+                ++spelled;
+            }
+        }
+    }
+    return spelled > typed;
+}
+
+/// 在原串的每个该补的 n 后插入 g。调用前先用 hasCodaGap 确认。
+void normalizeCodaG(std::string keys, std::string &out) {
+    out.clear();
+    out.reserve(keys.size() + 2);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const char c = keys[i];
+        out.push_back(c);
+        if (c != 'n') {
+            continue;
+        }
+        if (i + 1 == keys.size()) {
+            if (i == 0 || keys[i - 1] != 'g') {
+                out.push_back('g');
+            }
+            continue;
+        }
+        const char next = keys[i + 1];
+        if (next == 'a' || next == 'e' || next == 'i' || next == 'o' ||
+            next == 'u' || next == 'v' || next == 'g') {
+            continue;
+        }
+        out.push_back('g');
+    }
+}
 
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
@@ -765,7 +866,8 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                const std::string &rule,
                                std::vector<Candidate> &out,
                                double *topScore,
-                               bool requireSyllables) const {
+                               bool requireSyllables,
+                               std::vector<float> *scores) const {
     if (!scratch_) {
         return;
     }
@@ -788,6 +890,9 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
         out.push_back(Candidate{results[i].toString(),
                                 correction || hasCorrection(results[i]),
                                 results[i].size() > 1, rule, keys, {}});
+        if (scores != nullptr) {
+            scores->push_back(results[i].score());
+        }
     }
 }
 
@@ -895,6 +1000,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
         const std::size_t room = kMaxCandidates;
         std::size_t added = 0;
+        const std::size_t originBegin = cache_.size();
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
             std::string text = results[i].toString();
             if (!seen.insert(text).second) {
@@ -905,6 +1011,58 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                        results[i].size() > 1, "", keys_, {}});
             originIndex_.push_back(i);
             ++added;
+        }
+        // 串尾漏 g：用补 g 的串再解一遍，只收首条。并入前先比句子分：
+        // 低于门槛就整条不进，原串候选一条不动。能进时它的分数已高过
+        // 原串首条（也就是原串最高分），所以排在原串候选段最前，
+        // 位置由同一把尺子（libime 句子分）决定，之后 rerank() 对
+        // 合并后的列表统一给位置分。
+        if (hasCodaGap(decodeKeys) && !results.empty()) {
+            std::string codaKeys;
+            normalizeCodaG(std::string(decodeKeys), codaKeys);
+            std::vector<Candidate> decoded;
+            std::vector<float> decodedScores;
+            decodeInto(codaKeys, true, "", decoded, nullptr, true,
+                       &decodedScores);
+            std::size_t pick = decoded.size();
+            for (std::size_t i = 0;
+                 i < decoded.size() && i < kCodaCandidates; ++i) {
+                // 只查不登记：门槛不过时这条文本仍留给后面的
+                // 学过目标与上下文补词。
+                if (seen.count(decoded[i].text) == 0) {
+                    pick = i;
+                    break;
+                }
+            }
+            if (pick < decoded.size()) {
+                // 学习按用户实际敲的串记，不按补出来的串记。
+                decoded[pick].source = keys_;
+            }
+            if (pick < decoded.size() &&
+                results[0].score() < decodedScores[pick]) {
+                // 原串首条读音比按键长（凑出来的），补 g 就是漏键补全，
+                // 只要补后侧更好就并入；原串读音与按键等长的，要求补后侧
+                // 明显领先才并入，免得把读得通的合法串首条顶掉。
+                const bool leaky =
+                    topPartiallyConsumes(results[0], decodeKeys);
+                const bool single = utf8CharCount(decoded[pick].text) == 1;
+                const bool ahead =
+                    decodedScores[pick] >
+                    results[0].score() +
+                        static_cast<float>(single ? kCodaLeadSingle
+                                                  : kCodaLead);
+                if (leaky || ahead) {
+                    seen.insert(decoded[pick].text);
+                    cache_.insert(
+                        cache_.begin() +
+                            static_cast<std::ptrdiff_t>(originBegin),
+                        std::move(decoded[pick]));
+                    originIndex_.insert(
+                        originIndex_.begin() +
+                            static_cast<std::ptrdiff_t>(originBegin),
+                        kCorrectionItem);
+                }
+            }
         }
         // 双拼还原成功、且原始键本身切不出音节时，另按全拼再解一遍：
         // 简拼 wj、bjdx 这类首字母串只有在全拼缓冲区里才有候选。
