@@ -66,6 +66,22 @@ constexpr std::size_t kMaxFuzzyCandidates = kMaxTotalCandidates * 3 / 2;
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
 
+/// 容错切分最多取几个切法，以及它们合计最多补几条候选。
+/// 与规则修键分开计数：切出来的串更贴近原意，不该被单键增删挤掉名额。
+constexpr std::size_t kMaxSegmentVariants = 8;
+constexpr std::size_t kMaxSegmentCandidates = 20;
+/// 每种切法最多取几条。切法多解时轮转分配，别让最省的那种吃光名额。
+constexpr std::size_t kPerSegmentVariant = 5;
+
+/// 容错切分只处理这么长的串。三个字母以内多半是简拼（yig、smd），
+/// 缩写通道本来就解得出，再从切分补一批只会挤乱原有名次。
+constexpr std::size_t kMinSegmentKeys = 4;
+
+/// 宽 n-best 回捞：整串图最多取这么多条句子，末尾最多再补这么多条。
+/// 只给严格切分不过的串用，且补在列表末尾，不改已有候选的名次。
+constexpr std::size_t kWideNBest = 32;
+constexpr std::size_t kMaxLooseCandidates = 10;
+
 /// 每个修正串最多取几条候选。留一页，其余名额给原始串，
 /// 免得修键把词库候选整个挤掉。
 constexpr std::size_t kPerVariantCandidates = 5;
@@ -552,6 +568,31 @@ bool hasCorrection(const libime::SentenceResult &result) {
     return false;
 }
 
+/// 严格切分不过的串，libime 仍按整串的图解出句子，只是默认 n-best
+/// 太少，排在后面的整句看不到。这里按大 n-best 把整张图解一遍。
+std::vector<std::pair<std::string, float>>
+decodeWide(const libime::PinyinIME &ime, const std::string &keys,
+           std::size_t nbest) {
+    std::vector<std::pair<std::string, float>> out;
+    if (keys.empty() || ime.decoder() == nullptr || ime.model() == nullptr) {
+        return out;
+    }
+    const auto graph =
+        libime::PinyinEncoder::parseUserPinyin(keys, ime.fuzzyFlags());
+    libime::Lattice lattice;
+    if (!ime.decoder()->decode(lattice, graph, nbest,
+                               ime.model()->beginState(), ime.maxDistance(),
+                               ime.minPath(), ime.beamSize(),
+                               ime.frameSize())) {
+        return out;
+    }
+    for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
+        const auto &sentence = lattice.sentence(i);
+        out.emplace_back(sentence.toString(), sentence.score());
+    }
+    return out;
+}
+
 } // namespace
 
 std::string stripKeySeparators(std::string_view keys) {
@@ -916,7 +957,8 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                std::vector<Candidate> &out,
                                double *topScore,
                                bool requireSyllables,
-                               std::vector<float> *scores) const {
+                               std::vector<float> *scores,
+                               std::size_t perVariant) const {
     if (!scratch_) {
         return;
     }
@@ -933,8 +975,12 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     if (topScore && !results.empty()) {
         *topScore = static_cast<double>(results[0].score());
     }
+    // 调用方没给名额时按通用上限取。
+    if (perVariant == 0) {
+        perVariant = kPerVariantCandidates;
+    }
     const std::size_t take = std::min<std::size_t>(
-        {results.size(), kPerVariantCandidates, kMaxCandidates - out.size()});
+        {results.size(), perVariant, kMaxCandidates - out.size()});
     for (std::size_t i = 0; i < take; ++i) {
         out.push_back(Candidate{results[i].toString(),
                                 correction || hasCorrection(results[i]),
@@ -1273,6 +1319,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (!whole.empty()) {
             insertWhole(whole);
         }
+        // 解析类召回：整表排定之后再补，接在列表末尾，已有候选名次不动。
+        appendSegmentCandidates(decodeKeys);
+        appendLooseCandidates(decodeKeys);
+
 
         // 简拼补档：首字母串交给 libime 只出前若干条，同键低频词进不了表。
         // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
@@ -1317,6 +1367,137 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
     }
     return cache_;
+}
+
+void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys) const {
+    if (!corrector_ || decodeKeys.size() < kMinSegmentKeys ||
+        decodeKeys.size() > kMaxRepairableKeys ||
+        Corrector::isValidPinyin(decodeKeys)) {
+        return;
+    }
+    // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+    // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    std::unordered_set<std::string> present;
+    present.reserve(cache_.size() + kMaxSegmentCandidates);
+    for (const auto &candidate : cache_) {
+        present.insert(candidate.text);
+    }
+    struct Hit {
+        Candidate candidate;
+        double score = 0.0;
+    };
+    // 容错切分：一种串常切出好几种音节划分。切法之间按 libime 自己的
+    // 句子分比，句子分是逐词累加的负对数，音节越多越吃亏，先除以音节数。
+    // 每种切法取头几条再轮转合并，免得最省的那种把名额吃光。
+    std::vector<std::vector<Hit>> perVariant;
+    for (const auto &variant :
+         corrector_->segments(decodeKeys, kMaxSegmentVariants)) {
+        std::vector<Candidate> decoded;
+        std::vector<float> scores;
+        // 切出来的串带撇号，音节合法性由切分本身保证，这里不再判定。
+        decodeInto(variant.keys, true, ruleName(variant.rule), decoded, nullptr,
+                   false, &scores, kPerSegmentVariant);
+        if (decoded.empty()) {
+            continue;
+        }
+        const std::size_t syllables = 1 + static_cast<std::size_t>(std::count(
+                                              variant.keys.begin(),
+                                              variant.keys.end(),
+                                              kKeySeparator));
+        std::vector<Hit> hits;
+        hits.reserve(decoded.size());
+        for (std::size_t i = 0; i < decoded.size() && i < scores.size(); ++i) {
+            hits.push_back({std::move(decoded[i]),
+                            static_cast<double>(scores[i]) /
+                                static_cast<double>(syllables)});
+        }
+        perVariant.push_back(std::move(hits));
+    }
+    std::stable_sort(perVariant.begin(), perVariant.end(),
+                     [](const std::vector<Hit> &a, const std::vector<Hit> &b) {
+                         return a.front().score > b.front().score;
+                     });
+    std::vector<Candidate> kept;
+    std::vector<std::size_t> keptOrigin;
+    kept.reserve(kMaxSegmentCandidates);
+    keptOrigin.reserve(kMaxSegmentCandidates);
+    for (std::size_t rank = 0;
+         rank < kPerSegmentVariant && kept.size() < kMaxSegmentCandidates;
+         ++rank) {
+        for (auto &hits : perVariant) {
+            if (rank >= hits.size() || kept.size() >= kMaxSegmentCandidates) {
+                continue;
+            }
+            Hit &hit = hits[rank];
+            if (!present.insert(hit.candidate.text).second) {
+                // 原串已经解出同一条文本。它是切分后重解出的整句，
+                // 补上纠错标记即可；文本去重，不再多插一条重复项。
+                for (auto &existing : cache_) {
+                    if (existing.text != hit.candidate.text) {
+                        continue;
+                    }
+                    existing.correction = true;
+                    existing.rule = hit.candidate.rule;
+                    break;
+                }
+                continue;
+            }
+            // 学习按用户实际敲的串记，不按补出来的串记。
+            hit.candidate.source = keys_;
+            kept.push_back(std::move(hit.candidate));
+            keptOrigin.push_back(kCorrectionItem);
+        }
+    }
+    // 接在列表末尾，已有候选的名次一条不动。切法之间的先后已经由句子分
+    // 排定，这里不再改原串的位置。
+    cache_.insert(cache_.end(), kept.begin(), kept.end());
+    originIndex_.insert(originIndex_.end(), keptOrigin.begin(),
+                        keptOrigin.end());
+    if (!scoresAligned) {
+        return;
+    }
+    // 补进来的条目参与重排，先补零分占位，长度与 cache_ 对齐。
+    std::vector<RankedIndex> placeholder(kept.size());
+    for (auto &score : placeholder) {
+        score.baseIndex = kCorrectionItem;
+    }
+    ranked_.insert(ranked_.end(), placeholder.begin(), placeholder.end());
+}
+
+void PinyinSession::appendLooseCandidates(const std::string &decodeKeys) const {
+    // 三个字母以内是简拼，缩写通道本来就解得开，宽解只会多出噪声条目。
+    if (!ime_ || decodeKeys.size() < kMinSegmentKeys ||
+        decodeKeys.size() > kMaxRepairableKeys ||
+        Corrector::isValidPinyin(decodeKeys)) {
+        return;
+    }
+    // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+    // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    std::unordered_set<std::string> present;
+    present.reserve(cache_.size() + kMaxLooseCandidates);
+    for (const auto &candidate : cache_) {
+        present.insert(candidate.text);
+    }
+    std::size_t loose = 0;
+    for (const auto &[text, score] : decodeWide(*ime_, decodeKeys, kWideNBest)) {
+        if (loose >= kMaxLooseCandidates) {
+            break;
+        }
+        if (text.empty() || !present.insert(text).second) {
+            continue;
+        }
+        cache_.push_back(Candidate{text, false, utf8CharCount(text) > 1, "",
+                                   keys_, {}});
+        originIndex_.push_back(kCorrectionItem);
+        if (scoresAligned) {
+            RankedIndex ranked;
+            ranked.baseIndex = kCorrectionItem;
+            ranked_.push_back(ranked);
+        }
+        ++loose;
+    }
 }
 
 void PinyinSession::rerank() const {
@@ -1646,6 +1827,14 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
     }
     if (corrector_ && corrector_->shouldRepair(keys_)) {
         for (const auto &variant : corrector_->variants(keys_)) {
+            if (decodeHas(variant.keys)) {
+                return true;
+            }
+        }
+    }
+    // 容错切分补出来的串与候选列表同一口径。
+    if (corrector_ && !Corrector::isValidPinyin(keys_)) {
+        for (const auto &variant : corrector_->segments(keys_, kMaxSegmentVariants)) {
             if (decodeHas(variant.keys)) {
                 return true;
             }

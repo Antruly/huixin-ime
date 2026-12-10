@@ -29,3 +29,17 @@ ren	ren	baseline
 men	men	baseline
 san	san	baseline
 ding	ding	baseline
+
+# 容错切分：严格切分不过的串补成合法切分后整句解码，候选 0 即目标
+shjian	shijian	repair
+shjie	shijie	repair
+kaif	kaifa	repair
+went	wenti	repair
+laosh	laoshi	repair
+shouj	shouji	repair
+xuex	xuexi	repair
+
+# 不可能串：切不出音节也没有候选补进来，列表与关闭纠错时逐条一致（不崩）
+zzzqqq	zzzqqq	baseline
+cccqqq	cccqqq	baseline
+bbbvv	bbbvv	baseline
