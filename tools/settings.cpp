@@ -1,7 +1,7 @@
 // huixin-settings：配置项与短语表的命令行入口。
 // list / get / set 走 huixin::loadConfig、saveConfig；
 // reload 只调外部命令，不在自检里执行。
-// 退出码：0 成功，1 取值或 IO 失败，2 用法错误。
+// 退出码：0 成功，1 取值或 IO 失败，2 用法错误，4 learn drop 找不到条目。
 
 #include "../src/config.h"
 #include "../src/global_learner.h"
@@ -35,6 +35,7 @@ namespace {
 constexpr int kExitOk = 0;
 constexpr int kExitFail = 1;
 constexpr int kExitUsage = 2;
+constexpr int kExitNotFound = 4;
 
 std::string joinArgs(const std::vector<std::string> &args) {
     std::string out;
@@ -673,7 +674,7 @@ int learnList(const std::string &root, long limit, std::ostream &out,
     return kExitOk;
 }
 
-/// 删一条并立即落盘；没有这条返回 kExitFail。
+/// 删一条并立即落盘；没有这条返回 kExitNotFound。
 int learnDrop(const std::string &root, const std::string &pattern,
               const std::string &target, std::ostream &out,
               std::ostream &err) {
@@ -687,7 +688,7 @@ int learnDrop(const std::string &root, const std::string &pattern,
     }
     const bool removed = learner.undo(pattern, target);
     out << "removed=" << (removed ? 1 : 0) << '\n';
-    return removed ? kExitOk : kExitFail;
+    return removed ? kExitOk : kExitNotFound;
 }
 
 int runLearn(int argc, char **argv) {
@@ -1195,7 +1196,7 @@ int selftest() {
         harness.check("learn list 按 w 降序", ok, out.str());
     }
 
-    // 19. learn drop 后少一条，再删同一条失败
+    // 19. learn drop 后少一条，再删同一条返回 4
     {
         const std::string root = home + "/learn-drop";
         writeAll(root + "/learning/weights.tsv",
@@ -1215,9 +1216,9 @@ int selftest() {
         out.str("");
         out.clear();
         const bool again =
-            learnDrop(root, "ni", "你", out, err) == kExitFail &&
+            learnDrop(root, "ni", "你", out, err) == kExitNotFound &&
             out.str() == "removed=0\n";
-        harness.check("learn drop 后少一条", dropped && one && again);
+        harness.check("learn drop 再删返回 4", dropped && one && again);
     }
 
     std::filesystem::remove_all(home, ec);
@@ -1237,7 +1238,7 @@ void usage(std::ostream &out) {
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
            "  learn list [--limit N]\n"
-           "  learn drop <缩写> <词>\n"
+           "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
