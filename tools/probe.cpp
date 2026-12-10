@@ -64,8 +64,10 @@ struct Case {
 /// 用例之间不共享缓冲，每条都新建会话；corrector 为空即关闭纠错。
 [[nodiscard]] std::unique_ptr<huixin::PinyinSession>
 makeSession(huixin::PinyinCore &core, bool withCorrection) {
-    return std::make_unique<huixin::PinyinSession>(
+    auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), withCorrection ? &core.corrector() : nullptr);
+    session->setAbbrevIndex(&core.abbrevIndex());
+    return session;
 }
 
 /// repair 要求 top1 等于正确串的 top1，且带 correction=true。

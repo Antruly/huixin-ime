@@ -95,6 +95,7 @@ void wire(huixin::PinyinSession &session,
     }
     session.setCharPinyin(&core.charPinyin());
     session.setWordIndex(&core.wordIndex());
+    session.setAbbrevIndex(&core.abbrevIndex());
 }
 
 bool checkCase(huixin::PinyinCore &core,
