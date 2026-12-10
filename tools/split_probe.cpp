@@ -308,6 +308,35 @@ int main() {
         report("split: learned_plain keys=jian after_select=吉安 rank<=1",
                learnedOk);
         report("split: learned_plain_keeps_jian_0 contains=见", keepsFirst);
+
+        // 11–14. 撇号原位显示、回车按 1 号候选上屏。
+        for (const char *keys : {"jian'", "ji'an"}) {
+            huixin::PinyinSession session(core.ime(), &core.corrector());
+            const bool typed = session.available() && session.type(keys);
+            const std::string preedit = typed ? session.preedit() : std::string();
+            report(std::string("split: preedit keys=") + keys +
+                       " preedit=" + preedit,
+                   typed && preedit == keys);
+        }
+        {
+            FakeInputContext splitContext(instance.inputContextManager());
+            typeWord(engine, entry, splitContext, "jian");
+            press(engine, entry, splitContext, FcitxKey_apostrophe);
+            const std::string first = panelText(splitContext, 0);
+            press(engine, entry, splitContext, FcitxKey_Return);
+            const std::string committed = splitContext.committedText();
+            report("split: enter keys=jian' first=" + first +
+                       " committed=" + committed,
+                   first == "见" && committed == "见");
+        }
+        {
+            FakeInputContext plainContext(instance.inputContextManager());
+            typeWord(engine, entry, plainContext, "nihao");
+            press(engine, entry, plainContext, FcitxKey_Return);
+            const std::string committed = plainContext.committedText();
+            report("split: enter keys=nihao committed=" + committed,
+                   committed == "nihao");
+        }
     }
 
     std::filesystem::remove_all(work);
