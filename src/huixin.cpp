@@ -892,13 +892,12 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
     }
 
     if (!session->empty()) {
-        // 备用模式：同一份候选行换成备用集，preedit 末尾标 `·备`。
+        // 备用模式：同一份候选行换成备用集，preedit 末尾贴符号标记。
         // 备用集不拆页，数字键与点击都按这份列表取。
         if (state->smart.active() && !state->smart.words().empty()) {
             const auto preedit = session->preedit();
             if (!preedit.empty()) {
-                fcitx::Text text(preedit);
-                text.append(std::string(kSmartPreeditMark));
+                const fcitx::Text text(smartPreedit(preedit));
                 panel.setPreedit(text);
                 panel.setClientPreedit(text);
             }
