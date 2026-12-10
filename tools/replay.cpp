@@ -8,6 +8,9 @@
 #include "../src/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
+#include <libime/core/languagemodel.h>
+#include <libime/core/userlanguagemodel.h>
+#include <libime/pinyin/pinyinime.h>
 
 #include <algorithm>
 #include <chrono>
@@ -452,6 +455,8 @@ struct Options {
     bool hasDiff = false;
     Mode diffMode = Mode::Session;
     std::string reportPath;
+    /// --report-detail：报表追加通道、首条与目标候选的逐项得分。
+    bool reportDetail = false;
     bool byKeys = false;
     bool sample = false;
     bool help = false;
@@ -486,7 +491,7 @@ bool isBlank(std::string_view line) {
 void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
-                 " [--diff session|full]"
+                 " [--report-detail] [--diff session|full]"
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
@@ -713,6 +718,85 @@ Path pathOf(const Event &event) {
     return Path::Candidate;
 }
 
+const char *pathName(Path path) {
+    switch (path) {
+    case Path::Raw:
+        return "raw";
+    case Path::Other:
+        return "other";
+    case Path::Candidate:
+        break;
+    }
+    return "candidate";
+}
+
+/// 去掉音节分隔符，只留字母。
+std::string spellLetters(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char c : text) {
+        if (c >= 'a' && c <= 'z') {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+/// 文本的 UTF-8 字符数。
+std::size_t utf8Count(std::string_view text) {
+    std::size_t count = 0;
+    for (const unsigned char c : text) {
+        if ((c & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// 文本第一个 UTF-8 字符。
+std::string_view utf8Head(std::string_view text) {
+    std::size_t length = 1;
+    while (length < text.size() &&
+           (static_cast<unsigned char>(text[length]) & 0xC0) == 0x80) {
+        ++length;
+    }
+    return text.substr(0, length);
+}
+
+/// 目标文本的全拼写是否正好等于按键串。1 是全拼，0 是缩写，-1 查不到读音。
+int fullSpelling(const Event &event, const huixin::PinyinCore &core) {
+    const std::string keys = spellLetters(event.keys);
+    if (keys.empty() || event.text.empty()) {
+        return -1;
+    }
+    std::vector<std::string> readings;
+    if (utf8Count(event.text) == 1) {
+        const auto iter = core.charPinyin().find(event.text);
+        if (iter != core.charPinyin().end()) {
+            readings = iter->second;
+        }
+    } else {
+        const auto iter =
+            core.wordIndex().find(std::string(utf8Head(event.text)));
+        if (iter != core.wordIndex().end()) {
+            for (const auto &form : iter->second) {
+                if (form.text == event.text) {
+                    readings.push_back(form.pinyin);
+                }
+            }
+        }
+    }
+    if (readings.empty()) {
+        return -1;
+    }
+    for (const auto &pinyin : readings) {
+        if (spellLetters(pinyin) == keys) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
                 const Event &event) {
@@ -851,13 +935,77 @@ void printBuckets(const Stats &stats) {
 }
 
 /// 逐条名次报表。当前 mode 的列有值，其余留空；-1 表示没定位到。
+/// --report-detail 的一条附加信息：通道、首条文本与两侧逐项得分。
+/// 得分按 rank() 的八项顺序存：base/source/session/global/context/
+/// penalty/suppress/score。
+struct ScoreDetail {
+    std::string path;
+    std::string firstText;
+    bool firstCorrect = false;
+    double first[8] = {};
+    bool hasTarget = false;
+    bool targetCorrect = false;
+    double target[8] = {};
+    /// 两侧候选词在语言模型里的单字/词分数。
+    double firstUnigram = 0.0;
+    double targetUnigram = 0.0;
+    /// 目标全拼是否正好等于按键串：1 全拼，0 缩写，-1 查不到读音。
+    int fullInput = -1;
+    /// 首条与第二、目标候选的来源类别：F 全拼 / A 缩写 / C 纠错 / S 整句。
+    char firstKind = '?';
+    std::string secondText;
+    char secondKind = '?';
+    double secondScore = 0.0;
+    double second[8] = {};
+    double secondUnigram = 0.0;
+    char targetKind = '?';
+};
+
+/// 来源类别单字符，口径与 rank() 一致。
+char kindOf(const huixin::Candidate &candidate) {
+    switch (huixin::classifySource(candidate.source,
+                                   huixin::utf8CharCount(candidate.text),
+                                   candidate.correction, candidate.sentence)) {
+    case huixin::SourceKind::Full:
+        return 'F';
+    case huixin::SourceKind::Abbreviation:
+        return 'A';
+    case huixin::SourceKind::Correction:
+        return 'C';
+    case huixin::SourceKind::Sentence:
+        break;
+    }
+    return 'S';
+}
+
+void fillScore(double (&out)[8], const huixin::RankedIndex &row) {
+    out[0] = row.base;
+    out[1] = row.source;
+    out[2] = row.session;
+    out[3] = row.global;
+    out[4] = row.context;
+    out[5] = row.penalty;
+    out[6] = row.suppress;
+    out[7] = row.score;
+}
+
+/// 语言模型给单个词的分数，分析用；模型不可用时返回 0。
+double unigramOf(const libime::LanguageModel *model,
+                 const std::string &text) {
+    if (model == nullptr || text.empty()) {
+        return 0.0;
+    }
+    return static_cast<double>(model->singleWordScore(text));
+}
+
 class Report {
 public:
-    bool open(const std::string &path, bool full) {
+    bool open(const std::string &path, bool full, bool detail) {
         if (path.empty()) {
             return true;
         }
         full_ = full;
+        detail_ = detail;
         out_.open(path);
         if (!out_) {
             return false;
@@ -866,11 +1014,38 @@ public:
         if (full_) {
             out_ << "\tfull_rank";
         }
+        if (detail_) {
+            out_ << "\tpath\tsource\tfirst_text\tfirst_correct";
+            for (const char *name :
+                 {"base", "source", "session", "global", "context",
+                  "penalty", "suppress", "score"}) {
+                out_ << "\tfirst_" << name;
+            }
+            out_ << "\ttarget_correct";
+            for (const char *name :
+                 {"base", "source", "session", "global", "context",
+                  "penalty", "suppress", "score"}) {
+                out_ << "\ttarget_" << name;
+            }
+            out_ << "\tfull_input\ttarget_unigram\tfirst_unigram"
+                    "\tfirst_kind\tsecond_text\tsecond_kind\tsecond_score"
+                    "\ttarget_kind";
+            for (const char *name :
+                 {"base", "source", "session", "global", "context",
+                  "penalty", "suppress", "score"}) {
+                out_ << "\tsecond_" << name;
+            }
+            out_ << "\tsecond_unigram";
+        }
         out_ << '\n';
+        if (detail_) {
+            out_ << std::fixed << std::setprecision(10);
+        }
         return true;
     }
 
-    void row(const Event &event, Mode mode, long rank) {
+    void row(const Event &event, Mode mode, long rank,
+             const ScoreDetail *detail = nullptr) {
         if (!out_.is_open()) {
             return;
         }
@@ -893,12 +1068,45 @@ public:
                 out_ << rank;
             }
         }
+        if (detail_ && detail != nullptr) {
+            out_ << '\t' << detail->path << '\t' << event.source << '\t'
+                 << detail->firstText << '\t' << detail->firstCorrect;
+            auto components = [this](const double (&score)[8]) {
+                for (const double value : score) {
+                    out_ << '\t' << value;
+                }
+            };
+            components(detail->first);
+            out_ << '\t' << detail->targetCorrect;
+            if (detail->hasTarget) {
+                components(detail->target);
+            } else {
+                for (int i = 0; i < 8; ++i) {
+                    out_ << '\t';
+                }
+            }
+            out_ << '\t' << detail->fullInput << '\t'
+                 << detail->targetUnigram << '\t' << detail->firstUnigram
+                 << '\t' << detail->firstKind << '\t' << detail->secondText
+                 << '\t' << detail->secondKind << '\t' << detail->secondScore
+                 << '\t' << detail->targetKind;
+            for (const double value : detail->second) {
+                out_ << '\t' << value;
+            }
+            out_ << '\t' << detail->secondUnigram;
+        } else if (detail_) {
+            // 没有得分明细时补齐列数，保证表对齐。
+            for (int i = 0; i < 38; ++i) {
+                out_ << '\t';
+            }
+        }
         out_ << '\n';
     }
 
 private:
     std::ofstream out_;
     bool full_ = false;
+    bool detail_ = false;
 };
 
 /// 可推进的虚拟时钟，与 session-probe 一致。
@@ -1494,8 +1702,53 @@ int runSession(const std::vector<Event> &events, const Options &options,
             ++attempted;
         }
         long rank = -1;
+        ScoreDetail detail;
+        const Path path = pathOf(event);
+        if (options.reportDetail) {
+            detail.path = pathName(path);
+            detail.fullInput = fullSpelling(event, core);
+        }
         if (typeKeys(session, event.keys)) {
             rank = locate(session.candidates(), event.text);
+            // 得分要在 select 之前取：select 会重算剩余缓冲的候选表。
+            if (options.reportDetail) {
+                const auto &cands = session.candidates();
+                const auto &scores = session.rankScores();
+                const auto *model =
+                    core.ime() ? core.ime()->model() : nullptr;
+                if (!cands.empty()) {
+                    detail.firstText = cands.front().text;
+                    detail.firstCorrect = cands.front().correction;
+                    detail.firstKind = kindOf(cands.front());
+                    detail.firstUnigram =
+                        unigramOf(model, detail.firstText);
+                }
+                if (cands.size() > 1) {
+                    detail.secondText = cands[1].text;
+                    detail.secondKind = kindOf(cands[1]);
+                    detail.secondUnigram =
+                        unigramOf(model, detail.secondText);
+                }
+                if (scores.size() == cands.size() && !scores.empty()) {
+                    fillScore(detail.first, scores.front());
+                    if (cands.size() > 1) {
+                        detail.secondScore = scores[1].score;
+                        fillScore(detail.second, scores[1]);
+                    }
+                    if (rank >= 0 &&
+                        static_cast<std::size_t>(rank) < scores.size()) {
+                        detail.hasTarget = true;
+                        detail.targetCorrect =
+                            cands[static_cast<std::size_t>(rank)].correction;
+                        detail.targetKind =
+                            kindOf(cands[static_cast<std::size_t>(rank)]);
+                        fillScore(detail.target,
+                                  scores[static_cast<std::size_t>(rank)]);
+                        detail.targetUnigram = unigramOf(
+                            model, event.text);
+                    }
+                }
+            }
             if (bigram) {
                 const auto &scores = session.rankScores();
                 const bool any = std::any_of(
@@ -1527,13 +1780,13 @@ int runSession(const std::vector<Event> &events, const Options &options,
             }
         }
         if (evaluating) {
-            const Path path = pathOf(event);
             if (path == Path::Candidate) {
                 recordCandidate(stats, session, event, rank);
             } else {
                 recordOffList(stats, path, event, rank);
             }
-            report.row(event, options.mode, rank);
+            report.row(event, options.mode, rank,
+                       options.reportDetail ? &detail : nullptr);
             if (capture) {
                 capture->ranks[index] = rank;
             }
@@ -1894,6 +2147,8 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.reportPath = arg.substr(9);
         } else if (arg == "--by-keys") {
             options.byKeys = true;
+        } else if (arg == "--report-detail") {
+            options.reportDetail = true;
         } else if (arg == "--weights-dir") {
             if (!value(options.weightsDir)) {
                 printUsage();
@@ -2122,7 +2377,8 @@ int main(int argc, char **argv) {
     }
 
     Report report;
-    if (!report.open(options.reportPath, options.mode == Mode::Full)) {
+    if (!report.open(options.reportPath, options.mode == Mode::Full,
+                     options.reportDetail)) {
         std::cerr << "打不开报表文件: " << options.reportPath << '\n';
         return 2;
     }
