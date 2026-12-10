@@ -40,6 +40,14 @@ struct WordForm {
 /// 词首字 → 以它开头的词形。按首字索引，补词只查这里。
 using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
+/// 键串里的音节分隔符。用户打 `ji'an` 时撇号只断音节，不进学习键串。
+/// 新增分隔符只改这一处。
+inline constexpr char kKeySeparator = '\'';
+
+/// 学习用的归一键串：去掉全部分隔符，`ji'an` → `jian`。
+/// 只给权重表的读写与检索用；切分、缓冲、退格仍保留用户敲的原样。
+std::string stripKeySeparators(std::string_view keys);
+
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:

@@ -410,6 +410,17 @@ bool hasCorrection(const libime::SentenceResult &result) {
 
 } // namespace
 
+std::string stripKeySeparators(std::string_view keys) {
+    std::string out;
+    out.reserve(keys.size());
+    for (const char c : keys) {
+        if (c != kKeySeparator) {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     const auto dictPath =
         firstExisting(kDictPaths, std::size(kDictPaths));
@@ -943,8 +954,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.resize(cache_.size(), kCorrectionItem);
         }
 
-        // 权重表里学过、这一轮 libime 没给出的目标，补到最前面。
+        // 权重表里学过、这一轮 libime 没给出的目标，补进候选头部。
         // 来源只认当前生效的权重表；没有钩子或表里没有就什么都不加。
+        // 落位在首条之后：学过不等于默认，第 1 条留给解码原序；
+        // 累计够次数的目标由全局提位再往前挪。
         if (globalTargets_ && !keys_.empty()) {
             std::vector<Candidate> learned;
             std::vector<std::size_t> learnedOrigin;
@@ -957,9 +970,12 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 learnedOrigin.push_back(kCorrectionItem);
             }
             if (!learned.empty()) {
-                cache_.insert(cache_.begin(), learned.begin(), learned.end());
-                originIndex_.insert(originIndex_.begin(), learnedOrigin.begin(),
-                                    learnedOrigin.end());
+                const std::size_t at = learnedInsertPosition(cache_.size());
+                cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                              learned.begin(), learned.end());
+                originIndex_.insert(
+                    originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                    learnedOrigin.begin(), learnedOrigin.end());
             }
         }
         // 上下文补词：简拼下语言模型常给不出目标，按上文预测补进来。

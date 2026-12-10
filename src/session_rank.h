@@ -35,6 +35,9 @@ std::size_t utf8CharCount(std::string_view text);
 /// 把拼音串切成音节。切不出来时返回空。
 std::vector<std::string> parseSyllables(std::string_view keys);
 
+/// 已学目标补进候选时的落位（0 起）。空列表返回 0，否则接在首条之后。
+std::size_t learnedInsertPosition(std::size_t candidateCount);
+
 enum class SignalKind {
     Selection,
     Retype,
@@ -216,6 +219,10 @@ inline constexpr std::string_view kUndoBadge = "´";
 
 /// 数字选词键只到 5；再靠后的位置不编序号。
 inline constexpr std::size_t kCandidateKeyCount = 5;
+
+/// 已学目标补进候选时的落位，从 0 起。第 1 条留给解码原序：
+/// 学过不等于默认，只保证落在前 2。累计够次数的目标由全局提位再往前挪。
+inline constexpr std::size_t kLearnedInsertPosition = 1;
 
 /// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1模`。
 /// index 是页内位置（从 0 起），超出数字选词范围时只留标记。

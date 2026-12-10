@@ -747,6 +747,11 @@ std::size_t utf8CharCount(std::string_view text) {
     return count;
 }
 
+std::size_t learnedInsertPosition(std::size_t candidateCount) {
+    // 空列表从 0 起；否则接在首条之后，不顶掉解码原序的第一条。
+    return candidateCount == 0 ? 0 : kLearnedInsertPosition;
+}
+
 std::vector<std::string> parseSyllables(std::string_view keys) {
     std::vector<std::string> out;
     const std::size_t n = keys.size();
