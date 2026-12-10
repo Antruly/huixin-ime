@@ -2,15 +2,47 @@
 
 #include <fcitx-utils/key.h>
 
+#include <chrono>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace huixin {
 
 /// 已上屏文本的尾巴最多留这么多字节，够判 URL 与末尾字符。
 constexpr std::size_t kContextTailMax = 256;
+
+/// 同一场景第二次被退格删掉的升级窗口。超过这个窗口的退格按新的
+/// 第一次算，只记 Once。
+constexpr auto kRestoreEscalateWindow = std::chrono::minutes(2);
+
+/// 一个场景被退格删掉标点的记录。放在 State 里，只在会话内有效。
+struct RestoreMark {
+    /// 窗口内被退格删掉的次数；2 表示已升到会话级。
+    int deletes = 0;
+    /// 最近一次被删的时间，用来判 2 分钟窗口。
+    std::chrono::steady_clock::time_point lastDelete;
+    /// 还有一次「下次同场景用全角」没用掉。
+    bool once = false;
+};
+
+/// 标点还原档位。Session 一直生效到会话结束；Once 用完即清。
+enum class RestoreLevel { None, Once, Session };
+
+/// 退格删掉了刚上屏的标点。半角是窗口内的第一次，记 Once；
+/// 同一场景 2 分钟内第二次被删就升到 Session，之后一直全角。
+/// 窗口外的第一下重新按 Once 算。`term::` 不参与，中文上文本就全角。
+void notePunctuationDelete(
+    std::unordered_map<std::string, RestoreMark> &marks,
+    std::string_view scenario, bool halfWidth,
+    std::chrono::steady_clock::time_point now);
+
+/// 这一键的还原档位。Once 取走即清空，Session 保留到会话结束。
+RestoreLevel takeRestoreLevel(
+    std::unordered_map<std::string, RestoreMark> &marks,
+    std::string_view scenario);
 
 /// 往尾巴追加已上屏文本；超长从最旧的字节开始丢。
 void appendTail(std::string &tail, std::string_view text);
@@ -43,7 +75,7 @@ struct PunctuationContext {
     bool hasLine = false;
     /// SmartPunctuation 开关。
     bool smart = false;
-    /// 同一场景退格删掉过半角标点，这次改回全角。
+    /// 这一键按还原档位（Once / Session）改回全角。
     bool preferFullWidth = false;
 };
 
@@ -55,14 +87,14 @@ std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
 /// 带情境的判定。smart 打开时先看 codeLine：整行可见文本都是 ASCII
 /// 就按代码行给半角，不看尾巴；行里有汉字 / 中文标点时立刻回全角。
 /// 没有可见行（拿不到 surroundingText）才退化为按 previous 的尾巴判。
-/// preferFullWidth（刚被退格删过半角）优先于以上所有。
+/// preferFullWidth（RestoreLevel 不是 None）优先于以上所有。
 std::optional<PunctuationHit>
 punctuationForKey(const fcitx::Key &key, bool composing,
                   const PunctuationContext &context);
 
 /// 这一键在上文里属于哪个半角场景，形如 `digit:.`、`letter:;`、
 /// `url::`、`term::`。空串表示没有场景，一律走全角。
-/// 调用方按场景记「退格删掉过」，下次同场景给全角。
+/// 调用方交给 notePunctuationDelete() 按场景记还原。
 std::string punctuationScenario(const fcitx::Key &key,
                                 std::string_view previous);
 

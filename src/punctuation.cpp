@@ -358,4 +358,65 @@ punctuationForKey(const fcitx::Key &key, bool composing,
     return hit;
 }
 
+namespace {
+
+/// 退格还原只管这些场景；`term::` 的上文本来就是中文，不记。
+bool trackedScenario(std::string_view scenario) {
+    return !scenario.empty() && !scenario.starts_with("term:");
+}
+
+} // namespace
+
+void notePunctuationDelete(
+    std::unordered_map<std::string, RestoreMark> &marks,
+    std::string_view scenario, bool halfWidth,
+    std::chrono::steady_clock::time_point now) {
+    if (!trackedScenario(scenario)) {
+        return;
+    }
+    RestoreMark &mark = marks[std::string(scenario)];
+    // 已经升到会话级：再删也不再变。
+    if (mark.deletes >= 2) {
+        return;
+    }
+    const bool inWindow =
+        mark.deletes == 1 &&
+        now - mark.lastDelete <= kRestoreEscalateWindow;
+    if (inWindow) {
+        // 2 分钟内的第二下：升到会话级，Once 作废。
+        mark.deletes = 2;
+        mark.once = false;
+        mark.lastDelete = now;
+        return;
+    }
+    // 窗口外的第一下只按半角记；删的是全角（中文上文的）不算。
+    if (!halfWidth) {
+        return;
+    }
+    mark.deletes = 1;
+    mark.once = true;
+    mark.lastDelete = now;
+}
+
+RestoreLevel takeRestoreLevel(
+    std::unordered_map<std::string, RestoreMark> &marks,
+    std::string_view scenario) {
+    if (!trackedScenario(scenario)) {
+        return RestoreLevel::None;
+    }
+    auto it = marks.find(std::string(scenario));
+    if (it == marks.end()) {
+        return RestoreLevel::None;
+    }
+    RestoreMark &mark = it->second;
+    if (mark.deletes >= 2) {
+        return RestoreLevel::Session;
+    }
+    if (mark.once) {
+        mark.once = false;
+        return RestoreLevel::Once;
+    }
+    return RestoreLevel::None;
+}
+
 } // namespace huixin

@@ -254,9 +254,9 @@ void State::resetLogState() {
     lastCommitText.clear();
     retractText.clear();
     contextTail.clear();
-    halfPunctPending = false;
-    halfPunctScenario.clear();
-    fullWidthScenarios.clear();
+    punctPending = false;
+    punctScenario.clear();
+    restoreMarks.clear();
 }
 
 Engine::Engine(fcitx::Instance *instance)
@@ -950,9 +950,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
-    // 半角标点上屏后只认紧接着的那一次退格；别的键一来就作废。
+    // 刚上屏的是半角标点：只认下一次按键；别的键一来就作废。
     if (!key.check(FcitxKey_BackSpace)) {
-        state->halfPunctPending = false;
+        state->punctPending = false;
     }
 
     const bool logging = eventLog_.enabled() && loggable(inputContext);
@@ -995,18 +995,20 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             // 会话层单独记一次删除：连续删超过 8 字就整段作废。
             session->deleteCommitted(1);
-            // 刚上屏的半角标点被退格删掉：这个场景记成要全角，
-            // 只在本会话生效，不写全局。
-            if (state->halfPunctPending &&
-                now - state->halfPunctAt <= kRetractWindow) {
-                state->fullWidthScenarios.insert(state->halfPunctScenario);
+            // 刚上屏的标点被退格删掉：按场景记一次还原。窗口内第二次
+            // 删同一场景就升到会话级，之后一直全角，不写全局。
+            if (state->punctPending &&
+                now - state->punctAt <= kRetractWindow) {
+                notePunctuationDelete(state->restoreMarks,
+                                      state->punctScenario,
+                                      state->punctHalfwidth, now);
             }
-            state->halfPunctPending = false;
+            state->punctPending = false;
             popContextTail(state);
             return;
         }
         session->backspace();
-        state->halfPunctPending = false;
+        state->punctPending = false;
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
@@ -1033,7 +1035,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 // 把 Delete 放给应用会删掉输入框里已有的字。
                 if (session->unlearnAllowed()) {
                     session->unlearn(keys, text);
-                    state->halfPunctPending = false;
+                    state->punctPending = false;
                     updateUI(inputContext);
                 }
                 keyEvent.filterAndAccept();
@@ -1087,22 +1089,24 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 context.smart
                     ? punctuationScenario(key, context.previous)
                     : std::string();
+            // 会话级一直全角；Once 取走即清空，这一下用完就回半角。
             context.preferFullWidth =
-                !scenario.empty() &&
-                state->fullWidthScenarios.count(scenario) > 0;
+                takeRestoreLevel(state->restoreMarks, scenario) !=
+                RestoreLevel::None;
             auto hit = punctuationForKey(key, false, context);
             if (hit) {
                 inputContext->commitString(hit->text);
                 appendContextTail(state, hit->text);
                 // 标点进上下文尾巴：后面的词只在断点之后取上文。
                 state->session()->tracker().noteContext(hit->text);
-                // 半角标点刚上屏：退格删掉它就记成这个场景要全角。
+                // 记下这次上屏的标点：退格删掉它就按场景记还原。
                 const bool halfwidth =
                     hit->text.size() == 1 &&
                     static_cast<unsigned char>(hit->text[0]) < 0x80;
-                state->halfPunctPending = !scenario.empty() && halfwidth;
-                state->halfPunctScenario = scenario;
-                state->halfPunctAt = now;
+                state->punctPending = !scenario.empty();
+                state->punctScenario = scenario;
+                state->punctHalfwidth = halfwidth;
+                state->punctAt = now;
                 keyEvent.filterAndAccept();
             }
             return;
@@ -1130,33 +1134,32 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
     }
 
-    // 翻页：候选页由列表对象自己管，不重建。只在真能翻时吞键，
-    // 否则 - / = 照常交给应用。[ ] 只在标点开关关着时走到这里。
+    // 翻页：候选页由列表对象自己管，不重建。是翻页键就一律吞掉：
+    // 能翻就翻；到头只吞键，不动候选、不写尾巴，免得 - / = 漏进应用。
+    // [ ] 只在标点开关关着时走到这里。
     {
         auto candidateList = inputContext->inputPanel().candidateList();
         const bool pageableList =
             candidateList && !candidateList->empty() &&
             (!session->empty() || state->assocActive);
         if (pageableList) {
-            auto *pageable = candidateList->toPageable();
-            if (pageable) {
+            if (auto *pageable = candidateList->toPageable()) {
                 const bool prevKey = key.check(FcitxKey_minus) ||
                                      key.check(FcitxKey_bracketleft) ||
                                      key.check(FcitxKey_Prior);
                 const bool nextKey = key.check(FcitxKey_equal) ||
                                      key.check(FcitxKey_bracketright) ||
                                      key.check(FcitxKey_Next);
-                if (prevKey && pageable->hasPrev()) {
-                    pageable->prev();
-                    inputContext->updateUserInterface(
-                        fcitx::UserInterfaceComponent::InputPanel);
-                    keyEvent.filterAndAccept();
-                    return;
-                }
-                if (nextKey && pageable->hasNext()) {
-                    pageable->next();
-                    inputContext->updateUserInterface(
-                        fcitx::UserInterfaceComponent::InputPanel);
+                if (prevKey || nextKey) {
+                    if (prevKey && pageable->hasPrev()) {
+                        pageable->prev();
+                        inputContext->updateUserInterface(
+                            fcitx::UserInterfaceComponent::InputPanel);
+                    } else if (nextKey && pageable->hasNext()) {
+                        pageable->next();
+                        inputContext->updateUserInterface(
+                            fcitx::UserInterfaceComponent::InputPanel);
+                    }
                     keyEvent.filterAndAccept();
                     return;
                 }

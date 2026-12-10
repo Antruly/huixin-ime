@@ -288,6 +288,21 @@ target_compile_options(huixin-selection-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-selection-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 翻页到头与标点还原探针：起真实 Engine，从 keyEvent 验证吞键与两档还原。
+add_executable(huixin-key-probe
+  tools/key_probe.cpp
+  src/huixin.cpp
+  src/log.cpp
+  src/panel_notify.cpp
+)
+target_link_libraries(huixin-key-probe PRIVATE huixin-core Fcitx5::Core
+                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
+target_compile_definitions(huixin-key-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+target_compile_options(huixin-key-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-key-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 悬浮工具条：独立进程，只链 Qt5 Widgets / DBus。
 # 主插件与各探针都不链 Qt，面板挂了不影响 fcitx5。
 add_executable(huixin-panel
