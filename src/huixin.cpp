@@ -1055,6 +1055,17 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
     }
 
+    // 撇号在组句中当音节分隔符：喂进拼音缓冲，原位显示，不上屏。
+    // 缓冲为空时不拦，交给应用打普通的撇号。
+    if (key.check(FcitxKey_apostrophe) &&
+        session->shuangpin() == Scheme::None && !session->empty()) {
+        session->type(std::string(1, kKeySeparator));
+        updateUI(inputContext);
+        // 无论缓冲收没收下，这一键都不交给应用：撇号不进上屏文本。
+        keyEvent.filterAndAccept();
+        return;
+    }
+
     // 中文标点：缓冲非空先把首选上屏，再输标点。
     // SmartPunctuation 打开时按本行 / 已上屏文本的尾巴决定半角还是全角。
     // [ ] 从这里起归标点，翻页只剩 - / = 与 PageUp / PageDown。
@@ -1235,19 +1246,28 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             appendContextTail(state, "\n");
             return; // 空缓冲不吞回车
         }
+        // 带音节分隔符的串：回车按当前 1 号候选上屏，别把拼音原样写进应用。
+        if (session->keys().find(kKeySeparator) != std::string::npos &&
+            !session->candidates().empty()) {
+            commitCandidate(inputContext, state, 0);
+            keyEvent.filterAndAccept();
+            return;
+        }
         // 回车原样上屏：把原始按键串交给应用，不走候选。
+        // 分隔符只是音节边界，不上屏；其余原样。
         const std::string raw = session->keys();
+        const std::string text = stripKeySeparators(raw);
         const std::string pinyin = session->preedit();
-        inputContext->commitString(raw);
-        appendContextTail(state, raw);
+        inputContext->commitString(text);
+        appendContextTail(state, text);
         if (loggable(inputContext)) {
-            state->session()->tracker().noteContext(raw);
+            state->session()->tracker().noteContext(text);
         }
         session->clear();
         updateUI(inputContext);
         // 先记日志再结束组句，ms 才按这次输入的起点算。
-        if (logging && !raw.empty()) {
-            logCommit(inputContext, state, -1, raw, raw, pinyin, {}, false,
+        if (logging && !text.empty()) {
+            logCommit(inputContext, state, -1, text, raw, pinyin, {}, false,
                       false, "raw");
         }
         state->composing = false;

@@ -925,7 +925,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 整串切不出音节时，把裸串原样垫在最后：用户打的可能就是英文或
         // 自造缩写，词库给不出这个串，硬解码只会给出同音汉字。
         // 尾部提升在 rerank() 里做，不在这里改基础顺序。
+        // 带分隔符的串不垫：撇号只是音节边界，选中它会把它写进应用。
         if (!decodeKeys.empty() && !Corrector::isValidPinyin(decodeKeys) &&
+            keys_.find(kKeySeparator) == std::string::npos &&
             seen.insert(keys_).second) {
             cache_.push_back(Candidate{keys_, false, false, "", keys_, {}});
             originIndex_.push_back(kCorrectionItem);
@@ -1592,7 +1594,8 @@ std::string PinyinSession::preedit() const {
         }
         return rest.empty() ? selected : selected + " " + rest;
     }
-    return context_->preedit();
+    // 全拼直接显示敲进去的串：撇号原位，libime 渲染会在撇号两边加空格。
+    return keys_;
 }
 
 } // namespace huixin
