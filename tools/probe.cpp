@@ -148,6 +148,37 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
             const std::string want =
                 baselineList.empty() ? "(空)" : baselineList.front().text;
             detail = "got=" + got + " want=" + want;
+        } else if (test.mode == "contains") {
+            // 目标文本要出现在候选里，且带修正标记与规则名。
+            if (!repaired->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const auto list = repaired->candidates();
+            std::size_t at = list.size();
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                if (list[i].text == test.correct && list[i].correction &&
+                    !list[i].rule.empty()) {
+                    at = i;
+                    break;
+                }
+            }
+            ok = at < list.size();
+            detail = ok ? "第 " + std::to_string(at) + " 条"
+                        : "候选里没有";
+        } else if (test.mode == "nonempty") {
+            // 乱敲串只验不崩、候选不空。
+            if (!repaired->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const auto &list = repaired->candidates();
+            ok = !list.empty();
+            detail = "候选 " + std::to_string(list.size()) + " 条";
         } else if (test.mode == "baseline") {
             // 同一串，一份开纠错一份关纠错，逐条比较。
             if (!repaired->type(test.input) || !baseline->type(test.input)) {

@@ -81,6 +81,84 @@ bool isLetters(std::string_view text) {
     return true;
 }
 
+/// 声母，宽松切分时允许单独成段。
+bool isInitial(std::string_view text) {
+    static const std::unordered_set<std::string> initials = {
+        "b",  "p",  "m",  "f",  "d",  "t",  "n",  "l",  "g",  "k",  "h",
+        "j",  "q",  "x",  "zh", "ch", "sh", "r",  "z",  "c",  "s",  "y",
+        "w",
+    };
+    return initials.contains(std::string(text));
+}
+
+/// 规范音节：声母 + 韵母，且这个组合 libime 认。音节表里有
+/// quang、ng 这类条目，直接按表切会把 jingquang 切错。
+const std::unordered_set<std::string> &canonicalSyllables() {
+    static const std::unordered_set<std::string> set = [] {
+        std::unordered_set<std::string> result;
+        for (const auto &syllable : syllables()) {
+            const std::string &text = syllable;
+            bool ok = false;
+            for (std::size_t cut = 0; cut <= 2 && cut < text.size(); ++cut) {
+                const auto initial =
+                    cut == 0
+                        ? libime::PinyinInitial::Zero
+                        : libime::PinyinEncoder::stringToInitial(
+                              text.substr(0, cut));
+                const auto final = libime::PinyinEncoder::stringToFinal(
+                    text.substr(cut));
+                if (initial == libime::PinyinInitial::Invalid ||
+                    final == libime::PinyinFinal::Invalid) {
+                    continue;
+                }
+                if (libime::PinyinEncoder::isValidInitialFinal(initial,
+                                                               final)) {
+                    ok = true;
+                    break;
+                }
+            }
+            if (ok) {
+                result.insert(text);
+            }
+        }
+        return result;
+    }();
+    return set;
+}
+
+/// 最长音节优先的全切分。失败的位置记下来，回溯不重算。
+bool splitGreedy(std::string_view keys, bool allowInitial,
+                 std::vector<std::size_t> &take) {
+    const auto &dict = canonicalSyllables();
+    const std::size_t n = keys.size();
+    // 0 未访问，1 切得出，2 切不出。
+    std::vector<char> state(n + 1, 0);
+    take.assign(n + 1, 0);
+    state[n] = 1;
+
+    const auto walk = [&](auto &&self, std::size_t pos) -> bool {
+        if (state[pos] != 0) {
+            return state[pos] == 1;
+        }
+        const std::size_t maxLen = std::min<std::size_t>(6, n - pos);
+        for (std::size_t len = maxLen; len >= 1; --len) {
+            const auto piece = keys.substr(pos, len);
+            if (!dict.contains(std::string(piece)) &&
+                !(allowInitial && isInitial(piece))) {
+                continue;
+            }
+            take[pos] = len;
+            if (self(self, pos + len)) {
+                state[pos] = 1;
+                return true;
+            }
+        }
+        state[pos] = 2;
+        return false;
+    };
+    return walk(walk, 0);
+}
+
 /// 把一行拆成两列。注释行、空行、列数不对都返回 false。
 bool parseTypoLine(std::string_view line, std::string &from,
                    std::string &to) {
@@ -211,6 +289,27 @@ bool Corrector::isPinyinSyllable(std::string_view syllable) {
     return syllables().contains(std::string(syllable));
 }
 
+bool Corrector::segment(std::string_view keys, bool allowInitial,
+                        std::string &joined) {
+    joined.clear();
+    if (!isLetters(keys)) {
+        return false;
+    }
+    std::vector<std::size_t> take;
+    if (!splitGreedy(keys, allowInitial, take)) {
+        return false;
+    }
+    std::size_t pos = 0;
+    while (pos < keys.size()) {
+        if (!joined.empty()) {
+            joined.push_back('\'');
+        }
+        joined.append(keys.substr(pos, take[pos]));
+        pos += take[pos];
+    }
+    return !joined.empty();
+}
+
 bool Corrector::shouldRepair(std::string_view keys) const {
     if (!isLetters(keys) || keys.size() < 2) {
         return false;
@@ -306,6 +405,96 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
             std::string candidate = input;
             candidate[pos] = replacement;
             push(std::move(candidate), CorrectionRule::Neighbor);
+        }
+    }
+
+    if (out.size() >= kMaxVariants) {
+        return out;
+    }
+
+    // 6. 1 处编辑凑不够 3 个时补 2 处编辑，顺序同上面五步。
+    // 两处同时插入只试元音：缺两个韵母才是常见手滑，辅音连补两处
+    // 噪声太大。所有尝试按次数封顶，长串上不做穷举。
+    static constexpr std::size_t kMaxTwoEditAttempts = 3000;
+    static constexpr char kInsertLetters[] = "aeiouvbcdfghjklmnpqrstwxyz";
+    std::size_t attempts = 0;
+    const auto budget = [&attempts, &out]() {
+        ++attempts;
+        return attempts <= kMaxTwoEditAttempts && out.size() < kMaxVariants;
+    };
+    const auto stop = [&out]() { return out.size() >= kMaxVariants; };
+
+    // 6.1 相邻两位互换两处。
+    for (std::size_t i = 0; i + 1 < input.size() && !stop(); ++i) {
+        for (std::size_t j = i + 1; j + 1 < input.size() && !stop(); ++j) {
+            if (!budget()) {
+                return out;
+            }
+            std::string candidate = input;
+            std::swap(candidate[i], candidate[i + 1]);
+            std::swap(candidate[j], candidate[j + 1]);
+            push(std::move(candidate), CorrectionRule::Swap);
+        }
+    }
+
+    // 6.2 删掉两位。
+    for (std::size_t i = 0; i < input.size() && !stop(); ++i) {
+        for (std::size_t j = i + 1; j < input.size() && !stop(); ++j) {
+            if (!budget()) {
+                return out;
+            }
+            std::string candidate = input;
+            candidate.erase(j, 1);
+            candidate.erase(i, 1);
+            push(std::move(candidate), CorrectionRule::Delete);
+        }
+    }
+
+    // 6.3 两处插入，只试元音。
+    for (std::size_t pos = 0; pos <= input.size() && !stop(); ++pos) {
+        for (std::size_t k = 0; k < 6 && !stop(); ++k) {
+            for (std::size_t pos2 = 0; pos2 <= input.size() + 1 && !stop();
+                 ++pos2) {
+                for (std::size_t k2 = 0; k2 < 6 && !stop(); ++k2) {
+                    if (!budget()) {
+                        return out;
+                    }
+                    std::string candidate = input;
+                    candidate.insert(
+                        candidate.begin() + static_cast<long>(pos),
+                        kInsertLetters[k]);
+                    candidate.insert(
+                        candidate.begin() + static_cast<long>(pos2),
+                        kInsertLetters[k2]);
+                    push(std::move(candidate), CorrectionRule::Insert);
+                }
+            }
+        }
+    }
+
+    // 6.4 邻键替换两处。
+    for (std::size_t pos = 0; pos < input.size() && !stop(); ++pos) {
+        const auto first = neighbors.find(input[pos]);
+        if (first == neighbors.end()) {
+            continue;
+        }
+        for (const char replacement : first->second) {
+            for (std::size_t pos2 = pos + 1;
+                 pos2 < input.size() && !stop(); ++pos2) {
+                const auto second = neighbors.find(input[pos2]);
+                if (second == neighbors.end()) {
+                    continue;
+                }
+                for (const char replacement2 : second->second) {
+                    if (!budget()) {
+                        return out;
+                    }
+                    std::string candidate = input;
+                    candidate[pos] = replacement;
+                    candidate[pos2] = replacement2;
+                    push(std::move(candidate), CorrectionRule::Neighbor);
+                }
+            }
         }
     }
 
