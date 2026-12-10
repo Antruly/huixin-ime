@@ -927,6 +927,23 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return learner_->promotionLevel(std::string(pattern),
                                         std::string(target));
     });
+    // 撤销抑制：候选上按过 Delete 的词按现有半衰期衰减，只查内存。
+    session->setGlobalSuppress([this](std::string_view pattern,
+                                      std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return 0.0;
+        }
+        return learner_->suppression(std::string(pattern),
+                                     std::string(target));
+    });
+    // 撤销入口：只写内存与待写队列，落盘走学习器自己的节流。
+    session->setUnlearnHook([this](std::string_view pattern,
+                                   std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return;
+        }
+        learner_->unlearn(std::string(pattern), std::string(target));
+    });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
@@ -993,6 +1010,32 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
+    }
+
+    // 候选条上按 Delete：撤销光标所在候选（默认第一条）学到的东西。
+    // 只在真有候选可撤时吞键；没候选就照旧交给应用删字符。
+    // 本条仍留在候选里，只把 ● 换成撤销标记，重打同串才回原位。
+    if (key.check(FcitxKey_Delete)) {
+        auto candidateList = inputContext->inputPanel().candidateList();
+        const bool hasCandidates =
+            candidateList && !candidateList->empty() && !session->empty();
+        if (hasCandidates) {
+            int cursor = candidateList->cursorIndex();
+            if (cursor < 0 || cursor >= candidateList->size()) {
+                cursor = 0;
+            }
+            const std::string text =
+                candidateList->candidate(cursor).text().toString();
+            const std::string keys = session->keys();
+            if (!text.empty()) {
+                // 撤销本身不算一次选词：不挂撤回、不作负面样本。
+                session->unlearn(keys, text);
+                state->halfPunctPending = false;
+                updateUI(inputContext);
+                keyEvent.filterAndAccept();
+                return;
+            }
+        }
     }
 
     // 微软双拼的 ing 在分号上。缓冲非空时这个键先试拼音缓冲，

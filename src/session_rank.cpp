@@ -668,9 +668,7 @@ std::string_view compactBadge(std::string_view badge) {
         return "符";
     }
     return badge;
-}
-
-std::string candidateLabel(std::size_t index, std::string_view badge) {
+}std::string candidateLabel(std::size_t index, std::string_view badge) {
     // 数字键只到 5；再靠后的位置不显示序号，免得给出按不出来的数字。
     std::string label;
     if (index < kCandidateKeyCount) {
@@ -849,6 +847,10 @@ void SessionRanker::setGlobalLookup(GlobalLookup lookup) {
     globalLookup_ = std::move(lookup);
 }
 
+void SessionRanker::setGlobalSuppress(GlobalSuppress lookup) {
+    globalSuppress_ = std::move(lookup);
+}
+
 void SessionRanker::setContextLookup(ContextLookup lookup) {
     contextLookup_ = std::move(lookup);
 }
@@ -914,6 +916,67 @@ std::string SessionRanker::retopTarget(const std::string &pattern) const {
     return iter->second.first;
 }
 
+bool SessionRanker::unlearn(const std::string &pattern,
+                            const std::string &text) {
+    if (text.empty()) {
+        return false;
+    }
+    bool changed = false;
+    // 会话证据与重打门一起清：撤完再打同一个串，它回到没学过的位置。
+    if (evidence_.erase(text) > 0) {
+        changed = true;
+    }
+    if (retyped_.erase(text) > 0) {
+        changed = true;
+    }
+    if (const auto iter = retypedPatterns_.find(text);
+        iter != retypedPatterns_.end()) {
+        iter->second.erase(pattern);
+        if (iter->second.empty()) {
+            retypedPatterns_.erase(iter);
+        }
+    }
+    if (!pattern.empty()) {
+        if (const auto iter = retop_.find(pattern);
+            iter != retop_.end() && iter->second.first == text) {
+            retop_.erase(iter);
+            changed = true;
+        }
+        // 撤销标记按 (串, 目标) 记，展示层据此把 ● 换成 ´。
+        unlearned_[pattern].insert(text);
+    }
+    // 撤销本身不算一次选择，后续「同串重复确认」也不该再拿它当参照。
+    if (const auto iter = lastChoice_.find(pattern);
+        iter != lastChoice_.end() && iter->second == text) {
+        lastChoice_.erase(iter);
+    }
+    return changed;
+}
+
+bool SessionRanker::suppressed(const std::string &pattern,
+                               const std::string &text) const {
+    if (pattern.empty() || text.empty()) {
+        return false;
+    }
+    const auto iter = unlearned_.find(pattern);
+    return iter != unlearned_.end() && iter->second.contains(text);
+}
+
+void SessionRanker::clearUnlearned(const std::string &pattern,
+                                   const std::string &text) {
+    if (pattern.empty() || text.empty()) {
+        return;
+    }
+    const auto iter = unlearned_.find(pattern);
+    if (iter == unlearned_.end()) {
+        return;
+    }
+    iter->second.erase(text);
+    if (iter->second.empty()) {
+        unlearned_.erase(iter);
+    }
+}
+
 std::size_t SessionRanker::retopCount() const {
     if (retopSeconds_ <= 0) {
         return 0;
@@ -956,6 +1019,27 @@ std::vector<RankedIndex> SessionRanker::rank(
             }
         }
     }
+    // 全局抑制：候选上按过 Delete 的词。按现有半衰期衰减，
+    // 与全局加成一起决定要不要重排。
+    std::vector<double> suppresses(items.size(), 0.0);
+    bool anySuppress = false;
+    if (globalSuppress_) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const double value = std::clamp(
+                globalSuppress_(pattern, items[i].text), 0.0, 1.0);
+            suppresses[i] = value;
+            if (value > 0.0) {
+                anySuppress = true;
+            }
+        }
+    }
+    // 本会话撤销过的目标：与全局抑制取较大者，立即生效。
+    for (std::size_t i = 0; i < items.size(); ++i) {
+        if (suppressed(patternText, std::string(items[i].text))) {
+            suppresses[i] = 1.0;
+            anySuppress = true;
+        }
+    }
     bool anyEvidence = false;
     for (const auto &item : items) {
         const auto iter = evidence_.find(std::string(item.text));
@@ -989,7 +1073,8 @@ std::vector<RankedIndex> SessionRanker::rank(
             }
         }
     }
-    const bool anySignal = anyEvidence || anyGlobal || anyContext;
+    const bool anySignal = anyEvidence || anyGlobal || anyContext ||
+                           anySuppress;
 
     // 置顶目标在候选里才生效；不在就退回加权排序，绝不造候选。
     std::size_t retopIndex = items.size();
@@ -1029,12 +1114,14 @@ std::vector<RankedIndex> SessionRanker::rank(
         }
         ranked.global = globals[i];
         ranked.context = contexts[i];
+        ranked.suppress = suppresses[i];
         ranked.retop = i == retopIndex;
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
                        globalWeight_ * ranked.global +
-                       kContextWeight * ranked.context;
+                       kContextWeight * ranked.context -
+                       kSuppressWeight * ranked.suppress;
         out.push_back(ranked);
     }
     if (retopIndex < items.size()) {
@@ -1065,7 +1152,8 @@ std::vector<RankedIndex> SessionRanker::rank(
                      });
     // 候选 0 只有在会话、全局或上下文证据为正时才允许上浮；
     // 否则保持基础顺序，免得只靠来源占比把候选顶上去。
-    if (!out.empty() && out.front().session <= 0.0 &&
+    // 有抑制项时不再退回基础序：撤销的目的就是让第一条让出来。
+    if (!anySuppress && !out.empty() && out.front().session <= 0.0 &&
         out.front().global <= 0.0 && out.front().context <= 0.0 &&
         out.front().baseIndex != 0) {
         std::stable_sort(out.begin(), out.end(),
@@ -1177,6 +1265,7 @@ void SessionRanker::reset() {
     retypedPatterns_.clear();
     retop_.clear();
     lastChoice_.clear();
+    unlearned_.clear();
     sourceCounts_.clear();
     sourceTotal_ = 0;
 }
@@ -1445,6 +1534,9 @@ void SessionTracker::noteCommit(const std::string &text,
                                 const SelectionInfo *info) {
     const auto current = now();
     backspaceStart_.clear();
+    // 撤销后重打同一个词：它是重新选回来的，撤销标记到此为止。
+    // 只看「同一串重打同一个词」这一个动作，不看 TTL。
+    ranker_.clearUnlearned(keys, text);
     // 上一次上屏的待定选择到此定案：中间没有退格，算干净；
     // 有退格时 pending 已被清空，这里看到的一定是干净的。
     settlePendingSelections(true);

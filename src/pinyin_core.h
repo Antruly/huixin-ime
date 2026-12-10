@@ -130,6 +130,10 @@ public:
     void setGlobalLookup(GlobalLookup lookup) {
         ranker_.setGlobalLookup(std::move(lookup));
     }
+    /// 全局抑制查询，透传给排序器；默认空。
+    void setGlobalSuppress(GlobalSuppress lookup) {
+        ranker_.setGlobalSuppress(std::move(lookup));
+    }
     /// 按 pattern 列已学目标，按权重降序；默认空。
     /// 候选组装时把 libime 没给出的目标补进来，缺这个钩子就不补。
     void setGlobalTargets(GlobalTargets lookup) {
@@ -174,6 +178,20 @@ public:
 
     /// 删除 n 个已上屏字符，走整句删除判定。
     void deleteCommitted(std::size_t count);
+    /// 候选上按 Delete：撤销 (keys, text)。会话证据与置顶立即清掉，
+    /// 全局入口由调用方接上。返回会话里是否真清掉了东西。
+    /// 撤销不算学习信号，不进证据。
+    bool unlearn(const std::string &pattern, const std::string &text);
+    /// 全局抑制钩子，撤销时由调用方设置；空时不写全局抑制。
+    void setUnlearnHook(
+        std::function<void(std::string_view, std::string_view)> hook) {
+        unlearnHook_ = std::move(hook);
+    }
+    /// 该 (keys, text) 是否被本会话撤销过，展示层据此换成撤销标记。
+    bool suppressed(const std::string &pattern,
+                    const std::string &text) const {
+        return ranker_.suppressed(pattern, text);
+    }
     /// 空闲超过 5 分钟就结束会话。
     void expireSession();
     /// 结束会话：证据清零。
@@ -287,6 +305,7 @@ private:
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
     ContextPredict contextPredict_;
+    std::function<void(std::string_view, std::string_view)> unlearnHook_;
     const PinyinOfChar *charPinyin_ = nullptr;
     const WordIndex *wordIndex_ = nullptr;
     SessionTracker tracker_;

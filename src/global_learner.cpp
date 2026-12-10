@@ -88,6 +88,24 @@ std::string entryKey(std::string_view pattern, std::string_view target) {
 /// 选择信号在表里的 source 标记。读盘时靠它区分强弱。
 constexpr const char *kSelectSource = "select";
 
+/// 一条行归到抑制表还是正向表：只看 source 列。
+bool isSuppressSource(std::string_view source) {
+    return source == GlobalLearner::kSuppressSource;
+}
+
+/// 抑制条目的衰减后权重，低于地板返回 0。
+double suppressedWeight(double w, std::chrono::system_clock::time_point at,
+                        std::chrono::system_clock::time_point now,
+                        double halfLifeDays) {
+    const double days =
+        std::chrono::duration<double>(now - at).count() / 86400.0;
+    if (days > 0.0) {
+        w *= std::pow(0.5, days / halfLifeDays);
+    }
+    return w >= GlobalLearner::kSuppressFloor ? w : 0.0;
+}
+
+
 } // namespace
 
 bool GlobalLearner::enabledFromEnv() {
@@ -168,6 +186,7 @@ std::size_t GlobalLearner::clear() {
             }
         }
         entries_.clear();
+        suppress_.clear();
         commits_ = 0;
         dirty_ = false;
         rebuildIndexLocked();
@@ -231,18 +250,16 @@ void GlobalLearner::noteCommit() {
     if (!enabled_) {
         return;
     }
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (++commits_ < kFlushCommits) {
-            return;
-        }
-        commits_ = 0;
-        if (entries_.empty()) {
-            return;
-        }
-        dirty_ = true;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (++commits_ < kFlushCommits) {
+        return;
     }
-    cv_.notify_one();
+    commits_ = 0;
+    if (entries_.empty() && suppress_.empty()) {
+        return;
+    }
+    // 只置脏、不在这里写盘：按键路径上的撤销与选择都靠这个节流落盘。
+    requestWriteLocked();
 }
 
 void GlobalLearner::flush() {
@@ -254,7 +271,8 @@ void GlobalLearner::flush() {
         return;
     }
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!hasRowsLocked() && !std::filesystem::exists(path_)) {
+    if (!hasRowsLocked() && suppress_.empty() &&
+        !std::filesystem::exists(path_)) {
         // 一条都没学到，也没落过盘：不建文件。
         return;
     }
@@ -269,9 +287,26 @@ bool GlobalLearner::undo(const std::string &pattern,
         return false;
     }
     std::unique_lock<std::mutex> lock(mutex_);
+    // 删正向权重时连抑制一起撤：用户要的是「回到没学过」，
+    // 留下抑制等于换一种方式继续压它。
+    const std::size_t suppressed =
+        suppress_.erase(entryKey(pattern, target));
     const auto iter = entries_.find(entryKey(pattern, target));
     if (iter == entries_.end()) {
-        return false;
+        if (suppressed == 0) {
+            return false;
+        }
+        // 只有抑制条目时也要落盘，否则重启后它又回来了。
+        if (!running_) {
+            dirty_ = false;
+            lock.unlock();
+            writeNow();
+            return true;
+        }
+        dirty_ = true;
+        cv_.notify_one();
+        cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+        return true;
     }
     entries_.erase(iter);
     rebuildIndexLocked();
@@ -288,10 +323,67 @@ bool GlobalLearner::undo(const std::string &pattern,
     return true;
 }
 
-void GlobalLearner::noteSelection(const WeakSelection &selection) {
-    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
+UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
+                                     const std::string &target) {
+    UnlearnResult result;
+    if (!enabled_ || pattern.empty() || target.empty()) {
+        return result;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
+    // 有正向权重就清零：撤完之后同串再打，它回到没学过的位置。
+    if (const auto iter = entries_.find(key); iter != entries_.end()) {
+        result.hadWeight = iter->second.w > 0.0;
+        entries_.erase(iter);
+    }
+    // 没有可撤销的正向权重，或撤完仍不放心：写一条抑制。
+    // 抑制是同一个半衰期下的普通条目，不是永久拉黑。
+    auto &slot = suppress_[key];
+    if (slot.pattern.empty()) {
+        slot.pattern = pattern;
+        slot.target = target;
+        slot.first = now;
+        slot.source = std::string(kSuppressSource);
+        slot.w = kSuppressWeight;
+    } else {
+        // 重复撤销不再叠加权重，只把时间刷到此刻，并保证不低于起始值。
+        slot.w = std::max(slot.w, kSuppressWeight);
+    }
+    slot.last = now;
+    slot.decayedAt = now;
+    slot.nEff = 0;
+    slot.sessions = 0;
+    result.suppressed = true;
+    rebuildIndexLocked();
+    // 写盘走原有节流：按键路径上只置脏，后台线程按提交次数/等待刷盘。
+    requestWriteLocked();
+    return result;
+}
+
+double GlobalLearner::suppression(const std::string &pattern,
+                                  const std::string &target) const {
+    if (!enabled_ || pattern.empty() || target.empty()) {
+        return 0.0;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto iter = suppress_.find(entryKey(pattern, target));
+    if (iter == suppress_.end()) {
+        return 0.0;
+    }
+    const double w = suppressedWeight(iter->second.w,
+                                      iter->second.decayedAt, now,
+                                      config_.halfLifeDays);
+    return std::clamp(w, 0.0, 1.0);
+}
+
+void GlobalLearner::noteSelection(const WeakSelection &selection) {    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
         return;
     }
+    // 撤销后重新选择、重新拼装：抑制到此为止。
+    // 否则用户刚改回来，第一条仍被压下去。
+    suppress_.erase(entryKey(selection.pattern, selection.target));
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string key = entryKey(selection.pattern, selection.target);
@@ -342,6 +434,9 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     }
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
+    // 撤销后重新选择、重新拼装：抑制到此为止。
+    // 否则用户刚改回来，第一条仍被压下去。
+    suppress_.erase(entryKey(pattern, target));
     const std::string key = entryKey(pattern, target);
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
@@ -377,11 +472,20 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
 }
 
 void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
-    if (!enabled_ || edges.empty()) {
+    if (!enabled_) {
         return;
     }
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
+    // 用户重新选回撤销过的词：抑制到此为止，按强信号正常累计。
+    for (const auto &edge : edges) {
+        if (!edge.pattern.empty() && !edge.target.empty()) {
+            suppress_.erase(entryKey(edge.pattern, edge.target));
+        }
+    }
+    if (edges.empty()) {
+        return;
+    }
 
     std::unordered_set<std::string> seen;
     std::unordered_set<std::string> touchedPatterns;
@@ -534,6 +638,24 @@ void GlobalLearner::decay(std::chrono::system_clock::time_point now) {
         entry.decayedAt = now;
         changed = true;
     }
+    // 抑制表同一套半衰期；缩到地板以下的条目直接丢掉。
+    for (auto iter = suppress_.begin(); iter != suppress_.end();) {
+        Entry &entry = iter->second;
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (days > 0.0) {
+            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+            entry.decayedAt = now;
+            changed = true;
+        }
+        if (entry.w < kSuppressFloor) {
+            iter = suppress_.erase(iter);
+            changed = true;
+        } else {
+            ++iter;
+        }
+    }
     if (changed) {
         rebuildIndexLocked();
         requestWriteLocked();
@@ -552,6 +674,11 @@ std::size_t GlobalLearner::size() const {
 }
 
 std::string GlobalLearner::path() const { return path_.string(); }
+
+std::size_t GlobalLearner::suppressCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return suppress_.size();
+}
 
 int GlobalLearner::promotionLevel(const std::string &pattern,
                                   const std::string &target) const {
@@ -608,6 +735,7 @@ bool GlobalLearner::reload() {
     std::string line;
     std::size_t bad = 0;
     std::unordered_map<std::string, Entry> loaded;
+    std::unordered_map<std::string, Entry> loadedSuppress;
     if (input) {
         while (std::getline(input, line)) {
             if (!line.empty() && line.back() == '\r') {
@@ -647,7 +775,14 @@ bool GlobalLearner::reload() {
                 ++bad;
                 continue;
             }
-            loaded[entryKey(entry.pattern, entry.target)] = std::move(entry);
+            const std::string key = entryKey(entry.pattern, entry.target);
+            if (isSuppressSource(entry.source)) {
+                if (entry.w >= kSuppressFloor) {
+                    loadedSuppress[key] = std::move(entry);
+                }
+            } else {
+                loaded[key] = std::move(entry);
+            }
         }
         if (!input.eof() && input.bad()) {
             return false;
@@ -656,6 +791,7 @@ bool GlobalLearner::reload() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(loaded);
+        suppress_ = std::move(loadedSuppress);
         badLines_ = bad;
         commits_ = 0;
         rebuildIndexLocked();
@@ -729,42 +865,49 @@ void GlobalLearner::run() {
 }
 
 std::string GlobalLearner::snapshotLocked() const {
-    std::vector<const Entry *> rows;
-    rows.reserve(entries_.size());
-    for (const auto &[key, entry] : entries_) {
-        if (entry.w > 0.0) {
-            rows.push_back(&entry);
-        }
-    }
-    std::sort(rows.begin(), rows.end(), [](const Entry *a, const Entry *b) {
-        if (a->pattern != b->pattern) {
-            return a->pattern < b->pattern;
-        }
-        return a->target < b->target;
-    });
     std::string out;
     char number[32];
-    for (const Entry *entry : rows) {
-        std::snprintf(number, sizeof(number), "%.4f", entry->w);
-        out += entry->pattern;
-        out += '\t';
-        out += entry->target;
-        out += '\t';
-        out += number;
-        out += '\t';
-        out += std::to_string(entry->nEff);
-        out += '\t';
-        out += std::to_string(entry->sessions);
-        out += '\t';
-        out += formatIso(entry->first);
-        out += '\t';
-        out += formatIso(entry->last);
-        out += '\t';
-        out += entry->source;
-        out += '\t';
-        out += std::to_string(entry->picks);
-        out += '\n';
-    }
+    const auto appendRows = [&out, &number](
+                                const std::unordered_map<std::string, Entry>
+                                    &table) {
+        std::vector<const Entry *> rows;
+        rows.reserve(table.size());
+        for (const auto &[key, entry] : table) {
+            if (entry.w > 0.0) {
+                rows.push_back(&entry);
+            }
+        }
+        std::sort(rows.begin(), rows.end(),
+                  [](const Entry *a, const Entry *b) {
+                      if (a->pattern != b->pattern) {
+                          return a->pattern < b->pattern;
+                      }
+                      return a->target < b->target;
+                  });
+        for (const Entry *entry : rows) {
+            std::snprintf(number, sizeof(number), "%.4f", entry->w);
+            out += entry->pattern;
+            out += '\t';
+            out += entry->target;
+            out += '\t';
+            out += number;
+            out += '\t';
+            out += std::to_string(entry->nEff);
+            out += '\t';
+            out += std::to_string(entry->sessions);
+            out += '\t';
+            out += formatIso(entry->first);
+            out += '\t';
+            out += formatIso(entry->last);
+            out += '\t';
+            out += entry->source;
+            out += '\t';
+            out += std::to_string(entry->picks);
+            out += '\n';
+        }
+    };
+    appendRows(entries_);
+    appendRows(suppress_);
     return out;
 }
 

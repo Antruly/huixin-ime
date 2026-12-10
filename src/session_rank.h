@@ -94,12 +94,19 @@ struct RankedIndex {
     double global = 0.0;
     /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
     double context = 0.0;
+    /// 全局抑制强度 [0,1]，来自候选上按 Delete 的撤销。
+    double suppress = 0.0;
     /// 本次重打置顶命中，展示层据此给第一条带 ●。
     bool retop = false;
 };
 
 /// 全局权重查询：(pattern, target) → [0,1]。调用方保证值域，ranker 再夹一次。
 using GlobalLookup =
+    std::function<double(std::string_view pattern, std::string_view target)>;
+
+/// 全局抑制查询：(pattern, target) → [0,1]，候选上按 Delete 撤销后写下的
+/// 负向权重。按现有半衰期衰减，不作为拉黑。
+using GlobalSuppress =
     std::function<double(std::string_view pattern, std::string_view target)>;
 
 /// 按 pattern 列已学目标，按权重从大到小；只读内存。
@@ -203,6 +210,10 @@ constexpr std::size_t kAssocLimit = 3;
 /// 联想标记。只拼在候选序号后，不并入候选文本。
 inline constexpr std::string_view kAssocBadge = "↳";
 
+/// 候选上按 Delete 撤销后的标记。只是「已撤销」的提示，不是屏蔽：
+/// 该词仍在候选里，重打同一个串就能再选。
+inline constexpr std::string_view kUndoBadge = "´";
+
 /// 数字选词键只到 5；再靠后的位置不编序号。
 inline constexpr std::size_t kCandidateKeyCount = 5;
 
@@ -253,6 +264,8 @@ public:
 
     /// 全局权重查询。空函数时全局项为 0。
     void setGlobalLookup(GlobalLookup lookup);
+    /// 全局抑制查询。空函数时抑制项为 0。
+    void setGlobalSuppress(GlobalSuppress lookup);
     /// 上下文查询。空函数时上下文项为 0。
     void setContextLookup(ContextLookup lookup);
     /// 全局提位。空函数时不提位。
@@ -283,6 +296,17 @@ public:
     /// 只认完全相同的串与目标，换目标覆盖，有效期与重打置顶共用。
     void noteRepeatSelection(const std::string &pattern,
                              const std::string &text);
+
+    /// 候选上按 Delete：撤销这个 (pattern, text) 的会话加成与置顶。
+    /// 证据清零，再记一次本次会话的抑制（重复按不叠加）。
+    /// 撤销动作不经过 observe，不当作负面样本累计。
+    /// 返回会话里是否确实有被清掉的东西（证据或置顶）。
+    bool unlearn(const std::string &pattern, const std::string &text);
+    /// 该 (pattern, text) 是否被撤销过；展示层据此打撤销标记。
+    bool suppressed(const std::string &pattern,
+                    const std::string &text) const;
+    /// 重新上屏同一个 (串, 目标)：撤销标记到此为止。会话里没有就什么都不做。
+    void clearUnlearned(const std::string &pattern, const std::string &text);
     /// 该串当前有效的置顶目标；没有或过期返回空串。
     std::string retopTarget(const std::string &pattern) const;
     /// 未过期的置顶标记条数，probe 断言用。
@@ -300,6 +324,10 @@ public:
 
     /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
     static constexpr double kGlobalWeight = 0.35;
+    /// 撤销后的抑制权重。量级与全局项相同：词典首条与次条的基础分
+    /// 通常只差 0.05 左右，0.35 足以把它挤出第一位，又不会压下整页。
+    /// 抑制值本身随时间按半衰期衰减，不是永久拉黑。
+    static constexpr double kSuppressWeight = 0.35;
     /// 上下文项权重。加成值按「候选里最强的搭配」归一，见 rank()。
     ///
     /// 推导（改前算例 `然后+dal`）：榜首的 base+source 最多到
@@ -332,6 +360,7 @@ private:
 
     SessionClock clock_;
     GlobalLookup globalLookup_;
+    GlobalSuppress globalSuppress_;
     ContextLookup contextLookup_;
     GlobalPromotion globalPromotion_;
     double globalWeight_ = kGlobalWeight;
@@ -349,6 +378,10 @@ private:
         retop_;
     /// 输入串 → 本会话最近一次上屏的文本。同串同词再输入一次算确认。
     std::unordered_map<std::string, std::string> lastChoice_;
+    /// 被 Delete 撤销过的 (串, 目标)。候选 0 已经让出来后，展示层据此
+    /// 去掉 ●，直到用户重新上屏同一个词。
+    std::unordered_map<std::string, std::unordered_set<std::string>>
+        unlearned_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
     std::size_t sourceTotal_ = 0;
 };

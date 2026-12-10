@@ -53,7 +53,7 @@ struct WeakSelection {
     std::uint64_t session = 0;
 };
 
-/// 一条已学到的权重，probe 断言用。
+    /// 一条已学到的权重，probe 断言用。
 struct LearnedRecord {
     std::string pattern;
     std::string target;
@@ -63,6 +63,14 @@ struct LearnedRecord {
     std::string first;
     std::string last;
     std::string source;
+};
+
+/// 候选上按 Delete 的撤销结果。probe 断言与展示层反馈都用它。
+struct UnlearnResult {
+    /// (pattern, target) 原本是否有学习权重；有就清零。
+    bool hadWeight = false;
+    /// 清零之后是否补了一条抑制权重。
+    bool suppressed = false;
 };
 
 /// 可注入时钟；probe 用虚拟时间。
@@ -119,6 +127,23 @@ public:
     /// 查一条，probe 断言用。
     std::optional<LearnedRecord> find(const std::string &pattern,
                                       const std::string &target) const;
+    /// 候选上按 Delete：撤销 (pattern, target) 的学习权重。
+    /// 有正向权重就清零；没有就写一条抑制权重（source=suppress），
+    /// 抑制也走同一套半衰期衰减，不是永久拉黑。写盘走原有节流。
+    UnlearnResult unlearn(const std::string &pattern,
+                          const std::string &target);
+    /// 该 (pattern, target) 当前的抑制强度 [0,1]；没有返回 0。
+    /// 抑制同样先按半衰期衰减到此刻再返回。
+    double suppression(const std::string &pattern,
+                       const std::string &target) const;
+    /// 抑制权重衰减到低于这个值就当没有：显示为 0，查询直接跳过。
+    static constexpr double kSuppressFloor = 0.01;
+    /// 抑制条目的权重不再往上累加，重复撤销只刷新时间。
+    static constexpr double kSuppressWeight = 0.30;
+    /// 抑制条目的 source 标记，落盘后靠它把两类条目分开。
+    static constexpr std::string_view kSuppressSource = "suppress";
+    /// 抑制条数。只算抑制表，不影响正向表的 size()。
+    std::size_t suppressCount() const;
     /// 选择的提位等级：0 不动，1 进前 2，2 置顶。
     /// 只对弱选择按会话数晋级，强信号与迁移数据不受影响。
     int promotionLevel(const std::string &pattern,
@@ -166,6 +191,10 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::unordered_map<std::string, Entry> entries_;
+    /// 候选上按 Delete 写下的抑制条目。与 entries_ 分开存，正向查询
+    /// （find / targets / promotionLevel）永远看不到它们；落盘同一张表，
+    /// source 列记 suppress。
+    std::unordered_map<std::string, Entry> suppress_;
     /// pattern → 该 pattern 下的条目 key，按 w 降序。载入与增删后重建，查询只读。
     std::unordered_map<std::string, std::vector<std::string>> byPattern_;
     std::size_t commits_ = 0;
