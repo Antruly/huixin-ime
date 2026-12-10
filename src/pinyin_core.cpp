@@ -1027,8 +1027,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 -> std::optional<std::size_t> {
                 const std::size_t origin = originIndex_[i];
                 if (origin < results.size()) {
+                    // 22.04 的 libime 只按下标取；results 就是 candidates()，
+                    // 下标与候选一一对应。
                     return hiddenLetters(
-                        context_->candidateFullPinyin(results[origin]),
+                        context_->candidateFullPinyin(origin),
                         decodeKeys);
                 }
                 if (charPinyin_ == nullptr) {
