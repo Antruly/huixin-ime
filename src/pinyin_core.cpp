@@ -206,6 +206,16 @@ constexpr double kDualMinSession = 0.25;
 /// 上下文补词一次最多插几条。先过滤再截断，取上文里最可能的几条。
 constexpr std::size_t kMaxContextCandidates = 3;
 
+/// 简拼补档一次最多追加几条。低频词只补不退：排序交给学习。
+/// 系统词库同键词形的 prob 恒为 0，同键内只能按文本排：
+/// 「一股」是 yg 键第 19 条补档、「木有」是 my 键第 119 条，8 条名额够不到。
+/// 名额按「一页 9 条、翻十几页」放宽到 128，作为尾部补档的上限。
+constexpr std::size_t kMaxAbbrevSupplements = 128;
+
+/// 简拼补档只处理 2–6 个键的串：1 键是单字首字母，7 键以上翻页也找不到。
+constexpr std::size_t kMinAbbrevKeys = 2;
+constexpr std::size_t kMaxAbbrevKeys = 6;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -281,10 +291,10 @@ std::vector<std::string> splitPinyin(std::string_view pinyin) {
     return out;
 }
 
-/// 从词库建单字读音表与按首字索引的词形表：键格式是「编码拼音 + ! + 词」。
-/// 一次约 40ms，构造时跑一遍，按键路径只查内存。
+/// 从词库建单字读音表、按首字索引的词形表与首字母缩写表：
+/// 键格式是「编码拼音 + ! + 词」。一次约 40ms，构造时跑一遍，按键路径只查内存。
 void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
-                       WordIndex &index) {
+                       WordIndex &index, AbbrevIndex &abbrev) {
     const auto *dict = ime.dict();
     if (dict == nullptr) {
         return;
@@ -295,8 +305,8 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
     }
     // 同一首字下同一词可能有多音读法；按「词 + 读法」去重，读法都留下。
     std::unordered_map<std::string, std::unordered_set<std::string>> seen;
-    trie->foreach([&chars, &index, &seen, trie](float, std::size_t len,
-                                               std::uint64_t pos) {
+    trie->foreach([&chars, &index, &abbrev, &seen,
+                   trie](float prob, std::size_t len, std::uint64_t pos) {
         std::string key;
         trie->suffix(key, len, pos);
         const auto bang = key.find('!');
@@ -330,9 +340,42 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
         if (!seen[first].insert(word + "\x1f" + pinyin).second) {
             return true;
         }
+        // 简拼补档：音节首字母串，如 yigu → yg。只收 2–4 个汉字、且
+        // 音节数与字数一致的词形；单字与 5 字以上在上面已经挡掉，
+        // 这里再显式写一遍，后续重构也挡得住。音节对不上（少数字词混写）
+        // 的不收，缩写出错位。
+        const auto syllables = splitPinyin(pinyin);
+        if (units.size() >= 2 && units.size() <= 4 &&
+            syllables.size() == units.size()) {
+            std::string abbrevKey;
+            abbrevKey.reserve(syllables.size());
+            for (const auto &syllable : syllables) {
+                abbrevKey.push_back(syllable.front());
+            }
+            abbrev[abbrevKey].push_back(AbbrevForm{word, prob});
+        }
         index[first].push_back(WordForm{word, std::move(pinyin)});
         return true;
     });
+    // 同键内按词频降序、文本升序，构造后不再改。
+    // 系统词库这一档 prob 对同键词形恒为 0，排序实际退化为文本升序；
+    // 保留 prob 分支是为了用户词库将来带词频时不用再改这里。
+    // 同一词形多音读法会重复入键，排完按文本去重，留排在最前的那条。
+    for (auto &[key, forms] : abbrev) {
+        (void)key;
+        std::stable_sort(forms.begin(), forms.end(),
+                         [](const AbbrevForm &a, const AbbrevForm &b) {
+                             if (a.prob != b.prob) {
+                                 return a.prob > b.prob;
+                             }
+                             return a.text < b.text;
+                         });
+        forms.erase(std::unique(forms.begin(), forms.end(),
+                                [](const AbbrevForm &a, const AbbrevForm &b) {
+                                    return a.text == b.text;
+                                }),
+                    forms.end());
+    }
 }
 
 /// 按键串能否按顺序吃掉这段拼音：每个音节至少吃一个键，吃掉的键必须是
@@ -564,14 +607,20 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     }
     // 单字读音表与词形表在构造时建好，上下文补词只查内存。
     if (ime_) {
-        buildDictionaries(*ime_, charPinyin_, wordIndex_);
+        buildDictionaries(*ime_, charPinyin_, wordIndex_, abbrevIndex_);
         std::size_t words = 0;
         for (const auto &[first, forms] : wordIndex_) {
             (void)first;
             words += forms.size();
         }
+        std::size_t abbrevForms = 0;
+        for (const auto &[key, forms] : abbrevIndex_) {
+            (void)key;
+            abbrevForms += forms.size();
+        }
         FCITX_INFO() << "单字读音表: " << charPinyin_.size() << " 字，词形 "
-                     << words << " 条";
+                     << words << " 条，简拼索引 " << abbrevIndex_.size()
+                     << " 键 / " << abbrevForms << " 条";
     }
     loadBigram();
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
@@ -1223,6 +1272,48 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         if (!whole.empty()) {
             insertWhole(whole);
+        }
+
+        // 简拼补档：首字母串交给 libime 只出前若干条，同键低频词进不了表。
+        // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
+        // 不插到任何已有候选之前，不参与 rerank() 加分，排序交给学习。
+        // 补档项不进 base_，只在 cache_ 尾部，下一次重建就没了。
+        if (abbrevIndex_ != nullptr &&
+            keys_.size() >= kMinAbbrevKeys &&
+            keys_.size() <= kMaxAbbrevKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !Corrector::isValidPinyin(keys_)) {
+            const auto forms = abbrevIndex_->find(keys_);
+            if (forms != abbrevIndex_->end()) {
+                // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+                // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+                const bool scoresAligned = ranked_.size() == cache_.size();
+                std::unordered_set<std::string> present;
+                present.reserve(cache_.size() + forms->second.size());
+                for (const auto &candidate : cache_) {
+                    present.insert(candidate.text);
+                }
+                std::size_t added = 0;
+                for (const auto &form : forms->second) {
+                    if (added >= kMaxAbbrevSupplements) {
+                        break;
+                    }
+                    if (!present.insert(form.text).second) {
+                        continue;
+                    }
+                    cache_.push_back(Candidate{form.text, false, false, "",
+                                               keys_, {}});
+                    originIndex_.push_back(kCorrectionItem);
+                    if (scoresAligned) {
+                        // 补档项不参与打分，补零分占位；baseIndex 记修正项
+                        // 标记，与短语、表情插入后的占位写法一致。
+                        RankedIndex score;
+                        score.baseIndex = kCorrectionItem;
+                        ranked_.push_back(score);
+                    }
+                    ++added;
+                }
+            }
         }
     }
     return cache_;

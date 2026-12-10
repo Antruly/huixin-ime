@@ -68,6 +68,7 @@ std::unique_ptr<huixin::PinyinSession> makeSession(huixin::PinyinCore &core) {
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
     session->setDualTrack(false);
+    session->setAbbrevIndex(&core.abbrevIndex());
     return session;
 }
 
@@ -125,6 +126,87 @@ void checkStatic(huixin::PinyinCore &core, const std::string &keys) {
     const std::string top = firstOf(*session);
     report("jp: keys=" + keys + " static_first=" + (top.empty() ? "-" : top),
            !top.empty());
+}
+
+/// 候选表里出现目标即可：简拼补档只要求低频词进表，不要求名次。
+void checkContains(huixin::PinyinCore &core, const std::string &keys,
+                   const std::string &target) {
+    auto session = makeSession(core);
+    if (!session->available() || !session->type(keys)) {
+        report("jp: keys=" + keys + " contains=" + target, false);
+        return;
+    }
+    report("jp: keys=" + keys + " contains=" + target,
+           rankOf(*session, target) >= 0);
+}
+
+/// 简拼补档选过一次后，同串再打走全局学习注入，目标应进前 2。
+void checkAbbrevLearned(huixin::PinyinCore &core, const std::string &keys,
+                        const std::string &target,
+                        const std::filesystem::path &dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    if (ec) {
+        report("jp: keys=" + keys + " learned=" + target + " first=-", false);
+        return;
+    }
+
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = dir.string();
+    huixin::GlobalLearner learner(config);
+    {
+        auto session = makeSession(core);
+        if (!session->available() || !session->type(keys)) {
+            report("jp: keys=" + keys + " learned=" + target + " first=-",
+                   false);
+            return;
+        }
+        const long rank = rankOf(*session, target);
+        if (rank < 0) {
+            report("jp: keys=" + keys + " learned=" + target + " first=-",
+                   false);
+            return;
+        }
+        std::string text;
+        if (!session->select(static_cast<std::size_t>(rank), text) ||
+            text != target) {
+            report("jp: keys=" + keys + " learned=" + target + " first=-",
+                   false);
+            return;
+        }
+        session->tracker().settlePendingSelections(true);
+        const auto clean = session->tracker().takeCleanSelections();
+        if (clean.size() != 1 || clean.front().target != target) {
+            report("jp: keys=" + keys + " learned=" + target + " first=-",
+                   false);
+            return;
+        }
+        huixin::WeakSelection weak;
+        weak.pattern = clean.front().pattern;
+        weak.target = clean.front().target;
+        weak.session = 1;
+        learner.noteSelection(weak);
+    }
+    learner.flush();
+
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    session.setLearningEnabled(true);
+    session.setAbbrevIndex(&core.abbrevIndex());
+    wireLearner(session, learner);
+    if (!session.available() || !session.type(keys)) {
+        report("jp: keys=" + keys + " learned=" + target + " first=-", false);
+        return;
+    }
+    const std::string top = firstOf(session);
+    const long rank = rankOf(session, target);
+    // 学过一次后目标由全局权重注入接在首条之后，所以它是第 2 位，
+    // 而不是第 1 位；这里只要求进前 2。
+    report("jp: keys=" + keys + " learned=" + target + " first=" +
+               (top.empty() ? "-" : top) + " target_rank=" +
+               std::to_string(rank),
+           rank >= 0 && rank < 2);
 }
 
 /// 用户自己选出来的权重：zg 首选「这个」，「中国」仍在候选内。
@@ -248,6 +330,10 @@ void runScenarios(huixin::PinyinCore &core, const std::string &workDir) {
     checkStatic(core, "yinwei");
     checkStatic(core, "zhongguo");
     checkStatic(core, "zhege");
+    // 简拼补档：同键低频词进表，选过一次后同串再打进前 2。
+    checkContains(core, "yg", "一股");
+    checkContains(core, "my", "木有");
+    checkAbbrevLearned(core, "yg", "一股", root / "jianpin-abbrev");
     // 学习通道：选过 5 次之后提位。
     checkLearnedFirst(core, "zg", "这个", root / "jianpin-learn");
 }
