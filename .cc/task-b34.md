@@ -14,7 +14,7 @@
 
 ## 已核实事实
 
-- `origin/main` = `a3d2333`（b35 任务单入库），`VERSION` = `0.2.15`。
+- `origin/main` = `3784942`（b36 任务单入库，src 未变），`VERSION` = `0.2.15`。
 - 本机 main 构建复核：`commits=2727 top1=0.799 top3=0.950 mrr=0.876 avg_rank=0.496 miss=104`；
   `miss_parse=74 miss_dict=30 miss_truncated=0`。
 - `--mode full --holdout 0.2`：`commits=545 top1=0.883 top3=0.963 mrr=0.925 miss=15`。
@@ -54,7 +54,8 @@
 5. **探针**：`tests/correction/cases.tsv` 追加 `repair` 五行（`din`→`定`、
    `yidin`→`一定`、`quedin`→`确定`、`den`→`等`、`zhenchang`→`正常`，断言目标在候选内）
    与 `baseline` 四行（`ren`、`men`、`san`、`ding`，断言首条不变），已有行一行不改。
-6. `VERSION` 第三位 +1：`0.2.15` → `0.2.16`。
+6. `VERSION` 第三位 +1：照开工时 `origin/main` 上的值加一（写单时 `0.2.15` → `0.2.16`；
+   若期间别的单先合入，按实际值递增，不许写更小的数）。
 
 ## 不许
 
