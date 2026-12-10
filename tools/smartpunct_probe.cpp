@@ -14,11 +14,12 @@
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
 
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -35,23 +36,26 @@ bool report(const std::string &line, bool ok) {
     return ok;
 }
 
-/// 会话里记「退格删过」的场景，和线上 State 的用法一致。
+/// 会话里记还原档位，和线上 State 共用 src/ 的同一份实现。
 struct Session {
     bool smart = true;
-    std::unordered_set<std::string> fullWidthScenarios;
+    std::unordered_map<std::string, huixin::RestoreMark> marks;
+    std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now();
 
     std::string scenario(const fcitx::Key &key, std::string_view previous) const {
         return smart ? huixin::punctuationScenario(key, previous)
                      : std::string();
     }
 
-    /// 退格删掉刚上屏的标点：把场景记成要全角。
-    void backspace(const fcitx::Key &key, std::string_view previous) {
-        const std::string key2 = scenario(key, previous);
-        if (!key2.empty()) {
-            fullWidthScenarios.insert(key2);
-        }
+    /// 退格删掉刚上屏的标点。halfWidth 表示删的是半角标点。
+    void backspace(const fcitx::Key &key, std::string_view previous,
+                   bool halfWidth = true) {
+        huixin::notePunctuationDelete(marks, scenario(key, previous),
+                                      halfWidth, now);
     }
+
+    void advance(std::chrono::seconds seconds) { now += seconds; }
 
     std::string press(const fcitx::Key &key, std::string_view previous) {
         huixin::PunctuationContext context;
@@ -59,7 +63,8 @@ struct Session {
         context.smart = smart;
         const std::string name = scenario(key, previous);
         context.preferFullWidth =
-            !name.empty() && fullWidthScenarios.count(name) > 0;
+            huixin::takeRestoreLevel(marks, name) !=
+            huixin::RestoreLevel::None;
         const auto hit = huixin::punctuationForKey(key, false, context);
         return hit ? hit->text : std::string("<none>");
     }
@@ -253,19 +258,57 @@ int main() {
         expectScenario("中文HTTP", ":", "term::", scheme);
     }
 
-    // 退格还原：半角小数点被删一次，同场景下次给全角。
+    // 退格还原两档：一次退格只对下一次生效；同场景 2 分钟内第二次
+    // 被删才升到会话级，之后一直全角。
     {
-        Session back;
-        const fcitx::Key key(symOf("."));
-        const std::string first = back.press(key, "3");
-        back.backspace(key, "3");
-        const std::string second = back.press(key, "3");
-        report("smart: backspaced=1 prev=3 key=. out=" + second,
+        Session bs;
+        const fcitx::Key dot(symOf("."));
+        const std::string first = bs.press(dot, "3");
+        bs.backspace(dot, "3");
+        const std::string second = bs.press(dot, "3");
+        report("smart: bs1 prev=3 key=. seq=" + first + "," + second,
                first == "." && second == "。");
+        // Once 用完即清：再下一次回到半角。
+        const std::string third = bs.press(dot, "3");
+        report("smart: bs1next prev=3 key=. out=" + third, third == ".");
         // 只影响被删的那个场景：英文分号仍半角。
-        const std::string other = back.press(fcitx::Key(symOf(";")), "abc");
+        const std::string other = bs.press(fcitx::Key(symOf(";")), "abc");
         report("smart: backspaced=1 prev=abc key=; out=" + other,
                other == ";");
+    }
+    {
+        // 同一场景连续两次「删掉 → 重打」：升到会话级。
+        Session bs;
+        const fcitx::Key dot(symOf("."));
+        bs.press(dot, "3");
+        bs.backspace(dot, "3");
+        const std::string once = bs.press(dot, "3");
+        bs.backspace(dot, "3", false);
+        const std::string session = bs.press(dot, "3");
+        report("smart: bs2 prev=3 key=. once=" + once +
+                   " session=" + session,
+               once == "。" && session == "。");
+        const std::string keep = bs.press(dot, "3");
+        report("smart: bs2keep prev=3 key=. out=" + keep, keep == "。");
+        // 数字场景升级不影响 letter 场景。
+        const std::string letter = bs.press(fcitx::Key(symOf(";")), "abc");
+        report("smart: bs2scope prev=abc key=; out=" + letter,
+               letter == ";");
+    }
+    {
+        // 超过 2 分钟的退格重新按第一次算，只给一次全角。
+        Session bs;
+        const fcitx::Key dot(symOf("."));
+        bs.press(dot, "3");
+        bs.backspace(dot, "3");
+        const std::string first = bs.press(dot, "3");
+        bs.advance(std::chrono::minutes(3));
+        bs.backspace(dot, "3");
+        const std::string again = bs.press(dot, "3");
+        const std::string after = bs.press(dot, "3");
+        report("smart: bs2expire prev=3 key=. first=" + first +
+                   " again=" + again + " after=" + after,
+               first == "。" && again == "。" && after == ".");
     }
 
     // 全角本来就不记场景；退格删全角不会误伤别的。

@@ -6,6 +6,7 @@
 #include "log.h"
 #include "phrase_table.h"
 #include "pinyin_core.h"
+#include "punctuation.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx/inputcontextproperty.h>
@@ -18,7 +19,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace huixin {
@@ -56,12 +57,13 @@ public:
     // ---- 情境标点：按已上屏文本的尾巴判半角 / 全角 ----
     /// 本输入框已上屏文本的尾巴，够判 URL、数字、英文就行。
     std::string contextTail;
-    /// 刚上屏的是半角标点：接下来的退格若删它，就把场景记成要全角。
-    bool halfPunctPending = false;
-    std::string halfPunctScenario;
-    std::chrono::steady_clock::time_point halfPunctAt;
-    /// 本会话里退格删过半角标点的场景，下次同场景给全角。
-    std::unordered_set<std::string> fullWidthScenarios;
+    /// 刚上屏的是标点：接下来的退格若删它，就按场景记一次还原。
+    bool punctPending = false;
+    std::string punctScenario;
+    bool punctHalfwidth = false;
+    std::chrono::steady_clock::time_point punctAt;
+    /// 本会话各场景的退格还原档位，会话结束整体丢弃，不落盘。
+    std::unordered_map<std::string, RestoreMark> restoreMarks;
 
     // ---- 联想：上屏后给下一词 ----
     /// 面板里现在放的是联想候选。
