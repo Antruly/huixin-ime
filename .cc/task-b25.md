@@ -159,3 +159,78 @@ main 0576ace  base    commits=2727 top1=0.772 top3=0.948 miss=104
    （`queue.lock`、`driver.lock`、`state.json`、`failed.txt`）。
 
 预算：60 轮，`./scripts/build.sh` ≤3 次，禁止在仓库外另写一次性分析工具。
+
+## 第 4 轮（2026-12-10 10:55，审查：第 3 轮有代码但硬指标不过，且引入位移）
+
+第 3 轮（PR #271，commit `0a829a8`）工程项全过：`./scripts/build.sh` 通过、deb `0.2.9`
+（sha256 `c2246f3ac403110818ce478235ea22f5100c055e89ee2b7870e8c82fd74b05d7`）、
+`check-deb` 29/29、`huixin-probe` 21/21、`session-probe` 35/35、p99 3.29ms、
+base 与 main 逐字相同、`miss` 18→11、`miss_parse` 9→2。
+
+审查在 `/tmp` 的 worktree 独立复跑（同一份 `~/.local/share/qingjian/records/input-log.jsonl`、
+同一份 `build/m9-weights2`）确认两条硬指标不过，并且本轮**多出两处候选位移**。
+
+### 已核实事实（审查复跑原始数字）
+
+```text
+main 5e2036b  base     commits=2727 top1=0.772 top3=0.948 miss=104
+              full     commits=2813 top1=0.974 top3=0.996 miss=18 miss_parse=9
+              holdout  commits=545  top1=0.881 top3=0.963 miss=15
+0a829a8       base     commits=2727 top1=0.772 top3=0.948 miss=104（逐字相同）
+              full     commits=2820 top1=0.972 top3=0.993 miss=11 miss_parse=2
+              holdout  commits=551  top1=0.866 top3=0.946 miss=9
+```
+
+两份 `--report` tsv 行序一致（同一 2936 条事件）：
+
+```text
+main  top1=2753 top3=2815 定位不到=53
+head  top1=2751 top3=2813 定位不到=47
+```
+
+召回 +6 条，top1 与 top3 的绝对命中**各少 2 条**：不是分母稀释，是排序变差。
+逐条位移（rank 1 起，main → 本分支）：
+
+```text
+full     gztai → 工作台    1 → 11
+full     chuly → 处理      3 → 6
+full     vlog              1 → 3
+full     rgx               4 → 定位不到
+holdout  srf → 输入法      1 → 11
+holdout  bbhao → 版本号    1 → 11
+holdout  xiayg → 下一个    1 → 11
+```
+
+`docs/verification/b25.md` §4.3 写的「不是排序变差」不成立；§4.6「不可兼得」因此还没有证据。
+
+### 这一轮只做两件事
+
+1. **位移归零**：main 上 rank ≤3 的事件，本轮实现里必须仍在 rank ≤3。用同一 `--report`
+   两份 tsv 按行逐条比，把完整位移清单贴进 `docs/verification/b25.md`，条数必须是 0。
+   上表 7 条就是本轮要修的对象。`appendLoose()` 与 `variants(twoEdits)` 只许往候选表尾部追加；
+   只有「该串在 main 上完全定位不到（`--report` 里 main 侧是 `-1`）」时才允许前置——
+   这类串没有合法候选可顶，前置不会造成位移。
+2. **救回要进前 3**：7 条 `contains` 里至少 4 条进 rank ≤3（现在是 24/60/23/26/23/40/21）。
+   允许动宽松通道自己的名额与顺序（`kLooseSeedCandidates`、`kLooseVariantCandidates`、
+   `kLooseNBest`、切分候选的排序），不许动 `SessionRanker`、权重表、bigram、词库、
+   也不许在 `score()` 里加针对某些键值的特判。
+
+### 判据
+
+- hold 住 #183 的 8 行验收，一个数字不许改：full `miss ≤14`、`miss_parse ≤5`、`top1 ≥0.967`、
+  `top3 ≥0.995`、holdout `top1 ≥0.881`、session 全过、p99 ≤8ms、`miss_dict` 不变差。
+- base 与 main 逐字相同（`commits=2727 top1=0.772 miss=104`）。
+- 位移 0 条；7 条里至少 4 条进前 3。两条同时成立时 full `top3` 才有 0.995 的可能
+  （2820 × 0.995 ≈ 2806，main 约 2802，差的 4 条只能来自救回的条目）。
+- 文档同时给两套口径：原比率口径，以及「main 已定位的事件」固定分母。
+  若位移归零、4 条进前 3 都做到而 holdout `top1` 仍不到 0.881，写清还差几条、
+  差在哪几条（551 条里要 486 条 rank=1，main 是 480 条），交人决定口径。
+  这一轮之后不再开第 5 轮，任务停在人工决策。
+
+### 交付与版本
+
+- `VERSION` `0.2.8` → `0.2.9`（只进第三位；main 是 `0.2.8`，#271 没合，别写 0.2.10）。
+- `docs/verification/b25.md` 必须在 PR 文件列表里，含位移清单与两套口径的数字。
+- 前 10 次工具调用内先改文档再动 `src/`；不许提交 `.cc/` 运行态文件。
+
+预算：80 轮，`./scripts/build.sh` ≤3 次，禁止仓库外一次性脚本。
