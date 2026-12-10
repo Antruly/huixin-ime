@@ -191,6 +191,8 @@ std::size_t GlobalLearner::clear() {
         }
         entries_.clear();
         suppress_.clear();
+        // 历史也跟着清：表都空了，再回滚只会把删掉的旧条目放回来。
+        history_.clear();
         commits_ = 0;
         dirty_ = false;
         rebuildIndexLocked();
@@ -266,6 +268,60 @@ void GlobalLearner::noteCommit() {
     requestWriteLocked();
 }
 
+void GlobalLearner::pushSnapshotLocked(const std::string &key,
+                                       const std::string &pattern,
+                                       const std::string &target) {
+    Snapshot snapshot;
+    snapshot.key = key;
+    snapshot.target = target;
+    if (const auto iter = entries_.find(key); iter != entries_.end()) {
+        snapshot.existed = true;
+        snapshot.entry = iter->second;
+        snapshot.pattern = iter->second.pattern;
+    } else {
+        snapshot.pattern = stripKeySeparators(pattern);
+    }
+    if (const auto iter = suppress_.find(key); iter != suppress_.end()) {
+        snapshot.hadSuppress = true;
+        snapshot.suppress = iter->second;
+    }
+    history_.push_back(std::move(snapshot));
+    if (history_.size() > kUndoDepth) {
+        history_.pop_front();
+    }
+}
+
+UndoResult GlobalLearner::undoLast() {
+    UndoResult result;
+    if (!enabled_) {
+        return result;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (history_.empty()) {
+        return result;
+    }
+    Snapshot snapshot = std::move(history_.back());
+    history_.pop_back();
+    result.found = true;
+    result.pattern = snapshot.pattern;
+    result.target = snapshot.target;
+    if (snapshot.existed) {
+        entries_[snapshot.key] = std::move(snapshot.entry);
+        result.w = entries_[snapshot.key].w;
+    } else {
+        entries_.erase(snapshot.key);
+        result.removed = true;
+    }
+    if (snapshot.hadSuppress) {
+        suppress_[snapshot.key] = std::move(snapshot.suppress);
+    } else {
+        suppress_.erase(snapshot.key);
+    }
+    rebuildIndexLocked();
+    requestWriteLocked();
+    return result;
+}
+
 void GlobalLearner::flush() {
     if (!enabled_) {
         return;
@@ -336,6 +392,8 @@ UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string key = entryKey(pattern, target);
+    // 改表前先记旧状态：正向清零与新建抑制都在这一步的回滚范围内。
+    pushSnapshotLocked(key, pattern, target);
     // 有正向权重就清零：撤完之后同串再打，它回到没学过的位置。
     if (const auto iter = entries_.find(key); iter != entries_.end()) {
         result.hadWeight = iter->second.w > 0.0;
@@ -382,15 +440,18 @@ double GlobalLearner::suppression(const std::string &pattern,
     return std::clamp(w, 0.0, 1.0);
 }
 
-void GlobalLearner::noteSelection(const WeakSelection &selection) {    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
+void GlobalLearner::noteSelection(const WeakSelection &selection) {
+    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
         return;
     }
-    // 撤销后重新选择、重新拼装：抑制到此为止。
-    // 否则用户刚改回来，第一条仍被压下去。
-    suppress_.erase(entryKey(selection.pattern, selection.target));
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string key = entryKey(selection.pattern, selection.target);
+    // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
+    pushSnapshotLocked(key, selection.pattern, selection.target);
+    // 撤销后重新选择、重新拼装：抑制到此为止。
+    // 否则用户刚改回来，第一条仍被压下去。
+    suppress_.erase(key);
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
@@ -438,10 +499,11 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     }
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
+    pushSnapshotLocked(key, pattern, target);
     // 撤销后重新选择、重新拼装：抑制到此为止。
     // 否则用户刚改回来，第一条仍被压下去。
-    suppress_.erase(entryKey(pattern, target));
-    const std::string key = entryKey(pattern, target);
+    suppress_.erase(key);
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
@@ -481,6 +543,19 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
     }
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
+    // 每个 (pattern,target) 只压一层旧状态：本会话的重复边只计一次，
+    // 撤销时按一次结算回滚。
+    std::unordered_set<std::string> snapshotSeen;
+    for (const auto &edge : edges) {
+        if (edge.pattern.empty() || edge.target.empty()) {
+            continue;
+        }
+        const std::string key = entryKey(edge.pattern, edge.target);
+        if (!snapshotSeen.insert(key).second) {
+            continue;
+        }
+        pushSnapshotLocked(key, edge.pattern, edge.target);
+    }
     // 用户重新选回撤销过的词：抑制到此为止，按强信号正常累计。
     for (const auto &edge : edges) {
         if (!edge.pattern.empty() && !edge.target.empty()) {
@@ -826,6 +901,8 @@ bool GlobalLearner::reload() {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(loaded);
         suppress_ = std::move(loadedSuppress);
+        // 读盘等于换了整张表，旧快照没有意义了。
+        history_.clear();
         badLines_ = bad;
         commits_ = 0;
         rebuildIndexLocked();

@@ -173,6 +173,13 @@ target_compile_options(huixin-learn-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-learn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 回滚探针：Ctrl+Shift+Z 一步一层回滚选择、拼装、结算与抑制。
+add_executable(huixin-undo-probe tools/undo_probe.cpp)
+target_link_libraries(huixin-undo-probe PRIVATE huixin-core)
+target_compile_options(huixin-undo-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-undo-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 简拼候选夹具：--list 逐串取前两条并与基线比对；--weights 验学习通道。
 add_executable(huixin-jianpin-probe tools/jianpin_probe.cpp)
 target_link_libraries(huixin-jianpin-probe PRIVATE huixin-core)
