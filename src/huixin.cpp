@@ -1275,13 +1275,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             // 会话层单独记一次删除：连续删超过 8 字就整段作废。
             session->deleteCommitted(1);
-            // 刚上屏的标点被退格删掉：按场景记一次还原。窗口内第二次
-            // 删同一场景就升到会话级，之后一直全角，不写全局。
+            // 刚上屏的标点被退格删掉：按场景记一次还原。删半角只让下
+            // 一次全角；删全角才是撤销，窗口内第二次删全角才升会话级。
             if (state->punctPending &&
                 now - state->punctAt <= kRetractWindow) {
                 notePunctuationDelete(state->restoreMarks,
                                       state->punctScenario,
-                                      state->punctHalfwidth, now);
+                                      !state->punctHalfwidth, now);
             }
             state->punctPending = false;
             popContextTail(state);
@@ -1393,13 +1393,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 // 标点进上下文尾巴：后面的词只在断点之后取上文。
                 state->session()->tracker().noteContext(hit->text);
                 // 记下这次上屏的标点：退格删掉它就按场景记还原。
-                // 只认半角：删掉全角（包括一次性还原出来的这一次）不是
-                // 「我要半角」，若算成第二下会直接升到会话级，小数点就
-                // 永久粘住了。
+                // 半角与全角都记：删半角是「我要全角」，删全角是撤销这次
+                // 例外，两种都得让还原档位知道，否则删掉一次性还原出的
+                // 「。」也清不掉，小数点就永久粘住了。
                 const bool halfwidth =
                     hit->text.size() == 1 &&
                     static_cast<unsigned char>(hit->text[0]) < 0x80;
-                state->punctPending = !scenario.empty() && halfwidth;
+                state->punctPending = !scenario.empty();
                 state->punctScenario = scenario;
                 state->punctHalfwidth = halfwidth;
                 state->punctAt = now;

@@ -405,33 +405,33 @@ bool trackedScenario(std::string_view scenario) {
 
 void notePunctuationDelete(
     std::unordered_map<std::string, RestoreMark> &marks,
-    std::string_view scenario, bool halfWidth,
+    std::string_view scenario, bool fullWidth,
     std::chrono::steady_clock::time_point now) {
     if (!trackedScenario(scenario)) {
         return;
     }
     RestoreMark &mark = marks[std::string(scenario)];
-    // 已经升到会话级：再删也不再变。
-    if (mark.deletes >= 2) {
-        return;
-    }
-    const bool inWindow =
-        mark.deletes == 1 &&
-        now - mark.lastDelete <= kRestoreEscalateWindow;
-    if (inWindow) {
-        // 2 分钟内的第二下：升到会话级，Once 作废。
-        mark.deletes = 2;
+    if (fullWidth) {
+        // 已升到会话级：删掉这个全角就是撤销，整条记录清掉回默认判定。
+        if (mark.deletes >= 2) {
+            mark.deletes = 0;
+            mark.once = false;
+            mark.lastDelete = now;
+            return;
+        }
+        // 只有删全角才计数：窗口内第二次删全角升会话级；
+        // 第一次删全角先撤掉还没用掉的 Once，回默认判定。
+        const bool inWindow =
+            mark.deletes == 1 &&
+            now - mark.lastDelete <= kRestoreEscalateWindow;
+        mark.deletes = inWindow ? 2 : 1;
         mark.once = false;
         mark.lastDelete = now;
         return;
     }
-    // 窗口外的第一下只按半角记；删的是全角（中文上文的）不算。
-    if (!halfWidth) {
-        return;
-    }
-    mark.deletes = 1;
+    // 删半角是「我要全角」：只给下一次一次例外，不计入升级次数，
+    // 也不刷新升级窗口的时间戳。
     mark.once = true;
-    mark.lastDelete = now;
 }
 
 RestoreLevel takeRestoreLevel(
