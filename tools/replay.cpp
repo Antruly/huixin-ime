@@ -410,6 +410,9 @@ struct Stats {
     std::uint64_t valid = 0;
     std::uint64_t skipped = 0;
     std::uint64_t commits = 0;
+    /// 候选通道事件总数：定位到与 miss 都算一条，events = commits + miss。
+    /// 老字段只算定位到的那部分，别改它的语义。
+    std::uint64_t events = 0;
     std::uint64_t top1 = 0;
     std::uint64_t top3 = 0;
     std::uint64_t retype = 0;
@@ -436,6 +439,8 @@ struct Stats {
     /// 按按键长度分档：1-2 / 3-4 / 5+。
     std::uint64_t bucketCommits[3] = {};
     std::uint64_t bucketTop1[3] = {};
+    /// 与 bucketCommits 同桶的全量事件数；定位到与 miss 都算。
+    std::uint64_t bucketEvents[3] = {};
 };
 
 enum class Mode { Logged, Base, Session, Full };
@@ -840,8 +845,12 @@ void debugTailRank(const Event &event, long rank) {
               << event.text << '\n';
 }
 
-/// 记一条能定位到名次的结果。
+/// 记一条候选通道的结果：定位到名次，或定位不到记 miss。
+/// 两条路径都算一个事件，events = commits + miss。
 void recordRank(Stats &stats, long rank, std::size_t keyCount) {
+    ++stats.events;
+    const std::size_t bucket = bucketOf(keyCount);
+    ++stats.bucketEvents[bucket];
     if (rank < 0) {
         ++stats.miss;
         return;
@@ -856,7 +865,6 @@ void recordRank(Stats &stats, long rank, std::size_t keyCount) {
     if (position < 3) {
         ++stats.top3;
     }
-    const std::size_t bucket = bucketOf(keyCount);
     ++stats.bucketCommits[bucket];
     if (position == 0) {
         ++stats.bucketTop1[bucket];
@@ -902,6 +910,22 @@ void printStats(const Stats &stats, bool withMiss) {
         std::cout << " miss=" << stats.miss;
     }
     std::cout << '\n';
+    // 全量口径：分母是候选通道事件数，miss 记 mrr 0。
+    const double events = static_cast<double>(stats.events);
+    const double top1All = events > 0
+                               ? static_cast<double>(stats.top1) / events
+                               : 0;
+    const double top3All = events > 0
+                               ? static_cast<double>(stats.top3) / events
+                               : 0;
+    const double mrrAll = events > 0 ? stats.mrr / events : 0;
+    std::cout << "events=" << stats.events << std::fixed
+              << std::setprecision(3) << " top1_all=" << top1All
+              << " top3_all=" << top3All << " mrr_all=" << mrrAll << '\n';
+    // avg_rank_located：分子是定位到的名次和，分母是 commits，
+    // 即「只对定位到的条数求」，与上面老口径的 avg_rank 同值；
+    // miss 没有名次，不并进平均。
+    std::cout << "avg_rank_located=" << avg << '\n';
     if (withMiss) {
         std::cout << "miss_parse=" << stats.missParse
                   << " miss_dict=" << stats.missDict
@@ -928,9 +952,14 @@ void printBuckets(const Stats &stats) {
         const double count = static_cast<double>(stats.bucketCommits[i]);
         const double top1 =
             count > 0 ? static_cast<double>(stats.bucketTop1[i]) / count : 0;
+        const double events = static_cast<double>(stats.bucketEvents[i]);
+        const double top1All =
+            events > 0 ? static_cast<double>(stats.bucketTop1[i]) / events : 0;
         std::cout << "bucket=" << names[i]
                   << " commits=" << stats.bucketCommits[i] << std::fixed
-                  << std::setprecision(3) << " top1=" << top1 << '\n';
+                  << std::setprecision(3) << " top1=" << top1
+                  << " events=" << stats.bucketEvents[i]
+                  << " top1_all=" << top1All << '\n';
     }
 }
 
@@ -998,6 +1027,13 @@ double unigramOf(const libime::LanguageModel *model,
     return static_cast<double>(model->singleWordScore(text));
 }
 
+/// 定长小数字符串。
+std::string fixed(double value, int digits) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(digits) << value;
+    return out.str();
+}
+
 class Report {
 public:
     bool open(const std::string &path, bool full, bool detail) {
@@ -1037,6 +1073,8 @@ public:
             }
             out_ << "\tsecond_unigram";
         }
+        // 全量口径四列：逐条贡献，列求和等于统计行里的总数。
+        out_ << "\tevents\ttop1_all\ttop3_all\tmrr_all";
         out_ << '\n';
         if (detail_) {
             out_ << std::fixed << std::setprecision(10);
@@ -1066,6 +1104,29 @@ public:
             out_ << '\t';
             if (mode == Mode::Full) {
                 out_ << rank;
+            }
+        }
+        // 全量口径四列放最后，逐条记这一行的贡献，列求和等于统计行里的总数：
+        // events 只对候选通道记 1（raw / other 与没有 index 的 logged 行记 0），
+        // top1_all / top3_all 是 0/1 命中，mrr_all 是 1/(名次+1)，miss 记 0。
+        double mrrAll = 0.0;
+        bool counted = false;
+        bool top1All = false;
+        bool top3All = false;
+        if (mode == Mode::Logged) {
+            counted = event.hasIndex;
+            if (counted) {
+                const long index = static_cast<long>(event.index);
+                top1All = index == 0;
+                top3All = index < 3;
+                mrrAll = 1.0 / static_cast<double>(index + 1);
+            }
+        } else {
+            counted = pathOf(event) == Path::Candidate;
+            if (counted && rank >= 0) {
+                top1All = rank == 0;
+                top3All = rank < 3;
+                mrrAll = 1.0 / static_cast<double>(rank + 1);
             }
         }
         if (detail_ && detail != nullptr) {
@@ -1100,6 +1161,8 @@ public:
                 out_ << '\t';
             }
         }
+        out_ << '\t' << (counted ? 1 : 0) << '\t' << (top1All ? 1 : 0) << '\t'
+             << (top3All ? 1 : 0) << '\t' << fixed(mrrAll, 3);
         out_ << '\n';
     }
 
@@ -1144,7 +1207,9 @@ Stats collectLogged(const std::vector<Event> &events, std::uint64_t malformed,
                 continue;
             }
             const auto rank = static_cast<std::uint64_t>(event.index);
+            // logged 口径没有 miss 通道：每条有 index 的 commit 都是一个事件。
             ++stats.commits;
+            ++stats.events;
             stats.rank += static_cast<double>(rank);
             stats.mrr += 1.0 / static_cast<double>(rank + 1);
             if (rank == 0) {
@@ -1156,6 +1221,7 @@ Stats collectLogged(const std::vector<Event> &events, std::uint64_t malformed,
             if (byKeys) {
                 const std::size_t bucket = bucketOf(event.keys.size());
                 ++stats.bucketCommits[bucket];
+                ++stats.bucketEvents[bucket];
                 if (rank == 0) {
                     ++stats.bucketTop1[bucket];
                 }
@@ -1207,12 +1273,6 @@ std::size_t utf8Length(const std::string &text) {
         }
     }
     return count;
-}
-
-std::string fixed(double value, int digits) {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(digits) << value;
-    return out.str();
 }
 
 bool isValidDate(const std::string &date) {
