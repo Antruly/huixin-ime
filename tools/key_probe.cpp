@@ -318,8 +318,9 @@ int main() {
         check("punct next dot back to halfwidth", halfAgain == ".",
               "out=" + halfAgain);
 
-        // 5. 同场景连续两次删掉**半角**标点：升到会话级，之后一直全角。
-        // 删掉一次性还原出的全角不算信号，这里第二次删的是半角。
+        // 5. 同场景连续两次删除：升到会话级，之后一直全角；删掉会话级
+        // 还原出的全角后记录清空，再打回到半角。全角删除本身也是证据，
+        // 所以第一步删半角、第二步删一次性全角就算两次。
         state->contextTail.clear();
         state->restoreMarks.clear();
         state->punctPending = false;
@@ -330,17 +331,9 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string once = inputContext.take();
-        // 删掉刚才那次全角：只撤掉这次例外，不升级。
+        // 删掉刚才那次全角：窗口内第二下，升到会话级。
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         inputContext.take();
-        // 再来一次半角，删掉它才是窗口内的第二下。
-        press(engine, entry, inputContext, FcitxKey_period);
-        inputContext.take();
-        press(engine, entry, inputContext, FcitxKey_BackSpace);
-        inputContext.take();
-        press(engine, entry, inputContext, FcitxKey_Return);
-        press(engine, entry, inputContext,
-              static_cast<FcitxKeySym>('3'));
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string session = inputContext.take();
         press(engine, entry, inputContext, FcitxKey_Return);
@@ -348,11 +341,18 @@ int main() {
               static_cast<FcitxKeySym>('3'));
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string keep = inputContext.take();
+        // 再删掉会话级的全角：整条记录清掉，同一个键回到半角。
+        press(engine, entry, inputContext, FcitxKey_BackSpace);
+        press(engine, entry, inputContext, FcitxKey_Return);
+        press(engine, entry, inputContext,
+              static_cast<FcitxKeySym>('3'));
+        press(engine, entry, inputContext, FcitxKey_period);
+        const std::string back = inputContext.take();
         check("punct second delete upgrades to session",
-              once == "。" && session == "。",
-              "once=" + once + " session=" + session);
-        check("punct session level keeps fullwidth", keep == "。",
-              "out=" + keep);
+              once == "。" && session == "。" && keep == "。",
+              "once=" + once + " session=" + session + " keep=" + keep);
+        check("punct delete session returns halfwidth", back == ".",
+              "out=" + back);
 
         // 6. 数字后的小数点：逐键打 11.2424，累计上屏必须原样。
         // 数字键没有候选可吞时由引擎放行，客户端收到的是 forwardKey 的字符。
@@ -369,6 +369,27 @@ int main() {
         check("punct seq decimal", decimal == "11.2424",
               "cumulative=" + decimal + " tail=" + state->contextTail +
                   " per-key=" + trace);
+
+        // 6a. 多段数字：每一段后的 `.` 都半角，尾巴逐字节接住标点。
+        resetLine(engine, entry, inputContext);
+        state = stateOf(inputContext);
+        std::string multiTrace;
+        const std::string multi = pressSequence(
+            engine, entry, inputContext,
+            {static_cast<FcitxKeySym>('1'), static_cast<FcitxKeySym>('1'),
+             FcitxKey_period, static_cast<FcitxKeySym>('2'),
+             static_cast<FcitxKeySym>('4'), static_cast<FcitxKeySym>('2'),
+             static_cast<FcitxKeySym>('4'), FcitxKey_period,
+             static_cast<FcitxKeySym>('2'), static_cast<FcitxKeySym>('3'),
+             FcitxKey_period, static_cast<FcitxKeySym>('1'),
+             static_cast<FcitxKeySym>('2'), static_cast<FcitxKeySym>('3'),
+             FcitxKey_period},
+            &multiTrace);
+        check("punct seq multi decimal",
+              multi == "11.2424.23.123." &&
+                  state->contextTail == "11.2424.23.123.",
+              "cumulative=" + multi + " tail=" + state->contextTail +
+                  " per-key=" + multiTrace);
 
         // 6b. 数字后的 `,` `:` `;` 同样半角。
         resetLine(engine, entry, inputContext);
@@ -387,8 +408,9 @@ int main() {
               comma == "1," && colon == "2:" && semi == "3;",
               "comma=" + comma + " colon=" + colon + " semi=" + semi);
 
-        // 6c. 一次性还原用掉、删掉那次全角之后再打 11.2424，
-        // 仍要原样半角：这是用户实测「永久粘住」的那条路。
+        // 6c. 还原出的全角被删掉后不能把小数点锁死。
+        // 删半角 → 一次性全角；再删掉这个全角是窗口内第二下，升到会话级；
+        // 会话级的全角再被删掉就清掉记录，接下来 11.2424 仍原样半角。
         resetLine(engine, entry, inputContext);
         press(engine, entry, inputContext,
               static_cast<FcitxKeySym>('3'));
@@ -398,6 +420,9 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_period);
         inputContext.takeClient();
         press(engine, entry, inputContext, FcitxKey_BackSpace);
+        press(engine, entry, inputContext, FcitxKey_period);
+        const std::string sessionAgain = inputContext.takeClient();
+        press(engine, entry, inputContext, FcitxKey_BackSpace);
         inputContext.takeClient();
         const std::string afterOnce = pressSequence(
             engine, entry, inputContext,
@@ -405,8 +430,9 @@ int main() {
              FcitxKey_period, static_cast<FcitxKeySym>('2'),
              static_cast<FcitxKeySym>('4'), static_cast<FcitxKeySym>('2'),
              static_cast<FcitxKeySym>('4')});
-        check("punct seq decimal after once", afterOnce == "11.2424",
-              "cumulative=" + afterOnce);
+        check("punct seq decimal after once",
+              sessionAgain == "。" && afterOnce == "11.2424",
+              "cumulative=" + afterOnce + " session=" + sessionAgain);
 
         // 7. 汉字 + 数字后按 `.`：行里不全是 ASCII，行级判定不发声，
         // 只能靠尾巴判。带汉字前缀才不会「假绿」。
@@ -435,8 +461,9 @@ int main() {
         check("punct seq cjk", cjkWord == "中文" && cjkOut == "。",
               "word=" + cjkWord + " out=" + cjkOut);
 
-        // 9. 一次性还原：删掉半角小数点后下一次全角；删掉这次全角再打，
-        // 回到半角，再下一次仍是半角，不许多粘一次。
+        // 9. 一次性还原：删掉半角小数点后下一次全角；删掉这次全角是窗口内
+        // 第二下，升到会话级，仍是全角；再删掉会话级的全角就清掉记录，
+        // 回到半角，不许多粘一次。
         resetLine(engine, entry, inputContext);
         press(engine, entry, inputContext,
               static_cast<FcitxKeySym>('3'));
@@ -448,22 +475,24 @@ int main() {
         press(engine, entry, inputContext, FcitxKey_BackSpace);
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string onceNext = inputContext.take();
+        press(engine, entry, inputContext, FcitxKey_BackSpace);
+        press(engine, entry, inputContext, FcitxKey_period);
+        const std::string onceBack = inputContext.take();
         press(engine, entry, inputContext, FcitxKey_period);
         const std::string onceKeep = inputContext.take();
         check("punct once",
               onceFirst == "." && onceRestored == "。" &&
-                  onceNext == "." && onceKeep == ".",
+                  onceNext == "。" && onceBack == "." &&
+                  onceKeep == ".",
               "first=" + onceFirst + " restored=" + onceRestored +
-                  " next=" + onceNext + " keep=" + onceKeep);
+                  " next=" + onceNext + " back=" + onceBack +
+                  " keep=" + onceKeep);
 
-        // 10. 会话级只对同一场景：数字场景连删两次半角升级后，
-        // 数字仍全角；同一会话里英文分号仍半角、中文分号仍全角。
+        // 10. 会话级只对同一场景：数字场景连删两次（半角 + 一次性全角）
+        // 升级后，数字仍全角；同一会话里英文分号仍半角、中文分号仍全角。
         resetLine(engine, entry, inputContext);
         press(engine, entry, inputContext,
               static_cast<FcitxKeySym>('3'));
-        press(engine, entry, inputContext, FcitxKey_period);
-        inputContext.take();
-        press(engine, entry, inputContext, FcitxKey_BackSpace);
         press(engine, entry, inputContext, FcitxKey_period);
         inputContext.take();
         press(engine, entry, inputContext, FcitxKey_BackSpace);

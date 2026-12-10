@@ -113,6 +113,47 @@ fcitx::KeySym symOf(std::string_view name) {
     return FcitxKey_None;
 }
 
+/// 尾巴末尾删掉一个 UTF-8 字符，和引擎退格时一样。
+void popTail(std::string &tail) {
+    while (!tail.empty() &&
+           (static_cast<unsigned char>(tail.back()) & 0xC0) == 0x80) {
+        tail.pop_back();
+    }
+    if (!tail.empty()) {
+        tail.pop_back();
+    }
+}
+
+/// 逐键模拟一段连续输入：标点走 Session 的判定并进尾巴，数字这类
+/// 没被标点表接住的键原样进尾巴。尾巴逐键累积，和引擎的 contextTail 同构。
+struct Typist {
+    explicit Typist(Session &s) : session(s) {}
+
+    Session &session;
+    std::string tail;
+    std::string out;
+    std::string last;
+
+    void key(std::string_view name) {
+        const fcitx::Key key(symOf(name));
+        if (huixin::mapPunctuation(key)) {
+            last = session.press(key, tail);
+        } else {
+            last.assign(name);
+        }
+        huixin::appendTail(tail, last);
+        out += last;
+    }
+
+    /// 退格删掉刚上屏的标点；halfWidth 表示删的是半角。
+    /// 引擎在标点上屏时记下场景，这里按删掉标点之后的尾巴重算，
+    /// 两者等价：场景只看标点前面那段。
+    void backspace(const fcitx::Key &key, bool halfWidth) {
+        popTail(tail);
+        session.backspace(key, tail, halfWidth);
+    }
+};
+
 /// 一次断言：给上文与键，要得到的输出。
 void expect(const std::string &label, std::string_view previous,
             std::string_view keyName, std::string_view want,
@@ -448,6 +489,76 @@ int main() {
         const std::string out =
             off.pressLine(fcitx::Key(symOf(";")), "", "int a = f(x");
         report("off: code key=; out=" + out, out == "；");
+    }
+
+    // 多段数字：每个 `.` 都按小数点算，上屏串原样。尾巴要接住已上屏的
+    // 标点，下一段才判得出来；这里顺带断言尾巴与上屏串一致。
+    {
+        Session multi;
+        Typist typist(multi);
+        const std::string keys = "11.2424.23.123.";
+        for (const char ch : keys) {
+            typist.key(std::string(1, ch));
+        }
+        report("multi: keys=" + keys + " out=" + typist.out,
+               typist.out == keys && typist.tail == keys);
+    }
+    {
+        Session multi;
+        Typist typist(multi);
+        const std::string keys = "3.14.15";
+        for (const char ch : keys) {
+            typist.key(std::string(1, ch));
+        }
+        report("multi2: keys=" + keys + " out=" + typist.out,
+               typist.out == keys && typist.tail == keys);
+    }
+    // 删掉标点后回到常态判定，不锁全角。
+    {
+        Session rev;
+        Typist typist(rev);
+        typist.key("1");
+        typist.key(".");
+        typist.key(".");
+        report("rev1: keys=1. → 点 → out=" + typist.last,
+               typist.last == ".");
+    }
+    {
+        // 先走一遍「删半角 → 一次性全角 → 删全角」，升到会话级；
+        // 会话级出的「。」被退格删掉后，记录清空，再打回到小数点。
+        Session rev;
+        const fcitx::Key dot(symOf("."));
+        rev.press(dot, "1");
+        rev.backspace(dot, "1");
+        rev.press(dot, "1");
+        rev.backspace(dot, "1", false);
+        Typist typist(rev);
+        typist.key("1");
+        typist.key(".");
+        const std::string shown = typist.last;
+        typist.backspace(dot, false);
+        typist.key(".");
+        report("rev2: keys=1. bs=1（删掉句号）→ 点 → out=" + typist.last,
+               shown == "。" && typist.last == ".");
+    }
+    {
+        // 连续两次删掉还原出的全角结果：第一次升到会话级，还是全角；
+        // 第二次连会话级一起清掉，再按同一个键回到小数点。
+        Session rev;
+        const fcitx::Key dot(symOf("."));
+        rev.press(dot, "1");
+        rev.backspace(dot, "1");
+        Typist typist(rev);
+        typist.key("1");
+        typist.key(".");
+        typist.backspace(dot, false);
+        typist.key(".");
+        const std::string level = typist.last;
+        typist.backspace(dot, false);
+        typist.key(".");
+        const std::string back = typist.last;
+        report("rev3: 连续两次删掉全角结果 → 全角；再删一次 → 回到小数点",
+               level == "。" && back == ".");
     }
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

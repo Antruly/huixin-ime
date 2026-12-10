@@ -411,27 +411,39 @@ void notePunctuationDelete(
         return;
     }
     RestoreMark &mark = marks[std::string(scenario)];
-    // 已经升到会话级：再删也不再变。
+    // 窗口外的删除与第一次一样，把上一次的档位整个丢掉。
+    if (mark.deletes > 0 &&
+        now - mark.lastDelete > kRestoreEscalateWindow) {
+        mark = RestoreMark{};
+    }
+    // 已经是会话级：这一下删的正是还原出来的全角，说明用户要半角。
+    // 记录清掉，下一个同场景按键按上下文重新判，不留在全角。
     if (mark.deletes >= 2) {
+        mark = RestoreMark{};
         return;
     }
-    const bool inWindow =
-        mark.deletes == 1 &&
-        now - mark.lastDelete <= kRestoreEscalateWindow;
-    if (inWindow) {
-        // 2 分钟内的第二下：升到会话级，Once 作废。
+    if (halfWidth) {
+        // 删半角：下一次同场景给一次全角。
+        if (mark.deletes == 1) {
+            // 2 分钟内的第二次：升到会话级，Once 作废。
+            mark.deletes = 2;
+            mark.once = false;
+        } else {
+            mark.deletes = 1;
+            mark.once = true;
+        }
+        mark.lastDelete = now;
+        return;
+    }
+    // 删全角：前一下若是半角（Once 已经用完），这次是窗口内第二下，
+    // 升到会话级；没有前因就当作不要还原，回到默认判定。
+    if (mark.deletes == 1) {
         mark.deletes = 2;
         mark.once = false;
         mark.lastDelete = now;
         return;
     }
-    // 窗口外的第一下只按半角记；删的是全角（中文上文的）不算。
-    if (!halfWidth) {
-        return;
-    }
-    mark.deletes = 1;
-    mark.once = true;
-    mark.lastDelete = now;
+    mark = RestoreMark{};
 }
 
 RestoreLevel takeRestoreLevel(

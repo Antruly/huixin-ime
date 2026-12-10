@@ -32,8 +32,12 @@ struct RestoreMark {
 enum class RestoreLevel { None, Once, Session };
 
 /// 退格删掉了刚上屏的标点。半角是窗口内的第一次，记 Once；
-/// 同一场景 2 分钟内第二次被删就升到 Session，之后一直全角。
-/// 窗口外的第一下重新按 Once 算。`term::` 不参与，中文上文本就全角。
+/// 同一场景 2 分钟内第二次被删（第二下可以是还原出的全角）就升到
+/// Session，之后一直全角。
+/// 窗口外的第一下重新按 Once 算。
+/// 已经是 Session 时再删掉全角结果，整条记录清掉，下一个同场景按键
+/// 回到常态判定——档位不能被锁死。
+/// `term::` 不参与，中文上文本就全角。
 void notePunctuationDelete(
     std::unordered_map<std::string, RestoreMark> &marks,
     std::string_view scenario, bool halfWidth,
