@@ -118,3 +118,44 @@ main 名次 / 改后名次）证明在不动排序的前提下两者不可兼得
 不许改验收数字，也不许只交「自动项全过」。
 
 预算：80 轮，`./scripts/build.sh` 最多 3 次；`docs/verification/b25.md` 必须出现在 PR 文件列表里。
+
+## 第 3 轮（2026-12-10 10:20，审查：第 2 轮 3 次尝试全部落空）
+
+第 2 轮把预算全花在读日志和仓库外的一次性实验上，最后自述「宽松候选插到首位会让 base 掉 75 个 top1」，
+但 `src/ tests/ tools/` 与第 1 轮（PR #268 分支 `1210080550`）**逐字节相同**，`docs/verification/b25.md`
+一次都没写，交付自检连续 3 次报「docs/verification 下本轮没有任何改动」。
+
+本轮审查在同一台机器、同一份日志、同一个 `build/m9-weights`（`huixin-import` 现导）上复跑：
+
+```text
+main 0576ace  base    commits=2727 top1=0.772 top3=0.948 miss=104
+              full    commits=2813 top1=0.974 top3=0.996 miss=18
+              holdout commits=545  top1=0.881 top3=0.963 miss=15
+516c385       base    commits=2746 top1=0.760 top3=0.933 miss=85
+（= #268）    full    commits=2820 top1=0.972 top3=0.993 miss=11
+              holdout commits=551  top1=0.866 top3=0.946 miss=9
+```
+
+`contains` 七条名次 24 / 60 / 23 / 26 / 23 / 40 / 21，0 条 ≤3，与第 1 轮完全相同——第 2 轮要的
+「至少 5 条排进前 3」一条都没做到。
+
+### 这一轮只做两件事，先文档后代码
+
+1. **先建文档**：前 10 次工具调用内建 `docs/verification/b25.md` 骨架，把上面这组数字先抄进 `## 3. 原始输出`；
+   之后每跑出一组新数字立刻补进去。`huixin-replay --report <tsv>` 就能出逐事件名次，不要再另写分析工具。
+   骨架没建好不许动 `src/`。
+2. **只验一个准入假设**：宽松读法只在「每个敲入段是对应音节的字面前缀」时才启用（上一轮代理自己提出、
+   没来得及验的规则）。允许改一处准入判断，不许动打分、权重表、bigram、词库。`./scripts/build.sh` 最多 3 次，
+   每个判据只跑一次：`huixin-probe --cases tests/correction/cases.tsv`、`huixin-replay --mode base`、
+   `--mode full`、`--mode full --holdout 0.2`。
+   判据（全部成立才交代码）：full `top3 ≥0.995`、holdout `top1 ≥0.881`、full `miss ≤14`、
+   base 与 main 逐条不差（`commits=2727 top1=0.772`）。
+3. **拿不到判据立刻停**，按出口 B 交文档：七条逐事件名次表（main 名次 / 改后名次）、
+   「head 插入让 base 掉 75 个 top1」的复现命令与原始输出（上一轮只写在会话里，没进仓库，等于没验）、
+   top3 分母 2813→2820 与 holdout 545→551 的来源，写清「不动排序 + 不漏 base + 三条硬指标同时成立」
+   为什么不成立，交人决定是改验收口径还是放开排序。**这一轮不许再开新的实验方向。**
+4. **版本**：`VERSION` `0.2.8` → `0.2.9`。main 是 `0.2.8`，不是 `0.2.9`；第 2 轮写成 `0.2.10` 是错的，别照抄。
+5. **交付**：`docs/verification/b25.md` 必须在 PR 文件列表里；不许提交 `.cc/` 下的运行态文件
+   （`queue.lock`、`driver.lock`、`state.json`、`failed.txt`）。
+
+预算：60 轮，`./scripts/build.sh` ≤3 次，禁止在仓库外另写一次性分析工具。
