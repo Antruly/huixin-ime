@@ -169,7 +169,8 @@ void runSessionPin(huixin::PinyinCore &core) {
             : std::string();
 
     // 撤销后本条仍在候选里，排在后面，标记变成 ´；重打同一个串才回原位。
-    const bool lineOk = before == 0 && after > 0 && after != -1;
+    // 起点名次不固定：简拼通道会按展开代价调序，这里只要求它原来在列。
+    const bool lineOk = before >= 0 && after > 0 && after != -1;
     report("unlearn: keys=zg word=中国 before_rank=" +
                std::to_string(before) + " after_rank=" +
                std::to_string(after),
@@ -442,31 +443,38 @@ void runEngine(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
                std::to_string(emptyFiltered ? 0 : 1),
            !emptyFiltered && inputContext.take().empty());
 
-    // 有候选：zg 第一条是「中国」。
+    // 有候选：Delete 撤的是光标所在的那条，即第一条。取它当前文本，
+    // 不假定具体词——简拼通道的调序会换掉第一条。
     typeWord(engine, entry, inputContext, "zg");
-    const long before = listRank(inputContext, "中国");
+    std::string first;
+    if (const auto list = inputContext.inputPanel().candidateList();
+        list && list->size() > 0) {
+        first = list->candidate(0).text().toString();
+    }
+    const long before = first.empty() ? -1 : listRank(inputContext, first);
     const bool deleteFiltered =
         press(engine, entry, inputContext, FcitxKey_Delete);
     const std::string committed = inputContext.take();
-    const long after = listRank(inputContext, "中国");
+    const long after = first.empty() ? -1 : listRank(inputContext, first);
     const std::string labelAfter =
         after >= 0 ? listLabel(inputContext, static_cast<int>(after))
                    : std::string();
     // 本条仍在候选里，标记换成 ´；缓冲不清，用户接着打别的串。
-    report("unlearn: engine keys=zg word=中国 badge=" +
+    report("unlearn: engine keys=zg word=" + first + " badge=" +
                (labelAfter.empty() ? "-" : labelAfter) + " rank_after=" +
                std::to_string(after),
-           before == 0 && deleteFiltered && committed.empty() && after > 0 &&
-               labelAfter.size() >= 2 && labelAfter.ends_with("´"));
+           !first.empty() && before == 0 && deleteFiltered &&
+               committed.empty() && after > 0 && labelAfter.size() >= 2 &&
+               labelAfter.ends_with("´"));
 
-    // 重打同一个串：「中国」不再占第一。
+    // 重打同一个串：被撤的词不再占第一。
     press(engine, entry, inputContext, FcitxKey_Escape);
     typeWord(engine, entry, inputContext, "zg");
-    const long retyped = listRank(inputContext, "中国");
-    report("unlearn: engine keys=zg word=中国 before_rank=" +
+    const long retyped = first.empty() ? -1 : listRank(inputContext, first);
+    report("unlearn: engine keys=zg word=" + first + " before_rank=" +
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
-           before == 0 && retyped > 0);
+           !first.empty() && before == 0 && retyped > 0);
 }
 
 } // namespace

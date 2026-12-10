@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -72,6 +73,18 @@ constexpr std::size_t kPerVariantCandidates = 5;
 /// 整串切不出音节时，裸串（英文/缩写）在尾部时的目标位置。
 /// 前三名不动，头部顺序不受影响。
 constexpr std::size_t kLiteralPosition = 3;
+
+/// 简拼通道的展开惩罚系数。按键只给出声母时，解码层只按语言模型的
+/// 整词概率排，读音越长、被藏起来的字母越多的词反而越占便宜：
+/// 二字词里 `zhong'guo` 比 `zhe'ge` 多藏 3 个字母，却因词频高排在前面。
+/// 按住读音比按键多出的字母数线性折算。系数 0.01 时 `zg` 还翻不过来，
+/// 0.02 能翻过来；0.03 起被挪动的就不止挡路的那一条了。
+/// 回放扫描见 docs/verification/b27.md。不涉及任何具体词。
+constexpr double kAbbrevHiddenPenalty = 0.02;
+
+/// 简拼通道至少这么长才重排。单键还没成串，候选一律是首字母扩散，
+/// 排序没有意义。
+constexpr std::size_t kMinAbbrevKeys = 2;
 
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
@@ -364,6 +377,22 @@ bool matchesKeys(std::string_view word, std::string_view keys,
         }
     }
     return false;
+}
+
+/// 读法比按键多出的字母数，简拼通道的展开惩罚按它算。
+/// 读法吃不下这个按键串时返回空，调用方不动它。
+std::optional<std::size_t>
+hiddenLetters(std::string_view pinyin, std::string_view keys) {
+    if (pinyin.empty() || !keysMatchPinyin(keys, pinyin)) {
+        return std::nullopt;
+    }
+    std::size_t letters = 0;
+    for (const char c : pinyin) {
+        if (c != '\'') {
+            ++letters;
+        }
+    }
+    return letters > keys.size() ? letters - keys.size() : std::size_t{0};
 }
 
 /// 两个词接起来（如「打」+「了」）能否被按键串打出来。
@@ -983,6 +1012,79 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);
+        }
+        // 简拼通道的展开惩罚：整串切不出音节时，解码层给出的 n-best 顺序
+        // 只反映语言模型的整词概率，读音越长、被省掉的字母越多的候选越占便宜。
+        // 按「读音字母数 − 按键数」折算成基础位次上的扣分，保持相对名次
+        // 不变、只把藏得多的往后挪。学习关闭时不动：replay base 的口径是
+        // 词库原始顺序。
+        if (learning_ && decodeKeys.size() >= kMinAbbrevKeys &&
+            !Corrector::isValidPinyin(decodeKeys)) {
+            // 读音优先取解码器实际用的那套；补词、学过的目标没有解码路径，
+            // 退回读音表。两处都没有就不动它。
+            const auto hiddenFor = [this, &results,
+                                    &decodeKeys](std::size_t i)
+                -> std::optional<std::size_t> {
+                const std::size_t origin = originIndex_[i];
+                if (origin < results.size()) {
+                    return hiddenLetters(
+                        context_->candidateFullPinyin(results[origin]),
+                        decodeKeys);
+                }
+                if (charPinyin_ == nullptr) {
+                    return std::nullopt;
+                }
+                std::optional<std::size_t> best;
+                for (const auto &pinyin : wordPinyin(cache_[i].text,
+                                                     *charPinyin_,
+                                                     wordIndex_)) {
+                    const auto value = hiddenLetters(pinyin, decodeKeys);
+                    if (value && (!best || *value < *best)) {
+                        best = value;
+                    }
+                }
+                return best;
+            };
+            const std::size_t count = cache_.size();
+            std::vector<std::size_t> order(count);
+            std::vector<double> adjusted(count, 0.0);
+            const double denominator =
+                count > 1 ? static_cast<double>(count - 1) : 1.0;
+            bool moved = false;
+            for (std::size_t i = 0; i < count; ++i) {
+                order[i] = i;
+                adjusted[i] =
+                    count > 1 ? (denominator - static_cast<double>(i)) /
+                                    denominator
+                              : 1.0;
+                const auto hidden = hiddenFor(i);
+                if (!hidden) {
+                    continue;
+                }
+                adjusted[i] -= kAbbrevHiddenPenalty *
+                               static_cast<double>(*hidden);
+                moved = true;
+            }
+            if (moved) {
+                std::stable_sort(
+                    order.begin(), order.end(),
+                    [&adjusted](std::size_t a, std::size_t b) {
+                        if (adjusted[a] != adjusted[b]) {
+                            return adjusted[a] > adjusted[b];
+                        }
+                        return a < b;
+                    });
+                std::vector<Candidate> reordered;
+                std::vector<std::size_t> reorderedOrigin;
+                reordered.reserve(count);
+                reorderedOrigin.reserve(count);
+                for (const std::size_t index : order) {
+                    reordered.push_back(std::move(cache_[index]));
+                    reorderedOrigin.push_back(originIndex_[index]);
+                }
+                cache_ = std::move(reordered);
+                originIndex_ = std::move(reorderedOrigin);
+            }
         }
         // 读音表没接上就判不了，全部按有资格处理，保持旧行为。
         contextEligible_.clear();

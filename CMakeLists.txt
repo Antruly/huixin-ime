@@ -139,6 +139,13 @@ target_compile_options(huixin-retop-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-retop-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 简拼排序探针：简拼首选、目标仍在、学习爬升与全拼不动的离线断言。
+add_executable(huixin-jianpin-probe tools/jianpin_probe.cpp)
+target_link_libraries(huixin-jianpin-probe PRIVATE huixin-core LibIME::Pinyin)
+target_compile_options(huixin-jianpin-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-jianpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 撤销探针：候选上按 Delete 撤会话置顶与全局权重，没权重时改记抑制。
 add_executable(huixin-unlearn-probe
   tools/unlearn_probe.cpp
