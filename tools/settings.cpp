@@ -28,6 +28,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -455,6 +456,170 @@ int phraseDel(const std::string &path, const std::string &key,
         err << reason << '\n';
         return kExitFail;
     }
+    return kExitOk;
+}
+
+/// 导出文件的头行，import 必须原样见到它。
+constexpr const char *kPhrasesHeader = "# huixin-phrases v1";
+
+/// 去掉行尾 \r，方便处理从 Windows 拷来的文件。
+std::string_view stripCr(std::string_view line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+    }
+    return line;
+}
+
+/// 把短语表写成导出格式：头行 + 数据行，注释与空行不导出。
+/// 先写 <文件>.tmp 再 rename；父目录不存在也不自建。
+int phraseExport(const std::string &path, const std::string &file,
+                 std::ostream &out, std::ostream &err) {
+    PhraseDocument doc;
+    std::string reason;
+    if (!readPhraseDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::vector<std::string> rows;
+    if (doc.exists) {
+        for (const auto &line : doc.lines) {
+            std::string key;
+            std::string text;
+            if (parsePhraseLine(line, key, text)) {
+                rows.push_back(key + '\t' + text);
+            }
+        }
+    }
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream stream(tmp, std::ios::out | std::ios::trunc |
+                                      std::ios::binary);
+        if (!stream) {
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+        stream << kPhrasesHeader << '\n';
+        for (const auto &row : rows) {
+            stream << row << '\n';
+        }
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmp, removeEc);
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        err << "改名失败: " << file << ": " << ec.message() << '\n';
+        return kExitFail;
+    }
+    std::error_code absEc;
+    const auto absolute = std::filesystem::absolute(file, absEc);
+    out << "entries=" << rows.size() << " file="
+        << (absEc ? file : absolute.string()) << '\n';
+    return kExitOk;
+}
+
+/// 读入导出文件，按 (缩写, 内容) 去重合并进短语表。
+/// 头行不对直接退 2，盘上一个字节都不动。
+int phraseImport(const std::string &path, const std::string &file,
+                 std::ostream &out, std::ostream &err) {
+    std::error_code existsEc;
+    if (!std::filesystem::exists(file, existsEc)) {
+        err << "文件不存在: " << file << '\n';
+        return kExitFail;
+    }
+    std::ifstream input(file, std::ios::in | std::ios::binary);
+    if (!input) {
+        err << "读不了: " << file << '\n';
+        return kExitFail;
+    }
+    std::string text((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+    std::string_view body = text;
+    if (body.rfind("\xEF\xBB\xBF", 0) == 0) {
+        body.remove_prefix(3);
+    }
+    const auto newline = body.find('\n');
+    const std::string header(
+        stripCr(newline == std::string_view::npos ? body
+                                                  : body.substr(0, newline)));
+    if (header != kPhrasesHeader) {
+        err << "头行不是 " << kPhrasesHeader << ": " << file << '\n';
+        return kExitUsage;
+    }
+    body.remove_prefix(newline == std::string_view::npos ? body.size()
+                                                         : newline + 1);
+
+    PhraseDocument doc;
+    std::string reason;
+    if (!readPhraseDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    // 现有键集合；原文件里的坏行不算已存在。
+    std::unordered_set<std::string> present;
+    for (const auto &line : doc.lines) {
+        std::string key;
+        std::string text;
+        if (parsePhraseLine(line, key, text)) {
+            present.insert(key + '\t' + text);
+        }
+    }
+
+    std::size_t added = 0;
+    std::size_t skipped = 0;
+    std::size_t bad = 0;
+    std::size_t start = 0;
+    while (start <= body.size()) {
+        const auto lineEnd = body.find('\n', start);
+        const std::string_view line = stripCr(
+            lineEnd == std::string_view::npos
+                ? body.substr(start)
+                : body.substr(start, lineEnd - start));
+        // 注释与空行照学 learn import：跳过，不算坏行。
+        const std::string_view trimmed = trim(line);
+        if (trimmed.empty() || trimmed.front() == '#') {
+            if (lineEnd == std::string_view::npos) {
+                break;
+            }
+            start = lineEnd + 1;
+            continue;
+        }
+        std::string key;
+        std::string phraseText;
+        std::string keyReason;
+        if (!parsePhraseLine(line, key, phraseText) ||
+            !validPhraseKey(key, keyReason) ||
+            !validPhraseText(phraseText, keyReason)) {
+            ++bad;
+        } else if (!present.insert(key + '\t' + phraseText).second) {
+            ++skipped;
+        } else {
+            doc.lines.push_back(key + '\t' + phraseText);
+            ++added;
+        }
+        if (lineEnd == std::string_view::npos) {
+            break;
+        }
+        start = lineEnd + 1;
+    }
+
+    if (added > 0) {
+        doc.finalNewline = true;
+        if (!writePhraseDocument(path, doc, reason)) {
+            err << reason << '\n';
+            return kExitFail;
+        }
+    }
+    out << "added=" << added << " skipped=" << skipped << " bad=" << bad
+        << '\n';
     return kExitOk;
 }
 
@@ -1605,6 +1770,197 @@ int selftest() {
                           !err.str().empty() && !std::filesystem::exists(file));
     }
 
+    // 30. phrase export 头行
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        std::ostringstream err;
+        const bool added = phraseAdd(phrases, "waijian", "外检", err) == kExitOk &&
+                           phraseAdd(phrases, "youxiang",
+                                     "a@example.com", err) == kExitOk;
+        const std::string file = home + "/phrase-export/a.txt";
+        std::filesystem::create_directories(home + "/phrase-export");
+        std::ostringstream out;
+        std::ostringstream exportErr;
+        const int code = phraseExport(phrases, file, out, exportErr);
+        const auto lines = splitLines(readAll(file));
+        const bool header = !lines.empty() &&
+                            lines.front() == "# huixin-phrases v1";
+        const bool body = lines.size() == 3 &&
+                          lines[1] == "waijian\t外检" &&
+                          lines[2] == "youxiang\ta@example.com";
+        const bool reported =
+            out.str() == "entries=2 file=" + std::filesystem::absolute(file).string() +
+                             "\n";
+        harness.check("phrase export 头行",
+                      added && code == kExitOk && exportErr.str().empty() &&
+                          header && body && reported);
+    }
+
+    // 31. phrase export → 清空数据行（留注释）→ import → 再 export，字节相同
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        writeAll(phrases,
+                 "# 注释一\n\nwaijian\t外检\nyouxiang\ta@example.com\n# 注释二\n");
+        const std::string fileA = home + "/phrase-rt/a.txt";
+        const std::string fileB = home + "/phrase-rt/b.txt";
+        std::filesystem::create_directories(home + "/phrase-rt");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool exported = phraseExport(phrases, fileA, out, err) == kExitOk;
+        writeAll(phrases, "# 注释一\n\n# 注释二\n");
+        out.str("");
+        out.clear();
+        err.str("");
+        err.clear();
+        const bool imported = phraseImport(phrases, fileA, out, err) == kExitOk &&
+                              out.str() == "added=2 skipped=0 bad=0\n";
+        out.str("");
+        out.clear();
+        const bool reExported =
+            phraseExport(phrases, fileB, out, err) == kExitOk;
+        harness.check("phrase 导出往返字节相同",
+                      exported && imported && reExported &&
+                          readAll(fileA) == readAll(fileB));
+    }
+
+    // 32. phrase import 缺头行不改盘
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        writeAll(phrases, "# 注释一\nwaijian\t外检\n");
+        const std::string before = readAll(phrases);
+        const std::string file = home + "/phrase-noheader/bad.txt";
+        writeAll(file, "nope\nyaoxie\t要写\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = phraseImport(phrases, file, out, err);
+        harness.check("phrase import 缺头行不改盘",
+                      code == kExitUsage && out.str().empty() &&
+                          !err.str().empty() && readAll(phrases) == before);
+    }
+
+    // 33. phrase import 坏行只跳过自己
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        writeAll(phrases, "# 注释一\nwaijian\t外检\n");
+        const std::string file = home + "/phrase-badrow/one.txt";
+        writeAll(file, "# huixin-phrases v1\n"
+                       "badline\n"
+                       "# 中间注释\n"
+                       "\n"
+                       "haoma\t110\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool ok = phraseImport(phrases, file, out, err) == kExitOk &&
+                        out.str() == "added=1 skipped=0 bad=1\n";
+        std::ostringstream listOut;
+        const bool listed = phraseList(phrases, listOut, err) == kExitOk &&
+                            listOut.str() == "waijian\t外检\nhaoma\t110\n";
+        harness.check("phrase import 坏行只跳过自己", ok && listed);
+    }
+
+    // 34. phrase import 重复行计入 skipped，表里不出现重复
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        writeAll(phrases, "waijian\t外检\n");
+        const std::string file = home + "/phrase-dup/dup.txt";
+        writeAll(file, "# huixin-phrases v1\n"
+                       "waijian\t外检\n"
+                       "waijian\t外检\n"
+                       "waijian\t外检\n"
+                       "youxiang\ta@example.com\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool ok = phraseImport(phrases, file, out, err) == kExitOk &&
+                        out.str() == "added=1 skipped=3 bad=0\n";
+        std::ostringstream listOut;
+        const bool listed = phraseList(phrases, listOut, err) == kExitOk &&
+                            listOut.str() ==
+                                "waijian\t外检\nyouxiang\ta@example.com\n";
+        harness.check("phrase import 重复行省略",
+                      ok && listed &&
+                          readAll(phrases).find("waijian\t外检\nwaijian") ==
+                              std::string::npos);
+    }
+
+    // 35. phrase import 保留原文件注释与空行
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        const std::string original = "# 注释一\n\nwaijian\t外检\n# 注释二";
+        writeAll(phrases, original);
+        const std::string file = home + "/phrase-comments/add.txt";
+        writeAll(file, "# huixin-phrases v1\nhaoma\t110\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool ok = phraseImport(phrases, file, out, err) == kExitOk &&
+                        out.str() == "added=1 skipped=0 bad=0\n";
+        harness.check("phrase import 保留注释与空行",
+                      ok && readAll(phrases) == original + "\nhaoma\t110\n");
+    }
+
+    // 36. phrase export 父目录不存在退出码 1
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        const std::string file = home + "/phrase-missing/nope/out.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = phraseExport(phrases, file, out, err);
+        harness.check("phrase export 父目录不存在报错",
+                      code == kExitFail && out.str().empty() &&
+                          !err.str().empty() &&
+                          !std::filesystem::exists(file) &&
+                          !std::filesystem::exists(file + ".tmp"));
+    }
+
+    // 37. 短语表不存在时 export：entries=0，退出码 0，只写头行
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        const std::string file = home + "/phrase-empty/e.txt";
+        std::filesystem::create_directories(home + "/phrase-empty");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = phraseExport(phrases, file, out, err);
+        const bool reported =
+            out.str() ==
+            "entries=0 file=" + std::filesystem::absolute(file).string() + "\n";
+        harness.check("phrase export 空表成功",
+                      code == kExitOk && err.str().empty() && reported &&
+                          readAll(file) == "# huixin-phrases v1\n");
+    }
+
+    // 38. phrase import 文件不存在退出码 1
+    {
+        const std::string file = home + "/phrase-import-missing/none.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = phraseImport(phrases, file, out, err);
+        harness.check("phrase import 文件不存在报错",
+                      code == kExitFail && out.str().empty() &&
+                          !err.str().empty());
+    }
+
+    // 39. phrase import 只有头行的空文件成功
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        const std::string file = home + "/phrase-empty-import/empty.txt";
+        writeAll(file, "# huixin-phrases v1\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = phraseImport(phrases, file, out, err);
+        harness.check("phrase import 空文件成功",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() == "added=0 skipped=0 bad=0\n" &&
+                          !std::filesystem::exists(phrases));
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1621,6 +1977,8 @@ void usage(std::ostream &out) {
            "  phrase list\n"
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
+           "  phrase export <文件>\n"
+           "  phrase import <文件>\n"
            "  learn list [--limit N]\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn export <文件>\n"
@@ -1631,6 +1989,8 @@ void usage(std::ostream &out) {
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
+           "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
+           "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
 }
 
@@ -1661,6 +2021,16 @@ int runPhrase(int argc, char **argv) {
             return phraseAdd(path, argv[3], argv[4], std::cerr);
         }
         return phraseDel(path, argv[3], argv[4], std::cerr);
+    }
+    if (command == "export" || command == "import") {
+        if (argc != 4) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        if (command == "export") {
+            return phraseExport(path, argv[3], std::cout, std::cerr);
+        }
+        return phraseImport(path, argv[3], std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
