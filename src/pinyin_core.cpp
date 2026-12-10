@@ -518,8 +518,8 @@ void PinyinCore::setupCorrection() {
 PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
                              const Corrector *corrector,
                              SessionClock clock)
-    : ime_(std::move(ime)), corrector_(corrector), ranker_(clock),
-      tracker_(ranker_, std::move(clock)) {
+    : ime_(std::move(ime)), corrector_(corrector), clock_(std::move(clock)),
+      ranker_(clock_), tracker_(ranker_, clock_) {
     if (!ime_) {
         return;
     }
@@ -530,6 +530,10 @@ PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
 }
 
 PinyinSession::~PinyinSession() = default;
+
+std::chrono::steady_clock::time_point PinyinSession::now() const {
+    return clock_ ? clock_() : std::chrono::steady_clock::now();
+}
 
 bool PinyinSession::empty() const {
     return !context_ || context_->empty();
@@ -551,6 +555,10 @@ bool PinyinSession::type(std::string_view text) {
             if (learning_) {
                 tracker_.noteActivity();
             }
+            // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
+            if (before.empty()) {
+                resetUnlearnGuard();
+            }
             cacheValid_ = false;
             return true;
         }
@@ -567,6 +575,10 @@ bool PinyinSession::type(std::string_view text) {
     }
     if (!context_->type(text)) {
         return false;
+    }
+    // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
+    if (keys_.empty()) {
+        resetUnlearnGuard();
     }
     keys_.append(text);
     if (learning_) {
@@ -1155,7 +1167,6 @@ void PinyinSession::rerank() const {
         }
     }
 
-
     // ranked_ 跟着 cache_ 一起重排，rankScores() 保持与列表同序。
     std::vector<RankedIndex> scores(base_.size());
     for (const auto &row : ranked_) {
@@ -1442,6 +1453,10 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (complete) {
         *complete = done;
     }
+    // 整段上屏即组句结束：撤销额度复位，下一串可以重新撤 3 个。
+    if (done) {
+        resetUnlearnGuard();
+    }
     // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习，
     // 但上屏文本要并进上下文尾巴，后面的候选才看得到它们。
     if (learning_ && done && !text.empty() && !phrase && !emoji) {
@@ -1478,9 +1493,23 @@ void PinyinSession::deleteCommitted(std::size_t count) {
     cacheValid_ = false;
 }
 
+bool PinyinSession::unlearnAllowed() const {
+    if (!learning_ || unlearnUsed_ >= kUnlearnMaxPerInput) {
+        return false;
+    }
+    return !hasUnlearn_ || now() - lastUnlearnAt_ >= kUnlearnCooldown;
+}
+
 bool PinyinSession::unlearn(const std::string &pattern,
                             const std::string &text) {
     if (pattern.empty() || text.empty() || !learning_) {
+        return false;
+    }
+    // 防误触：冷却中或本次输入已撤满，直接不理；不动状态也不刷新时间戳。
+    if (unlearnUsed_ >= kUnlearnMaxPerInput) {
+        return false;
+    }
+    if (hasUnlearn_ && now() - lastUnlearnAt_ < kUnlearnCooldown) {
         return false;
     }
     // 先撤会话：置顶、证据与重打门一起清。
@@ -1490,8 +1519,18 @@ bool PinyinSession::unlearn(const std::string &pattern,
     if (unlearnHook_) {
         unlearnHook_(pattern, text);
     }
+    // 只有过了门、真执行撤销的那次才算额度：冷却从这一刻起算。
+    // 会话里没东西可清、但全局写了抑制，同样算一次。
+    ++unlearnUsed_;
+    hasUnlearn_ = true;
+    lastUnlearnAt_ = now();
     cacheValid_ = false;
     return changed;
+}
+
+void PinyinSession::resetUnlearnGuard() {
+    unlearnUsed_ = 0;
+    hasUnlearn_ = false;
 }
 
 void PinyinSession::expireSession() {
@@ -1504,6 +1543,7 @@ void PinyinSession::resetSession() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     assembledTargets_.clear();
+    resetUnlearnGuard();
     cacheValid_ = false;
 }
 
