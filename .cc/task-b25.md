@@ -234,3 +234,41 @@ holdout  xiayg → 下一个    1 → 11
 - 前 10 次工具调用内先改文档再动 `src/`；不许提交 `.cc/` 运行态文件。
 
 预算：80 轮，`./scripts/build.sh` ≤3 次，禁止仓库外一次性脚本。
+
+## 第 4 轮审查结论（2026-12-10 11:40，打回 PR #275）
+
+审查在 `/tmp` 的独立 worktree 上从 main `68449db` 复跑，命令照 #183，权重目录
+`build/m9-weights`（与 PR 正文用的 `m9-weights2` 结果一致）。head 是 `99ec442`。
+
+### 复跑原始数字
+
+```text
+main  base     commits=2727 top1=0.772 top3=0.948 miss=104
+      full     commits=2813 top1=0.974 top3=0.996 miss=18 miss_parse=9
+      holdout  commits=545  top1=0.881 top3=0.963 miss=15
+head  base     commits=2727 top1=0.772 top3=0.948 miss=104（逐字相同）
+      full     commits=2820 top1=0.972 top3=0.994 miss=11 miss_parse=2
+      holdout  commits=551  top1=0.871 top3=0.953 miss=9
+```
+
+两侧 `--report` 各 2936 行、按键与目标文本逐行对齐后比较 `full_rank`：
+`rank≤3 → >3` 的事件 0 条，`main` 能定位而本轮定位不到 0 条，新救回 7 条。
+`huixin-probe` 21/21、`smartpunct` 84/84、`punct` 75/75、`paging` 8/8、
+`session` 35/35、`config` 15/15、perf p99 3.49ms、deb 0.2.9 sha256 `cc90de7b…`、
+`check-deb` 29/29、CI 4/4。
+
+### 不过的三条
+
+1. #183 第 4 条：full `top3` 0.994 < 0.995（main 0.996）。
+2. #183 第 5 条：holdout `top1` 0.871 < 0.881（main 0.881）。
+3. 本单第 4 轮第 2 条：7 条救回 0 条进前 3（`smde` 24、`doujais` 51、`duoguimk` 23、
+   `gogntogn` 21、`fangjlai` 23、`dygwei` 40、`fabyu` 21），要求 ≥4 条。
+
+### 处置
+
+- PR #275 不合并、正文的 `Closes #183` 不成立；阶段 issue #183 保持打开。
+- 分支 `task/task-b25-1210104716`（`99ec442`）保留：召回 `miss_parse` 9 → 2、`miss` 18 → 11、
+  位移 0 条，是可复用的底子。
+- 按本单「不再开第 5 轮，任务停在人工决策」执行，不再入队。要继续只有两条路，需人定：
+  1. 改验收口径（分母改成「main 已能定位的事件」）；
+  2. 把宽松通道的落位交给排序侧（改 `SessionRanker` / 权重），这已超出本单范围。
