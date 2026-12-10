@@ -244,7 +244,15 @@ GlobalLearner::~GlobalLearner() {
     if (!running_) {
         return;
     }
-    flush();
+    // 只把还没落盘的改动写完。没有改动就不重写文件，只读命令不碰 mtime。
+    bool pending = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        pending = dirty_;
+    }
+    if (pending) {
+        flush();
+    }
     stopThread();
 }
 
@@ -804,6 +812,38 @@ GlobalLearner::find(const std::string &pattern,
     record.last = formatIso(entry.last);
     record.source = entry.source;
     return record;
+}
+
+std::vector<LearnedRecord> GlobalLearner::listEntries() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<LearnedRecord> out;
+    out.reserve(entries_.size());
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        LearnedRecord record;
+        record.pattern = entry.pattern;
+        record.target = entry.target;
+        record.w = entry.w;
+        record.nEff = entry.nEff;
+        record.sessions = entry.sessions;
+        record.first = formatIso(entry.first);
+        record.last = formatIso(entry.last);
+        record.source = entry.source;
+        out.push_back(std::move(record));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const LearnedRecord &a, const LearnedRecord &b) {
+                  if (a.w != b.w) {
+                      return a.w > b.w;
+                  }
+                  if (a.pattern != b.pattern) {
+                      return a.pattern < b.pattern;
+                  }
+                  return a.target < b.target;
+              });
+    return out;
 }
 
 bool GlobalLearner::reload() {

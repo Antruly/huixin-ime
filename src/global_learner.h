@@ -144,6 +144,9 @@ public:
     /// 查一条，probe 断言用。
     std::optional<LearnedRecord> find(const std::string &pattern,
                                       const std::string &target) const;
+    /// 列出全部正向条目，按 w 降序；同 w 按 pattern、target 字典序。
+    /// 只读内存，不加锁以外的副作用，不改 entries_，不刷盘。
+    std::vector<LearnedRecord> listEntries() const;
     /// 候选上按 Delete：撤销 (pattern, target) 的学习权重。
     /// 有正向权重就清零；没有就写一条抑制权重（source=suppress），
     /// 抑制也走同一套半衰期衰减，不是永久拉黑。写盘走原有节流。

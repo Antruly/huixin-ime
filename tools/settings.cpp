@@ -4,6 +4,7 @@
 // 退出码：0 成功，1 取值或 IO 失败，2 用法错误。
 
 #include "../src/config.h"
+#include "../src/global_learner.h"
 #include "../src/phrase_table.h"
 #include "config_keys.h"
 #include "import_core.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -640,6 +642,107 @@ int runMigrateArgs(int argc, char **argv) {
     return runMigrate(options, std::cout, std::cerr);
 }
 
+// ---- learn ----
+
+void usage(std::ostream &out);
+
+/// 只读列全表。limit 为负表示不限；构造时 enabled=true 才会读盘。
+int learnList(const std::string &root, long limit, std::ostream &out,
+              std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const auto rows = learner.listEntries();
+    char number[32];
+    long shown = 0;
+    for (const auto &row : rows) {
+        if (limit >= 0 && shown >= limit) {
+            break;
+        }
+        std::snprintf(number, sizeof(number), "%.4f", row.w);
+        out << row.pattern << '\t' << row.target << '\t' << number << '\t'
+            << row.nEff << '\t' << row.sessions << '\t' << row.source << '\n';
+        ++shown;
+    }
+    out << "total=" << rows.size() << '\n';
+    return kExitOk;
+}
+
+/// 删一条并立即落盘；没有这条返回 kExitFail。
+int learnDrop(const std::string &root, const std::string &pattern,
+              const std::string &target, std::ostream &out,
+              std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const bool removed = learner.undo(pattern, target);
+    out << "removed=" << (removed ? 1 : 0) << '\n';
+    return removed ? kExitOk : kExitFail;
+}
+
+int runLearn(int argc, char **argv) {
+    if (argc < 3) {
+        usage(std::cerr);
+        return kExitUsage;
+    }
+    const std::string command = argv[2];
+    const std::string root = huixin::GlobalLearner::configFromEnv().dir;
+    if (root.empty()) {
+        std::cerr << "找不到用户数据目录\n";
+        return kExitFail;
+    }
+    if (command == "list") {
+        long limit = -1;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            std::string value;
+            if (arg == "--limit") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                value = argv[++i];
+            } else if (arg.rfind("--limit=", 0) == 0) {
+                value = arg.substr(8);
+            } else {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            char *end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            // 0 与非法值都是用法错误，不给「列 0 条」的假成功。
+            if (end == value.c_str() || *end != '\0' || errno != 0 ||
+                parsed <= 0) {
+                std::cerr << "--limit 只认正整数: " << value << '\n';
+                return kExitUsage;
+            }
+            limit = parsed;
+        }
+        return learnList(root, limit, std::cout, std::cerr);
+    }
+    if (command == "drop") {
+        if (argc != 5) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return learnDrop(root, argv[3], argv[4], std::cout, std::cerr);
+    }
+    usage(std::cerr);
+    return kExitUsage;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -1063,6 +1166,60 @@ int selftest() {
                       enabled && code == kExitOk && wrote && counts);
     }
 
+    // 17. learn list 空表
+    {
+        const std::string root = home + "/learn-empty";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnList(root, -1, out, err);
+        harness.check("learn list 空表",
+                      code == kExitOk && out.str() == "total=0\n");
+    }
+
+    // 18. learn list 按 w 降序
+    {
+        const std::string root = home + "/learn-two";
+        writeAll(root + "/learning/weights.tsv",
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnList(root, -1, out, err);
+        const auto lines = splitLines(out.str());
+        const bool ok = code == kExitOk && lines.size() == 3 &&
+                        lines[0] == "ni\t你\t0.3000\t2\t2\tretract" &&
+                        lines[1] == "jian\t见\t0.0800\t1\t1\tselect" &&
+                        lines[2] == "total=2";
+        harness.check("learn list 按 w 降序", ok, out.str());
+    }
+
+    // 19. learn drop 后少一条，再删同一条失败
+    {
+        const std::string root = home + "/learn-drop";
+        writeAll(root + "/learning/weights.tsv",
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        std::ostringstream err;
+        std::ostringstream out;
+        const bool dropped = learnDrop(root, "ni", "你", out, err) == kExitOk &&
+                             out.str() == "removed=1\n";
+        std::ostringstream listOut;
+        const bool one = learnList(root, -1, listOut, err) == kExitOk &&
+                         listOut.str().find("total=1\n") !=
+                             std::string::npos &&
+                         listOut.str().find("ni\t你") == std::string::npos;
+        out.str("");
+        out.clear();
+        const bool again =
+            learnDrop(root, "ni", "你", out, err) == kExitFail &&
+            out.str() == "removed=0\n";
+        harness.check("learn drop 后少一条", dropped && one && again);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1079,8 +1236,13 @@ void usage(std::ostream &out) {
            "  phrase list\n"
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
+           "  learn list [--limit N]\n"
+           "  learn drop <缩写> <词>\n"
            "  --selftest\n"
-           "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n";
+           "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
+           "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
+           "learn drop 删一条并立即写盘。学习数据根认 XDG_DATA_HOME 或\n"
+           "~/.local/share，再拼 huixin。\n";
 }
 
 int runPhrase(int argc, char **argv) {
@@ -1167,6 +1329,9 @@ int main(int argc, char **argv) {
     }
     if (command == "phrase") {
         return runPhrase(argc, argv);
+    }
+    if (command == "learn") {
+        return runLearn(argc, argv);
     }
     if (command == "migrate") {
         return runMigrateArgs(argc, argv);
