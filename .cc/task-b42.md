@@ -61,13 +61,23 @@ HUIXIN_DEBUG_MISS=1 ./build/huixin-replay --log ~/.local/share/qingjian/records/
 |---|---|
 | `huixin-probe --cases` | `fail=0`，且新增 6 条以上 `repair` 用例全过 |
 | full `miss_parse` | ≤ 5 |
-| full `miss` | ≤ 14（开工实测基线，不许变差） |
-| full `top1` | ≥ 0.967（老口径 `commits=` 分母，与 issue 基线同口径） |
-| full `top3` | ≥ 0.995 |
-| holdout `top1` | ≥ 0.881 |
-| `miss_dict` | 不许变差 |
+| full `miss` | 不高于开工实测基线（2026-12-11：18） |
+| full `top1` | ≥ 0.974（开工实测，老口径 `commits=` 分母） |
+| full `top3` | ≥ 0.996 |
+| holdout `top1` | ≥ 0.876（开工实测） |
+| `miss_dict` | 不许变差（基线 9） |
 | session-probe | 15/15 |
 | p99 | ≤ 8 ms |
+
+开工实测（2026-12-11，`origin/main` 已含 #343，命令见下方验收段）：
+
+```text
+full:    commits=2818 top1=0.974 top3=0.996 miss=18 miss_parse=9 miss_dict=9
+holdout: commits=547  top1=0.876 top3=0.962 miss=14 miss_parse=12
+```
+
+issue #183 里的 `miss=20 / top1=0.967 / miss_parse=11` 是 2026-12-09 的旧快照，日志已增长；
+除 `miss_parse ≤5` 这一条沿用 issue 外，其余门槛以上表实测值为准。
 
 基线数字因日志增长可能和 issue 里写的不同：**以开工实测为准**，文档里两套都列，
 判据用「`miss_parse` 绝对条数 ≤5」和「其余指标不低于基线」。
