@@ -76,6 +76,68 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 补 g 解码只处理这么长的串，口径与规则修键一致。
+constexpr std::size_t kMaxCodaKeys = 16;
+
+/// 补 g 解码最多并入几条候选。漏一个 g 的目标通常在补后侧的前几条，
+/// 多取只会把原串名额挤掉。
+constexpr std::size_t kCodaCandidates = 5;
+
+/// 串尾漏 g 的补全：`n` 后接辅音（`g` 除外）只能是 `ng`，所以每个这样的
+/// `n` 后面补一个 `g`；串末的 `n` 同样按漏 `g` 补（前一位已经是 `g` 的不补）。
+/// 这不是纠错，是漏键补全，候选的 correction 仍为 false。
+bool hasCodaGap(std::string_view keys) {
+    if (keys.size() < 2 || keys.size() > kMaxCodaKeys) {
+        return false;
+    }
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const char c = keys[i];
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+        if (c != 'n') {
+            continue;
+        }
+        // 下一个是元音或 g，说明这个 n 是下一音节的声母或已经是 ng。
+        if (i + 1 < keys.size()) {
+            const char next = keys[i + 1];
+            if (next == 'a' || next == 'e' || next == 'i' || next == 'o' ||
+                next == 'u' || next == 'v' || next == 'g') {
+                continue;
+            }
+            return true;
+        }
+        // 串末 n：前一位是 g 说明已经是 ng，不补。
+        return i == 0 || keys[i - 1] != 'g';
+    }
+    return false;
+}
+
+/// 在原串的每个该补的 n 后插入 g。调用前先用 hasCodaGap 确认。
+void normalizeCodaG(std::string keys, std::string &out) {
+    out.clear();
+    out.reserve(keys.size() + 2);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        const char c = keys[i];
+        out.push_back(c);
+        if (c != 'n') {
+            continue;
+        }
+        if (i + 1 == keys.size()) {
+            if (i == 0 || keys[i - 1] != 'g') {
+                out.push_back('g');
+            }
+            continue;
+        }
+        const char next = keys[i + 1];
+        if (next == 'a' || next == 'e' || next == 'i' || next == 'o' ||
+            next == 'u' || next == 'v' || next == 'g') {
+            continue;
+        }
+        out.push_back('g');
+    }
+}
+
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
@@ -933,6 +995,34 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.push_back(kCorrectionItem);
         }
 
+        // 串尾漏 g：用补 g 的串再解一遍，结果收进本轮候选表。
+        // 这不是纠错，候选不带 correction、rule 留空；学习仍按用户实际
+        // 敲的串记，source 用 keys_，补 g 只影响这一轮解码。
+        // 去重用独立的集合，不占 seen：学过的目标与上下文预测后面还要
+        // 按 seen 补进头部，补 g 不能把它们挡掉。真正入表在 rerank() 之后。
+        codaCandidates_.clear();
+        if (hasCodaGap(decodeKeys)) {
+            std::string codaKeys;
+            normalizeCodaG(std::string(decodeKeys), codaKeys);
+            std::vector<Candidate> coda;
+            decodeInto(codaKeys, false, "", coda, nullptr, true);
+            std::unordered_set<std::string> codaSeen;
+            std::size_t taken = 0;
+            for (auto &candidate : coda) {
+                if (taken >= kCodaCandidates) {
+                    break;
+                }
+                if (!codaSeen.insert(candidate.text).second) {
+                    continue;
+                }
+                candidate.correction = false;
+                candidate.rule.clear();
+                candidate.source = keys_;
+                codaCandidates_.push_back(std::move(candidate));
+                ++taken;
+            }
+        }
+
         // 模糊音：对 decodeKeys 逐个展开等价写法，模糊组整组接在精确组之后。
         // 双拼时 decodeKeys 是还原串，模糊展开因此落在音节上。
         // 精确组已经占满原上限时也要让模糊组进来，上限按 1.5 倍放宽。
@@ -1013,6 +1103,36 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         base_ = cache_;
         rerank();
+        // 补 g 的候选只在重排之后追加到尾部：原串的候选顺序、得分与
+        // 名次一条不变，补 g 只把目标多带进来。总上限照旧收口。
+        if (!codaCandidates_.empty()) {
+            const std::size_t limit =
+                fuzzy_.any() ? kMaxFuzzyCandidates : kMaxTotalCandidates;
+            std::unordered_set<std::string> existing;
+            existing.reserve(cache_.size());
+            for (const auto &candidate : cache_) {
+                existing.insert(candidate.text);
+            }
+            // 学习关掉时 rerank() 直接返回，ranked_ 是空的；
+            // 这时只接候选，不补得分行，保持「表空」的原状态。
+            const bool syncScores = ranked_.size() == cache_.size();
+            for (auto &candidate : codaCandidates_) {
+                if (cache_.size() >= limit) {
+                    break;
+                }
+                if (!existing.insert(candidate.text).second) {
+                    continue;
+                }
+                RankedIndex row;
+                row.baseIndex = cache_.size();
+                cache_.push_back(std::move(candidate));
+                originIndex_.push_back(kCorrectionItem);
+                if (syncScores) {
+                    ranked_.push_back(row);
+                }
+            }
+            codaCandidates_.clear();
+        }
         cacheValid_ = true;
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。

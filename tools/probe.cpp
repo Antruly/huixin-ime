@@ -148,6 +148,24 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
             const std::string want =
                 baselineList.empty() ? "(空)" : baselineList.front().text;
             detail = "got=" + got + " want=" + want;
+        } else if (test.mode == "contains") {
+            // 候选表里出现目标即可，名次不限：补 g 只补召回，不抢原序。
+            if (!repaired->type(test.input)) {
+                std::cout << "FAIL\t" << test.input << " -> " << test.correct
+                          << "\t无法输入\n";
+                ++failed;
+                continue;
+            }
+            const auto repairedList = repaired->candidates();
+            long rank = -1;
+            for (std::size_t i = 0; i < repairedList.size(); ++i) {
+                if (repairedList[i].text == test.correct) {
+                    rank = static_cast<long>(i);
+                    break;
+                }
+            }
+            ok = rank >= 0;
+            detail = "rank=" + std::to_string(rank);
         } else if (test.mode == "baseline") {
             // 同一串，一份开纠错一份关纠错，逐条比较。
             if (!repaired->type(test.input) || !baseline->type(test.input)) {

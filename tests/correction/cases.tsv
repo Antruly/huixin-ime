@@ -16,3 +16,19 @@ shi	shi	baseline
 ni	ni	baseline
 hao	hao	baseline
 zhongguo	zhongguo	baseline
+
+# 串尾漏 g：目标进入候选表即可，名次不限。
+# 补 g 只在重排之后追加，原串候选的顺序与名次一条不动。
+din	定	contains
+yidin	一定	contains
+quedin	确定	contains
+den	等	contains
+zhenchang	正常	contains
+
+# 合法串的顺序不回归：ren 人、men 门、san 三、ding 定、deng 等。
+# 补 g 不参与重排，这类串的首条与补之前一致。
+ren	人	baseline
+men	门	baseline
+san	三	baseline
+ding	定	baseline
+deng	等	baseline

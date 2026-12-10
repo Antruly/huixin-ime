@@ -353,6 +353,9 @@ private:
     /// 每个已还原音节在还原串与原始键里的起点。部分上屏时截 keys_ 用。
     mutable std::vector<std::pair<std::size_t, std::size_t>> spans_;
     mutable std::vector<CorrectionVariant> variants_;
+    /// 本轮补 g 解码出来的候选，重排之后追加到尾部，不参与打分。
+    /// candidates() 是 const，这里跟着 cache_ 一起 mutable。
+    mutable std::vector<Candidate> codaCandidates_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
