@@ -311,7 +311,9 @@ private:
                     std::vector<Candidate> &out,
                     double *topScore = nullptr,
                     bool requireSyllables = true,
-                    std::vector<float> *scores = nullptr) const;
+                    std::vector<float> *scores = nullptr,
+                    std::size_t perVariant = 0,
+                    std::vector<bool> *sentences = nullptr) const;
     /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
     /// 返回 false，调用方按全拼处理。
     std::string analyzeKeys() const;
@@ -337,6 +339,29 @@ private:
     /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
     void injectContext(const std::string &decodeKeys,
                        std::unordered_set<std::string> &seen) const;
+    /// 解析类召回：严格切分不过的串，按音节补成合法串再解一遍。
+    /// 补出的整句按原串整句图的句子分插进整句候选之间，不接在末尾；
+    /// 单词、单字候选仍接在尾部，由调用方在截断后接上。
+    std::vector<Candidate> appendSegmentCandidates(
+        const std::string &decodeKeys,
+        const std::unordered_map<std::string, float> &wide) const;
+    /// 整串图放宽 n-best，低名次的整句按句子分插，不进 base_。
+    void appendLooseCandidates(
+        const std::string &decodeKeys,
+        const std::unordered_map<std::string, float> &wide) const;
+    /// 原串整句图放宽 n-best：文本 → 句子分。只收多词拼成的整句，
+    /// 与已有整句候选同一把尺子。只读，按键路径算一次。
+    std::unordered_map<std::string, float> wideSentences(
+        const std::string &decodeKeys) const;
+    /// 把宽解结果里已经在表内的候选登记句子分，落位时才有尺子可比。
+    void seedSentenceScores(const std::unordered_map<std::string, float> &wide)
+        const;
+    /// 句子分 score 的整句插到整句子序列里的恰当位置：
+    /// 只和同样来自原串整句图的候选比。整句层按分从高到低，
+    /// 分高的在前；单词、单字候选以及别的图解出的整句都不参与。
+    /// 原串没有整句候选时接在尾部，不往前挤。
+    std::size_t sentenceInsertPosition(std::string_view text,
+                                       float score) const;
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
@@ -381,6 +406,9 @@ private:
     /// 每个已还原音节在还原串与原始键里的起点。部分上屏时截 keys_ 用。
     mutable std::vector<std::pair<std::size_t, std::size_t>> spans_;
     mutable std::vector<CorrectionVariant> variants_;
+    /// 本轮缓存里各候选的 libime 句子分，文本 → 分。只给整句落位用，
+    /// 不参与 rerank()。分数未知的候选不在表里。
+    mutable std::unordered_map<std::string, float> sentenceScore_;
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
