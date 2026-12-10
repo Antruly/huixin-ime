@@ -164,3 +164,52 @@ VERSION 只动第三位（0.2.11→0.2.12）；无夹带、无工具名。
 
 第 2 轮的分支留在 `task/task-b27-1210130817`（`ca2c0e2`）备查，不再往里加提交，
 第 3 轮从 `main` 重开分支。
+
+## 审查打回（第 3 轮，PR #299 `b86adc6`）
+
+结论：打回。工程项与三段回放的数字见 PR 评论；两条阻断都在「规则动得太宽」。
+
+第 3 轮按上轮门槛实现：`candidates()` 里前两条同为二字词、且第一条读音字母数比第二条多
+藏 ≥ 3 个字母时交换这一对（`kAbbrevSwapChars = 2`、`kAbbrevSwapLetterGap = 3`）。
+逐串 A/B 证明这个门槛不判别「zg 那一类」：
+
+从日志取全部 2–8 字母 keys（1101 条），逐条 `huixin-probe --keys` 比对前两条：
+
+```text
+ztai 状态→姿态   pr 烹饪→譬如    qk 情况→期刊    zg 中国→这个
+cge  唱歌→次个   gez 各种→各自   rj 软件→如今    wq 完全→武器
+md   面对→目的   kjia 框架→客家
+checked=1101 diffs=10
+```
+
+`huixin-session-probe --trace` 同结果（qk `cand0=期刊`、wq `cand0=武器`）。10 次里只有
+zg 是想要的，其余 9 条把常用词踢到第 2。等于把整表线性扣分收窄到头部两条，
+不是「只对定位到的那一类计罚」。
+
+同机、同 log、各自导入的 `build/m9-weights`：
+
+```text
+main fcbd813  full    commits=2813 top1=0.975 top3=0.996 mrr=0.986 avg_rank=0.042 miss=18 miss_parse=9
+main fcbd813  holdout commits=545  top1=0.883 top3=0.963 mrr=0.925 avg_rank=0.323 miss=15
+PR   b86adc6  full    commits=2813 top1=0.975 top3=0.996 mrr=0.986 avg_rank=0.042 miss=18 miss_parse=9
+PR   b86adc6  holdout commits=545  top1=0.881 top3=0.963 mrr=0.924 avg_rank=0.325 miss=15
+```
+
+full 与 main 逐项相同，唯一收益是 zg 一条；holdout 掉一个 commit（0.883→0.881）。
+0.881 是 main 当时的数，现在 main 是 0.883，贴旧底线不算达标。
+
+日志里 `qk` 是 commit 事件（`text=情况 index=0`），但 full/holdout 的 top1 与 miss 逐条
+相同——聚合指标兜不住头部对调，所以第 4 轮必须靠逐串 A/B 兜。
+
+### 第 4 轮要求
+
+1. 先建可复现的逐串 A/B 夹具：1101 条 keys（只存按键串，不含目标文本）入库成清单，
+   探针按清单跑，打印与 main 的前两条差异计数（`diffs=` 只允许 1，且必须是 zg）。
+2. 判据：除 `zg` 外任何一条 keys 的前两条顺序不许变；`zg` 首选「这个」、「中国」仍在候选内；
+   full `top1 ≥ 0.975`、`top3 ≥ 0.996`、`miss ≤ 18`；holdout `top1 ≥ 0.883`、`top3 ≥ 0.963`；
+   base 三段与 main 逐项相同；p99 ≤ 8 ms。三段 replay 自己先跑、数字贴进
+   `docs/verification/b27.md` 再交。
+3. 到预算仍找不到满足上述的规则，就写清扫描记录并判死，b27 转学习通道（b16/b18）或不修，
+   不再重交同类「隐藏字母差」规则。
+
+第 3 轮的分支留在 `task/task-b27-1210154827`（`b86adc6`）备查，第 4 轮从 `main` 重开分支。
