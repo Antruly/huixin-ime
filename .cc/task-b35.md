@@ -1,6 +1,9 @@
-# 任务：简拼补档——缩写串把同键低频词补进候选（b35，Closes #307）
+# 任务：简拼补档——缩写串把同键低频词补进候选（b35 第 2 轮，Closes #307）
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
+**第 1 轮判死：跑偏。** 45 分钟窗口里只有 233 次 `Bash`（读词典、往 `/tmp/hxdiag` 灌语料、
+翻 libime 头文件），`src/` 与 `docs/` 一个字节没写，工作区始终干净。这一轮把「先写代码」
+写死，语料分析一律不做——需要的现状数字在本单里已经给全。
 
 ## 背景
 
@@ -11,13 +14,13 @@
 
 ## 已核实事实
 
-- `origin/main` = `8ffde51`（b34 任务单入库），`VERSION` = `0.2.15`。
+- `origin/main` = `3784942`（b36 任务单入库），`VERSION` = `0.2.15`。
 - 本机 main 构建复核：`commits=2727 top1=0.799 top3=0.950 mrr=0.876 avg_rank=0.496 miss=104`；
   `miss_parse=74 miss_dict=30 miss_truncated=0`，`miss_parse_decodable=2`。
 - `HUIXIN_DEBUG_MISS=1` 的 `miss_parse` 里，同键低频词一族共 33 条：
   `yg`/一股 ×20、`my`/木有 ×5、`tx`/贪心 ×2、`sf`/算法 ×2、`nbn`/能不能 ×2、`dyg`/第一个 ×2。
-- 候选现状（`./build/huixin-probe --keys yg`）：共 21 条，`0 一个 / 1 应该 / 2 有关 …
-  20 yg`，**没有「一股」**；`--keys yigu` 第 0 条是「一股」，词典里有。
+- 候选现状（`./build/huixin-probe --keys yg`）：共 21 条，`0 一个 / 1 应该 / 2 有关 …`
+  `20 yg`，**没有「一股」**；`--keys yigu` 第 0 条是「一股」，词典里有。
   `--keys my` 前 6 条是 `没有/美元/贸易/满意/每一/命运`，**没有「木有」**；
   `--keys muyou` 第 0 条是「木有」。
 - `--mode full --holdout 0.2`：`commits=545 top1=0.883 top3=0.963 mrr=0.925 miss=15`。
@@ -37,6 +40,9 @@
 
 ## 要做
 
+0. **第一件事写文档骨架**：先建 `docs/verification/b35.md`，四节标题 + 待填，然后才动 `src/`。
+   第 15 轮前必须已经改过 `src/pinyin_core.h` 或 `src/pinyin_core.cpp` 至少一次
+   （哪怕只加结构体定义），否则停手，只交「为什么没写代码」的判死结论。
 1. **首字母索引**（`src/pinyin_core.cpp` `buildDictionaries()` 内，构造时一次）：
    新建 `AbbrevIndex = unordered_map<string, vector<AbbrevForm>>`，键是「音节首字母序列」
    （`zhengchang` → `zc`，`yigu` → `yg`），值是 `{text, pinyin, prob}`。
@@ -53,11 +59,15 @@
    - `keys=my contains=木有`
    - `keys=yg learned=一股 first=一股`：选中一次后同串再打，「一股」进前 2
      （用现有学习注入路径，若注入要求候选存在，这条同时验证第 2 步）。
-5. `VERSION` 第三位 +1：`0.2.15` → `0.2.16`。
+5. `VERSION` 第三位 +1：照开工时 `origin/main` 上的值加一（写单时 `0.2.15` → `0.2.16`；
+   若期间别的单先合入，按实际值递增，不许写更小的数）。
 
 ## 不许
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
+- **不许做语料/词典分析**：不写仓库外的一次性脚本（`/tmp/*.py`、`/tmp/hxdiag` 之类），
+  不 grep 词典原始文件，不自己造 ngram 或夹具。需要的现状数字上面已给全；
+  最多用仓库自带的 `./build/huixin-probe --keys …`、`./build/huixin-replay` 复核。
 - 不在 `keyEvent` 路径上遍历词库或分配大对象；索引只能在构造时建。
 - 不改 `kCorrectionMargin`、`rerank()` 打分公式、上下文补词（`injectContext`）、
   标点分支、学习写入侧。
@@ -83,6 +93,10 @@
 
 ## 预算
 
-最多 120 轮，构建最多 5 次。第 50 轮之前 `## 3. 原始输出` 里 main/分支两侧的
-`--report` 统计行必须已落地；否则停止改代码，只交判死结论
-（写清是索引没建起来、补档没触发，还是被名额截断）。
+最多 120 轮，构建最多 5 次，窗口 45 分钟。硬节奏：
+
+- 第 1–5 轮：建 `docs/verification/b35.md` 骨架，读完 `buildDictionaries()` 与候选组装尾部。
+- 第 6–25 轮：写完索引与补档，跑第一次 `./scripts/build.sh`。
+- 第 26 轮起：验证与填文档，不再回头改结构设计。
+- 第 50 轮前 `## 3. 原始输出` 里 main/分支两侧的 `--report` 统计行必须已落地；
+  否则停手，只交判死结论（写清是索引没建起来、补档没触发，还是被名额截断）。
