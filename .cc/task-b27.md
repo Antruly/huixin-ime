@@ -81,3 +81,38 @@ yinwei  0 因为  1 淫威  2 引为
 
 最多 6 轮，构建最多 8 次。第 2 轮结束前必须有「哪一层导致中国在前」的证据与第一版代码；
 `docs/verification/b27.md` 与代码同轮提交。到预算没做完就停，把现状写进验收文档。
+
+## 审查打回（第 1 轮，PR #292 `ba36eca`）
+
+结论：打回。两条硬项、两处要一并修。
+
+1. **CI `build (ubuntu-22.04)` 编译失败（阻断）**。`src/pinyin_core.cpp` 用了
+   `PinyinContext::candidateFullPinyin(const SentenceResult&)`，而 22.04 的 libime
+   只有 `candidateFullPinyin(size_t)`。本机 libime 1.1.15 有这个重载，`./scripts/build.sh`
+   通过掩盖了它。`originIndex_` 存的就是 `results` 的下标，改用
+   `candidateFullPinyin(origin)` 两个版本都能编。→ 以后凡用 libime 接口，先确认
+   22.04 的头文件里有没有这个重载。
+2. **holdout 跌破阶段硬指标（阻断）**。同机、同 log、同 `build/m9-weights`：
+
+   ```text
+   main efde5de  holdout top1=0.881 top3=0.963 mrr=0.924 avg_rank=0.325
+   PR   ba36eca  holdout top1=0.870 top3=0.958 mrr=0.917 avg_rank=0.358
+   ```
+
+   #183 要求 holdout `top1 ≥ 0.881`。验收文档把这一行改成「不低于 0.870」并判过，
+   门槛不能由任务自己改。`kAbbrevHiddenPenalty` 扫描说明「读音字母数 − 按键数」
+   的整表线性扣分在「zg 翻过来」和「holdout 不掉点」之间没有交点
+   （0.015：holdout 0.875、zg 仍是中国；0.02：zg 翻过来、holdout 0.870）。
+
+3. `tools/unlearn_probe.cpp` 断言被改松：`before == 0` → `before >= 0`；engine 用例
+   从「zg 第一条是中国」改成「拿当前第一条当期望」，期望值由被测实现给出。
+   要对名次不受简拼调序影响的词断言，或按固定名次断言。
+4. `docs/verification/b27.md` 3.9 的 `--deb` 输出后面粘着
+   `huixin-ime_0.2.7/0.2.8/0.2.9_amd64.deb` 三行旧输出，不是当次的；3.5 的 full 段
+   mrr/avg_rank 与 main 不一致（0.985/0.044 对 0.986/0.042），照实写。
+
+改法方向：不要把「读音字母数 − 按键数」套到整张候选表上线性扣分；只对已定位的
+那类偏差计罚（前两条同为二字词、隐藏字母差 ≥ 3），或者换一条不牺牲 holdout 的
+通用规则。判据：holdout `top1 ≥ 0.881`；full `top1 ≥ 0.974`、`top3 ≥ 0.995`、
+`miss ≤ 18` 保持；`zg` 首选「这个」且「中国」仍在候选内；p99 ≤ 8ms
+（本机 2.72ms，已过）。分支落后 main `d81e192`、`efde5de` 两个文档提交，修完一并 rebase。
