@@ -645,6 +645,9 @@ int runMigrateArgs(int argc, char **argv) {
 
 // ---- learn ----
 
+/// 导出文件的头行，import 必须原样见到它。
+constexpr const char *kWeightsHeader = "# huixin-weights v1";
+
 void usage(std::ostream &out);
 
 /// 只读列全表。limit 为负表示不限；构造时 enabled=true 才会读盘。
@@ -689,6 +692,137 @@ int learnDrop(const std::string &root, const std::string &pattern,
     const bool removed = learner.undo(pattern, target);
     out << "removed=" << (removed ? 1 : 0) << '\n';
     return removed ? kExitOk : kExitNotFound;
+}
+
+/// dump() 每行一条数据、行尾带 \n；空串算 0 条。
+std::size_t countDataLines(std::string_view text) {
+    std::size_t count = 0;
+    std::string::size_type start = 0;
+    while (start < text.size()) {
+        const auto newline = text.find('\n', start);
+        const auto end = newline == std::string_view::npos ? text.size()
+                                                           : newline;
+        if (end > start) {
+            ++count;
+        }
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        start = newline + 1;
+    }
+    return count;
+}
+
+/// 把整份学习数据写到目标文件：头行 + dump() 原样。先写 .tmp 再 rename。
+int learnExport(const std::string &root, const std::string &file,
+                std::ostream &out, std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const std::string body = learner.dump();
+    const std::size_t entries = countDataLines(body);
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream stream(tmp, std::ios::out | std::ios::trunc |
+                                      std::ios::binary);
+        if (!stream) {
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+        stream << kWeightsHeader << '\n' << body;
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmp, removeEc);
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        err << "改名失败: " << file << ": " << ec.message() << '\n';
+        return kExitFail;
+    }
+    std::error_code absEc;
+    const auto absolute = std::filesystem::absolute(file, absEc);
+    out << "entries=" << entries << " file="
+        << (absEc ? file : absolute.string()) << '\n';
+    return kExitOk;
+}
+
+/// 读入导出文件。头行不对直接退 2，盘上一个字节都不动。
+int learnImport(const std::string &root, const std::string &file,
+                std::ostream &out, std::ostream &err) {
+    std::error_code existsEc;
+    if (!std::filesystem::exists(file, existsEc)) {
+        err << "文件不存在: " << file << '\n';
+        return kExitFail;
+    }
+    std::ifstream input(file, std::ios::in | std::ios::binary);
+    if (!input) {
+        err << "读不了: " << file << '\n';
+        return kExitFail;
+    }
+    std::string text((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+    std::string_view body = text;
+    if (body.rfind("\xEF\xBB\xBF", 0) == 0) {
+        body.remove_prefix(3);
+    }
+    const auto newline = body.find('\n');
+    std::string header(newline == std::string_view::npos
+                           ? body
+                           : body.substr(0, newline));
+    if (!header.empty() && header.back() == '\r') {
+        header.pop_back();
+    }
+    if (header != kWeightsHeader) {
+        err << "头行不是 " << kWeightsHeader << ": " << file << '\n';
+        return kExitUsage;
+    }
+    body.remove_prefix(newline == std::string_view::npos ? body.size()
+                                                         : newline + 1);
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const auto stats = learner.load(body);
+    out << "added=" << stats.added << " merged=" << stats.merged
+        << " bad=" << stats.bad << '\n';
+    return kExitOk;
+}
+
+/// 清空学习数据。不带 --yes 只报条数、不删；带 --yes 调 clear()。
+int learnReset(const std::string &root, bool confirmed, std::ostream &out,
+               std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    if (!confirmed) {
+        err << "要删 " << learner.listEntries().size()
+            << " 条学习数据，加 --yes 才执行\n";
+        return kExitUsage;
+    }
+    out << "removed=" << learner.clear() << '\n';
+    return kExitOk;
 }
 
 int runLearn(int argc, char **argv) {
@@ -739,6 +873,33 @@ int runLearn(int argc, char **argv) {
             return kExitUsage;
         }
         return learnDrop(root, argv[3], argv[4], std::cout, std::cerr);
+    }
+    if (command == "export") {
+        if (argc != 4) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return learnExport(root, argv[3], std::cout, std::cerr);
+    }
+    if (command == "import") {
+        if (argc != 4) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return learnImport(root, argv[3], std::cout, std::cerr);
+    }
+    if (command == "reset") {
+        bool confirmed = false;
+        for (int i = 3; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--yes") == 0) {
+                confirmed = true;
+            } else {
+                std::cerr << "未知参数: " << argv[i] << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+        }
+        return learnReset(root, confirmed, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
@@ -922,7 +1083,7 @@ int selftest() {
         harness.check("Shuangpin 非法值", badScheme && badCase && goodScheme);
     }
 
-    // 5. list 含 14 项
+    // 5. list 含全部配置项（行数 = 表头 + 键数，不写死数字）
     {
         std::ostringstream out;
         const int code = listConfig(conf, out);
@@ -959,9 +1120,10 @@ int selftest() {
                 keysMatch = false;
             }
         }
-        harness.check("list 含 14 项",
-                      code == kExitOk && lines.size() == 15 && keysMatch &&
-                          complete && tips);
+        harness.check("list 含全部配置项",
+                      code == kExitOk &&
+                          lines.size() == huixin_cli::configKeys().size() + 1 &&
+                          keysMatch && complete && tips);
     }
 
     // 6. get 未知键报错
@@ -1221,6 +1383,228 @@ int selftest() {
         harness.check("learn drop 再删返回 4", dropped && one && again);
     }
 
+    // 20. learn export 的头行与条数
+    {
+        const std::string root = home + "/learn-export";
+        writeAll(root + "/learning/weights.tsv",
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        const std::string file = home + "/learn-export/out.tsv";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnExport(root, file, out, err);
+        const std::string text = readAll(file);
+        harness.check("learn export 头行",
+                      code == kExitOk &&
+                          text.rfind(std::string(kWeightsHeader) + "\n", 0) ==
+                              0 &&
+                          out.str() == "entries=2 file=" + file + "\n" &&
+                          !std::filesystem::exists(file + ".tmp"),
+                      out.str());
+    }
+
+    // 21. export → reset → import 后两次导出字节数相同
+    {
+        const std::string root = home + "/learn-roundtrip";
+        writeAll(root + "/learning/weights.tsv",
+                 "jian\t见\t0.0800\t1\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-03T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t4\t2025-12-01T00:00:00\t"
+                 "2026-01-05T00:00:00\tretract\t0\n"
+                 "zhongguo\t中国\t0.5200\t3\t5\t2025-11-01T00:00:00\t"
+                 "2026-02-01T00:00:00\tassemble\t2\n");
+        const std::string fileA = root + "/a.tsv";
+        const std::string fileB = root + "/b.tsv";
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool exportedA =
+            learnExport(root, fileA, out, err) == kExitOk;
+        const auto sizeA = std::filesystem::file_size(fileA);
+        out.str("");
+        out.clear();
+        const bool reset = learnReset(root, true, out, err) == kExitOk &&
+                           out.str() == "removed=3\n";
+        out.str("");
+        out.clear();
+        const bool imported =
+            learnImport(root, fileA, out, err) == kExitOk &&
+            out.str() == "added=3 merged=0 bad=0\n";
+        out.str("");
+        out.clear();
+        const bool exportedB =
+            learnExport(root, fileB, out, err) == kExitOk;
+        const auto sizeB = std::filesystem::file_size(fileB);
+        harness.check("export 往返字节数相同", exportedA && reset && imported &&
+                                                   exportedB && sizeA == sizeB,
+                      out.str());
+    }
+
+    // 22. import 缺头行退出码 2，盘上字节不变
+    {
+        const std::string root = home + "/learn-noheader";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights,
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        const std::string before = readAll(weights);
+        const std::string file = root + "/nope.tsv";
+        writeAll(file,
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnImport(root, file, out, err);
+        harness.check("import 缺头行不改盘",
+                      code == kExitUsage && out.str().empty() &&
+                          !err.str().empty() && readAll(weights) == before);
+    }
+
+    // 23. import 有 1 行坏数据：bad=1，其余行进表
+    {
+        const std::string root = home + "/learn-badrow";
+        const std::string file = root + "/mixed.tsv";
+        writeAll(file,
+                 std::string(kWeightsHeader) + "\n"
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\tw=abc\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool imported =
+            learnImport(root, file, out, err) == kExitOk &&
+            out.str() == "added=1 merged=0 bad=1\n";
+        std::ostringstream listOut;
+        const bool listed = learnList(root, -1, listOut, err) == kExitOk &&
+                            listOut.str().find("jian\t见") !=
+                                std::string::npos &&
+                            listOut.str().find("total=1\n") !=
+                                std::string::npos;
+        harness.check("import 坏行只跳过自己", imported && listed,
+                      out.str());
+    }
+
+    // 24. import 空文件算成功
+    {
+        const std::string root = home + "/learn-empty-import";
+        const std::string file = root + "/empty.tsv";
+        writeAll(file, std::string(kWeightsHeader) + "\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool ok = learnImport(root, file, out, err) == kExitOk &&
+                        out.str() == "added=0 merged=0 bad=0\n";
+        harness.check("import 空文件成功", ok, out.str());
+    }
+
+    // 25. import 同键合并：w 取大、first 取早，source 保留本机
+    {
+        const std::string root = home + "/learn-merge";
+        writeAll(root + "/learning/weights.tsv",
+                 "ni\t你\t0.3000\t2\t3\t2026-01-05T00:00:00\t"
+                 "2026-01-06T00:00:00\tselect\t4\n");
+        const std::string file = root + "/more.tsv";
+        writeAll(file,
+                 std::string(kWeightsHeader) + "\n"
+                 "ni\t你\t0.6000\t1\t2\t2025-12-01T00:00:00\t"
+                 "2026-02-01T00:00:00\tassemble\t1\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool imported =
+            learnImport(root, file, out, err) == kExitOk &&
+            out.str() == "added=0 merged=1 bad=0\n";
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner learner(config);
+        const auto record = learner.find("ni", "你");
+        const bool merged =
+            record && record->w == 0.6000 && record->nEff == 2 &&
+            record->sessions == 3 && record->source == "select" &&
+            record->first == "2025-12-01T00:00:00" &&
+            record->last == "2026-02-01T00:00:00";
+        harness.check("import 同键合并规则", imported && merged, out.str());
+    }
+
+    // 26. reset 不带 --yes 拒绝且条数不变
+    {
+        const std::string root = home + "/learn-reset-deny";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights,
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        const std::string before = readAll(weights);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnReset(root, false, out, err);
+        std::ostringstream listOut;
+        const bool listed = learnList(root, -1, listOut, err) == kExitOk &&
+                            listOut.str().find("total=2\n") !=
+                                std::string::npos;
+        harness.check("reset 不带 --yes 拒绝",
+                      code == kExitUsage && out.str().empty() &&
+                          err.str().find("2") != std::string::npos &&
+                          listed && readAll(weights) == before);
+    }
+
+    // 27. reset 带 --yes：removed 等于 reset 前条数
+    {
+        const std::string root = home + "/learn-reset-yes";
+        writeAll(root + "/learning/weights.tsv",
+                 "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n"
+                 "zhongguo\t中国\t0.5200\t3\t5\t2025-11-01T00:00:00\t"
+                 "2026-02-01T00:00:00\tassemble\t2\n");
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner probe(config);
+        const std::size_t before = probe.listEntries().size();
+        std::ostringstream out;
+        std::ostringstream err;
+        const bool reset = learnReset(root, true, out, err) == kExitOk &&
+                           out.str() == "removed=" +
+                                             std::to_string(before) + "\n";
+        std::ostringstream listOut;
+        const bool empty = learnList(root, -1, listOut, err) == kExitOk &&
+                           listOut.str() == "total=0\n";
+        harness.check("reset 带 --yes 删干净", before == 3 && reset && empty,
+                      out.str());
+    }
+
+    // 28. export 父目录不存在不建、退出码 1
+    {
+        const std::string root = home + "/learn-export-missing";
+        writeAll(root + "/learning/weights.tsv",
+                 "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tretract\t0\n");
+        const std::string file = root + "/nope/out.tsv";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnExport(root, file, out, err);
+        harness.check("export 父目录不存在报错",
+                      code == kExitFail && out.str().empty() &&
+                          !err.str().empty() &&
+                          !std::filesystem::exists(root + "/nope"));
+    }
+
+    // 29. import 文件不存在退出码 1
+    {
+        const std::string root = home + "/learn-import-missing";
+        const std::string file = root + "/missing.tsv";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnImport(root, file, out, err);
+        harness.check("import 文件不存在报错",
+                      code == kExitFail && out.str().empty() &&
+                          !err.str().empty() && !std::filesystem::exists(file));
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1239,11 +1623,15 @@ void usage(std::ostream &out) {
            "  phrase del <缩写> <内容>\n"
            "  learn list [--limit N]\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
+           "  learn export <文件>\n"
+           "  learn import <文件>\n"
+           "  learn reset [--yes]\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
-           "learn drop 删一条并立即写盘。学习数据根认 XDG_DATA_HOME 或\n"
-           "~/.local/share，再拼 huixin。\n";
+           "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
+           "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
+           "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
 }
 
 int runPhrase(int argc, char **argv) {

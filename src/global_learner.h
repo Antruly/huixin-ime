@@ -147,6 +147,23 @@ public:
     /// 列出全部正向条目，按 w 降序；同 w 按 pattern、target 字典序。
     /// 只读内存，不加锁以外的副作用，不改 entries_，不刷盘。
     std::vector<LearnedRecord> listEntries() const;
+    /// 权重文件的正文：正向表在前、抑制表在后，与 weights.tsv 逐字节一致，
+    /// 不含 `# huixin-weights v1` 头行。导出直接用它，别另写一套序列化。
+    std::string dump() const;
+
+    /// learn import 的合并结果。bad 是列数不对 / w 非正 / 数字解析失败的行数。
+    struct ImportStats {
+        std::size_t added = 0;
+        std::size_t merged = 0;
+        std::size_t bad = 0;
+    };
+
+    /// 把一段权重正文（注释行跳过）按 (pattern, target) 并进当前表：
+    /// 新键插入；同键 w / nEff / sessions / picks 取大，first 取更早、
+    /// last 取更晚，source 保留本机条目。有改动就原子落盘。
+    /// 没有改动不碰盘。enabled 关闭时返回空统计。
+    ImportStats load(std::string_view text);
+
     /// 候选上按 Delete：撤销 (pattern, target) 的学习权重。
     /// 有正向权重就清零；没有就写一条抑制权重（source=suppress），
     /// 抑制也走同一套半衰期衰减，不是永久拉黑。写盘走原有节流。
