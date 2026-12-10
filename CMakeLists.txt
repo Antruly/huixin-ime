@@ -139,6 +139,21 @@ target_compile_options(huixin-retop-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-retop-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 撤销探针：候选上按 Delete 撤会话置顶与全局权重，没权重时改记抑制。
+add_executable(huixin-unlearn-probe
+  tools/unlearn_probe.cpp
+  src/huixin.cpp
+  src/log.cpp
+  src/panel_notify.cpp
+)
+target_link_libraries(huixin-unlearn-probe PRIVATE huixin-core Fcitx5::Core
+                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
+target_compile_definitions(huixin-unlearn-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+target_compile_options(huixin-unlearn-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-unlearn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 全局学习验收工具：--cases，带 --dir 与 --max-entries。
 add_executable(huixin-learn-probe tools/learn_probe.cpp)
 target_link_libraries(huixin-learn-probe PRIVATE huixin-core)

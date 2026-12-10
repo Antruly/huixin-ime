@@ -1147,6 +1147,14 @@ void PinyinSession::rerank() const {
     if (!ranked_.empty() && ranked_.front().retop) {
         mark(ranked_.front().baseIndex, "●");
     }
+    // 按 Delete 撤销过的候选：本次仍显示，但把已有标记换成撤销标记，
+    // 让用户当场看到撤销生效。它不是屏蔽，重打同一个串就恢复。
+    for (std::size_t i = 0; i < order.size(); ++i) {
+        if (ranker_.suppressed(keys_, base_[order[i]].text)) {
+            badges[i] = std::string(kUndoBadge);
+        }
+    }
+
 
     // ranked_ 跟着 cache_ 一起重排，rankScores() 保持与列表同序。
     std::vector<RankedIndex> scores(base_.size());
@@ -1468,6 +1476,22 @@ void PinyinSession::deleteCommitted(std::size_t count) {
     }
     tracker_.noteDelete(count);
     cacheValid_ = false;
+}
+
+bool PinyinSession::unlearn(const std::string &pattern,
+                            const std::string &text) {
+    if (pattern.empty() || text.empty() || !learning_) {
+        return false;
+    }
+    // 先撤会话：置顶、证据与重打门一起清。
+    bool changed = ranker_.unlearn(pattern, text);
+    // 再撤全局；没有正向权重时由学习器改记抑制，抑制同样会衰减。
+    // 钩子只写内存队列，落盘走学习器自己的节流。
+    if (unlearnHook_) {
+        unlearnHook_(pattern, text);
+    }
+    cacheValid_ = false;
+    return changed;
 }
 
 void PinyinSession::expireSession() {

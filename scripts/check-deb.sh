@@ -91,8 +91,8 @@ done
 
 # 3. 七个可执行
 for f in huixin-replay huixin-probe huixin-session-probe \
-         huixin-retop-probe huixin-learn-probe huixin-config-probe \
-         huixin-settings huixin-panel; do
+         huixin-retop-probe huixin-unlearn-probe huixin-learn-probe \
+         huixin-config-probe huixin-settings huixin-panel; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else
