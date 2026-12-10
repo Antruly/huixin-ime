@@ -40,6 +40,17 @@ struct WordForm {
 /// 词首字 → 以它开头的词形。按首字索引，补词只查这里。
 using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
+/// 缩写串下的一个词形。prob 是词库给出的词频；系统词库这一档恒为 0，
+/// 同键内实际按文本升序排。见 buildDictionaries() 的注释。
+struct AbbrevForm {
+    std::string text;
+    float prob = 0.0f;
+};
+
+/// 音节首字母序列 → 词形，如 `yigu` → `yg`、`zhengchang` → `zc`。
+/// 只收 2–4 个汉字、音节数与字数一致的词形；构造时排好，按键路径只查表。
+using AbbrevIndex = std::unordered_map<std::string, std::vector<AbbrevForm>>;
+
 /// 键串里的音节分隔符。用户打 `ji'an` 时撇号只断音节，不进学习键串。
 /// 新增分隔符只改这一处。
 inline constexpr char kKeySeparator = '\'';
@@ -78,6 +89,9 @@ public:
     /// 词首字 → 词形，构造时从词库建一次；上下文补词只查内存。
     const WordIndex &wordIndex() const { return wordIndex_; }
 
+    /// 音节首字母串 → 词形，构造时从词库建一次；简拼补档只查内存。
+    const AbbrevIndex &abbrevIndex() const { return abbrevIndex_; }
+
     /// 加载 <数据目录>/learning/ngram.tsv（user-ngram 导入产物）。
     /// 文件不存在时为空，重排不受影响。
     void loadBigram();
@@ -95,6 +109,7 @@ private:
     std::shared_ptr<const BigramModel> bigram_;
     PinyinOfChar charPinyin_;
     WordIndex wordIndex_;
+    AbbrevIndex abbrevIndex_;
     EmojiTable emoji_;
 };
 
@@ -169,6 +184,11 @@ public:
     /// 词库词形表；把预测单字扩成词时用。空指针时只补单字。
     void setWordIndex(const WordIndex *index) {
         wordIndex_ = index;
+        cacheValid_ = false;
+    }
+    /// 首字母缩写表；简拼串补同键低频词用。空指针时补档关闭。
+    void setAbbrevIndex(const AbbrevIndex *index) {
+        abbrevIndex_ = index;
         cacheValid_ = false;
     }
     /// 全局提位查询，透传给排序器；默认空。
@@ -340,6 +360,7 @@ private:
     std::function<void(std::string_view, std::string_view)> unlearnHook_;
     const PinyinOfChar *charPinyin_ = nullptr;
     const WordIndex *wordIndex_ = nullptr;
+    const AbbrevIndex *abbrevIndex_ = nullptr;
     SessionTracker tracker_;
     const PhraseTable *phrases_ = nullptr;
     std::uint64_t phraseGeneration_ = 0;

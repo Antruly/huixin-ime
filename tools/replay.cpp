@@ -1637,6 +1637,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
     session.setLearningEnabled(true);
     session.setCharPinyin(&core.charPinyin());
     session.setWordIndex(&core.wordIndex());
+    session.setAbbrevIndex(&core.abbrevIndex());
     if (learner) {
         session.setGlobalLookup([&learner](std::string_view pattern,
                                            std::string_view target) {
