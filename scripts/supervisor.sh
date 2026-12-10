@@ -18,9 +18,21 @@ state() { # state <phase> <task> <issue> <branch> <pr> <note>
     "$1" "$2" "$3" "$4" "$5" "$6" "$(date -Is)" >"$STATE"
 }
 
+# 出队只删「这一单」那一行，不删队头。队列随时可能被补单/重排：
+# 正在跑的是 A，队头已经换成 B，按行号删就会把 B 一起删掉、任务凭空消失
+# （b34 被 b35 的失败带走过）。按首字段精确匹配。
+drop_queue_line() { # drop_queue_line <task>
+  local t="$1" tmp
+  [ -s "$QUEUE" ] || return 0
+  tmp=$(mktemp)
+  awk -F'|' -v t="$t" '!done && $1==t {done=1; next} {print}' "$QUEUE" >"$tmp"
+  cat "$tmp" >"$QUEUE"
+  rm -f "$tmp"
+}
+
 fail() { # fail <task> <issue> <subject> <reason> <log>
   local task="$1" issue="$2" subject="$3" reason="$4" log="${5:-}"
-  sed -i '1d' "$QUEUE"
+  drop_queue_line "$task"
   printf '%s\t%s\t%s\t%s\t%s\n' "$task" "$issue" "$subject" "$reason" "$log" >>.cc/failed.txt
   state "failed" "$task" "$issue" "" "" "$reason"
   printf '会心开发中断：%s 失败（%s）。已出队，原因见 .cc/failed.txt。\n' "$task" "$reason"
@@ -42,7 +54,7 @@ fi
 # issue 已关说明这个任务已经做完了（多半是重复入队），不要再烧一轮代理。
 issue_state=$(gh issue view "$issue" -R "$GH_REPO_NAME" --json state -q .state 2>/dev/null || true)
 if [ "$issue_state" = "CLOSED" ]; then
-  sed -i '1d' "$QUEUE"
+  drop_queue_line "$task"
   state "skipped" "$task" "$issue" "" "" "issue 已关闭"
   printf '会心开发跳过：%s 对应的 issue #%s 已关闭，出队不重跑。\n' "$task" "$issue"
   exit 0
@@ -84,7 +96,9 @@ timeout 2700 claude -p "$(cat "$TASKFILE")" \
   --output-format stream-json --verbose >"$log" 2>&1
 set -e
 
-if [ -z "$(git status --porcelain)" ]; then
+# 只认 .cc 之外的改动：任务单、队列、日志都在 .cc 里，主工作区多一份
+# 下一单的未跟踪任务单（driver 入队时会落地）不该被当成「代理干过活」。
+if [ -z "$(git status --porcelain -- . ':(exclude).cc')" ]; then
   git switch -q "$BASE_BRANCH"
   fail "$task" "$issue" "$subject" "代理未产出改动" "$log"
 fi
@@ -106,9 +120,10 @@ for attempt in 1 2 3; do
     # 把半成品留在任务分支上，工作区回干净的 main。
     # 不这样做的话，下一个任务一开跑就撞「工作区有未提交改动」，整条队列卡死。
     git add -A >/dev/null 2>&1 || true
-    # .cc/ 里只有运行态不进库；TEMPLATE 与任务单是仓库内容，失败分支也要留着。
-    git reset -q -- .cc/queue.txt .cc/queue.lock .cc/state.json \
-      .cc/failed.txt .cc/logs .cc/blocked .cc/merged >/dev/null 2>&1 || true
+    # .cc/ 里只有运行态不进库；本单任务单是仓库内容，失败分支也要留着，
+    # 但别人的任务单不许顺带。
+    git reset -q -- .cc >/dev/null 2>&1 || true
+    git add -- ".cc/$task" >/dev/null 2>&1 || true
     git commit -q -m "wip: ${task} 构建失败时的半成品（未完成，勿合）" >/dev/null 2>&1 || true
     git switch -q "$BASE_BRANCH"
     fail "$task" "$issue" "$subject" "构建或交付自检未过（3 轮）" "$build_log"
@@ -135,9 +150,11 @@ msg=$(mktemp)
   grep -E "Built target|Linking" "$build_log" | tail -2 || true
 } >"$msg"
 git add -A
-# .cc/ 里只有运行态不进库；TEMPLATE 与任务单是仓库内容，必须随 PR 提交。
-git reset -q -- .cc/queue.txt .cc/queue.lock .cc/state.json \
-  .cc/failed.txt .cc/logs .cc/blocked .cc/merged
+# .cc/ 里只有运行态不进库；本单任务单是仓库内容，必须随 PR 提交。
+# 先整体 reset 再只加本单那一份：主工作区常留着下一单的任务单，
+# 顺带提交会把它带进别人的 PR（PR #309 就是这么变成空包的）。
+git reset -q -- .cc
+git add -- ".cc/$task" >/dev/null 2>&1 || true
 # 代理可能一条改动都没产出（任务已完成、文件已存在、或它空转）。这时 `git commit`
 # 会以 1 退出，`set -e` 直接把脚本带走，队列行不删、failed.txt 也不写，driver 下一轮
 # 又捞到同一行，成了每两分钟烧一次代理的死循环（#170 就是这么冒出来的重复 PR）。
@@ -202,7 +219,7 @@ body=$(mktemp)
 url=$(gh pr create -R "$GH_REPO_NAME" --base main --head "$branch" \
   --title "$subject" --body-file "$body" 2>/dev/null | tail -1 || true)
 
-sed -i '1d' "$QUEUE"
+drop_queue_line "$task"
 git switch -q "$BASE_BRANCH"
 state "pr-open" "$task" "$issue" "$branch" "${url:-}" "waiting-review"
 
