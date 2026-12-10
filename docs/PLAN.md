@@ -415,14 +415,33 @@ huixin-replay --log ... --mode session --tau 180
 huixin-replay --log ... --mode full --report learning-curve.tsv
 ```
 
-输出：
+输出（样例行，数字随日志增长）：
 
 ```
-commits=2652  top1=0.898  top3=0.982  mrr=0.938  avg_rank=0.121  p99_rank_ms=6.4
-retype=173    retract=16
+commits=2727  top1=0.799  top3=0.950  mrr=0.876  avg_rank=0.496  miss=104
+events=2831  top1_all=0.769  top3_all=0.916  mrr_all=0.843
+avg_rank_located=0.496
+retype=189    retract=17
 ```
 
 > 注意：这是**离线重排**评测，只能说明「同样的候选集，排序对不对」，不能替代真机延迟与体感。真机指标见 6.3。
+
+口径有两套，分母不同：
+
+- **老口径**（`commits=` 行）：分母只含「目标候选定位得到」的事件，miss 不进分母。
+  `top1`、`top3`、`mrr`、`avg_rank` 都按 `commits` 求。拿它和候选表外仍打得出的
+  历史数字对账时用它。
+- **新口径**（`events=` 行）：分母是候选通道的全部事件，`events = commits + miss`，
+  miss 在 `mrr_all` 里记 0。`top1_all`、`top3_all`、`mrr_all` 按 `events` 求；
+  `avg_rank_located` 仍只对定位到的条数求，与老口径的 `avg_rank` 同值。
+  救回一条原本打不出的事件时，分子不变、分母本来就含它，新口径不会因此掉点。
+
+两套都报，是因为它们回答两个问题：老口径看「给得出来的候选排得对不对」，
+新口径看「全部输入里有多少能一次落到前 1 / 前 3」。新口径的达标线见
+`.github/issues/M9.md` 与 issue #53；`--by-keys` 的每个桶同样同时给两套
+（`commits= top1=` 与 `events= top1_all=`），三个桶的 `events` 之和等于总数。
+`--report` 的 TSV 末尾四列 `events / top1_all / top3_all / mrr_all` 是逐行贡献，
+列求和等于统计行里的总数。
 
 ### 6.2 回归集
 
