@@ -273,6 +273,13 @@ private:
     /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
     void injectContext(const std::string &decodeKeys,
                        std::unordered_set<std::string> &seen) const;
+    /// 整串切不出音节时的 2 处编辑修键。结果接在尾部，不占前面的名额。
+    void appendExtraEdits(const std::string &decodeKeys,
+                          std::unordered_set<std::string> &seen) const;
+    /// 整串切不出音节时的宽松兜底：按缺韵母 / 多字母 / 相邻换位切分后
+    /// 再解一遍，结果接在全部合法候选之后。只加候选，不动排序。
+    void appendLoose(const std::string &decodeKeys,
+                     std::unordered_set<std::string> &seen) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;

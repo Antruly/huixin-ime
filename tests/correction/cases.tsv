@@ -16,3 +16,17 @@ shi	shi	baseline
 ni	ni	baseline
 hao	hao	baseline
 zhongguo	zhongguo	baseline
+
+# 宽松切分兜底：串切不成音节，目标文本要出现在候选里且带修正标记
+smde	说明的	contains
+doujais	都就爱上	contains
+duoguimk	多轨模块	contains
+gogntogn	个哦概念图哦功能	contains
+fangjlai	放假来	contains
+dygwei	第一个为	contains
+fabyu	发布于	contains
+
+# 乱敲串：不崩、候选不空
+zxcvbnmq	zxcvbnmq	nonempty
+qqqqqq	qqqqqq	nonempty
+xzhqw	xzhqw	nonempty

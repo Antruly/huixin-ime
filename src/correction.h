@@ -41,8 +41,18 @@ public:
     void setNeighborMap(const std::unordered_map<char, std::string> &map);
 
     /// 最多 3 个修正串，按 typo → swap → delete → insert → neighbor 排。
-    /// 原串是合法拼音且未命中敲错表时返回空。
-    std::vector<CorrectionVariant> variants(std::string_view keys) const;
+    /// twoEdits 时 1 处编辑凑不够再补 2 处编辑，仍只收能严格切分成音节的串。
+    /// 原串是合法拼音且未命中敲错表时返回空。默认只做 1 处编辑。
+    std::vector<CorrectionVariant> variants(std::string_view keys,
+                                            bool twoEdits = false) const;
+
+    /// 把整串切成音节，段间用 ' 连。allowInitial 时声母可单独成段，
+    /// 对应「某音节缺韵母」。切不出返回 false。取最长音节优先的切法。
+    static bool segment(std::string_view keys, bool allowInitial,
+                        std::string &joined);
+
+    /// 同上，但每段还必须是某个规范音节的字面前缀，作为宽松读法的准入。
+    static bool segmentPrefix(std::string_view keys, std::string &joined);
 
     /// 合法串不修正；单键或空串也不修正。
     bool shouldRepair(std::string_view keys) const;
