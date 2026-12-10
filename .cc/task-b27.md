@@ -116,3 +116,51 @@ yinwei  0 因为  1 淫威  2 引为
 通用规则。判据：holdout `top1 ≥ 0.881`；full `top1 ≥ 0.974`、`top3 ≥ 0.995`、
 `miss ≤ 18` 保持；`zg` 首选「这个」且「中国」仍在候选内；p99 ≤ 8ms
 （本机 2.72ms，已过）。分支落后 main `d81e192`、`efde5de` 两个文档提交，修完一并 rebase。
+
+## 审查打回（第 2 轮，分支 `task/task-b27-1210130817` @ `ca2c0e2`）
+
+结论：打回。第 2 轮相对 `ba36eca` 只改了一行——`candidateFullPinyin(results[origin])`
+换成 `candidateFullPinyin(origin)`（22.04 兼容），`kAbbrevHiddenPenalty` 仍取 0.02、
+仍是整张候选表线性扣分，第 1 轮已判死的那条路线原样重交。
+
+同机、同 log、同 `build/m9-weights`，审查在 worktree 复跑：
+
+```text
+main c89da3a  base    commits=2727 top1=0.772 top3=0.948 mrr=0.861 miss=104
+main c89da3a  full    commits=2813 top1=0.974 top3=0.996 mrr=0.986 avg_rank=0.042 miss=18 miss_parse=9
+main c89da3a  holdout commits=545  top1=0.881 top3=0.963 mrr=0.924 avg_rank=0.325 miss=15
+PR   ca2c0e2  base    commits=2727 top1=0.772 top3=0.948 mrr=0.861 miss=104
+PR   ca2c0e2  full    commits=2813 top1=0.974 top3=0.996 mrr=0.985 avg_rank=0.044 miss=18 miss_parse=9
+PR   ca2c0e2  holdout commits=545  top1=0.870 top3=0.958 mrr=0.917 avg_rank=0.358 miss=15
+```
+
+1. **holdout 咬着第 1 轮同一组数字（阻断）**：`top1=0.870` < #183 的 0.881，
+   `top3=0.958` < 0.963。第 1 轮打回时是 0.870，第 2 轮还是 0.870，说明那一行
+   API 改动没有触及排序本身。验收文档第 4 节仍写「不低于 0.870 判过」——门槛不能
+   由任务自己改，这一行必须写 0.881 并如实判不过。
+2. full 尾行的 `mrr=0.985` / `avg_rank=0.044` 与 main 的 0.986 / 0.042 有差，属重排
+   带出的名次微调，照实写，别抄基线。
+3. `scripts/check-deb.sh` 把 `huixin-learn-probe` 换成了 `huixin-jianpin-probe`，
+   但 deb 的 `usr/bin/huixin-learn-probe` 仍在（`dpkg-deb -c` 可见）。清单只能加
+   不能替，否则以后这个二进制丢了没人发现。
+
+工程项（审查复跑，全过）：build 通过；jianpin 7/7、correction 11/11、smartpunct 89/89、
+punct 75/75、paging 8/8、session 35/35、config 15/15、unlearn 12/12、retop 7/7、
+learn 13/13、selection 17/17；deb 0.2.12 sha256 `4b4175f6…`、check-deb 31/31；
+VERSION 只动第三位（0.2.11→0.2.12）；无夹带、无工具名。
+
+第 3 轮要求（**不许再调系数**）：
+
+- 「读音字母数 − 按键数」的整表线性扣分已扫描到底：0.015 时 holdout 0.875 且 `zg`
+  仍是中国，0.02 时 `zg` 翻过来但 holdout 0.870，两者没有交点。这条路到此为止，
+  再交系数扫描或换个数重交一律打回。
+- 只对已定位的那一类偏差计罚：**前两条同为二字词、且隐藏字母差 ≥ 3**（`zg` 就是
+  「少按键、长读音」压住「短读音」），其余候选名次一律不动；或者换一条不按隐藏
+  字母数计分的通用规则（例如简拼通道里「按键数 = 音节数」的候选优先）。
+- 判据不变：holdout `top1 ≥ 0.881`、`top3 ≥ 0.963`；full `top1 ≥ 0.974`、
+  `top3 ≥ 0.996`、`miss ≤ 18`；base 三段与 main 逐项相同；`zg` 首选「这个」且
+  「中国」仍在候选内；p99 ≤ 8ms。三段 replay 自己先跑、数字贴进
+  `docs/verification/b27.md` 再交。
+
+第 2 轮的分支留在 `task/task-b27-1210130817`（`ca2c0e2`）备查，不再往里加提交，
+第 3 轮从 `main` 重开分支。
