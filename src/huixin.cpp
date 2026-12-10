@@ -189,10 +189,10 @@ public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
                         fcitx::Text text, bool correction,
                         const std::string &badge, std::size_t pageSize,
-                        bool assoc = false)
+                        bool assoc = false, bool smart = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
-          assoc_(assoc) {
+          assoc_(assoc), smart_(smart) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
         // 前 5 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
         // `1. ` 不一致，但和带标记的候选同一套样式；数字键只到 5，
@@ -210,6 +210,10 @@ public:
             engine_->commitAssoc(inputContext, state_, index_);
             return;
         }
+        if (smart_) {
+            engine_->commitSmartCandidate(inputContext, state_, index_);
+            return;
+        }
         engine_->commitCandidate(inputContext, state_, index_);
     }
 
@@ -222,6 +226,7 @@ private:
     std::size_t index_;
     bool correction_;
     bool assoc_;
+    bool smart_;
 };
 
 } // namespace
@@ -245,6 +250,8 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
     // 上下文补词要判定读音，单字表与词形表在 PinyinCore 构造时已建好。
     session_->setCharPinyin(&core->charPinyin());
     session_->setWordIndex(&core->wordIndex());
+    // 空闲计时从构造这一刻起算，首个 `↑` 不必等满 3 s。
+    smart.noteAction(std::chrono::steady_clock::now());
 }
 
 void State::resetLogState() {
@@ -524,6 +531,13 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     state->assocPrev.clear();
     state->assocSeq = 0;
     state->assocHops = 0;
+    // 备用模式随失焦退回，定时器一并放开。
+    state->smart.reset();
+    state->smartMainPage = 0;
+    state->smartMainKeys.clear();
+    if (state->smartTimer) {
+        state->smartTimer.reset();
+    }
     inputContext->inputPanel().reset();
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
@@ -683,8 +697,86 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     updateUI(inputContext);
 }
 
-bool Engine::startAssoc(fcitx::InputContext *inputContext, State *state,
-                        const std::string &text,
+void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
+                                  State *state, std::size_t index) {
+    // 备用集与主候选同一行：选中路径照 commitCandidate，只换文本来源。
+    auto *session = state->session();
+    const auto &words = state->smart.words();
+    if (index >= words.size()) {
+        return;
+    }
+    const std::string text = words[index].text;
+    // 选完就回主候选，下一次输入仍是默认视图。
+    state->smart.leave();
+    state->assocActive = false;
+
+    const std::string keys = session->keys();
+    const std::string pinyin = session->preedit();
+    const bool logging = eventLog_.enabled() && loggable(inputContext);
+    std::vector<std::string> top;
+    if (logging) {
+        for (const auto &candidate : session->candidates()) {
+            if (top.size() >= 9) {
+                break;
+            }
+            top.push_back(candidate.text);
+        }
+    }
+
+    // 主候选里已有的词仍走会话选择，保留分次选择语义。
+    const auto &main = session->candidates();
+    for (std::size_t i = 0; i < main.size(); ++i) {
+        if (main[i].text == text) {
+            // 备用集里选中的是主候选的同一条：直接复用原路径，
+            // 日志、学习、置顶与联想一并照常。
+            commitCandidate(inputContext, state, i);
+            return;
+        }
+    }
+
+    // 主候选没有这条：整段上屏。缓冲随之清空，日志 origin 记 smart。
+    session->clear();
+    inputContext->commitString(text);
+    appendContextTail(state, text);
+    if (loggable(inputContext)) {
+        // 备用集里选中就是一次选择：条数按「备用集位置 + 1」记，
+        // 位置不是第 1 时才挂待定选择，与主候选的数字键同一口径。
+        SelectionInfo info;
+        info.count = main.size() + index + 1;
+        info.index = index + 1;
+        session->tracker().noteCommit(text, keys, SourceKind::Full, &info);
+    }
+    if (logging && !text.empty()) {
+        // 多词候选的整串也按一次上屏记：index 用备用集里的位置。
+        logCommit(inputContext, state, static_cast<std::int64_t>(index), text,
+                  keys, pinyin, top, false, false, "smart");
+    }
+    if (learner_ && loggable(inputContext)) {
+        // 待定选择当场结算：备用集里的选择不该等到下一次上屏。
+        state->session()->tracker().settlePendingSelections(true);
+        for (const auto &selection :
+             state->session()->tracker().takeCleanSelections()) {
+            WeakSelection weak;
+            weak.pattern = selection.pattern;
+            weak.target = selection.target;
+            weak.session = selection.session;
+            learner_->noteSelection(weak);
+        }
+        learner_->noteCommit();
+    }
+    state->composing = false;
+    const std::string previous = state->assocPrev;
+    if (!text.empty()) {
+        pushAssocPair(state, text);
+    }
+    state->assocHops = 0;
+    if (startAssoc(inputContext, state, text, previous)) {
+        return;
+    }
+    updateUI(inputContext);
+}
+
+bool Engine::startAssoc(fcitx::InputContext *inputContext, State *state,                        const std::string &text,
                         const std::string &previous) {
     // 联想只在明文框、缓冲为空、开关打开时出现。
     if (!config_.Assoc.value() || !loggable(inputContext) || text.empty()) {
@@ -799,6 +891,35 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
     }
 
     if (!session->empty()) {
+        // 备用模式：同一份候选行换成备用集，preedit 末尾标 `·备`。
+        // 备用集不拆页，数字键与点击都按这份列表取。
+        if (state->smart.active() && !state->smart.words().empty()) {
+            const auto preedit = session->preedit();
+            if (!preedit.empty()) {
+                fcitx::Text text(preedit);
+                text.append(std::string(kSmartPreeditMark));
+                panel.setPreedit(text);
+                panel.setClientPreedit(text);
+            }
+            const auto &words = state->smart.words();
+            const std::size_t size = words.size();
+            auto list = std::make_unique<fcitx::CommonCandidateList>();
+            list->setPageSize(static_cast<int>(size));
+            list->setSelectionKey(selectionKeys());
+            for (std::size_t i = 0; i < size; ++i) {
+                list->append<HuixinCandidateWord>(
+                    this, state, i, fcitx::Text(words[i].text), false,
+                    std::string(kSmartBadge), size, false, true);
+            }
+            list->setGlobalCursorIndex(0);
+            panel.setCandidateList(std::move(list));
+            inputContext->updatePreedit();
+            inputContext->updateUserInterface(
+                fcitx::UserInterfaceComponent::InputPanel);
+            return;
+        }
+        // 主候选重建后回到第一页，备用模式的翻页判定跟着复位。
+        state->smartMainPage = 0;
         const auto preedit = session->preedit();
         if (!preedit.empty()) {
             const fcitx::Text text(preedit);
@@ -825,6 +946,87 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
 
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
+}
+
+void Engine::configureSmart(State *state, bool allowed) {
+    // 密码框等场景整组关掉：没有学习来源，备用集只剩同键词形，
+    // 那也够不上「你可能要打的词」。
+    if (!allowed) {
+        state->smart.setLearningEnabled(false);
+        state->smart.setSources(SmartSources{});
+        state->smart.leave();
+        return;
+    }
+    SmartSources sources;
+    // 学过的目标与权重：只查内存表，与候选补齐、提位同一套接口。
+    sources.learned = [this](std::string_view pattern) {
+        if (!learner_ || !learner_->enabled()) {
+            return std::vector<std::string>();
+        }
+        return learner_->targets(pattern);
+    };
+    sources.weight = [this](std::string_view pattern,
+                            std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return 0.0;
+        }
+        const auto record = learner_->find(std::string(pattern),
+                                           std::string(target));
+        return record ? std::min(1.0, record->w) : 0.0;
+    };
+    // 会话说置顶：重打置顶仍在有效期内，备用集里第 1 条给它。
+    sources.retop = [state](std::string_view pattern) {
+        return state->session()->ranker().retopTarget(std::string(pattern));
+    };
+    // 上文后词：来自本进程的 ngram 模型，只读内存。
+    const BigramModel *bigram = core_.bigram();
+    if (bigram != nullptr) {
+        sources.predict = [bigram](std::string_view previous) {
+            std::vector<NextWord> rows;
+            for (const auto &[word, count] : bigram->next(previous, 12)) {
+                rows.push_back(NextWord{word, count});
+            }
+            return rows;
+        };
+    }
+    sources.forms = [this](std::string_view keys) {
+        return dictionaryForms(*core_.ime(), keys);
+    };
+    sources.frequency = [this](std::string_view word) {
+        return languageModelFrequency(*core_.ime(), word);
+    };
+    // 上下文词只收打得出来的：与候选组装同一口径，逐字查读音表。
+    // 简拼串在这里过不了（`zg` 不是合法拼音），交给同键词形那一路。
+    const PinyinOfChar *charPinyin = &core_.charPinyin();
+    sources.compatible = [charPinyin](std::string_view word,
+                                      std::string_view keys) {
+        return textConsumesKeys(word, keys, *charPinyin);
+    };
+    state->smart.setLearningEnabled(true);
+    state->smart.setSources(std::move(sources));
+}
+
+void Engine::scheduleSmartTimer(State *state,
+                                fcitx::InputContext *inputContext) {
+    if (!state->smart.active() || state->smartTimer || !instance_) {
+        return;
+    }
+    // 10 s 到期退回主候选：只改界面，键不经手。事件源自己拿着，
+    // 回调里自毁；输入框跟着 watch 引用走，失焦后不再碰它。
+    auto ref = inputContext->watch();
+    state->smartTimer = instance_->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, fcitx::now(CLOCK_MONOTONIC) + 10000000, 1000000,
+        [this, state, ref](fcitx::EventSourceTime *, std::uint64_t) {
+            state->smartTimer.reset();
+            fcitx::InputContext *inputContext = ref.get();
+            if (inputContext == nullptr) {
+                return true;
+            }
+            if (state->smart.tick(std::chrono::steady_clock::now())) {
+                updateUI(inputContext);
+            }
+            return true;
+        });
 }
 
 void Engine::keyEvent(const fcitx::InputMethodEntry &,
@@ -876,6 +1078,14 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 密码框什么都不记，学习也关掉。
     const bool canLog = loggable(inputContext);
     session->setLearningEnabled(canLog);
+    // 备用集的来源：一律只查内存，密码框整组关掉。
+    // 来源钩子只随输入框配一次，之后每键不重建；学习器开关由钩子内部现查。
+    if (!canLog) {
+        configureSmart(state, false);
+    } else if (!state->smartConfigured) {
+        configureSmart(state, true);
+        state->smartConfigured = true;
+    }
     // 短语：按键路径上只 stat 一次，不读盘。文件真变了就把读盘
     // 放到事件循环里做一个 defer，按键这一趟不碰文件。
     // 密码框不刷新、不匹配，连 stat 都不做。
@@ -947,6 +1157,76 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
+        return;
+    }
+
+    // 备用模式：数字键与空格直接选备用集里那一条（候选对象带 smart 标记，
+    // select 走 commitSmartCandidate）；其余键先退回主候选，再走原逻辑。
+    // ↑ / ↓ 由下面的分支单独接管。
+    const bool upKey = key.check(FcitxKey_Up);
+    const bool downKey = key.check(FcitxKey_Down);
+    if (state->smart.active() && !upKey && !downKey) {
+        auto smartList = inputContext->inputPanel().candidateList();
+        const int smartIndex = selectionIndex(key);
+        if (smartIndex >= 0 && smartList && !smartList->empty() &&
+            smartIndex < smartList->size()) {
+            smartList->candidate(smartIndex).select(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (key.check(FcitxKey_space) && smartList && !smartList->empty()) {
+            int cursor = smartList->cursorIndex();
+            if (cursor < 0 || cursor >= smartList->size()) {
+                cursor = 0;
+            }
+            smartList->candidate(cursor).select(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        state->smart.leave();
+        if (state->smartTimer) {
+            state->smartTimer.reset();
+        }
+        updateUI(inputContext);
+    }
+    // 10 s 到期退回：下次按键时补一次判定，定时器不在也能兜住。
+    if (state->smart.tick(now)) {
+        if (state->smartTimer) {
+            state->smartTimer.reset();
+        }
+        updateUI(inputContext);
+    }
+    // 翻页位置：列表每键重建，这里只记自己的键串与页码。
+    if (!session->empty() && session->keys() != state->smartMainKeys) {
+        state->smartMainKeys = session->keys();
+        state->smartMainPage = 0;
+    }
+    // 键在动就算一次动作，3 s 空闲从最后一次按键起算。
+    if (!upKey && !downKey) {
+        state->smart.noteAction(now);
+    }
+    // `↑` / `↓`：只在组句分支里接管；非组句照常交给应用。
+    // 空闲判定要用「这一键之前」的上次动作时间，所以先判键再记动作。
+    if (!session->empty() && (upKey || downKey)) {
+        if (upKey) {
+            SmartInput input;
+            input.keys = session->keys();
+            for (const auto &candidate : session->candidates()) {
+                input.main.push_back(candidate.text);
+            }
+            input.context = session->tracker().contextText();
+            input.paged = state->smartMainPage > 0;
+            state->smart.handleUp(input, now);
+            scheduleSmartTimer(state, inputContext);
+        } else {
+            state->smart.handleDown();
+            if (state->smartTimer) {
+                state->smartTimer.reset();
+            }
+        }
+        state->smart.noteAction(now);
+        updateUI(inputContext);
+        keyEvent.filterAndAccept();
         return;
     }
 
@@ -1176,6 +1456,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                         inputContext->updateUserInterface(
                             fcitx::UserInterfaceComponent::InputPanel);
                     }
+                    // 翻页位置自己记：列表对象随面板重建，下一页就没了。
+                    const int page = pageable->currentPage();
+                    state->smartMainPage = page > 0 ? page : 0;
                     keyEvent.filterAndAccept();
                     return;
                 }

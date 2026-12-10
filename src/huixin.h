@@ -7,6 +7,7 @@
 #include "phrase_table.h"
 #include "pinyin_core.h"
 #include "punctuation.h"
+#include "smartset.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx/inputcontextproperty.h>
@@ -72,13 +73,25 @@ public:
     std::string assocCtx;
     /// 当前联想候选，按顺序；数字键与点击都从这里取。
     std::vector<std::string> assocWords;
-    /// 会话内前后词对，进会话历史，不落盘。
+    /// 本会话前后词对，进会话历史，不落盘。
     std::vector<SessionBigram> assocHistory;
     /// 上一次上屏的文本，用来攒会话词对。
     std::string assocPrev;
     std::uint64_t assocSeq = 0;
     /// 本次上屏已经链式联想了几跳。
     std::size_t assocHops = 0;
+
+    // ---- 备用候选集：`↑` 切到「你可能要打的词」 ----
+    /// 备用模式状态机，模式、缓存与时间戳都在这。时间由引擎传入。
+    SmartController smart;
+    /// 主候选翻到的页。面板每键重建，翻页位置只能自己记。
+    int smartMainPage = 0;
+    /// 记页位置对应的按键串；换串就回到第一页。
+    std::string smartMainKeys;
+    /// 来源钩子是否已按本输入框接过；密码框关掉后不再重接。
+    bool smartConfigured = false;
+    /// 10 s 超时的定时器，备用模式时挂着，退回时放开。
+    std::unique_ptr<fcitx::EventSourceTime> smartTimer;
 
     // ---- 全局学习用的会话边界 ----
     std::string learnApp;
@@ -117,8 +130,19 @@ public:
     void commitAssoc(fcitx::InputContext *inputContext, State *state,
                      std::size_t index);
 
+    /// 备用集里的候选被选中：文本取备用集那一条。
+    /// 主候选里已有的词仍走会话分次选择，其余整段上屏。
+    void commitSmartCandidate(fcitx::InputContext *inputContext, State *state,
+                              std::size_t index);
+
 private:
     void updateUI(fcitx::InputContext *inputContext);
+
+    /// 备用集的只读数据源。按键路径只查内存，空钩子表示来源关闭。
+    void configureSmart(State *state, bool allowed);
+
+    /// 备用模式挂 10 s 退出的定时器；已挂或不在备用模式时不动。
+    void scheduleSmartTimer(State *state, fcitx::InputContext *inputContext);
 
     /// 上屏完成后查联想，有候选就把它设成当前面板并返回 true。
     /// 配置关、密码框、表里没有候选都返回 false。

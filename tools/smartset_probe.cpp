@@ -1,0 +1,206 @@
+// huixin-smartset-probe：备用候选集的离线断言。
+// 直接驱动 SmartController，用虚拟时间推进空闲与超时，不建 InputContext、
+// 不睡真实时间。主候选来自真实拼音会话，词形与词频来自内存词库与语言模型；
+// 学过的目标用钩子模拟，全局学习用临时目录里的学习器验证。
+// 逐行打印 `smart: ... ok=0|1`，末行 total=<n> pass=<n> fail=<n>。
+// 退出码：0 全过，1 有失败，3 词库不可用。
+
+#include "../src/global_learner.h"
+#include "../src/pinyin_core.h"
+#include "../src/smartset.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+int gTotal = 0;
+int gFailures = 0;
+
+bool report(const std::string &line, bool ok) {
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("%s ok=%d\n", line.c_str(), ok ? 1 : 0);
+    return ok;
+}
+
+std::string flag(bool value) { return value ? "1" : "0"; }
+
+bool smartContains(const huixin::SmartController &smart,
+                   const std::string &text) {
+    return std::any_of(smart.words().begin(), smart.words().end(),
+                       [&text](const huixin::SmartWord &word) {
+                           return word.text == text;
+                       });
+}
+
+/// 真实会话 × 内存学习/词形来源。学习者钩子给一条「吉安」。
+huixin::SmartSources realSources(huixin::PinyinCore &core,
+                                 huixin::PinyinSession &session) {
+    huixin::SmartSources sources;
+    sources.learned = [](std::string_view pattern) {
+        return pattern == "jian" ? std::vector<std::string>{"吉安"}
+                                 : std::vector<std::string>();
+    };
+    sources.weight = [](std::string_view pattern, std::string_view target) {
+        return pattern == "jian" && target == "吉安" ? 1.0 : 0.0;
+    };
+    sources.retop = [](std::string_view) { return std::string(); };
+    sources.forms = [&core](std::string_view keys) {
+        return huixin::dictionaryForms(*core.ime(), keys);
+    };
+    sources.frequency = [&core](std::string_view word) {
+        return huixin::languageModelFrequency(*core.ime(), word);
+    };
+    const huixin::PinyinOfChar *chars = &core.charPinyin();
+    sources.compatible = [chars](std::string_view word,
+                                 std::string_view keys) {
+        return huixin::textConsumesKeys(word, keys, *chars);
+    };
+    (void)session;
+    return sources;
+}
+
+huixin::SmartInput inputFor(huixin::PinyinSession &session) {
+    huixin::SmartInput input;
+    input.keys = session.keys();
+    for (const auto &candidate : session.candidates()) {
+        input.main.push_back(candidate.text);
+    }
+    input.context = session.tracker().contextText();
+    input.paged = false;
+    return input;
+}
+
+} // namespace
+
+int main() {
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        std::fprintf(stderr, "词库或语言模型不可用\n");
+        return 3;
+    }
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    session.setLearningEnabled(true);
+    const bool typed = session.type("jian");
+    const std::string keys =
+        typed ? session.keys() : std::string("jian");
+
+    // 虚拟时间：起点固定，各断言自己推进。
+    using Clock = std::chrono::steady_clock;
+    const Clock::time_point t0 = Clock::time_point{};
+
+    huixin::SmartController smart;
+    smart.setLearningEnabled(true);
+    smart.setSources(realSources(core, session));
+    smart.noteAction(t0);
+
+    const huixin::SmartInput input = inputFor(session);
+
+    // 1. 空闲 3.5 s 且备用集非空：进备用模式。
+    const bool upIdle = smart.handleUp(input, t0 + std::chrono::milliseconds(3500));
+    report("smart: keys=" + keys + " idle=3500 set=" + flag(smart.active()) +
+               " size=" + std::to_string(smart.words().size()),
+           upIdle && smart.active() && !smart.words().empty());
+
+    // 2. 备用集里有学过但主候选没有的「吉安」。
+    report("smart: keys=" + keys +
+               " set=" + flag(smart.active()) +
+               " contains=吉安",
+           smart.active() && smartContains(smart, "吉安"));
+
+    // 3. 已在备用时再按 ↑ 无操作；按 ↓ 回主候选（back 是退回后的模式位）。
+    const bool upAgain = smart.handleUp(input, t0 + std::chrono::milliseconds(3600));
+    const bool stillSmart = smart.active();
+    const bool downOk = smart.handleDown();
+    const bool backMain = !smart.active();
+    report("smart: keys=" + keys + " up=" + flag(upAgain && stillSmart) +
+               " back=" + flag(!backMain),
+           upAgain && stillSmart && downOk && backMain);
+
+    // 4. 重新空闲 3.5 s 进入后，再空闲 10.5 s：自动退回。
+    smart.noteAction(t0 + std::chrono::milliseconds(4000));
+    smart.handleUp(input, t0 + std::chrono::milliseconds(7500));
+    const bool entered = smart.active();
+    smart.tick(t0 + std::chrono::milliseconds(18000));
+    report("smart: keys=" + keys + " timeout=10500 set=" +
+               flag(smart.active()),
+           entered && !smart.active());
+
+    // 5. 备用集为空：不硬凑，不进备用模式。
+    huixin::SmartController empty;
+    empty.noteAction(t0);
+    (void)empty.handleUp(input, t0 + std::chrono::milliseconds(3500));
+    const std::size_t emptySize = empty.words().size();
+    report("smart: keys=" + keys + " set_empty=" + flag(emptySize == 0) +
+               " mode=" + flag(empty.active()),
+           emptySize == 0 && !empty.active());
+
+    // 6. 选中备用集第 1 条后，经学习器入表；同串再查得到。
+    const std::filesystem::path work =
+        std::filesystem::temp_directory_path() / "huixin-smartset-probe";
+    std::filesystem::remove_all(work);
+    std::string picked;
+    {
+        huixin::SmartController picker;
+        picker.setLearningEnabled(true);
+        picker.setSources(realSources(core, session));
+        picker.noteAction(t0);
+        picker.handleUp(input, t0 + std::chrono::milliseconds(3500));
+        if (!picker.words().empty()) {
+            picked = picker.words().front().text;
+        }
+        picker.leave();
+    }
+    bool learned = false;
+    if (!picked.empty()) {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = work.string();
+        huixin::GlobalLearner learner(config);
+        huixin::WeakSelection selection;
+        selection.pattern = keys;
+        selection.target = picked;
+        selection.session = 1;
+        learner.noteSelection(selection);
+        learner.flush();
+        learned = learner.find(keys, picked).has_value();
+    }
+    report("smart: pick=" + flag(!picked.empty()) + " learned=" +
+               flag(learned),
+           !picked.empty() && learned);
+
+    // 7. 条数自适应：不补齐到页大小，只放真实来源的词。
+    // 每条备用词都必须主候选里没有，才算没硬凑。
+    const std::size_t sizeMain = input.main.size();
+    const auto built = smart.buildSet(input);
+    const std::size_t sizeSmart = built.size();
+    bool allNew = true;
+    for (const auto &word : built) {
+        if (std::find(input.main.begin(), input.main.end(), word.text) !=
+            input.main.end()) {
+            allNew = false;
+            break;
+        }
+    }
+    const std::size_t pageSize = static_cast<std::size_t>(session.pageSize());
+    const bool forced = sizeSmart > huixin::kSmartMaxWords ||
+                        (sizeSmart == pageSize && !allNew);
+    report("smart: adaptive size_main=" + std::to_string(sizeMain) +
+               " size_smart=" + std::to_string(sizeSmart) +
+               " forced=" + flag(forced),
+           sizeMain > 0 && sizeSmart > 0 && allNew && !forced);
+
+    std::filesystem::remove_all(work);
+    const int passed = gTotal - gFailures;
+    std::printf("total=%d pass=%d fail=%d\n", gTotal, passed, gFailures);
+    return gFailures == 0 ? 0 : 1;
+}

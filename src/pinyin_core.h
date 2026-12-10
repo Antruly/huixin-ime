@@ -48,6 +48,11 @@ inline constexpr char kKeySeparator = '\'';
 /// 只给权重表的读写与检索用；切分、缓冲、退格仍保留用户敲的原样。
 std::string stripKeySeparators(std::string_view keys);
 
+/// 词能否按当前按键串打出来：逐字查读音，每个音节至少吃一键、键正好分完。
+/// 与候选组装、上下文补词同一口径。给备用集的上下文词做兼容判定。
+bool textConsumesKeys(std::string_view text, std::string_view keys,
+                      const PinyinOfChar &chars);
+
 /// 词库与语言模型全进程只加载一次，可被多个会话共享。
 class PinyinCore {
 public:
