@@ -79,6 +79,19 @@ constexpr std::size_t kMaxRepairableKeys = 16;
 /// originIndex_ 里表示「这条来自修正串，不对应原始缓冲的候选」。
 constexpr std::size_t kCorrectionItem = static_cast<std::size_t>(-1);
 
+/// 宽松兜底：原串按缺韵母切分后解码取这么多条。
+/// 声母全缺的串要往下翻几十条才见目标。
+constexpr std::size_t kLooseSeedCandidates = 48;
+
+/// 宽松兜底：修键变体每个只取前几条，主要给原串兜底留位置。
+constexpr std::size_t kLooseVariantCandidates = 3;
+
+/// 宽松兜底一次最多再解几个修键变体。
+constexpr std::size_t kMaxLooseVariants = 3;
+
+/// 宽松兜底解码用的 n-best。缺声母的切分要多给一些路径才够。
+constexpr std::size_t kLooseNBest = 50;
+
 /// originIndex_ 里表示「这条来自用户短语表」。
 constexpr std::size_t kPhraseItem = static_cast<std::size_t>(-2);
 
@@ -821,9 +834,11 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         const std::string decodeKeys = converts() ? converted_ : keys_;
 
         // 合法串不修；只有不合法或命中敲错表才进修键。
+        // 2 处编辑只在学习/纠错开启的路径上补，关掉学习的回放与 main 一致。
         if (corrector_ && decodeKeys.size() <= kMaxRepairableKeys &&
             corrector_->shouldRepair(decodeKeys)) {
-            for (const auto &variant : corrector_->variants(decodeKeys)) {
+            for (const auto &variant :
+                 corrector_->variants(decodeKeys, learning_)) {
                 variants_.push_back(variant);
                 if (variants_.size() >= kMaxDecodedVariants) {
                     break;
@@ -1030,6 +1045,12 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         if (!whole.empty()) {
             insertWhole(whole);
+        }
+        // 整串切不出音节时的宽松兜底，接在所有合法候选之后。
+        // 合法串不进这里，baseline 的逐条一致不受影响。
+        if (corrector_ && !decodeKeys.empty() &&
+            !Corrector::isValidPinyin(decodeKeys)) {
+            appendLoose(decodeKeys, seen);
         }
     }
     return cache_;
@@ -1323,6 +1344,93 @@ void PinyinSession::injectContext(
     }
     cache_.insert(cache_.begin(), front.begin(), front.end());
     originIndex_.insert(originIndex_.begin(), origin.begin(), origin.end());
+}
+
+void PinyinSession::appendLoose(const std::string &decodeKeys,
+                                std::unordered_set<std::string> &seen) const {
+    if (!learning_ || !scratch_ || decodeKeys.empty()) {
+        return;
+    }
+    // 现有候选全部进 seen，宽松候选只补新文本。
+    for (const auto &candidate : cache_) {
+        seen.insert(candidate.text);
+    }
+
+    // 先切原串，再切修键变体。原串最贴用户的按键，名额给得多。
+    // 准入：每个敲入段都得是某个规范音节的字面前缀，切不齐就不猜。
+    std::vector<CorrectionVariant> loose;
+    std::string joined;
+    if (!Corrector::segmentPrefix(decodeKeys, joined) ||
+        joined == decodeKeys) {
+        return;
+    }
+    // 两段以内多半是打一半的缩写（yg、yig），猜出来噪声大。
+    std::size_t segments = 1;
+    for (const char c : joined) {
+        if (c == '\'') {
+            ++segments;
+        }
+    }
+    if (segments < 3) {
+        return;
+    }
+    loose.push_back({std::move(joined), CorrectionRule::Insert});
+    if (corrector_) {
+        for (const auto &variant :
+             corrector_->variants(decodeKeys, learning_)) {
+            if (loose.size() > kMaxLooseVariants) {
+                break;
+            }
+            std::string pieces;
+            if (!Corrector::segment(variant.keys, false, pieces) ||
+                pieces == variant.keys) {
+                continue;
+            }
+            const bool duplicate =
+                std::any_of(loose.begin(), loose.end(),
+                            [&pieces](const CorrectionVariant &existing) {
+                                return existing.keys == pieces;
+                            });
+            if (!duplicate) {
+                loose.push_back({std::move(pieces), variant.rule});
+            }
+        }
+    }
+    if (loose.empty()) {
+        return;
+    }
+
+    // 直接走解码器：候选数按 n-best 传参，不动 ime 的全局设置，
+    // 否则同一 IME 上的其他会话缓冲会被清空。
+    const auto *decoder = ime_ ? ime_->decoder() : nullptr;
+    const auto *model = ime_ ? ime_->model() : nullptr;
+    if (!decoder || !model) {
+        return;
+    }
+    libime::Lattice lattice;
+    const libime::State begin = model->beginState();
+    for (std::size_t i = 0; i < loose.size(); ++i) {
+        const std::size_t take =
+            i == 0 ? kLooseSeedCandidates : kLooseVariantCandidates;
+        const auto graph = libime::PinyinEncoder::parseUserPinyin(
+            loose[i].keys, ime_->fuzzyFlags());
+        lattice.clear();
+        decoder->decode(lattice, graph, kLooseNBest, begin);
+        std::size_t added = 0;
+        for (std::size_t j = 0;
+             j < lattice.sentenceSize() && added < take; ++j) {
+            const auto &result = lattice.sentence(j);
+            std::string text = result.toString();
+            if (!seen.insert(text).second) {
+                continue;
+            }
+            cache_.push_back(Candidate{std::move(text), true,
+                                       result.size() > 1,
+                                       ruleName(loose[i].rule), keys_, {}});
+            originIndex_.push_back(kCorrectionItem);
+            ++added;
+        }
+    }
 }
 
 bool PinyinSession::decodesTarget(std::string_view target) const {
