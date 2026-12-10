@@ -1160,6 +1160,26 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
 
+    // Ctrl+Shift+Z：回滚最近一条学习。缓冲非空一律不拦，组句中的撤销
+    // 组合仍归应用。只在真弹出一层时吞键，栈空就照常交给应用。
+    const auto keyStates = key.states();
+    if (session->empty() && loggable(inputContext) && learner_ &&
+        learner_->enabled() &&
+        keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        keyStates.testAny(fcitx::KeyState::Shift) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super) &&
+        (key.sym() == FcitxKey_Z || key.sym() == FcitxKey_z)) {
+        const auto undone = learner_->undoLast();
+        if (undone.found) {
+            FCITX_DEBUG() << "huixin: 撤销学习 " << undone.pattern << " → "
+                          << undone.target
+                          << (undone.removed ? "（条目移除）" : "（权重回滚）");
+            keyEvent.filterAndAccept();
+            return;
+        }
+    }
+
     // 备用模式：数字键与空格直接选备用集里那一条（候选对象带 smart 标记，
     // select 走 commitSmartCandidate）；其余键先退回主候选，再走原逻辑。
     // ↑ / ↓ 由下面的分支单独接管。

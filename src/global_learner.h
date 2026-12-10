@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -73,6 +74,17 @@ struct UnlearnResult {
     bool suppressed = false;
 };
 
+/// 回滚最近一条学习的结果。栈空时 found=false，内存与盘都不动。
+struct UndoResult {
+    bool found = false;
+    std::string pattern;
+    std::string target;
+    /// 回滚前这条本不存在，恢复时把条目整个删掉。
+    bool removed = false;
+    /// 恢复后的权重；条目被删时为 0。
+    double w = 0.0;
+};
+
 /// 可注入时钟；probe 用虚拟时间。
 using SystemClock = std::function<std::chrono::system_clock::time_point()>;
 
@@ -120,6 +132,9 @@ public:
     bool reload();
     /// 删掉单条并立即刷盘；不存在返回 false。
     bool undo(const std::string &pattern, const std::string &target);
+    /// 回滚最近一条学习（选择 / 拼装 / 会话结算 / 撤销抑制），一步一层。
+    /// 栈深上限 kUndoDepth，超出丢最旧的。栈空返回 found=false，不写盘。
+    UndoResult undoLast();
     /// 半衰期衰减：w *= 0.5 ^ (Δdays / halfLife)。
     void decay(std::chrono::system_clock::time_point now);
     /// 条目数（w > 0 的条数）。
@@ -173,6 +188,18 @@ private:
         bool hasSession = false;
     };
 
+    /// 一次修改前该 key 的旧状态。正向表与抑制表各存一份原值。
+    /// 只放内存，不落盘。
+    struct Snapshot {
+        std::string key;
+        std::string pattern;
+        std::string target;
+        bool existed = false;
+        Entry entry;
+        bool hadSuppress = false;
+        Entry suppress;
+    };
+
     std::chrono::system_clock::time_point currentTime() const;
     void startThread();
     void stopThread();
@@ -186,6 +213,11 @@ private:
     void rebuildIndexLocked();
     void requestWriteLocked();
     bool hasRowsLocked() const;
+    /// 改表之前调用：把该 key 的旧正向条目与旧抑制条目压栈。
+    void pushSnapshotLocked(const std::string &key,
+                            const std::string &pattern,
+                            const std::string &target);
+    static constexpr std::size_t kUndoDepth = 32;
 
     LearnConfig config_;
     SystemClock now_;
@@ -199,6 +231,8 @@ private:
     std::unordered_map<std::string, Entry> suppress_;
     /// pattern → 该 pattern 下的条目 key，按 w 降序。载入与增删后重建，查询只读。
     std::unordered_map<std::string, std::vector<std::string>> byPattern_;
+    /// 最近若干次改表的旧状态，undoLast 从尾部弹。只放内存。
+    std::deque<Snapshot> history_;
     std::size_t commits_ = 0;
     bool dirty_ = false;
     bool writing_ = false;
