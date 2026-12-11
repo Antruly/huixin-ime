@@ -7,6 +7,16 @@ REPO="${HUIXIN_REPO:-$HOME/dev/huixin-ime}"
 PR="${1:?pr}"
 cd "$REPO" || exit 0
 
+# 过审标记：只有审查侧贴过结论并加上该标签的 PR 才允许合并。
+# CI 绿不等于过审；打回的 PR 不带标签，这里一直跳过。
+REVIEW_LABEL="${HUIXIN_REVIEW_LABEL:-review-passed}"
+reviewed=$(gh pr view "$PR" --json labels \
+  --jq "[.labels[].name] | index(\"$REVIEW_LABEL\") != null" 2>/dev/null || echo "")
+if [ "$reviewed" != "true" ]; then
+  echo "skip #$PR: 缺审查放行标签 $REVIEW_LABEL"
+  exit 3
+fi
+
 for i in $(seq 1 12); do
   st=$(gh pr view "$PR" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null || echo "")
   [ "$st" = "MERGED" ] && exit 0
