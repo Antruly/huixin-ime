@@ -48,7 +48,9 @@ closes: no
      `P` 只在 `existed=1` 时出现，`S` 只在 `hadSuppress=1` 时出现；读回时
      `key = entryKey(pattern, target)`。
    - 写入与 `weights.tsv` 同一条原子路径：先写 `undo.tsv.tmp` 再 rename，然后写
-     `weights.tsv`；任一失败保持 `dirty_`，让后台线程下次重试。栈超过 32 条丢最旧的。
+     `weights.tsv`。写失败沿用现有做法（忽略返回值、不重试），**不要**因 journal 写失败
+     重新置 `dirty_`：`flush()` 以 `!dirty_` 为完成条件，重新置位会永远等不到。
+     栈超过 32 条丢最旧的。
    - 栈空且没有正/抑制条目、盘上也没有 `weights.tsv` 时，不创建 `undo.tsv`（沿用 `flush()`
      现在的早退条件）。
    - `reload()` 读完 `weights.tsv` 后载入 `undo.tsv`（替换 `history_.clear()`），保持原顺序、
