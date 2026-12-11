@@ -960,6 +960,34 @@ int learnUndo(const std::string &root, std::ostream &out, std::ostream &err) {
     return kExitOk;
 }
 
+/// 看撤销栈：先给总深度，再按回滚顺序列前 limit 条。只读，不写盘。
+int learnHistory(const std::string &root, std::size_t limit,
+                 std::ostream &out, std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    out << "depth=" << learner.historySize() << '\n';
+    const auto rows = learner.undoHistory(limit);
+    char number[32];
+    char suppressNumber[32];
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        std::snprintf(number, sizeof(number), "%.4f", rows[i].w);
+        std::snprintf(suppressNumber, sizeof(suppressNumber), "%.4f",
+                      rows[i].suppressW);
+        out << '#' << (i + 1) << " pattern=" << rows[i].pattern
+            << " target=" << rows[i].target
+            << " existed=" << (rows[i].existed ? 1 : 0) << " w=" << number
+            << " suppress=" << (rows[i].hadSuppress ? 1 : 0)
+            << " s_w=" << suppressNumber << '\n';
+    }
+    return kExitOk;
+}
+
 /// dump() 每行一条数据、行尾带 \n；空串算 0 条。
 std::size_t countDataLines(std::string_view text) {
     std::size_t count = 0;
@@ -1375,6 +1403,38 @@ int runLearn(int argc, char **argv) {
             return kExitUsage;
         }
         return learnUndo(root, std::cout, std::cerr);
+    }
+    if (command == "history") {
+        // 缺省看 10 条；0 只给深度，最多 kUndoDepth 条。
+        long limit = 10;
+        bool haveLimit = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg != "--limit") {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            // 只认一个 --limit，且后面要跟着值。
+            if (haveLimit || i + 1 >= argc) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            const std::string value = argv[++i];
+            char *end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end != '\0' || errno != 0 ||
+                parsed < 0 || parsed > 32) {
+                std::cerr << "--limit 只认 0..32 的整数: " << value << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            limit = parsed;
+            haveLimit = true;
+        }
+        return learnHistory(root, static_cast<std::size_t>(limit),
+                            std::cout, std::cerr);
     }
     if (command == "export") {
         if (argc != 4) {
@@ -2706,6 +2766,68 @@ int selftest() {
                       undone && empty && gone, out.str());
     }
 
+    // 45. learn history 只读、按回滚顺序，命令前后两份文件不变
+    {
+        const std::string root = home + "/learn-history";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string journal = root + "/learning/undo.tsv";
+        const std::string stamp = isoNow();
+        // 先铺两条已有学习：两次选择的快照才是 existed=1。
+        writeAll(weights,
+                 "cs\t测试\t0.0800\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "wm\t我们\t0.0800\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n");
+        {
+            huixin::LearnConfig config;
+            config.dir = root;
+            config.enabled = true;
+            huixin::GlobalLearner a(config);
+            huixin::WeakSelection first;
+            first.pattern = "cs";
+            first.target = "测试";
+            first.session = 1;
+            a.noteSelection(first);
+            huixin::WeakSelection second;
+            second.pattern = "wm";
+            second.target = "我们";
+            second.session = 1;
+            a.noteSelection(second);
+            a.flush();
+        }
+        const std::string weightsBefore = readAll(weights);
+        const std::string journalBefore = readAll(journal);
+
+        // B 模拟新进程，栈随 undo.tsv 载回；只看不写。
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner b(config);
+        const auto top = b.undoHistory(1);
+        const bool topOk = b.historySize() == 2 && top.size() == 1 &&
+                           top[0].pattern == "wm" &&
+                           top[0].target == "我们" && top[0].existed &&
+                           top[0].w > 0.0 && !top[0].hadSuppress &&
+                           top[0].suppressW == 0.0;
+        const bool zeroOk = b.undoHistory(0).empty();
+        const bool allOk = b.undoHistory(99).size() == 2;
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnHistory(root, 1, out, err);
+        const std::string text = out.str();
+        const bool commandOk =
+            code == kExitOk && err.str().empty() &&
+            text.rfind("depth=2\n", 0) == 0 &&
+            text.find("#1 pattern=wm target=我们 existed=1 w=0.0800 "
+                      "suppress=0 s_w=0.0000\n") != std::string::npos;
+        const bool untouched = readAll(weights) == weightsBefore &&
+                               readAll(journal) == journalBefore;
+        harness.check("learn history 只读清单与撤销栈顺序",
+                      topOk && zeroOk && allOk && commandOk && untouched,
+                      text);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2728,6 +2850,7 @@ void usage(std::ostream &out) {
            "  learn stats（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
+           "  learn history [--limit N]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
            "  learn export <文件>\n"
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"

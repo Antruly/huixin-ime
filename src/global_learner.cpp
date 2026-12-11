@@ -918,6 +918,29 @@ std::size_t GlobalLearner::historySize() const {
     return history_.size();
 }
 
+std::vector<UndoPreview>
+GlobalLearner::undoHistory(std::size_t limit) const {
+    std::vector<UndoPreview> out;
+    if (!enabled_ || limit == 0) {
+        return out;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    out.reserve(std::min(limit, history_.size()));
+    // 尾部是栈顶，从后往前给，第一条就是下一次 undo 会回滚的快照。
+    for (auto iter = history_.rbegin();
+         iter != history_.rend() && out.size() < limit; ++iter) {
+        UndoPreview row;
+        row.pattern = iter->pattern;
+        row.target = iter->target;
+        row.existed = iter->existed;
+        row.w = iter->existed ? iter->entry.w : 0.0;
+        row.hadSuppress = iter->hadSuppress;
+        row.suppressW = iter->hadSuppress ? iter->suppress.w : 0.0;
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
 std::string GlobalLearner::path() const { return path_.string(); }
 
 std::size_t GlobalLearner::suppressCount() const {
