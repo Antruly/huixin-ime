@@ -13,11 +13,13 @@
 #include <libime/pinyin/pinyinime.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -28,6 +30,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -477,6 +481,15 @@ struct Options {
     std::string statsPath;
     /// 统计行的日期，默认当天。
     std::string date;
+    /// 报表比对：两份 --report TSV，按 col 比同一份日志的两次跑分。
+    bool reportDiff = false;
+    std::string reportDiffA;
+    std::string reportDiffB;
+    std::string reportDiffCol = "full_rank";
+    /// --col 是否给了；只和 --report-diff 一起用。
+    bool hasCol = false;
+    /// --report-diff-selftest：造临时报表自检比对逻辑。
+    bool reportDiffSelftest = false;
     /// 按时间切：前 (1-ratio) 学习，后 ratio 评测。
     bool holdout = false;
     double holdoutRatio = 0.0;
@@ -500,7 +513,10 @@ void printUsage() {
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
-                 " [--sample N --seed S --out <path>]\n";
+                 " [--sample N --seed S --out <path>]\n"
+                 "       huixin-replay --report-diff <a.tsv> <b.tsv>"
+                 " [--col full_rank|base_rank|session_rank]\n"
+                 "       huixin-replay --report-diff-selftest\n";
 }
 
 std::string stringField(const std::map<std::string, Value> &object,
@@ -2065,6 +2081,414 @@ int runDiff(const std::vector<Event> &events, const Options &options) {
     return 0;
 }
 
+/// 报表比对：读两份 --report TSV，按列名找列，逐行比名次。
+/// 行数或 keys/pinyin/text 不一致时只报错，不打印统计。
+struct ReportRow {
+    std::string keys;
+    std::string pinyin;
+    std::string text;
+    long rank = -1;
+};
+
+struct ReportTable {
+    std::vector<std::string> header;
+    std::vector<ReportRow> rows;
+};
+
+std::vector<std::string> splitTabs(const std::string &line) {
+    std::vector<std::string> fields;
+    std::size_t start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            fields.push_back(line.substr(start));
+            break;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+    return fields;
+}
+
+int columnIndex(const std::vector<std::string> &header,
+                const std::string &name) {
+    for (std::size_t i = 0; i < header.size(); ++i) {
+        if (header[i] == name) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+/// 名次串转数。空串表示这一行没跑该列，与 -1（没定位到）同一档。
+bool parseRank(const std::string &text, long &rank) {
+    if (text.empty()) {
+        rank = -1;
+        return true;
+    }
+    char *end = nullptr;
+    const long parsed = std::strtol(text.c_str(), &end, 10);
+    if (end == nullptr || *end != '\0' || parsed < -1) {
+        return false;
+    }
+    rank = parsed;
+    return true;
+}
+
+/// 读一份报表。表头里找不到 keys / pinyin / text / col 就失败。
+bool readReport(const std::string &path, const std::string &col,
+                ReportTable &table, std::string &error) {
+    std::ifstream in(path);
+    if (!in) {
+        error = "打不开 " + path;
+        return false;
+    }
+    std::string line;
+    bool haveHeader = false;
+    int keysIndex = -1;
+    int pinyinIndex = -1;
+    int textIndex = -1;
+    int rankIndex = -1;
+    bool hasEvents = false;
+    std::uint64_t lineNo = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (isBlank(line)) {
+            continue;
+        }
+        if (!haveHeader) {
+            table.header = splitTabs(line);
+            keysIndex = columnIndex(table.header, "keys");
+            pinyinIndex = columnIndex(table.header, "pinyin");
+            textIndex = columnIndex(table.header, "text");
+            rankIndex = columnIndex(table.header, col);
+            hasEvents = columnIndex(table.header, "events") >= 0;
+            for (const auto &[name, index] :
+                 std::initializer_list<std::pair<const char *, int>>{
+                     {"keys", keysIndex}, {"pinyin", pinyinIndex},
+                     {"text", textIndex}, {col.c_str(), rankIndex}}) {
+                if (index < 0) {
+                    error = path + " 缺少列 " + name;
+                    return false;
+                }
+            }
+            haveHeader = true;
+            continue;
+        }
+        ++lineNo;
+        const std::vector<std::string> fields = splitTabs(line);
+        // 汇总行（events top1_all top3_all mrr_all）不参与比对：
+        // 表头有 events 列，且这一行首格就是 events。
+        // 数据行的 keys 也可能是 events，所以还要求名次列装不下数字。
+        if (fields.size() < table.header.size()) {
+            if (hasEvents && fields.front() == "events") {
+                continue;
+            }
+            error = "第 " + std::to_string(lineNo) + " 行列数不一致";
+            return false;
+        }
+        if (fields.size() > table.header.size()) {
+            error = "第 " + std::to_string(lineNo) + " 行列数不一致";
+            return false;
+        }
+        long probe = -1;
+        if (hasEvents && fields.front() == "events" &&
+            !parseRank(fields[static_cast<std::size_t>(rankIndex)], probe)) {
+            continue;
+        }
+        ReportRow row;
+        row.keys = fields[static_cast<std::size_t>(keysIndex)];
+        row.pinyin = fields[static_cast<std::size_t>(pinyinIndex)];
+        row.text = fields[static_cast<std::size_t>(textIndex)];
+        if (!parseRank(fields[static_cast<std::size_t>(rankIndex)], row.rank)) {
+            error = "第 " + std::to_string(lineNo) + " 行 " + col +
+                    " 不是名次: " + fields[static_cast<std::size_t>(rankIndex)];
+            return false;
+        }
+        table.rows.push_back(std::move(row));
+    }
+    if (!haveHeader) {
+        error = path + " 是空文件";
+        return false;
+    }
+    return true;
+}
+
+struct ReportMove {
+    std::string keys;
+    std::string text;
+    long a = -1;
+    long b = -1;
+};
+
+/// 前三名是 0/1/2；-1 表示没定位到，不在前三。
+bool inTop3(long rank) { return rank >= 0 && rank <= 2; }
+
+struct ReportDiffStats {
+    std::uint64_t aTop1 = 0;
+    std::uint64_t aTop3 = 0;
+    std::uint64_t aMiss = 0;
+    std::uint64_t bTop1 = 0;
+    std::uint64_t bTop3 = 0;
+    std::uint64_t bMiss = 0;
+    std::uint64_t movedOutOfTop3 = 0;
+    std::vector<ReportMove> moves;
+};
+
+int reportDiff(const std::string &aPath, const std::string &bPath,
+               const std::string &col, std::ostream &out,
+               std::ostream &err) {
+    ReportTable a;
+    ReportTable b;
+    std::string error;
+    if (!readReport(aPath, col, a, error) ||
+        !readReport(bPath, col, b, error)) {
+        err << "report-diff: " << error << '\n';
+        return 2;
+    }
+    if (a.rows.size() != b.rows.size()) {
+        err << "report-diff: 行数不一致 a=" << a.rows.size()
+            << " b=" << b.rows.size() << '\n';
+        return 2;
+    }
+    for (std::size_t i = 0; i < a.rows.size(); ++i) {
+        const ReportRow &left = a.rows[i];
+        const ReportRow &right = b.rows[i];
+        if (left.keys != right.keys || left.pinyin != right.pinyin ||
+            left.text != right.text) {
+            err << "report-diff: 第 " << (i + 1) << " 行不一致\n";
+            return 2;
+        }
+    }
+
+    ReportDiffStats stats;
+    for (std::size_t i = 0; i < a.rows.size(); ++i) {
+        const long left = a.rows[i].rank;
+        const long right = b.rows[i].rank;
+        if (left == 0) {
+            ++stats.aTop1;
+        }
+        if (inTop3(left)) {
+            ++stats.aTop3;
+        }
+        if (left == -1) {
+            ++stats.aMiss;
+        }
+        if (right == 0) {
+            ++stats.bTop1;
+        }
+        if (inTop3(right)) {
+            ++stats.bTop3;
+        }
+        if (right == -1) {
+            ++stats.bMiss;
+        }
+        // 跌出前三按字面口径：a 在前三（≤2），b 掉到 3 名以后。
+        // b=-1 单列在 b_miss 里，不计入本条。
+        if (inTop3(left) && right > 2) {
+            ++stats.movedOutOfTop3;
+        }
+        // 位移：变化幅度 ≥2，或跨过第 1（0）名 / 前三（2）名的边界。
+        const long delta = right - left;
+        const bool crossesTop1 = (left == 0) != (right == 0);
+        const bool crossesTop3 = inTop3(left) != inTop3(right);
+        const bool moved = (delta >= 2 || delta <= -2) || crossesTop1 ||
+                           crossesTop3;
+        if (moved) {
+            stats.moves.push_back(ReportMove{a.rows[i].keys,
+                                             a.rows[i].text, left, right});
+        }
+    }
+    // 按 |Δ| 降序；同幅度的保持日志顺序。
+    std::stable_sort(stats.moves.begin(), stats.moves.end(),
+                     [](const ReportMove &l, const ReportMove &r) {
+                         return std::labs(l.b - l.a) > std::labs(r.b - r.a);
+                     });
+
+    out << "rows=" << a.rows.size() << '\n';
+    out << "a_top1=" << stats.aTop1 << " a_top3=" << stats.aTop3
+              << " a_miss=" << stats.aMiss << '\n';
+    out << "b_top1=" << stats.bTop1 << " b_top3=" << stats.bTop3
+              << " b_miss=" << stats.bMiss << '\n';
+    out << "moved_out_of_top3=" << stats.movedOutOfTop3 << '\n';
+    out << "moved=" << stats.moves.size() << '\n';
+    for (const auto &move : stats.moves) {
+        out << "keys=" << move.keys << " text=" << move.text
+                  << " a=" << move.a << " b=" << move.b << '\n';
+    }
+    return 0;
+}
+
+/// 写一个临时报表文件。
+bool writeFile(const std::string &path, const std::string &content) {
+    std::ofstream out(path);
+    if (!out) {
+        return false;
+    }
+    out << content;
+    return static_cast<bool>(out);
+}
+
+/// --report-diff-selftest：造两份小报表，断言统计与退出码。
+int reportDiffSelftest() {
+    std::error_code ec;
+    std::string tmpl =
+        std::filesystem::temp_directory_path(ec).string() +
+        "/huixin-replay-selftest-XXXXXX";
+    if (ec) {
+        std::cerr << "拿不到临时目录\n";
+        return 1;
+    }
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        std::cerr << "建不了临时目录: " << std::strerror(errno) << '\n';
+        return 1;
+    }
+    const std::string dir(buffer.data());
+
+    int total = 0;
+    int fail = 0;
+    auto check = [&total, &fail](const std::string &name, bool ok,
+                                 const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            std::cout << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        std::cout << "FAIL\t" << name;
+        if (!detail.empty()) {
+            std::cout << '\t' << detail;
+        }
+        std::cout << '\n';
+    };
+
+    // 主用例：列顺序两表不同，按表头找列；末尾带汇总行。
+    const std::string aPath = dir + "/a.tsv";
+    const std::string bPath = dir + "/b.tsv";
+    check("写主用例报表",
+          writeFile(aPath,
+                    "keys\tpinyin\ttext\tfull_rank\tevents\ttop1_all\t"
+                    "top3_all\tmrr_all\n"
+                    "a\ta\tX\t0\t1\t1\t1\t1.000\n"
+                    "b\tb\tY\t1\t1\t0\t1\t0.500\n"
+                    "c\tc\tZ\t2\t1\t0\t1\t0.333\n"
+                    "d\td\tW\t-1\t1\t0\t0\t0.000\n"
+                    "e\te\tV\t5\t1\t0\t0\t0.000\n"
+                    "f\tf\tU\t4\t1\t0\t0\t0.000\n"
+                    "g\tg\tT\t3\t1\t0\t0\t0.000\n"
+                    "h\th\tS\t0\t1\t1\t1\t1.000\n"
+                    "i\ti\tR\t10\t1\t0\t0\t0.000\n"
+                    "j\tj\tQ\t2\t1\t0\t1\t0.333\n"
+                    "events\t10\t2\t4\t0.500\n") &&
+              writeFile(bPath,
+                        "events\tkeys\tpinyin\ttext\tfull_rank\n"
+                        "1\ta\ta\tX\t1\n"
+                        "1\tb\tb\tY\t3\n"
+                        "1\tc\tc\tZ\t2\n"
+                        "1\td\td\tW\t0\n"
+                        "1\te\te\tV\t5\n"
+                        "1\tf\tf\tU\t9\n"
+                        "1\tg\tg\tT\t-1\n"
+                        "1\th\th\tS\t0\n"
+                        "1\ti\ti\tR\t12\n"
+                        "1\tj\tj\tQ\t-1\n"
+                        "events\t10\t2\t4\t0.500\n"));
+
+    const std::string expected =
+        "rows=10\n"
+        "a_top1=2 a_top3=5 a_miss=1\n"
+        "b_top1=2 b_top3=4 b_miss=2\n"
+        "moved_out_of_top3=1\n"
+        "moved=7\n"
+        "keys=f text=U a=4 b=9\n"
+        "keys=g text=T a=3 b=-1\n"
+        "keys=j text=Q a=2 b=-1\n"
+        "keys=b text=Y a=1 b=3\n"
+        "keys=i text=R a=10 b=12\n"
+        "keys=a text=X a=0 b=1\n"
+        "keys=d text=W a=-1 b=0\n";
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int status = reportDiff(aPath, bPath, "full_rank", out, err);
+        check("主用例退出码", status == 0, "status=" + std::to_string(status));
+        check("主用例统计与明细", out.str() == expected,
+              "实际输出:\n" + out.str());
+        check("主用例不报错", err.str().empty(), err.str());
+    }
+
+    // --col base_rank：只换列名，口径不变。
+    const std::string baseA = dir + "/base-a.tsv";
+    const std::string baseB = dir + "/base-b.tsv";
+    check("写 base_rank 报表",
+          writeFile(baseA,
+                    "keys\tpinyin\ttext\tbase_rank\n"
+                    "k1\tp1\tt1\t0\n"
+                    "k2\tp2\tt2\t1\n") &&
+              writeFile(baseB,
+                        "keys\tpinyin\ttext\tbase_rank\n"
+                        "k1\tp1\tt1\t2\n"
+                        "k2\tp2\tt2\t1\n"));
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int status = reportDiff(baseA, baseB, "base_rank", out, err);
+        const std::string expectedBase =
+            "rows=2\n"
+            "a_top1=1 a_top3=2 a_miss=0\n"
+            "b_top1=0 b_top3=2 b_miss=0\n"
+            "moved_out_of_top3=0\n"
+            "moved=1\n"
+            "keys=k1 text=t1 a=0 b=2\n";
+        check("base_rank 退出码", status == 0,
+              "status=" + std::to_string(status));
+        check("base_rank 统计与明细", out.str() == expectedBase,
+              "实际输出:\n" + out.str());
+    }
+
+    // 行数不一致：exit 2，不打印统计。
+    {
+        const std::string shortB = dir + "/short-b.tsv";
+        writeFile(shortB,
+                  "keys\tpinyin\ttext\tbase_rank\n"
+                  "k1\tp1\tt1\t2\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int status = reportDiff(baseA, shortB, "base_rank", out, err);
+        check("行数不一致 exit 2", status == 2,
+              "status=" + std::to_string(status));
+        check("行数不一致不打印统计", out.str().empty(), out.str());
+        check("行数不一致报错",
+              err.str().find("行数不一致") != std::string::npos, err.str());
+    }
+
+    // 同行数但 text 不同：exit 2，指出第几行。
+    {
+        const std::string badB = dir + "/bad-b.tsv";
+        writeFile(badB,
+                  "keys\tpinyin\ttext\tbase_rank\n"
+                  "k1\tp1\tt1\t0\n"
+                  "k2\tp2\ttX\t1\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int status = reportDiff(baseA, badB, "base_rank", out, err);
+        check("text 不一致 exit 2", status == 2,
+              "status=" + std::to_string(status));
+        check("text 不一致不打印统计", out.str().empty(), out.str());
+        check("text 不一致报第 2 行",
+              err.str().find("第 2 行不一致") != std::string::npos, err.str());
+    }
+
+    std::filesystem::remove_all(dir, ec);
+    std::cout << "total=" << total << " pass=" << (total - fail)
+              << " fail=" << fail << '\n';
+    return fail == 0 ? 0 : 1;
+}
+
 std::uint64_t nextRandom(std::uint64_t &state) {
     state += 0x9E3779B97F4A7C15ULL;
     std::uint64_t z = state;
@@ -2206,6 +2630,25 @@ int parseArgs(int argc, char **argv, Options &options) {
             }
         } else if (arg.rfind("--report=", 0) == 0) {
             options.reportPath = arg.substr(9);
+        } else if (arg == "--report-diff") {
+            if (!value(options.reportDiffA) || !value(options.reportDiffB)) {
+                printUsage();
+                return 2;
+            }
+            options.reportDiff = true;
+        } else if (arg == "--col") {
+            std::string col;
+            if (!value(col)) {
+                printUsage();
+                return 2;
+            }
+            options.reportDiffCol = col;
+            options.hasCol = true;
+        } else if (arg.rfind("--col=", 0) == 0) {
+            options.reportDiffCol = arg.substr(6);
+            options.hasCol = true;
+        } else if (arg == "--report-diff-selftest") {
+            options.reportDiffSelftest = true;
         } else if (arg == "--by-keys") {
             options.byKeys = true;
         } else if (arg == "--report-detail") {
@@ -2315,6 +2758,37 @@ int parseArgs(int argc, char **argv, Options &options) {
         }
     }
 
+    if (options.reportDiff || options.hasCol || options.reportDiffSelftest) {
+        if (options.reportDiffSelftest) {
+            if (!options.logPath.empty() || options.reportDiff ||
+                options.hasCol) {
+                std::cerr << "--report-diff-selftest 不能和别的参数一起用\n";
+                return 2;
+            }
+            return 0;
+        }
+        if (!options.reportDiff) {
+            std::cerr << "--col 只能和 --report-diff 一起用\n";
+            return 2;
+        }
+        if (options.reportDiffCol != "full_rank" &&
+            options.reportDiffCol != "base_rank" &&
+            options.reportDiffCol != "session_rank") {
+            std::cerr << "--col 只接受 full_rank|base_rank|session_rank\n";
+            return 2;
+        }
+        if (!options.logPath.empty() || options.hasDiff || options.sample ||
+            !options.reportPath.empty() || !options.statsPath.empty() ||
+            options.mode != Mode::Logged || !options.weightsDir.empty() ||
+            options.holdout || options.excludeKnown ||
+            !options.date.empty() || !options.outPath.empty() ||
+            options.hasGlobalWeight || options.byKeys ||
+            options.reportDetail) {
+            std::cerr << "--report-diff 不能和别的回放参数一起用\n";
+            return 2;
+        }
+        return 0;
+    }
     if (options.logPath.empty()) {
         printUsage();
         return 2;
@@ -2399,6 +2873,14 @@ int main(int argc, char **argv) {
     }
     if (argStatus != 0) {
         return argStatus;
+    }
+
+    if (options.reportDiffSelftest) {
+        return reportDiffSelftest();
+    }
+    if (options.reportDiff) {
+        return reportDiff(options.reportDiffA, options.reportDiffB,
+                          options.reportDiffCol, std::cout, std::cerr);
     }
 
     std::ifstream input(options.logPath);
