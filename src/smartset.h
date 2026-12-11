@@ -115,6 +115,9 @@ public:
     void setLearningEnabled(bool enabled) { learning_ = enabled; }
     bool learningEnabled() const { return learning_; }
 
+    /// 空闲多久之后 ↑ 才切进备用集。默认取 kSmartIdleTrigger。
+    void setIdleTrigger(std::chrono::milliseconds ms) { idleTrigger_ = ms; }
+
     void reset();
     bool active() const { return active_; }
     const std::vector<SmartWord> &words() const { return words_; }
@@ -149,6 +152,7 @@ private:
     std::string keys_;
     Clock::time_point lastAction_{};
     Clock::time_point enteredAt_{};
+    std::chrono::milliseconds idleTrigger_{kSmartIdleTrigger};
 };
 
 } // namespace huixin

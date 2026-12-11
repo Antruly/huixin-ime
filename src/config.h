@@ -40,6 +40,10 @@ using ToolTipShuangpin =
 constexpr int kPageSizeMin = 3;
 constexpr int kPageSizeMax = 9;
 
+/// 备用集触发空闲的边界，单位秒。
+constexpr int kSmartSetSecondsMin = 1;
+constexpr int kSmartSetSecondsMax = 10;
+
 /// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
 /// 三个模糊音开关默认全关，展开成 FuzzyOptions 交给会话。
 FCITX_CONFIGURATION(
@@ -98,6 +102,14 @@ FCITX_CONFIGURATION(
         fcitx::ToolTipAnnotation(
             "上屏后按上文列出几条下一词，标记 ↳ 显示在候选序号后；按字母、"
             "退格、Esc、空格、回车或失焦即收起。词对来自学习数据，默认关。")};
+    ToolTipBool SmartSet{
+        this, "SmartSet", "智能备用集", true, {}, {},
+        fcitx::ToolTipAnnotation("智能备用集，取值 true/false；打开后组句时按 "
+                                 "↑ 切到另一组候选，默认开。")};
+    ToolTipInt SmartSetSeconds{
+        this, "SmartSetSeconds", "备用集触发空闲", 3,
+        fcitx::IntConstrain(kSmartSetSecondsMin, kSmartSetSecondsMax), {},
+        fcitx::ToolTipAnnotation("备用集触发空闲（秒），取值 1–10，默认 3。")};
     ToolTipBool FuzzyZhiChiShi{
         this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
         fcitx::ToolTipAnnotation(

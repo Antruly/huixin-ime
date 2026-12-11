@@ -47,7 +47,8 @@ const std::vector<std::string> &configKeys() {
         "Shuangpin",     "ShowFullPinyin",   "Punctuation",
         "SmartPunctuation",
         "Assoc",         "FuzzyZhiChiShi",   "FuzzyNL",
-        "FuzzyNasal",    "Migration",
+        "FuzzyNasal",    "Migration",        "SmartSet",
+        "SmartSetSeconds",
     };
     return keys;
 }
@@ -105,7 +106,7 @@ bool isBoolKey(std::string_view canonical) {
            canonical == "SmartPunctuation" ||
            canonical == "Assoc" || canonical == "FuzzyZhiChiShi" ||
            canonical == "FuzzyNL" || canonical == "FuzzyNasal" ||
-           canonical == "Migration";
+           canonical == "Migration" || canonical == "SmartSet";
 }
 
 bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
@@ -120,6 +121,10 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
     }
     if (name == "RetopSeconds") {
         out = std::to_string(config.RetopSeconds.value());
+        return true;
+    }
+    if (name == "SmartSetSeconds") {
+        out = std::to_string(config.SmartSetSeconds.value());
         return true;
     }
     if (name == "Shuangpin") {
@@ -164,6 +169,8 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
         value = config.FuzzyNL.value();
     } else if (name == "FuzzyNasal") {
         value = config.FuzzyNasal.value();
+    } else if (name == "SmartSet") {
+        value = config.SmartSet.value();
     } else {
         return false;
     }
