@@ -80,14 +80,38 @@ constexpr std::size_t kMinSegmentKeys = 4;
 /// 宽 n-best 回捞：整串图最多取这么多条句子，末尾最多再补这么多条。
 /// 只给严格切分不过的串用，且补在列表末尾，不改已有候选的名次。
 /// 整串图只解一次；取多少条不增加解码次数，但会改变末尾补几行候选。
+/// 取 32：p99 硬线优先。整串宽解越深，每次击键的格解码越贵；
+/// 72 能把 `sigjiao → 四个角`（宽解第 64 条）也召回来，96 同样，
+/// 但两者同机配对 p99 都出现过 8.5 ms 以上（见 docs/verification/b61.md）。
+/// `doujais`（第 31 条）与 `dygwei`（第 20 条）在 32 条内都看得到，
+/// 保留这两位；`sigjiao` 按任务允许放弃。
 constexpr std::size_t kWideNBest = 32;
-constexpr std::size_t kMaxLooseCandidates = 10;
+/// 收集上限只决定「有多少条宽解结果可接末尾」，与前置名额无关：
+/// 前置仍每路最多 kFrontMaxPerRoute 条，其余都从尾部接。
+/// 取满整份 n-best，目标落在第 32 条以内都能收进来。
+constexpr std::size_t kMaxLooseCandidates = kWideNBest;
+
+/// 切法串宽解：每种切法按名次取前几条。
+/// 每次宽解都是一次格解码，逐键跑会把 p99 顶出线；整串宽解取深之后
+/// 三条目标都已覆盖，这里不再开（0 = 关）。保留常量与代码，
+/// 重开只需改这一个值。
+constexpr std::size_t kPerSegmentWideVariant = 10;
+/// 只对前几个不同切法串做宽解。0 表示不做：`sigjiao` 的 si'ge'jiao
+/// 由整串宽解覆盖，逐键多 3 次格解码的代价换不到额外召回。
+constexpr std::size_t kMaxSegmentWideVariants = 0;
+/// 切法串宽解合计最多接几条到末尾。只补召回、不进前置，
+/// 名额换完就停，别让八种切法把列表拉成几百条。
+constexpr std::size_t kMaxSegmentWideCandidates = 96;
 
 /// 解析类召回整组收集时最多收几条，与原串候选同一份名额落位。
 constexpr std::size_t kMaxRecallCandidates = 10;
 /// 前置名额：放最前面的召回条目最多几条。
 /// 前置名额：切分组与宽解组各取几条。两路名额分开，一路高分不会挤空另一路。
 constexpr std::size_t kFrontMaxPerRoute = 3;
+/// 前置只在前这么多条召回里挑（每路各算）。收集可以更宽，
+/// 但放宽收集不该改变谁有资格前置：main 上每路就是前 10 条，
+/// 这一段与 main 逐条一致，多出来的只走尾部。
+constexpr std::size_t kFrontScanPerRoute = 10;
 
 /// 每个修正串最多取几条候选。留一页，其余名额给原始串，
 /// 免得修键把词库候选整个挤掉。
@@ -975,6 +999,28 @@ PinyinSession::decodeCacheEntry(const std::string &key) const {
     return decodeCache_[key];
 }
 
+const std::vector<DecodedSentence> &
+PinyinSession::wideDecoded(const std::string &key,
+                           std::size_t nbest) const {
+    static const std::vector<DecodedSentence> empty;
+    if (!ime_) {
+        return empty;
+    }
+    // 不带撇号的串与 decodeInto 共用同一项缓存，收集与落位两趟只解一次。
+    if (key.find(kKeySeparator) == std::string::npos) {
+        DecodeCache &entry = decodeCacheEntry(stripKeySeparators(key));
+        if (!entry.hasWide || entry.wideNBest != nbest) {
+            entry.wide = decodeWide(*ime_, key, nbest);
+            entry.wideNBest = nbest;
+            entry.hasWide = true;
+        }
+        return entry.wide;
+    }
+    // 带撇号的串归一后结果不同，不进共享项，解到本会话的临时槽。
+    wideScratch_ = decodeWide(*ime_, key, nbest);
+    return wideScratch_;
+}
+
 void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                const std::string &rule,
                                std::vector<Candidate> &out,
@@ -1352,8 +1398,21 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (frontLoad && !recall_.empty()) {
             std::size_t segTaken = 0;
             std::size_t looseTaken = 0;
+            std::size_t segScanned = 0;
+            std::size_t looseScanned = 0;
             for (std::size_t i = 0; i < recall_.size(); ++i) {
+                // 切法宽解组（route 2）只接末尾，不占前置名额。
+                if (recallRoute_[i] == 2) {
+                    continue;
+                }
                 const bool fromLoose = recallRoute_[i] != 0;
+                // 前置只看每路前 kFrontScanPerRoute 条：收集放宽到整份
+                // n-best 后，靠后的条目仍不参与前置，与 main 的落位一致。
+                std::size_t &scanned = fromLoose ? looseScanned : segScanned;
+                if (scanned >= kFrontScanPerRoute) {
+                    continue;
+                }
+                ++scanned;
                 const std::size_t taken = fromLoose ? looseTaken : segTaken;
                 if (taken >= kFrontMaxPerRoute) {
                     continue;
@@ -1442,19 +1501,31 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             appendLooseCandidates(decodeKeys);
         }
         // 前置时没进头部的那批，照旧接在列表末尾，已有名次不动。
-        for (auto &candidate : recall_) {
-            if (candidate.text.empty()) {
-                continue;
+        // 切法宽解组（route 2）不参加前置，全部从这里接；与已有候选重名
+        // 的直接丢掉，不给已有候选补纠错标记。
+        // 两趟：先接 0/1 两路，再接切法宽解，后者始终在最后。
+        for (const bool wide : {false, true}) {
+            for (std::size_t i = 0; i < recall_.size(); ++i) {
+                auto &candidate = recall_[i];
+                if ((recallRoute_[i] == 2) != wide) {
+                    continue;
+                }
+                if (candidate.text.empty()) {
+                    continue;
+                }
+                if (!seen.insert(candidate.text).second) {
+                    if (!wide) {
+                        markCorrection(candidate.text, candidate.rule);
+                    }
+                    continue;
+                }
+                cache_.push_back(std::move(candidate));
+                originIndex_.push_back(kCorrectionItem);
             }
-            if (!seen.insert(candidate.text).second) {
-                markCorrection(candidate.text, candidate.rule);
-                continue;
-            }
-            cache_.push_back(std::move(candidate));
-            originIndex_.push_back(kCorrectionItem);
         }
         recall_.clear();
         recallScore_.clear();
+        recallRoute_.clear();
 
         // 简拼补档：首字母串交给 libime 只出前若干条，同键低频词进不了表。
         // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
@@ -1604,6 +1675,54 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
             keptScore.push_back(hit.score);
         }
     }
+    // 切法串补宽解：PinyinContext 对切出来的串只给前几条，靠后的整句
+    // （四个角之于 si'ge'jiao）看不到。同一个串按 (串, n-best) 缓存，
+    // 收集与落位两趟只解一次。命中不碰已有候选：不补纠错标记、不挪次序、
+    // 不占前置名额，只按句子分接在后面。
+    std::vector<Hit> wideHits;
+    if (kMaxSegmentWideVariants > 0) {
+        std::vector<Hit> wide;
+        std::unordered_set<std::string> wideSeen = present;
+        wideSeen.reserve(wideSeen.size() + kMaxSegmentWideCandidates);
+        std::size_t wideCount = 0;
+        std::size_t wideVariants = 0;
+        for (const auto &variant : segments) {
+            if (wideCount >= kMaxSegmentWideCandidates ||
+                wideVariants >= kMaxSegmentWideVariants) {
+                break;
+            }
+            ++wideVariants;
+            const auto &hits =
+                wideDecoded(variant.keys, kPerSegmentWideVariant);
+            const std::size_t syllables =
+                1 + static_cast<std::size_t>(std::count(
+                        variant.keys.begin(), variant.keys.end(),
+                        kKeySeparator));
+            std::size_t taken = 0;
+            for (const auto &hit : hits) {
+                if (taken >= kPerSegmentWideVariant ||
+                    wideCount >= kMaxSegmentWideCandidates) {
+                    break;
+                }
+                ++taken;
+                if (hit.text.empty() ||
+                    !wideSeen.insert(hit.text).second) {
+                    continue;
+                }
+                wide.push_back(
+                    {Candidate{hit.text, true, utf8CharCount(hit.text) > 1,
+                               ruleName(variant.rule), keys_, {}},
+                     static_cast<double>(hit.score) /
+                         static_cast<double>(syllables)});
+                ++wideCount;
+            }
+        }
+        std::stable_sort(wide.begin(), wide.end(),
+                         [](const Hit &a, const Hit &b) {
+                             return a.score > b.score;
+                         });
+        wideHits = std::move(wide);
+    }
     if (collect) {
         // 只收集，不落位；调用方按句子分与原串候选并排比。
         recall_.insert(recall_.end(), std::make_move_iterator(kept.begin()),
@@ -1611,17 +1730,28 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
         recallScore_.insert(recallScore_.end(), keptScore.begin(),
                             keptScore.end());
         recallRoute_.insert(recallRoute_.end(), kept.size(), 0);
+        // 切法宽解命中另记一路，只接末尾，不参与前置名额。
+        for (auto &hit : wideHits) {
+            recall_.push_back(std::move(hit.candidate));
+            recallScore_.push_back(hit.score);
+            recallRoute_.push_back(2);
+        }
         return;
     }
     // 接在列表末尾，已有候选的名次一条不动。切法之间的先后已经由句子分
     // 排定，这里不再改原串的位置。
     cache_.insert(cache_.end(), kept.begin(), kept.end());
     originIndex_.insert(originIndex_.end(), kept.size(), kCorrectionItem);
+    // 切法串宽解命中：一律接在切法候选之后，不改任何已有候选。
+    for (auto &hit : wideHits) {
+        cache_.push_back(std::move(hit.candidate));
+        originIndex_.push_back(kCorrectionItem);
+    }
     if (!scoresAligned) {
         return;
     }
     // 补进来的条目参与重排，先补零分占位，长度与 cache_ 对齐。
-    std::vector<RankedIndex> placeholder(kept.size());
+    std::vector<RankedIndex> placeholder(kept.size() + wideHits.size());
     for (auto &score : placeholder) {
         score.baseIndex = kCorrectionItem;
     }
@@ -1645,23 +1775,10 @@ void PinyinSession::appendLooseCandidates(const std::string &decodeKeys,
         present.insert(candidate.text);
     }
     std::size_t loose = 0;
-    // 无撇号的串归一后就是原串，宽解结果按串缓存复用。
-    // 带撇号的串宽解结果与去掉撇号的不同，不占缓存。
-    // 循环里不往缓存插项，引用可以一直用到本函数结束。
-    std::vector<DecodedSentence> local;
-    const std::vector<DecodedSentence> *hits = nullptr;
-    if (decodeKeys.find(kKeySeparator) == std::string::npos) {
-        DecodeCache &entry = decodeCacheEntry(stripKeySeparators(decodeKeys));
-        if (!entry.hasWide) {
-            entry.wide = decodeWide(*ime_, decodeKeys, kWideNBest);
-            entry.hasWide = true;
-        }
-        hits = &entry.wide;
-    } else {
-        local = decodeWide(*ime_, decodeKeys, kWideNBest);
-        hits = &local;
-    }
-    for (const auto &hit : *hits) {
+    // 宽解结果按 (串, n-best) 缓存：同一组候选里收集与落位两趟只解一次。
+    const std::vector<DecodedSentence> &hits =
+        wideDecoded(decodeKeys, kWideNBest);
+    for (const auto &hit : hits) {
         if (loose >= kMaxLooseCandidates) {
             break;
         }
