@@ -1,6 +1,7 @@
-# 任务：宽解缓存与 p99 回门槛，顺带收回排序退步（task-b58，closes: no）
+# 任务：宽解缓存与 p99 回门槛（task-b58，closes: no）
 
-Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收延迟与排序。
+Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收延迟与两处排序退步。
+三条 `-1` 键的落位不在本单，见 `task-b59.md`。
 
 ## 背景
 
@@ -15,7 +16,10 @@ Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收�
 
 ## 已核实事实
 
-- 审查在 `e963380` 的 /tmp worktree 实测（`--weights-dir` 指向主工作区 `build/m9-weights`）：
+下面这些数字都是审查在 `e963380` 的 worktree 实测过的，**不许重测基线**。
+实现完、构建绿了之后再各跑一次对比。
+
+- 审查实测（`--weights-dir` 指向主工作区 `build/m9-weights`）：
   - full：`commits=2824 top1=0.974 top3=0.996 miss=12`、`miss_parse=3 miss_dict=9`、
     `events=2836 top1_all=0.970 top3_all=0.992`。
   - holdout 0.2：`commits=550 top1=0.871 top3=0.940`、`events=561 top1_all=0.854 top3_all=0.922`、
@@ -24,6 +28,7 @@ Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收�
   - `huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3`：`p99=8.24 / 7.58 / 7.84 ms`。
 - `--report` 的 `full_rank` 列里仍为 `-1` 的三条：`sigjiao→四个角`、`doujais→都就爱上`、
   `dygwei→第一个为`。其余：`smde→说明的` 34、`jaingquang→景区昂` 29、`gogntogn→个哦概念图哦功能` 5。
+  这三条本单不动，交 `task-b59.md` 取证。
 - `src/pinyin_core.cpp:71-89`（b55-r3 新增常量）：`kMaxSegmentVariants=8`、`kMaxSegmentCandidates=20`、
   `kPerSegmentVariant=5`、`kMinSegmentKeys=4`、`kMaxRecallCandidates=10`、`kFrontMaxPerRoute=3`、
   `kWideNBest=32`（82 行）、`kMaxLooseCandidates=10`（83 行）。
@@ -34,39 +39,42 @@ Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收�
 - `src/pinyin_core.cpp:1132` `frontLoad` 判定：只有「非法拼音 + 长度在 `kMinSegmentKeys..kMaxRepairableKeys`
   + 不含分隔符 + 不是缩写」才走两路前置；合法串不进这条路径。
 - `src/correction.h:47` `Corrector::variants()`、`src/correction.h:53` `Corrector::segments(keys, maxVariants)`。
-- 开工时 `origin/main` 的 `VERSION` 是 `0.2.38`（以开工那一刻实值为准）。
+- 开工时 `origin/main` 的 `VERSION` 是 `0.2.39`。
 - `#183` 的 holdout 门槛 0.881 在 551 条上要 486 条 hit，合并前 main 只有 480 条（0.876）。
   这个数字本单**不追**：本单只要回到 0.876/top3 0.962，别再往下掉。
+- 上一轮跑满 45 分钟，`src/` 一条真实改动都没落地，时间全花在重测基线和翻旧日志上。
+  所以本单第一步是写代码，不是再取一遍证据。
 
 ## 要做
 
 1. **每个键只解码一次。** 在 `PinyinSession` 加一份会话级缓存：`keys → (文本, 句子分, 音节数)`
    与 `keys → 切法列表`，键按「去掉分隔符后的串」归一，容量 32 条，超了整体清空。
-   `appendSegmentCandidates()` 的 8 次 `decodeInto` 与 `appendLooseCandidates()` 的 `decodeWide`
+   `appendSegmentCandidates()` 的多次 `decodeInto` 与 `appendLooseCandidates()` 的 `decodeWide`
    都先查这份缓存；同一串在一次组句里重复进来（`frontLoad` 的收集与落位两趟）不许再解码。
 2. **切法去重后再解码。** `segments()` 返回的 `variant.keys` 可能重复；解码前按 `keys` 去重，
-   并把 `kMaxSegmentVariants` 降到 4（`kPerSegmentVariant` 不动），实测三条 `-1` 仍要离开 `-1`。
+   并把 `kMaxSegmentVariants` 降到 4（`kPerSegmentVariant` 不动）。
 3. **排序回退。** 前置只许发生在 `main` 的 `--report` 里 `full_rank=-1` 的键上；
    `--report-diff` 的 `moved_out_of_top3` 必须是 0（main 上 rank ≤ 3 的事件一个都不许出前 3）。
    base（无权重对照）与 holdout 的 `top3` 要回到合并前水平。
-4. **`tests/correction/cases.tsv`** 追加 3 行，分别把 `sigjiao→四个角`、`doujais→都就爱上`、
-   `dygwei→第一个为` 写进 `contains` 断言；已有行一行不改。
-5. `VERSION` 第三位 +1（`0.2.38` → `0.2.39`；开工时 main 若已更高，按当时实值 +1）。
+4. `VERSION` 第三位 +1（`0.2.39` → `0.2.40`；开工时 main 若已更高，按当时实值 +1）。
 
 ## 不许
 
-- 不删宽解通道、不改 `rerank()` 打分、不动学习权重表、不动 UI / 设置。
-- 不针对这九个键写死特判：不许把键值写进 typo 表、权重表或 `if (keys == …)` 分支。
+- 不删宽解通道、不改 `rerank()` 打分、不动学习权重表、不动 UI / 设置、不动 `tests/`。
+- 不针对具体键写死特判：不许把键值写进 typo 表、权重表或 `if (keys == …)` 分支。
+- **不做三条 `-1` 键的归因研究**：不 grep `.cc/logs/` 下的历史日志，不翻上一单的探索记录，
+  那件事在 `task-b59.md`。
+- **不重测基线**：full / holdout / base 各只跑一次（改完之后），perf-probe 只跑一次。
 - 不为达比率去调 holdout 参数；`--holdout 0.2` 的时间切点不许改。
 - 不写仓库外的一次性脚本；数字只来自 `./build/huixin-*`。
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
-- 只许改 `src/pinyin_core.{h,cpp}`、`src/correction.cpp`（仅限切法去重所需）、
-  `tests/correction/cases.tsv`、`VERSION`、`docs/verification/b58.md`。
+- 只许改 `src/pinyin_core.{h,cpp}`、`src/correction.cpp`（仅限切法去重所需）、`VERSION`、
+  `docs/verification/b58.md`。
 - 文字、注释、提交信息里不出现代理 / IDE 工具名。
 
 ## 交付物
 
-- 上述缓存、切法去重、排序回退接线。
+- 上述缓存、切法去重、前置收窄的接线。
 - `docs/verification/b58.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节），逐条贴：
   - `./scripts/build.sh` 末尾 8 行；
   - `./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --mode full --weights-dir build/m9-weights --report /tmp/b58-full.tsv` 的 `commits=` 与 `events=` 两行；
@@ -86,11 +94,10 @@ Refs #183。共用的阶段 issue 不关；召回已经达标，这一单只收�
   | base `top3` | ≥ 0.948（回到合并前） |
   | p99（三次最大值） | ≤ 8.00 ms |
   | `moved_out_of_top3` | 0 |
-  | 九条目标 | 全部离开 `-1`，其中至少 1 条进前 3 |
   | session-probe / correction probe | `fail=0` |
 
 ## 预算
 
-最多 12 轮，构建最多 3 次。第 1–3 轮做缓存与去重并跑 perf-probe；第 4 轮起每跑完
-一组回放就把原始输出贴进文档；第 10 轮前三条 `-1` 必须已有名次。到预算没做到就停，
-把本轮实测数字写进文档，不硬撑。
+最多 10 轮，构建最多 3 次。**开始 15 分钟内必须有一次非空白的 `src/` 改动**
+（缓存结构 + 切法去重），不要先跑回放。第 3 轮前构建一次；第 6 轮前四组回放跑完；
+第 8 轮前文档写完。到预算没做到就停，把本轮实测数字写进文档，不硬撑。
