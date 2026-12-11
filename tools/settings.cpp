@@ -6,6 +6,7 @@
 #include "../src/config.h"
 #include "../src/global_learner.h"
 #include "../src/phrase_table.h"
+#include "../src/pinyin_core.h"
 #include "config_keys.h"
 #include "import_core.h"
 
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -843,6 +845,78 @@ int learnList(const std::string &root, long limit, std::ostream &out,
     return kExitOk;
 }
 
+/// 按串摊开正向与抑制两张表；target 非空时只看这一对。只读，不写盘。
+/// 串先按权重表的旧规则去掉音节分隔符，`ji'an` 与 `jian` 命中同一组。
+int learnExplain(const std::string &root, const std::string &pattern,
+                 const std::string &target, std::ostream &out,
+                 std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const std::string key = huixin::stripKeySeparators(pattern);
+    char number[32];
+    if (target.empty()) {
+        std::vector<huixin::LearnedRecord> positives;
+        for (const auto &row : learner.listEntries()) {
+            if (row.pattern == key) {
+                positives.push_back(row);
+            }
+        }
+        std::vector<huixin::LearnedRecord> suppressions;
+        for (const auto &row : learner.listSuppressions()) {
+            if (row.pattern == key) {
+                suppressions.push_back(row);
+            }
+        }
+        const std::size_t cap = huixin::LearnConfig{}.maxTargetsPerPattern;
+        out << "pattern=" << pattern << '\n'
+            << "positive=" << positives.size()
+            << "\tsuppress=" << suppressions.size()
+            << "\ttruncated=" << (positives.size() > cap ? "yes" : "no")
+            << '\n';
+        // 两张表各按 w 降序，顺序沿用 listEntries / listSuppressions。
+        for (const auto &row : positives) {
+            std::snprintf(number, sizeof(number), "%.4f", row.w);
+            out << "P\t" << row.target << '\t' << number << '\t' << row.nEff
+                << '\t' << row.sessions << '\t' << row.first << '\t'
+                << row.last << '\t' << row.source << '\n';
+        }
+        for (const auto &row : suppressions) {
+            std::snprintf(number, sizeof(number), "%.4f", row.w);
+            out << "S\t" << row.target << '\t' << number << '\t' << row.first
+                << '\t' << row.last << '\n';
+        }
+        return positives.empty() && suppressions.empty() ? kExitNotFound
+                                                         : kExitOk;
+    }
+    const std::optional<huixin::LearnedRecord> record =
+        learner.find(pattern, target);
+    const double suppress = learner.suppression(pattern, target);
+    char suppressText[32];
+    std::snprintf(number, sizeof(number), "%.4f", record ? record->w : 0.0);
+    std::snprintf(suppressText, sizeof(suppressText), "%.4f", suppress);
+    const std::string first = record ? record->first : "-";
+    const std::string last = record ? record->last : "-";
+    const std::string source = record ? record->source : "-";
+    out << "pattern=" << pattern << "\ttarget=" << target << '\n'
+        << "positive=" << (record ? 1 : 0) << "\tw=" << number
+        << "\tnEff=" << (record ? record->nEff : 0)
+        << "\tsessions=" << (record ? record->sessions : 0)
+        << "\tfirst=" << first << "\tlast=" << last
+        << "\tsource=" << source << '\n'
+        << "suppress=" << suppressText
+        << "\tvisible=" << (record ? "yes" : "no") << '\n';
+    if (!record && suppress <= 0.0) {
+        return kExitNotFound;
+    }
+    return kExitOk;
+}
+
 /// 删一条并立即落盘；没有这条返回 kExitNotFound。
 int learnDrop(const std::string &root, const std::string &pattern,
               const std::string &target, std::ostream &out,
@@ -1215,6 +1289,16 @@ int runLearn(int argc, char **argv) {
         }
         return learnDoctor(root, fix, limit, std::cout, std::cerr);
     }
+    if (command == "explain") {
+        // 4 只给串，5 串加词；其余都是用法错误。
+        if (argc != 4 && argc != 5) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        const std::string pattern = argv[3];
+        const std::string target = argc == 5 ? argv[4] : std::string();
+        return learnExplain(root, pattern, target, std::cout, std::cerr);
+    }
     if (command == "reset") {
         bool confirmed = false;
         for (int i = 3; i < argc; ++i) {
@@ -1273,6 +1357,16 @@ void writeAll(const std::string &path, const std::string &content) {
     }
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out << content;
+}
+
+/// 自检要一个「刚刚」的时间戳：抑制权重按 last 衰减，写死旧日期会衰到 0。
+std::string isoNow() {
+    const std::time_t secs = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&secs, &tm);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+    return stamp;
 }
 
 bool setOk(const std::string &path, const std::string &name,
@@ -2183,6 +2277,87 @@ int selftest() {
                       out.str());
     }
 
+    // 41. learn explain 摊开两张表、给词下钻、查不到返回 4、全程不写盘
+    {
+        const std::string root = home + "/learn-explain";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string stamp = "2026-01-01T00:00:00";
+        const std::string fresh = isoNow();
+        writeAll(weights,
+                 "pian\t便\t0.5000\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "pian\t片\t0.1200\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "pian\t片\t0.3000\t0\t0\t" + fresh + "\t" + fresh +
+                     "\tsuppress\t0\n"
+                     "chang\t肠\t0.1300\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n");
+        std::ostringstream listBefore;
+        std::ostringstream listErr;
+        const bool listedBefore =
+            learnList(root, -1, listBefore, listErr) == kExitOk;
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const int byPattern = learnExplain(root, "pian", "", out, err);
+        const auto lines = splitLines(out.str());
+        std::size_t pRows = 0;
+        std::size_t sRows = 0;
+        for (const auto &line : lines) {
+            if (line.rfind("P\t", 0) == 0) {
+                ++pRows;
+            }
+            if (line.rfind("S\t", 0) == 0) {
+                ++sRows;
+            }
+        }
+        const bool patternOk =
+            byPattern == kExitOk && err.str().empty() && pRows == 2 &&
+            sRows == 1 && lines.size() == 5 &&
+            lines[0] == "pattern=pian" &&
+            lines[1] == "positive=2\tsuppress=1\ttruncated=no" &&
+            lines[2] == "P\t便\t0.5000\t1\t1\t" + stamp + "\t" + stamp +
+                            "\tselect" &&
+            lines[3] == "P\t片\t0.1200\t1\t1\t" + stamp + "\t" + stamp +
+                            "\tselect" &&
+            lines[4] == "S\t片\t0.3000\t" + fresh + "\t" + fresh;
+
+        out.str("");
+        out.clear();
+        err.str("");
+        err.clear();
+        const int byTarget = learnExplain(root, "pian", "片", out, err);
+        const std::string wantPrefix =
+            "pattern=pian\ttarget=片\n"
+            "positive=1\tw=0.1200\tnEff=1\tsessions=1\tfirst=" +
+            stamp + "\tlast=" + stamp + "\tsource=select\n";
+        const bool targetOk =
+            byTarget == kExitOk && err.str().empty() &&
+            out.str().rfind(wantPrefix, 0) == 0 &&
+            out.str().find("suppress=0.3") != std::string::npos &&
+            out.str().find("visible=yes") != std::string::npos;
+
+        out.str("");
+        out.clear();
+        err.str("");
+        err.clear();
+        const int missing = learnExplain(root, "pian", "没有", out, err);
+        const bool missingOk =
+            missing == kExitNotFound &&
+            out.str().find("positive=0") != std::string::npos &&
+            out.str().find("suppress=0.0000") != std::string::npos &&
+            out.str().find("visible=no") != std::string::npos;
+
+        std::ostringstream listAfter;
+        const bool listedAfter =
+            learnList(root, -1, listAfter, listErr) == kExitOk;
+        const bool readOnly = listBefore.str() == listAfter.str();
+        harness.check("learn explain 两张表与只读",
+                      listedBefore && patternOk && targetOk && missingOk &&
+                          listedAfter && readOnly,
+                      out.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2207,9 +2382,12 @@ void usage(std::ostream &out) {
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
            "  learn doctor [--fix] [--limit N]\n"
+           "  learn explain <缩写> [<词>]（查不到时退出码 4）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
+           "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
+           "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
            "每档最多 N 条明细（默认 10），只读不写盘；\n"
            "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
