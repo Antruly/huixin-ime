@@ -1,0 +1,25 @@
+name: review-gate
+
+# 合并门禁：PR 必须带 review-passed 标签才算过审。
+# 分支保护把这项检查设为必需，因此脚本合并与人工合并都绕不过它。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  review-gate:
+    name: review-gate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 检查审查放行标签
+        env:
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          case ",$LABELS," in
+            *,review-passed,*) echo "review-passed 已贴：可合并" ;;
+            *) echo "缺 review-passed 标签：审查未通过，不许合并" >&2; exit 1 ;;
+          esac
