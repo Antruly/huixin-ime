@@ -55,7 +55,7 @@
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
 - 只许改 `src/global_learner.{h,cpp}`、`tools/settings.cpp`、`VERSION`、
-  `docs/verification/b51.md`。
+  `docs/verification/b52.md`。
 - 不改加载语义（`load()`/`reload()`）、不改衰减公式、不改 `maxEntries` 淘汰规则。
 - 不改 `list/drop/export/import/reset/doctor/explain` 的输出与退出码；
   `dump()` 的正文格式一个字不动。
@@ -64,7 +64,7 @@
 ## 交付物
 
 - `src/global_learner.{h,cpp}` 的两个接口、`tools/settings.cpp` 的 `prune` 与自检项。
-- `docs/verification/b51.md`，必须有 `## 3. 原始输出`（PR 正文会自动摘这一节）：
+- `docs/verification/b52.md`，必须有 `## 3. 原始输出`（PR 正文会自动摘这一节）：
   - 临时数据根上「干跑 → `--yes` → 复查 → 再干跑」四次调用的原始输出与 `echo $?`；
   - 干跑前后、`--yes` 前后 `weights.tsv` 的 `sha256sum`（干跑必须不变）；
   - `./build/huixin-settings --selftest` 末尾 `total=` 行；
