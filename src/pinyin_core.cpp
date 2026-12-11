@@ -79,6 +79,7 @@ constexpr std::size_t kMinSegmentKeys = 4;
 
 /// 宽 n-best 回捞：整串图最多取这么多条句子，末尾最多再补这么多条。
 /// 只给严格切分不过的串用，且补在列表末尾，不改已有候选的名次。
+/// 整串图只解一次；取多少条不增加解码次数，但会改变末尾补几行候选。
 constexpr std::size_t kWideNBest = 32;
 constexpr std::size_t kMaxLooseCandidates = 10;
 
@@ -576,18 +577,12 @@ bool hasCorrection(const libime::SentenceResult &result) {
 
 /// 宽 n-best 的一条整句：文本、句子分、音节数。句子分逐词累加，
 /// 音节越多越吃亏，跨切法比较前先按音节数归一。
-struct WideSentence {
-    std::string text;
-    float score = 0.0f;
-    std::size_t syllables = 0;
-};
-
 /// 严格切分不过的串，libime 仍按整串的图解出句子，只是默认 n-best
 /// 太少，排在后面的整句看不到。这里按大 n-best 把整张图解一遍。
-std::vector<WideSentence>
+std::vector<DecodedSentence>
 decodeWide(const libime::PinyinIME &ime, const std::string &keys,
            std::size_t nbest) {
-    std::vector<WideSentence> out;
+    std::vector<DecodedSentence> out;
     if (keys.empty() || ime.decoder() == nullptr || ime.model() == nullptr) {
         return out;
     }
@@ -603,7 +598,8 @@ decodeWide(const libime::PinyinIME &ime, const std::string &keys,
     for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
         const auto &sentence = lattice.sentence(i);
         out.push_back({sentence.toString(), sentence.score(),
-                       std::max<std::size_t>(1, sentence.size())});
+                       std::max<std::size_t>(1, sentence.size()),
+                       hasCorrection(sentence), sentence.size() > 1});
     }
     return out;
 }
@@ -960,11 +956,23 @@ void PinyinSession::clear() {
     spans_.clear();
     assemblyKeys_.clear();
     assemblyText_.clear();
+    decodeCache_.clear();
     if (!context_) {
         return;
     }
     context_->clear();
     cacheValid_ = false;
+}
+
+PinyinSession::DecodeCache &
+PinyinSession::decodeCacheEntry(const std::string &key) const {
+    if (const auto iter = decodeCache_.find(key); iter != decodeCache_.end()) {
+        return iter->second;
+    }
+    if (decodeCache_.size() >= kDecodeCacheCap) {
+        decodeCache_.clear();
+    }
+    return decodeCache_[key];
 }
 
 void PinyinSession::decodeInto(const std::string &keys, bool correction,
@@ -982,26 +990,39 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     if (requireSyllables && !Corrector::isValidPinyin(keys)) {
         return;
     }
-    scratch_->clear();
-    if (!scratch_->type(keys)) {
-        return;
+    // 撇号位置决定音节边界，带撇号与不带撇号的串解码结果不同，
+    // 缓存键因此保留原串：只有逐字节相同的串才复用。
+    DecodeCache &entry = decodeCacheEntry(keys);
+    if (!entry.hasDecoded) {
+        scratch_->clear();
+        if (scratch_->type(keys)) {
+            const auto &results = scratch_->candidates();
+            entry.decoded.reserve(results.size());
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                entry.decoded.push_back(
+                    {results[i].toString(), results[i].score(),
+                     std::max<std::size_t>(1, results[i].size()),
+                     hasCorrection(results[i]), results[i].size() > 1});
+            }
+        }
+        entry.hasDecoded = true;
     }
-    const auto &results = scratch_->candidates();
-    if (topScore && !results.empty()) {
-        *topScore = static_cast<double>(results[0].score());
+    const auto &decoded = entry.decoded;
+    if (topScore && !decoded.empty()) {
+        *topScore = static_cast<double>(decoded.front().score);
     }
     // 调用方没给名额时按通用上限取。
     if (perVariant == 0) {
         perVariant = kPerVariantCandidates;
     }
     const std::size_t take = std::min<std::size_t>(
-        {results.size(), perVariant, kMaxCandidates - out.size()});
+        {decoded.size(), perVariant, kMaxCandidates - out.size()});
     for (std::size_t i = 0; i < take; ++i) {
-        out.push_back(Candidate{results[i].toString(),
-                                correction || hasCorrection(results[i]),
-                                results[i].size() > 1, rule, keys, {}});
+        const auto &hit = decoded[i];
+        out.push_back(Candidate{hit.text, correction || hit.correction,
+                                hit.multi, rule, keys, {}});
         if (scores != nullptr) {
-            scores->push_back(results[i].score());
+            scores->push_back(hit.score);
         }
     }
 }
@@ -1487,6 +1508,10 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
         Corrector::isValidPinyin(decodeKeys)) {
         return;
     }
+    // 带分隔符的串不切分：切分只认纯字母，缓存键归一后会和原串撞在一起。
+    if (decodeKeys.find(kKeySeparator) != std::string::npos) {
+        return;
+    }
     // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
     // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
     const bool scoresAligned = ranked_.size() == cache_.size();
@@ -1502,9 +1527,26 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
     // 容错切分：一种串常切出好几种音节划分。切法之间按 libime 自己的
     // 句子分比，句子分是逐词累加的负对数，音节越多越吃亏，先除以音节数。
     // 每种切法取头几条再轮转合并，免得最省的那种把名额吃光。
+    // 切法列表按串缓存：同一组候选里收集与落位两趟共用一份。
+    std::vector<CorrectionVariant> segments;
+    {
+        DecodeCache &entry = decodeCacheEntry(stripKeySeparators(decodeKeys));
+        if (!entry.hasSegments) {
+            entry.segments =
+                corrector_->segments(decodeKeys, kMaxSegmentVariants);
+            entry.hasSegments = true;
+        }
+        // 先拷出来：下面 decodeInto 会往同一张缓存里插项。
+        segments = entry.segments;
+    }
     std::vector<std::vector<Hit>> perVariant;
-    for (const auto &variant :
-         corrector_->segments(decodeKeys, kMaxSegmentVariants)) {
+    std::unordered_set<std::string> variantSeen;
+    variantSeen.reserve(segments.size());
+    for (const auto &variant : segments) {
+        // 切法之间可能给出同一个串，同一个串只解一次。
+        if (!variantSeen.insert(variant.keys).second) {
+            continue;
+        }
         std::vector<Candidate> decoded;
         std::vector<float> scores;
         // 切出来的串带撇号，音节合法性由切分本身保证，这里不再判定。
@@ -1603,7 +1645,23 @@ void PinyinSession::appendLooseCandidates(const std::string &decodeKeys,
         present.insert(candidate.text);
     }
     std::size_t loose = 0;
-    for (const auto &hit : decodeWide(*ime_, decodeKeys, kWideNBest)) {
+    // 无撇号的串归一后就是原串，宽解结果按串缓存复用。
+    // 带撇号的串宽解结果与去掉撇号的不同，不占缓存。
+    // 循环里不往缓存插项，引用可以一直用到本函数结束。
+    std::vector<DecodedSentence> local;
+    const std::vector<DecodedSentence> *hits = nullptr;
+    if (decodeKeys.find(kKeySeparator) == std::string::npos) {
+        DecodeCache &entry = decodeCacheEntry(stripKeySeparators(decodeKeys));
+        if (!entry.hasWide) {
+            entry.wide = decodeWide(*ime_, decodeKeys, kWideNBest);
+            entry.hasWide = true;
+        }
+        hits = &entry.wide;
+    } else {
+        local = decodeWide(*ime_, decodeKeys, kWideNBest);
+        hits = &local;
+    }
+    for (const auto &hit : *hits) {
         if (loose >= kMaxLooseCandidates) {
             break;
         }

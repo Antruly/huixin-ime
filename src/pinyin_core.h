@@ -113,6 +113,16 @@ private:
     EmojiTable emoji_;
 };
 
+/// 一次解码的一条结果：文本、句子分、音节数。
+/// 宽 n-best 与逐切法解码共用同一份形状，跨路比句子分时按音节数归一。
+struct DecodedSentence {
+    std::string text;
+    float score = 0.0f;
+    std::size_t syllables = 1;
+    bool correction = false;
+    bool multi = false;
+};
+
 /// 一个输入框一个拼音缓冲与一份会话排序器。
 class PinyinSession {
 public:
@@ -348,6 +358,20 @@ private:
     /// collect 含义同 appendSegmentCandidates。
     void appendLooseCandidates(const std::string &decodeKeys,
                                bool collect = false) const;
+    /// 会话级解码缓存的一项：同一个串在一组候选里只解一次。
+    /// 键按去掉分隔符后的串归一；超容量整体清空。
+    struct DecodeCache {
+        std::vector<DecodedSentence> decoded;
+        std::vector<CorrectionVariant> segments;
+        std::vector<DecodedSentence> wide;
+        bool hasDecoded = false;
+        bool hasSegments = false;
+        bool hasWide = false;
+    };
+    /// 缓存容量。超了整体清空，不做逐条淘汰。
+    static constexpr std::size_t kDecodeCacheCap = 32;
+    /// 取一项缓存；不存在时插入空项。缓存满时先整体清空。
+    DecodeCache &decodeCacheEntry(const std::string &key) const;
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
@@ -395,6 +419,8 @@ private:
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
+    /// 会话级解码缓存，随会话清空；按键路径只读复用。
+    mutable std::unordered_map<std::string, DecodeCache> decodeCache_;
     /// 前置时收集的解析类候选，与 recallScore_ 同序：libime 句子分按字数
     /// 归一后的值，越小越省。由调用方与原串候选一起按这个值落位。
     mutable std::vector<Candidate> recall_;
