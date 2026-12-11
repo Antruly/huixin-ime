@@ -85,6 +85,16 @@ struct UndoResult {
     double w = 0.0;
 };
 
+/// 撤销栈里的一条，只读快照；字段与 undo.tsv 的 H/P/S 对应。
+struct UndoPreview {
+    std::string pattern;
+    std::string target;
+    bool existed = false;
+    double w = 0.0;
+    bool hadSuppress = false;
+    double suppressW = 0.0;
+};
+
 /// 可注入时钟；probe 用虚拟时间。
 using SystemClock = std::function<std::chrono::system_clock::time_point()>;
 
@@ -145,6 +155,9 @@ public:
     std::size_t size() const;
     /// 撤销栈当前深度，probe 断言用；只读内存。
     std::size_t historySize() const;
+    /// 撤销栈前 limit 条，按回滚顺序：第 1 条是下一次 undo 的对象。
+    /// limit==0 或栈空返回空；只读内存，不置脏、不写盘。
+    std::vector<UndoPreview> undoHistory(std::size_t limit) const;
     /// weights.tsv 的绝对路径。
     std::string path() const;
     /// 查一条，probe 断言用。
