@@ -1017,6 +1017,93 @@ std::vector<LearnedRecord> GlobalLearner::listSuppressions() const {
     return out;
 }
 
+std::vector<LearnedRecord> GlobalLearner::belowFloor(double floor) const {
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<LearnedRecord> out;
+    out.reserve(entries_.size());
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        // 只算到此刻的衰减值，不回写内存。
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        const double w = days > 0.0
+                             ? entry.w * std::pow(0.5, days / config_.halfLifeDays)
+                             : entry.w;
+        if (w >= floor) {
+            continue;
+        }
+        LearnedRecord record;
+        record.pattern = entry.pattern;
+        record.target = entry.target;
+        record.w = w;
+        record.nEff = entry.nEff;
+        record.sessions = entry.sessions;
+        record.first = formatIso(entry.first);
+        record.last = formatIso(entry.last);
+        record.source = entry.source;
+        out.push_back(std::move(record));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const LearnedRecord &a, const LearnedRecord &b) {
+                  if (a.w != b.w) {
+                      return a.w < b.w;
+                  }
+                  if (a.pattern != b.pattern) {
+                      return a.pattern < b.pattern;
+                  }
+                  return a.target < b.target;
+              });
+    return out;
+}
+
+std::size_t GlobalLearner::pruneBelow(double floor) {
+    if (!enabled_) {
+        return 0;
+    }
+    const auto now = currentTime();
+    std::unique_lock<std::mutex> lock(mutex_);
+    std::vector<std::string> doomed;
+    for (const auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        const double w = days > 0.0
+                             ? entry.w * std::pow(0.5, days / config_.halfLifeDays)
+                             : entry.w;
+        if (w < floor) {
+            doomed.push_back(key);
+        }
+    }
+    if (doomed.empty()) {
+        // 一条都不删就不碰盘。
+        return 0;
+    }
+    // 只删这些键；保留条目的 w / first / last / source 原样不动，
+    // 也不走 applyCapLocked，免得顺带淘汰别的条目。
+    for (const auto &key : doomed) {
+        entries_.erase(key);
+    }
+    rebuildIndexLocked();
+    if (!running_) {
+        dirty_ = false;
+        lock.unlock();
+        writeNow();
+        return doomed.size();
+    }
+    dirty_ = true;
+    cv_.notify_one();
+    // 与 undo 一样，等这次写完再返回，调用方随后读到的一定是新盘。
+    cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+    return doomed.size();
+}
+
 std::size_t GlobalLearner::badLineCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return badLines_;

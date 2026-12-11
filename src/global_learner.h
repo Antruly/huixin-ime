@@ -154,6 +154,13 @@ public:
     /// 列出全部抑制条目，按 w 降序；排序规则同 listEntries。
     /// 同样只读内存，不改表、不刷盘。
     std::vector<LearnedRecord> listSuppressions() const;
+    /// 只读：把每条正向权重按半衰期衰减到此刻，返回 w < floor 的条目，
+    /// 按 w 升序。不改内存、不刷盘；记录里的 w 是衰减后的值。
+    std::vector<LearnedRecord> belowFloor(double floor) const;
+    /// 删掉衰减后 w < floor 的正向条目，走 undo 同一条原子写路径落盘，
+    /// 返回删除条数。抑制表与保留条目的 first/last/source 都不动；
+    /// 一条都没删时不碰盘。
+    std::size_t pruneBelow(double floor);
     /// 上次读盘时跳过的坏行数；没读过盘为 0。
     std::size_t badLineCount() const;
     /// 权重文件的正文：正向表在前、抑制表在后，与 weights.tsv 逐字节一致，
