@@ -91,6 +91,12 @@ constexpr std::size_t kWideNBest = 32;
 /// 取满整份 n-best，目标落在第 32 条以内都能收进来。
 constexpr std::size_t kMaxLooseCandidates = kWideNBest;
 
+/// 合法串宽解的门槛：首条重排分低于这个值才值得对整串宽解。
+/// 来源 docs/verification/b65.md §4.2：1.50 → 1.55 覆盖 5→6 条，
+/// 1.55 → 1.60 覆盖不变、触发面更大，1.55 是拐点。
+/// 学习关着时没有重排分，合法串不宽解，保持 main 行为。
+constexpr double kLegalLooseScoreGate = 1.55;
+
 /// 切法串宽解：每种切法按名次取前几条。
 /// 每次宽解都是一次格解码，逐键跑会把 p99 顶出线；整串宽解取深之后
 /// 三条目标都已覆盖，这里不再开（0 = 关）。保留常量与代码，
@@ -1762,13 +1768,23 @@ void PinyinSession::appendLooseCandidates(const std::string &decodeKeys,
                                            bool collect) const {
     // 三个字母以内是简拼，缩写通道本来就解得开，宽解只会多出噪声条目。
     if (!ime_ || decodeKeys.size() < kMinSegmentKeys ||
-        decodeKeys.size() > kMaxRepairableKeys ||
-        Corrector::isValidPinyin(decodeKeys)) {
+        decodeKeys.size() > kMaxRepairableKeys) {
         return;
     }
     // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
     // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
     const bool scoresAligned = ranked_.size() == cache_.size();
+    // 合法串宽解只从末尾补，且要过分数门槛（docs/verification/b65.md §4.2）。
+    // 前置收集会改已有名次判断，不接；学习关着没有重排分可判，保持旧行为。
+    // 没接全局权重时首条分只有 base + 来源项，恒 ≤ 1.2，门槛退化成
+    // 「每条合法串都宽解」——那正是 b65 判为 no-go 的路径。b65 的 1.55
+    // 是在接了权重表的 full 口径下标定的，所以钩子没接就一律不宽解。
+    if (Corrector::isValidPinyin(decodeKeys) &&
+        (collect || !scoresAligned || ranked_.empty() ||
+         !ranker_.hasGlobalLookup() ||
+         ranked_.front().score >= kLegalLooseScoreGate)) {
+        return;
+    }
     std::unordered_set<std::string> present;
     present.reserve(cache_.size() + kMaxLooseCandidates);
     for (const auto &candidate : cache_) {
