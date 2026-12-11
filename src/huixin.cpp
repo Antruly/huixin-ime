@@ -952,9 +952,9 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
 }
 
 void Engine::configureSmart(State *state, bool allowed) {
-    // 密码框等场景整组关掉：没有学习来源，备用集只剩同键词形，
-    // 那也够不上「你可能要打的词」。
-    if (!allowed) {
+    // 密码框等场景整组关掉，设置里关掉也一样：没有学习来源，
+    // 备用集只剩同键词形，那也够不上「你可能要打的词」。
+    if (!allowed || !config_.SmartSet.value()) {
         state->smart.setLearningEnabled(false);
         state->smart.setSources(SmartSources{});
         state->smart.leave();
@@ -1005,6 +1005,8 @@ void Engine::configureSmart(State *state, bool allowed) {
                                       std::string_view keys) {
         return textConsumesKeys(word, keys, *charPinyin);
     };
+    state->smart.setIdleTrigger(std::chrono::milliseconds(
+        config_.SmartSetSeconds.value() * 1000));
     state->smart.setLearningEnabled(true);
     state->smart.setSources(std::move(sources));
 }
@@ -1082,12 +1084,21 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     const bool canLog = loggable(inputContext);
     session->setLearningEnabled(canLog);
     // 备用集的来源：一律只查内存，密码框整组关掉。
-    // 来源钩子只随输入框配一次，之后每键不重建；学习器开关由钩子内部现查。
+    // 开关或时长改过，下一键就按新值走；来源钩子只在开关打开时接一次。
     if (!canLog) {
         configureSmart(state, false);
-    } else if (!state->smartConfigured) {
-        configureSmart(state, true);
-        state->smartConfigured = true;
+    } else if (!config_.SmartSet.value()) {
+        // 设置里关掉：立刻清来源，下次打开时重接。
+        configureSmart(state, false);
+        state->smartConfigured = false;
+    } else {
+        if (!state->smartConfigured) {
+            configureSmart(state, true);
+            state->smartConfigured = true;
+        }
+        // 时长改过就改成员，不重建来源钩子。
+        state->smart.setIdleTrigger(std::chrono::milliseconds(
+            config_.SmartSetSeconds.value() * 1000));
     }
     // 短语：按键路径上只 stat 一次，不读盘。文件真变了就把读盘
     // 放到事件循环里做一个 defer，按键这一趟不碰文件。
@@ -1230,7 +1241,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
     // `↑` / `↓`：只在组句分支里接管；非组句照常交给应用。
     // 空闲判定要用「这一键之前」的上次动作时间，所以先判键再记动作。
-    if (!session->empty() && (upKey || downKey)) {
+    // 备用集关着时这两个键也不接管，照常交给应用。
+    if (config_.SmartSet.value() && !session->empty() && (upKey || downKey)) {
         if (upKey) {
             SmartInput input;
             input.keys = session->keys();

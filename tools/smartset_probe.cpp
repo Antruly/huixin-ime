@@ -253,6 +253,29 @@ int main() {
                " forced=" + flag(forced),
            sizeMain > 0 && sizeSmart > 0 && allNew && !forced);
 
+    // 8. 触发时长可配：1000 ms 时空闲 1.2 s 就切进，3000 ms 时同一点不切。
+    {
+        huixin::SmartController shortIdle;
+        shortIdle.setLearningEnabled(true);
+        shortIdle.setSources(realSources(core, session));
+        shortIdle.setIdleTrigger(std::chrono::milliseconds(1000));
+        shortIdle.noteAction(t0);
+        (void)shortIdle.handleUp(input, t0 + std::chrono::milliseconds(1200));
+        report("smart: idle_trigger=1000 idle=1200 set=" +
+                   flag(shortIdle.active()),
+               shortIdle.active());
+
+        huixin::SmartController longIdle;
+        longIdle.setLearningEnabled(true);
+        longIdle.setSources(realSources(core, session));
+        longIdle.setIdleTrigger(std::chrono::milliseconds(3000));
+        longIdle.noteAction(t0);
+        (void)longIdle.handleUp(input, t0 + std::chrono::milliseconds(1200));
+        report("smart: idle_trigger=3000 idle=1200 set=" +
+                   flag(longIdle.active()),
+               !longIdle.active());
+    }
+
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;
     std::printf("total=%d pass=%d fail=%d\n", gTotal, passed, gFailures);
