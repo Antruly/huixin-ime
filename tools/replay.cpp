@@ -475,6 +475,8 @@ struct Options {
     bool reportDetail = false;
     /// --miss-audit：每个 miss 多打一行判因，只用于离线回放。
     bool missAudit = false;
+    /// --wide-cost：合法串宽解回捞的代价核算，只用于离线回放。
+    bool wideCost = false;
     bool byKeys = false;
     bool sample = false;
     bool help = false;
@@ -523,6 +525,7 @@ void printUsage() {
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--miss-audit]"
+                 " [--wide-cost]"
                  " [--sample N --seed S --out <path>]\n"
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
                  " [--col full_rank|base_rank|session_rank]\n"
@@ -983,31 +986,117 @@ constexpr std::size_t kAuditWideNBest = 32;
 
 /// 宽解 n-best 里目标的最深下标；-1 表示没有。深度沿用 main 的 kWideNBest。
 /// 只走离线回放的解码路径，不进按键路径。
-long wideNbestIndex(const libime::PinyinIME &ime, std::string_view keys,
+/// us 是这一条 parseUserPinyin + decode 的耗时，用于 --wide-cost 核算。
+struct WideProbe {
+    long index = -1;
+    long long us = 0;
+};
+
+WideProbe wideProbe(const libime::PinyinIME &ime, std::string_view keys,
                     const std::string &target) {
+    WideProbe probe;
     if (keys.empty() || ime.decoder() == nullptr || ime.model() == nullptr) {
-        return -1;
+        return probe;
     }
+    const auto start = std::chrono::steady_clock::now();
     try {
         const std::string text(keys);
         const auto graph =
             libime::PinyinEncoder::parseUserPinyin(text, ime.fuzzyFlags());
         libime::Lattice lattice;
-        if (!ime.decoder()->decode(lattice, graph, kAuditWideNBest,
-                                   ime.model()->beginState(),
-                                   ime.maxDistance(), ime.minPath(),
-                                   ime.beamSize(), ime.frameSize())) {
-            return -1;
-        }
-        for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
-            if (lattice.sentence(i).toString() == target) {
-                return static_cast<long>(i);
+        if (ime.decoder()->decode(lattice, graph, kAuditWideNBest,
+                                  ime.model()->beginState(),
+                                  ime.maxDistance(), ime.minPath(),
+                                  ime.beamSize(), ime.frameSize())) {
+            for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
+                if (lattice.sentence(i).toString() == target) {
+                    probe.index = static_cast<long>(i);
+                    break;
+                }
             }
         }
     } catch (const std::exception &) {
-        return -1;
+        probe.index = -1;
     }
-    return -1;
+    probe.us = std::chrono::duration_cast<std::chrono::microseconds>(
+                   std::chrono::steady_clock::now() - start)
+                   .count();
+    return probe;
+}
+
+long wideNbestIndex(const libime::PinyinIME &ime, std::string_view keys,
+                    const std::string &target) {
+    return wideProbe(ime, keys, target).index;
+}
+
+/// --wide-cost 的取样窗口。上界与 src/pinyin_core.cpp 的 kMaxRepairableKeys
+/// 同值；下界比 kMinSegmentKeys（4）低一位：b63 的 `nio` 是 3 键合法串，
+/// 引擎的 4 键下限本来就会把它挡在外面，这里放宽到 3 才能把它一起算进代价。
+/// 两个数字都不改引擎，只决定这份离线测量取哪些事件。
+constexpr std::size_t kWideCostMinKeys = 3;
+constexpr std::size_t kWideCostMaxKeys = 16;
+
+/// 最近秩分位数。p 取百分数，样本不足时退到最大值。
+long long percentile(std::vector<long long> &samples, int p) {
+    if (samples.empty()) {
+        return 0;
+    }
+    std::sort(samples.begin(), samples.end());
+    const std::size_t n = samples.size();
+    std::size_t rank = (n * static_cast<std::size_t>(p) + 99) / 100;
+    if (rank == 0) {
+        rank = 1;
+    }
+    if (rank > n) {
+        rank = n;
+    }
+    return samples[rank - 1];
+}
+
+/// --wide-cost：合法串宽解回捞的代价核算。只在离线回放里跑，
+/// 不建会话、不改引擎；逐条一条 TSV，末尾一行汇总。
+int runWideCost(const std::vector<Event> &events) {
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        std::cerr << "词库或语言模型不可用\n";
+        return 3;
+    }
+    std::uint64_t legal = 0;
+    std::uint64_t hits = 0;
+    long long total = 0;
+    std::unordered_set<std::string> unique;
+    std::vector<long long> samples;
+    for (const auto &event : events) {
+        if (event.type != "commit" || event.text.empty() ||
+            pathOf(event) != Path::Candidate) {
+            continue;
+        }
+        if (event.keys.size() < kWideCostMinKeys ||
+            event.keys.size() > kWideCostMaxKeys ||
+            !huixin::Corrector::isValidPinyin(event.keys)) {
+            continue;
+        }
+        const WideProbe probe = wideProbe(*core.ime(), event.keys, event.text);
+        ++legal;
+        if (probe.index >= 0) {
+            ++hits;
+        }
+        total += probe.us;
+        samples.push_back(probe.us);
+        unique.insert(event.keys);
+        std::cout << "key=" << event.keys << '\t' << "target=" << event.text
+                  << '\t' << "wide_hit=" << (probe.index >= 0 ? 1 : 0)
+                  << '\t' << "target_index=" << probe.index << '\t'
+                  << "us=" << probe.us << '\n';
+    }
+    std::vector<long long> sortable = samples;
+    std::cout << "events_legal=" << legal
+              << " unique_keys=" << unique.size() << " hits=" << hits
+              << " p50_us=" << percentile(sortable, 50)
+              << " p95_us=" << percentile(sortable, 95)
+              << " p99_us=" << percentile(sortable, 99)
+              << " cold_total_us=" << total << '\n';
+    return 0;
 }
 
 /// --miss-audit 的判因：四类互斥，按顺序判定。
@@ -2920,6 +3009,8 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.reportDetail = true;
         } else if (arg == "--miss-audit") {
             options.missAudit = true;
+        } else if (arg == "--wide-cost") {
+            options.wideCost = true;
         } else if (arg == "--weights-dir") {
             if (!value(options.weightsDir)) {
                 printUsage();
@@ -3050,7 +3141,7 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.holdout || options.excludeKnown ||
             !options.date.empty() || !options.outPath.empty() ||
             options.hasGlobalWeight || options.byKeys ||
-            options.reportDetail) {
+            options.reportDetail || options.wideCost) {
             std::cerr << "--report-diff 不能和别的回放参数一起用\n";
             return 2;
         }
@@ -3058,6 +3149,16 @@ int parseArgs(int argc, char **argv, Options &options) {
     }
     if (options.logPath.empty()) {
         printUsage();
+        return 2;
+    }
+    // --wide-cost 自成一份测量：它不建会话、不读权重，也不产出报表。
+    // 和其它输出参数一起给会被静默忽略，直接拒掉。
+    if (options.wideCost &&
+        (!options.reportPath.empty() || !options.statsPath.empty() ||
+         options.hasDiff || options.holdout || options.sample ||
+         options.reportDetail || options.missAudit ||
+         !options.weightsDir.empty())) {
+        std::cerr << "--wide-cost 只和 --log 一起用\n";
         return 2;
     }
     if (!options.weightsDir.empty()) {
@@ -3184,6 +3285,10 @@ int main(int argc, char **argv) {
 
     if (options.hasDiff) {
         return runDiff(events, options);
+    }
+
+    if (options.wideCost) {
+        return runWideCost(events);
     }
 
     Report report;
