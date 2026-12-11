@@ -307,7 +307,7 @@ bool SmartController::handleUp(const SmartInput &input,
         return true;
     }
     // 翻过页才进，或停手够久；键一律吞掉。
-    if (!input.paged && now - lastAction_ < kSmartIdleTrigger) {
+    if (!input.paged && now - lastAction_ < idleTrigger_) {
         return true;
     }
     auto words = buildSet(input);

@@ -158,6 +158,8 @@ std::string defaultConfigPath() {
 void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeInt(raw, "PageSize", kPageSizeMin, kPageSizeMax);
     sanitizeInt(raw, "RetopSeconds", kRetopSecondsMin, kRetopSecondsMax);
+    sanitizeInt(raw, "SmartSetSeconds", kSmartSetSecondsMin,
+                kSmartSetSecondsMax);
     sanitizeBool(raw, "DualTrack");
     sanitizeBool(raw, "Learning");
     sanitizeBool(raw, "Migration");
@@ -169,6 +171,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "Punctuation");
     sanitizeBool(raw, "SmartPunctuation");
     sanitizeBool(raw, "Assoc");
+    sanitizeBool(raw, "SmartSet");
     sanitizeShuangpin(raw);
     sanitizeBool(raw, "ShowFullPinyin");
 }
