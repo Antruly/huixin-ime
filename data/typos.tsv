@@ -38,3 +38,8 @@ ux	xu
 uzo	zuo
 xeu	xue
 yoi	you
+# 整串合法、但读音不是用户要的：只能整串记，逐音节规则够不着
+# （前两条换的不是邻键，第三条漏元音发生在合法音节内部）。
+dinshi	danshi
+soudao	doudao
+zuiyo	zuiyou
