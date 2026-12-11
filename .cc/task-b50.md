@@ -17,7 +17,8 @@
 - `LearnConfig::maxEntries = 2000`（`src/global_learner.h:26`），
   `listSuppressions()` 与 `listEntries()` 都是只读快照。
 - `path()` 返回 `weights.tsv` 的绝对路径（`src/global_learner.h:143`）。
-- `--selftest` 现有第 40 项在医院（doctor）、第 41 项由 b49 加；本轮接在第 41 项后。
+- `--selftest` 现有第 40 项是 `learn doctor 四档与 --fix`（`tools/settings.cpp:2126` 起），
+  第 41 项由 b49 加；本轮接在其后，实际编号以开工时代码里的 `harness.check` 顺序为准。
 - 退出码 `kExitOk=0 / kExitFail=1 / kExitUsage=2`（`tools/settings.cpp:36-38`）。
 
 ## 要做
@@ -60,5 +61,5 @@
 
 ## 预算
 
-最多 5 轮，构建最多 3 次。第 2 轮结束前 `learn stats` 在有数据与空数据根上都跑通；
-到预算还没做完就停，把现状写进验收文档。
+最多 20 轮，构建最多 3 次。第 4 轮结束前 `learn stats` 在有数据与空数据根上都跑通；
+到 20 轮只交判死说明（写清卡在哪一条），不硬撑。
