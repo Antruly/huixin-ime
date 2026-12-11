@@ -13,22 +13,23 @@ closes: no
 
 ## 已核实事实
 
-- 开工时 `origin/main` = `5754904`，`VERSION` = `0.2.37`。本单只动第三位。
-- 第 3 轮分支已在审查 worktree 里编过、跑过（语料 `~/.local/share/qingjian/records/input-log.jsonl`，
-  权重 `/home/zwy/dev/huixin-ime/build/m9-weights`），实测：
+- 开工时 `origin/main` = `37df686`（第 3 轮 #419 已并入），`VERSION` = `0.2.38`。本单只动第三位（→ `0.2.39`）。
+  合并前主线是 `5754904`（`VERSION` 0.2.37），下文「合并前 main」都指它。
+- 第 3 轮代码已进 main；审查用两棵 worktree（`5754904` 与分支 `908479f`）各编一遍跑过（语料
+  `~/.local/share/qingjian/records/input-log.jsonl`，权重 `/home/zwy/dev/huixin-ime/build/m9-weights`），实测：
 
   ```text
-  分支 full:    commits=2824 top1=0.974 top3=0.996 miss=12 miss_parse=3
-  分支 events:  top1_all=0.970 top3_all=0.992
-  分支 holdout: commits=550 top1=0.871 top3=0.940
-  分支 base:    commits=2758 top1=0.768 top3=0.907
-  main full:    commits=2818 top1=0.975 top3=0.996 miss=18 miss_parse=9
-  main holdout: commits=547  top1=0.876 top3=0.962
-  main base:    commits=2744 top1=0.772 top3=0.948
-  main perf:    p99=2.94ms；分支 perf 六次 round：7.35 / 7.62 / 7.80 / 8.09 / 8.17 / 8.29 ms
-  ```
+  第 3 轮 full:    commits=2824 top1=0.974 top3=0.996 miss=12 miss_parse=3
+  第 3 轮 events:  top1_all=0.970 top3_all=0.992
+  第 3 轮 holdout: commits=550 top1=0.871 top3=0.940
+  第 3 轮 base:    commits=2758 top1=0.768 top3=0.907
+  合并前 main full:    commits=2818 top1=0.975 top3=0.996 miss=18 miss_parse=9
+  合并前 main holdout: commits=547  top1=0.876 top3=0.962
+  合并前 main base:    commits=2744 top1=0.772 top3=0.948
+  合并前 main perf:    p99=2.94ms；第 3 轮 perf 六次 round：7.35 / 7.62 / 7.80 / 8.09 / 8.17 / 8.29 ms
+```
 
-- 九条目标的 `full_rank`（分支 `--report` 实测，main 侧全部 `-1`）：
+- 九条目标的 `full_rank`（第 3 轮 `--report` 实测，合并前 main 侧全部 `-1`）：
   `fabyu→发布于 0`、`duoguimk→多轨模块 1`、`fangjlai→放假来 1`、`gogntogn→个哦概念图哦功能 5`、
   `jaingquang→景区昂 29`、`smde→说明的 34`、`smde→什么的 0`、**`sigjiao→四个角 -1`**、
   **`doujais→都就爱上 -1`**、**`dygwei→第一个为 -1`**。
@@ -60,7 +61,7 @@ closes: no
    `contains` 注释写清 `keys -> 文本 full_rank=N`。`sigjiao`、`doujais`、`dygwei` 必须出现。
    另补 3 条不可能串（不崩）。已有行一行不改。
 5. `docs/verification/b55-r4.md`：
-   - §2.1 的「main」列必须在独立 worktree 编 `origin/main` 后采 `--report`，不许抄分支数；
+   - §2.1 的「合并前 main」列必须在独立 worktree 编 `5754904` 后采 `--report`，不许抄别的轮次；
    - §3.5 的 `awk` 必须覆盖九个键
      （`sigjiao doujais dygwei smde duoguimk gogntogn fangjlai jaingquang fabyu`），
      逐键贴 `keys/text/full_rank`，缺一个都算文档不合格；
