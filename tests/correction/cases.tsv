@@ -60,3 +60,11 @@ smde	shenmede	repair
 sjtu	shejitu	repair
 wmde	womende	repair
 zgdm	zhongguodongman	repair
+
+# 切法串补宽解 + 宽解名额覆盖 n-best：三条目标已进候选，但不进候选 0，
+# 断言口径与上面 b55-r3 一样走 --report full_rank（见 docs/verification/b60.md）：
+#   sigjiao -> 四个角 full_rank=64
+#   doujais -> 都就爱上 full_rank=58
+#   dygwei -> 第一个为 full_rank=50
+# huixin-probe 只有 repair / baseline 两种模式（repair 要求候选 0 相等），
+# 这三条都落在几十名，写 repair 会误报；本单不改 tools/probe.cpp。

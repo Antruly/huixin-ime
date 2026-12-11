@@ -364,6 +364,8 @@ private:
         std::vector<DecodedSentence> decoded;
         std::vector<CorrectionVariant> segments;
         std::vector<DecodedSentence> wide;
+        /// 当前 wide 是按多深的 n-best 解的；换深度要重解。
+        std::size_t wideNBest = 0;
         bool hasDecoded = false;
         bool hasSegments = false;
         bool hasWide = false;
@@ -372,6 +374,11 @@ private:
     static constexpr std::size_t kDecodeCacheCap = 32;
     /// 取一项缓存；不存在时插入空项。缓存满时先整体清空。
     DecodeCache &decodeCacheEntry(const std::string &key) const;
+    /// 宽解结果按 (串, n-best) 缓存：同一个串同一深度只解一次。
+    /// 返回值指向缓存项，取到后立刻用完，期间不要再取别的缓存项
+    /// （缓存满会整体清空，引用会失效）。
+    const std::vector<DecodedSentence> &
+    wideDecoded(const std::string &key, std::size_t nbest) const;
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
@@ -425,7 +432,8 @@ private:
     /// 归一后的值，越小越省。由调用方与原串候选一起按这个值落位。
     mutable std::vector<Candidate> recall_;
     mutable std::vector<double> recallScore_;
-    /// 与 recall_ 同序：0 = 切分组，1 = 宽解组。前置名额两路各一份。
+    /// 与 recall_ 同序：0 = 切分组，1 = 宽解组，2 = 切法宽解组。
+    /// 0 / 1 前置名额各一份；2 只接末尾，不参前置。
     mutable std::vector<int> recallRoute_;
     /// 未重排的基础列表。
     mutable std::vector<Candidate> base_;
