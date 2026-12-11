@@ -1,5 +1,7 @@
 #include "session_rank.h"
 
+#include "pinyin_core.h"
+
 #include <libime/pinyin/pinyindata.h>
 #include <libime/pinyin/pinyinencoder.h>
 
@@ -787,6 +789,54 @@ std::vector<std::string> parseSyllables(std::string_view keys) {
     return out;
 }
 
+std::string abbreviationKey(std::string_view keys) {
+    if (keys.empty()) {
+        return {};
+    }
+    std::vector<std::string> syllables;
+    if (keys.find(kKeySeparator) != std::string_view::npos) {
+        // 用户自己断了音节：撇号位置就是音节边界，照着取首字母。
+        std::size_t start = 0;
+        while (start <= keys.size()) {
+            const auto quote = keys.find(kKeySeparator, start);
+            const auto end =
+                quote == std::string_view::npos ? keys.size() : quote;
+            if (end > start) {
+                syllables.emplace_back(keys.substr(start, end - start));
+            }
+            if (quote == std::string_view::npos) {
+                break;
+            }
+            start = quote + 1;
+        }
+    } else {
+        syllables = parseSyllables(keys);
+    }
+    // 只有一个音节时首字母串就是键本身，没有兄弟键可传。
+    if (syllables.size() < 2) {
+        return {};
+    }
+    std::string out = initials(syllables);
+    const std::string plain = stripKeySeparators(keys);
+    if (out == plain || out.size() < 2 || out.size() > kMaxAbbrevKeyLength) {
+        return {};
+    }
+    return out;
+}
+
+bool isAbbreviatedKeys(std::string_view keys) {
+    if (keys.size() < 2 || keys.size() > kMaxAbbrevKeyLength) {
+        return false;
+    }
+    for (const char c : keys) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    // 切得出音节的是全拼或单音节；简拼（yg、zg）整串切不开。
+    return parseSyllables(keys).empty();
+}
+
 SessionRanker::SessionRanker(SessionClock clock) : clock_(std::move(clock)) {}
 
 std::chrono::steady_clock::time_point SessionRanker::now() const {
@@ -1447,12 +1497,32 @@ std::vector<AssemblySignal> SessionTracker::takeAssemblies() {
 
 void SessionTracker::queueSelection(std::string_view pattern,
                                     std::string_view target,
-                                    std::size_t count, std::size_t index) {
+                                    std::size_t count, std::size_t index,
+                                    std::string_view leading) {
     if (pattern.empty() || target.empty()) {
         return;
     }
-    // 只有一条没得选；选了第 1 条是默认，也没有信息量。
-    if (count < 2 || index == 0) {
+    const std::string sibling =
+        isAbbreviatedKeys(pattern) ? std::string() : abbreviationKey(pattern);
+    if (index == 0) {
+        // 选第一条是默认，本键不记正向权重（老口径）；但全拼键的选择
+        // 仍要传给它的首字母串：打 yigu 选「一股」，yg 也跟着加权。
+        if (sibling.empty()) {
+            return;
+        }
+        if (pendingSelections_.empty()) {
+            pendingSince_ = now();
+        }
+        CleanSelection selection;
+        selection.pattern = std::string(pattern);
+        selection.target = std::string(target);
+        selection.sibling = sibling;
+        selection.primary = false;
+        pendingSelections_.push_back(std::move(selection));
+        return;
+    }
+    // 只有一条没得选；选了后面的条目才有信息量。
+    if (count < 2) {
         return;
     }
     if (pendingSelections_.empty()) {
@@ -1461,6 +1531,13 @@ void SessionTracker::queueSelection(std::string_view pattern,
     CleanSelection selection;
     selection.pattern = std::string(pattern);
     selection.target = std::string(target);
+    if (isAbbreviatedKeys(pattern)) {
+        // 原第 1 名只记在简拼键上：全拼路径不受简拼侧降权影响。
+        selection.leading = std::string(leading);
+    } else {
+        // 全拼键的选择转记到它的首字母串；简拼键本身没有兄弟键。
+        selection.sibling = sibling;
+    }
     pendingSelections_.push_back(std::move(selection));
 }
 
@@ -1644,7 +1721,7 @@ void SessionTracker::noteCommit(const std::string &text,
     }
     // 干净的选择先挂成待定，不当场进全局权重。
     if (info && !assembled) {
-        queueSelection(keys, text, info->count, info->index);
+        queueSelection(keys, text, info->count, info->index, info->leading);
     }
     if (assembled) {
         const std::string pattern = run_.keys;

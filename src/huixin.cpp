@@ -446,6 +446,9 @@ void Engine::settleLearning(State *state) {
         weak.pattern = selection.pattern;
         weak.target = selection.target;
         weak.session = selection.session;
+        weak.leading = selection.leading;
+        weak.sibling = selection.sibling;
+        weak.primary = selection.primary;
         learner_->noteSelection(weak);
     }
 }
@@ -634,6 +637,9 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
             weak.pattern = selection.pattern;
             weak.target = selection.target;
             weak.session = selection.session;
+            weak.leading = selection.leading;
+            weak.sibling = selection.sibling;
+            weak.primary = selection.primary;
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();
@@ -764,6 +770,9 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
             weak.pattern = selection.pattern;
             weak.target = selection.target;
             weak.session = selection.session;
+            weak.leading = selection.leading;
+            weak.sibling = selection.sibling;
+            weak.primary = selection.primary;
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();

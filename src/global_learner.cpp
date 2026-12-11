@@ -605,23 +605,23 @@ double GlobalLearner::suppression(const std::string &pattern,
     return std::clamp(w, 0.0, 1.0);
 }
 
-void GlobalLearner::noteSelection(const WeakSelection &selection) {
-    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
-        return;
-    }
+void GlobalLearner::recordSelectionLocked(std::string_view pattern,
+                                          std::string_view target,
+                                          std::uint64_t session,
+                                          std::string_view leading,
+                                          double ratio) {
     const auto now = currentTime();
-    std::lock_guard<std::mutex> lock(mutex_);
-    const std::string key = entryKey(selection.pattern, selection.target);
+    const std::string key = entryKey(pattern, target);
     // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
-    pushSnapshotLocked(key, selection.pattern, selection.target);
+    pushSnapshotLocked(key, std::string(pattern), std::string(target));
     // 撤销后重新选择、重新拼装：抑制到此为止。
     // 否则用户刚改回来，第一条仍被压下去。
     suppress_.erase(key);
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
-        entry.pattern = stripKeySeparators(selection.pattern);
-        entry.target = selection.target;
+        entry.pattern = stripKeySeparators(pattern);
+        entry.target = std::string(target);
         entry.first = now;
         entry.decayedAt = now;
     } else {
@@ -635,9 +635,9 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
         entry.decayedAt = now;
     }
     // 同一会话同一对只算一次，重开应用才算新会话。
-    if (!entry.hasSession || entry.lastSession != selection.session) {
+    if (!entry.hasSession || entry.lastSession != session) {
         entry.hasSession = true;
-        entry.lastSession = selection.session;
+        entry.lastSession = session;
         ++entry.sessions;
     }
     ++entry.picks;
@@ -648,9 +648,53 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
         entry.source = kSelectSource;
     }
     // 第 n 次增量按 1/sqrt(n) 收缩，刷次数刷不出线性权重。
-    const double delta =
-        config_.etaSelect / std::sqrt(static_cast<double>(entry.picks));
+    const double delta = ratio * config_.etaSelect /
+                         std::sqrt(static_cast<double>(entry.picks));
     entry.w = std::min(config_.wMax, entry.w + delta);
+    // 简拼键下选了后面的条目：同一简拼键下给原第 1 名记一条抑制。
+    // 幅度是正向增量的一半，只压「下次不轻易占第一」，不清零；
+    // 只写这个简拼键，别的键（含该词的全拼键）一条都不动。
+    const bool demote = isAbbreviatedKeys(pattern) && !leading.empty() &&
+                        leading != target;
+    if (demote) {
+        const std::string leadKey = entryKey(pattern, leading);
+        pushSnapshotLocked(leadKey, std::string(pattern), std::string(leading));
+        auto &slot = suppress_[leadKey];
+        if (slot.pattern.empty()) {
+            slot.pattern = stripKeySeparators(pattern);
+            slot.target = std::string(leading);
+            slot.first = now;
+            slot.source = std::string(kSuppressSource);
+            slot.w = kAbbrevDemoteWeight;
+        } else {
+            // 重复降权不叠加，只把时间刷到此刻并保证不低于起始值。
+            slot.w = std::max(slot.w, kAbbrevDemoteWeight);
+        }
+        slot.last = now;
+        slot.decayedAt = now;
+        slot.nEff = 0;
+        slot.sessions = 0;
+    }
+}
+
+void GlobalLearner::noteSelection(const WeakSelection &selection) {
+    if (!enabled_ || selection.pattern.empty() || selection.target.empty()) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string sibling = stripKeySeparators(selection.sibling);
+    if (selection.primary) {
+        recordSelectionLocked(selection.pattern, selection.target,
+                              selection.session, selection.leading);
+    }
+    // 全拼键的同一次选择转记到首字母串：全拼 → 简拼单向增强。
+    // 只有调用方明确给出 sibling 才转记（引擎在真实选词时填），
+    // 直接构造 WeakSelection 的老调用方行为不变。
+    // 增量乘 kSiblingRatio，按同一口径 1/sqrt(n) 收缩，同会话只计一次。
+    if (!sibling.empty() && sibling != stripKeySeparators(selection.pattern)) {
+        recordSelectionLocked(sibling, selection.target, selection.session,
+                              std::string_view(), kSiblingRatio);
+    }
     applyPatternCapLocked();
     applyCapLocked();
     rebuildIndexLocked();

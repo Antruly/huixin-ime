@@ -2162,6 +2162,11 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     SelectionInfo selectionInfo;
     selectionInfo.count = candidates().size();
     selectionInfo.index = idx;
+    // 选的是后面的条目：原第 1 名要记下来，简拼键据此给它降权。
+    // 选第 1 条时不记，免得把别的串的第一名带进抑制。
+    if (idx >= 1 && idx < cache_.size() && !cache_.front().text.empty()) {
+        selectionInfo.leading = cache_.front().text;
+    }
     // 上屏前把这条候选的信息取下来，select 之后缓存会失效。
     const std::string chosenKeys =
         origin == kCorrectionItem ? cache_[idx].source : keys_;

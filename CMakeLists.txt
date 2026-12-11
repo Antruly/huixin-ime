@@ -194,6 +194,13 @@ target_compile_options(huixin-jianpin-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-jianpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 全拼 ↔ 简拼权重传递探针：单向增强、简拼降权、全拼键不受影响、不串键。
+add_executable(huixin-xrep-probe tools/xrep_probe.cpp)
+target_link_libraries(huixin-xrep-probe PRIVATE huixin-core)
+target_compile_options(huixin-xrep-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-xrep-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 设置项验收工具：--conf / --set / --get / --cases，只写 build/ 下。
 add_executable(huixin-config-probe tools/config_probe.cpp tools/config_keys.cpp)
 target_link_libraries(huixin-config-probe PRIVATE huixin-core Fcitx5::Config)
