@@ -2,7 +2,8 @@
 // 虚拟时钟 + build/ 下临时数据根，逐条打印 undo: <说明> ok=<0|1>，
 // 末行 total=<n> pass=<n> fail=<n>。
 // 覆盖：空栈、选择回滚、条目移除、栈空、拼装回滚、抑制回滚、
-// 栈深上限、学习关闭、撤销后落盘与重读一致。
+// 栈深上限、学习关闭、撤销后落盘与重读一致；
+// 跨实例回滚选择 / 恢复旧值 / 回滚抑制、跨实例栈深、undo.tsv 截断容错。
 // 退出码：0 全过，1 有失败，3 数据目录写不进去。
 
 #include "../src/global_learner.h"
@@ -13,7 +14,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 
 namespace {
@@ -232,6 +235,181 @@ void runReload(const std::filesystem::path &root) {
     }
 }
 
+/// 10：实例 A 学一条并落盘，实例 B 接着回滚，条目整个删掉。
+void runCrossSelection(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "cross-selection";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    {
+        auto learner = makeLearner(dir, clock);
+        huixin::WeakSelection selection;
+        selection.pattern = pattern;
+        selection.target = target;
+        selection.session = 1;
+        learner->noteSelection(selection);
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const std::size_t depth = fresh->historySize();
+    const auto result = fresh->undoLast();
+    const bool ok = depth == 1 && result.found && result.removed &&
+                    result.pattern == pattern && result.target == target &&
+                    fresh->size() == 0;
+    report("undo: cross_selection depth=" + std::to_string(depth) +
+               " found=" + std::to_string(result.found ? 1 : 0) +
+               " removed=" + std::to_string(result.removed ? 1 : 0) +
+               " size=" + std::to_string(fresh->size()),
+           ok);
+}
+
+/// 11：同一 (pattern,target) 连学两次后落盘，B 回滚到第一次的值。
+void runCrossRestore(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "cross-restore";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    std::string firstWeight;
+    {
+        auto learner = makeLearner(dir, clock);
+        huixin::WeakSelection selection;
+        selection.pattern = pattern;
+        selection.target = target;
+        selection.session = 1;
+        learner->noteSelection(selection);
+        const auto first = learner->find(pattern, target);
+        firstWeight = weightText(first ? &*first : nullptr);
+        clock.tick();
+        selection.session = 2;
+        learner->noteSelection(selection);
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const auto result = fresh->undoLast();
+    const auto restored = fresh->find(pattern, target);
+    const std::string restoredWeight =
+        weightText(restored ? &*restored : nullptr);
+    const bool ok = result.found && !result.removed && restored &&
+                    restoredWeight == firstWeight;
+    report("undo: cross_restore found=" +
+               std::to_string(result.found ? 1 : 0) + " removed=" +
+               std::to_string(result.removed ? 1 : 0) + " w=" +
+               restoredWeight + " w_first=" + firstWeight,
+           ok);
+}
+
+/// 12：A 上 Delete 造出抑制后落盘，B 回滚后抑制消失、正向条目回来。
+void runCrossSuppress(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "cross-suppress";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    {
+        auto learner = makeLearner(dir, clock);
+        huixin::WeakSelection selection;
+        selection.pattern = pattern;
+        selection.target = target;
+        selection.session = 1;
+        learner->noteSelection(selection);
+        learner->unlearn(pattern, target);
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const auto result = fresh->undoLast();
+    const double suppression = fresh->suppression(pattern, target);
+    const auto restored = fresh->find(pattern, target);
+    const bool ok = result.found && !result.removed && suppression == 0.0 &&
+                    restored.has_value();
+    report("undo: cross_suppress found=" +
+               std::to_string(result.found ? 1 : 0) + " removed=" +
+               std::to_string(result.removed ? 1 : 0) + " suppress=" +
+               std::to_string(static_cast<int>(suppression)) +
+               " entry=" + (restored ? "present" : "none") +
+               " w=" + weightText(restored ? &*restored : nullptr),
+           ok);
+}
+
+/// 13：33 次改动落盘，B 上只留最近 32 层。
+void runCrossDepth(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "cross-depth";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    {
+        auto learner = makeLearner(dir, clock);
+        for (std::uint64_t session = 1; session <= 33; ++session) {
+            huixin::WeakSelection selection;
+            selection.pattern = pattern;
+            selection.target = target;
+            selection.session = session;
+            learner->noteSelection(selection);
+            clock.tick();
+        }
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const std::size_t depth = fresh->historySize();
+    std::size_t undone = 0;
+    bool lastFound = true;
+    for (std::size_t i = 0; i < 33; ++i) {
+        lastFound = fresh->undoLast().found;
+        if (!lastFound) {
+            break;
+        }
+        ++undone;
+    }
+    const bool ok = depth == 32 && undone == 32 && !lastFound;
+    report("undo: cross_depth depth=" + std::to_string(depth) +
+               " undone=" + std::to_string(undone) + " last_found=" +
+               std::to_string(lastFound ? 1 : 0),
+           ok);
+}
+
+/// 14：undo.tsv 最后一行截掉一半，新实例仍能回滚前面的完整快照。
+void runTruncatedJournal(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "truncated";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    {
+        auto learner = makeLearner(dir, clock);
+        for (std::uint64_t session = 1; session <= 3; ++session) {
+            huixin::WeakSelection selection;
+            selection.pattern = pattern;
+            selection.target = target;
+            selection.session = session;
+            learner->noteSelection(selection);
+            clock.tick();
+        }
+        learner->flush();
+    }
+    const auto journal = dir / "learning" / "undo.tsv";
+    std::string text;
+    {
+        std::ifstream input(journal, std::ios::binary);
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        text = buffer.str();
+    }
+    while (!text.empty() && text.back() == '\n') {
+        text.pop_back();
+    }
+    const std::size_t cut = text.size() > 5 ? text.size() - 5 : 0;
+    text.resize(cut);
+    {
+        std::ofstream output(journal, std::ios::binary | std::ios::trunc);
+        output << text;
+    }
+    auto fresh = makeLearner(dir, clock);
+    const std::size_t depth = fresh->historySize();
+    const auto result = fresh->undoLast();
+    const bool ok = depth == 2 && result.found && !result.removed;
+    report("undo: truncated depth=" + std::to_string(depth) +
+               " found=" + std::to_string(result.found ? 1 : 0) +
+               " removed=" + std::to_string(result.removed ? 1 : 0),
+           ok);
+}
+
 } // namespace
 
 int main() {
@@ -252,6 +430,11 @@ int main() {
     runDepthCap(root);
     runDisabled(root);
     runReload(root);
+    runCrossSelection(root);
+    runCrossRestore(root);
+    runCrossSuppress(root);
+    runCrossDepth(root);
+    runTruncatedJournal(root);
 
     std::filesystem::remove_all(root, ec);
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

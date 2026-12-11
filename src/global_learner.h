@@ -143,6 +143,8 @@ public:
     void decay(std::chrono::system_clock::time_point now);
     /// 条目数（w > 0 的条数）。
     std::size_t size() const;
+    /// 撤销栈当前深度，probe 断言用；只读内存。
+    std::size_t historySize() const;
     /// weights.tsv 的绝对路径。
     std::string path() const;
     /// 查一条，probe 断言用。
@@ -225,7 +227,7 @@ private:
     };
 
     /// 一次修改前该 key 的旧状态。正向表与抑制表各存一份原值。
-    /// 只放内存，不落盘。
+    /// 落盘到 learning/undo.tsv，跨实例可接着回滚。
     struct Snapshot {
         std::string key;
         std::string pattern;
@@ -241,7 +243,15 @@ private:
     void stopThread();
     void run();
     std::string snapshotLocked() const;
+    /// 撤销栈的正文，格式见学习目录下 undo.tsv：每条快照一行 H，
+    /// 再按需跟一行 P / S。
+    std::string journalLocked() const;
+    std::deque<Snapshot> loadJournal() const;
+    /// 写撤销栈；正文为空且盘上本来没有文件时不建文件。
+    bool writeJournal(const std::string &text);
     bool writeFile(const std::string &text);
+    bool writeFileAt(const std::filesystem::path &target,
+                     const std::string &text);
     void writeNow();
     void applyCapLocked();
     /// 每个 keys 下最多留 maxTargetsPerPattern 个目标，按权重淘汰。
@@ -258,6 +268,8 @@ private:
     LearnConfig config_;
     SystemClock now_;
     std::filesystem::path path_;
+    /// 撤销栈落盘路径，与 weights.tsv 同目录。
+    std::filesystem::path journalPath_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::unordered_map<std::string, Entry> entries_;
@@ -267,7 +279,8 @@ private:
     std::unordered_map<std::string, Entry> suppress_;
     /// pattern → 该 pattern 下的条目 key，按 w 降序。载入与增删后重建，查询只读。
     std::unordered_map<std::string, std::vector<std::string>> byPattern_;
-    /// 最近若干次改表的旧状态，undoLast 从尾部弹。只放内存。
+    /// 最近若干次改表的旧状态，undoLast 从尾部弹。
+    /// 随 weights.tsv 一起写到 undo.tsv，读盘时载回。
     std::deque<Snapshot> history_;
     std::size_t commits_ = 0;
     bool dirty_ = false;
