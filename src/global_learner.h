@@ -52,6 +52,15 @@ struct WeakSelection {
     std::string target;
     /// 会话序号，用来判断是不是同一会话里的重复选择。
     std::uint64_t session = 0;
+    /// 选择前候选第 1 名的文本；简拼键下选了后面的条目时，
+    /// 用它给原来的第 1 名记一条抑制。空表示选的就是第 1 条。
+    std::string leading;
+    /// 全拼键的首字母串（`yigu` → `yg`）；非空时同一次选择也记到这个键。
+    /// 不是全拼键（单音节、切不开）时为空。
+    std::string sibling;
+    /// false 表示只转记 sibling，pattern 本身不进正向表。全拼键第 1 条的
+    /// 选择走这一档：本键「默认选择不学」不变，简拼键照样拿到权重。
+    bool primary = true;
 };
 
     /// 一条已学到的权重，probe 断言用。
@@ -130,6 +139,10 @@ public:
     void endSession(const std::vector<LearnedEdge> &edges);
     /// 一条干净的选择。弱信号立即入表，增量按 1/sqrt(n) 收缩；
     /// 同一会话同一 (pattern,target) 不再加增量。
+    /// 简拼键下选了第 2 条起、且 leading 非空时，同一简拼键下给
+    /// leading 记一条 kAbbrevDemoteWeight 的抑制，不动它的正向权重。
+    /// sibling 非空时（全拼键的首字母串），同一次选择也记到那个键，
+    /// 增量乘 kSiblingRatio。
     void noteSelection(const WeakSelection &selection);
     /// 同一次输入分多次选词拼出的整串。权重按强信号记，
     /// 下次同 keys 直接提位；立即落盘，重开应用也还在。
@@ -208,6 +221,13 @@ public:
     static constexpr double kSuppressFloor = 0.01;
     /// 抑制条目的权重不再往上累加，重复撤销只刷新时间。
     static constexpr double kSuppressWeight = 0.30;
+    /// 全拼 → 简拼转记的系数。首字母串的基线分布比全拼窄，
+    /// 同强度记会把简拼键抬得过快，取 0.8 略压一档。
+    static constexpr double kSiblingRatio = 0.8;
+    /// 简拼下选了后面的条目，原第 1 名在同一简拼键下的抑制权重。
+    /// 沿用抑制表与半衰期，幅度取正常抑制的一半：让它下次不轻易占第一，
+    /// 但不是清零，正向权重与全拼键都不动。
+    static constexpr double kAbbrevDemoteWeight = kSuppressWeight * 0.5;
     /// 抑制条目的 source 标记，落盘后靠它把两类条目分开。
     static constexpr std::string_view kSuppressSource = "suppress";
     /// 抑制条数。只算抑制表，不影响正向表的 size()。
@@ -292,6 +312,13 @@ private:
     void pushSnapshotLocked(const std::string &key,
                             const std::string &pattern,
                             const std::string &target);
+    /// 一次选择落表：正向累计 + 简拼降权的公共实现。
+    /// ratio 乘在 etaSelect 上，简拼转记用 kSiblingRatio。
+    void recordSelectionLocked(std::string_view pattern,
+                               std::string_view target,
+                               std::uint64_t session,
+                               std::string_view leading,
+                               double ratio = 1.0);
     static constexpr std::size_t kUndoDepth = 32;
 
     LearnConfig config_;

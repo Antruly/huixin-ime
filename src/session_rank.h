@@ -35,6 +35,19 @@ std::size_t utf8CharCount(std::string_view text);
 /// 把拼音串切成音节。切不出来时返回空。
 std::vector<std::string> parseSyllables(std::string_view keys);
 
+/// 首字母键的长度上限，与简拼补档收的 2–6 键一致。
+inline constexpr std::size_t kMaxAbbrevKeyLength = 6;
+
+/// 全拼串的「键族」：按音节切分取首字母串（`yigu` → `yg`，
+/// `zhong'guo` → `zg`）。不是全拼（切不出音节、只有一个音节）、
+/// 首字母串与键本身相同、或超过 kMaxAbbrevKeyLength 时返回空串。
+/// 只给全拼 → 简拼的单向增强用，简拼串本身没有兄弟键。
+std::string abbreviationKey(std::string_view keys);
+
+/// 键串是否是简拼写法：2–6 个字母、切不出完整音节（`yg`、`zg`）。
+/// 简拼降权只认这种键，全拼与单音节键一律不动。
+bool isAbbreviatedKeys(std::string_view keys);
+
 /// 已学目标补进候选时的落位（0 起）。空列表返回 0，否则接在首条之后。
 std::size_t learnedInsertPosition(std::size_t candidateCount);
 
@@ -71,6 +84,14 @@ struct CleanSelection {
     std::string target;
     /// 会话序号；全局学习按它区分会话。
     std::uint64_t session = 0;
+    /// 选择前候选第 1 名的文本；空表示选的就是第 1 条。
+    /// 简拼下选了后面的条目，用它给原来的第 1 名降权。
+    std::string leading;
+    /// 全拼键的首字母串（`yigu` → `yg`）；非空时全局学习同一次记到这个键。
+    std::string sibling;
+    /// false 表示只转记 sibling，pattern 本身不记。选第 1 条的全拼串
+    /// 走这一档：全拼键「默认选择不学」的老口径不动，只把权重传给简拼键。
+    bool primary = true;
 };
 
 /// 同一次输入分多次选词、拼出的完整文本。全局权重按整串记，
@@ -252,6 +273,10 @@ struct RankItem {
 struct SelectionInfo {
     std::size_t count = 0;
     std::size_t index = 0;
+    /// 选择前候选第 1 名的文本；选第 1 条时为空。
+    std::string leading;
+    /// 这条候选对应的全拼键首字母串（`yigu` → `yg`）；空表示不是全拼键。
+    std::string sibling;
 };
 
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
@@ -494,8 +519,10 @@ private:
     void queueStrong(SignalKind kind, std::string_view pattern,
                      std::string_view target);
     /// 挂一条待定选择；候选 <2 或选了第 1 条时不挂。
+    /// leading 是选择前候选第 1 名的文本。
     void queueSelection(std::string_view pattern, std::string_view target,
-                        std::size_t count, std::size_t index);
+                        std::size_t count, std::size_t index,
+                        std::string_view leading);
     /// 退格、删除、放弃缓冲都会让待定选择作废。
     void dirtySelections();
 public:
