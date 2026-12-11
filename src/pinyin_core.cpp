@@ -66,6 +66,28 @@ constexpr std::size_t kMaxFuzzyCandidates = kMaxTotalCandidates * 3 / 2;
 /// 每次按键最多解码几个修正串。再多就是白花时间。
 constexpr std::size_t kMaxDecodedVariants = 2;
 
+/// 容错切分最多取几个切法，以及它们合计最多补几条候选。
+/// 与规则修键分开计数：切出来的串更贴近原意，不该被单键增删挤掉名额。
+constexpr std::size_t kMaxSegmentVariants = 8;
+constexpr std::size_t kMaxSegmentCandidates = 20;
+/// 每种切法最多取几条。切法多解时轮转分配，别让最省的那种吃光名额。
+constexpr std::size_t kPerSegmentVariant = 5;
+
+/// 容错切分只处理这么长的串。三个字母以内多半是简拼（yig、smd），
+/// 缩写通道本来就解得出，再从切分补一批只会挤乱原有名次。
+constexpr std::size_t kMinSegmentKeys = 4;
+
+/// 宽 n-best 回捞：整串图最多取这么多条句子，末尾最多再补这么多条。
+/// 只给严格切分不过的串用，且补在列表末尾，不改已有候选的名次。
+constexpr std::size_t kWideNBest = 32;
+constexpr std::size_t kMaxLooseCandidates = 10;
+
+/// 解析类召回整组收集时最多收几条，与原串候选同一份名额落位。
+constexpr std::size_t kMaxRecallCandidates = 10;
+/// 前置名额：放最前面的召回条目最多几条。
+/// 前置名额：切分组与宽解组各取几条。两路名额分开，一路高分不会挤空另一路。
+constexpr std::size_t kFrontMaxPerRoute = 3;
+
 /// 每个修正串最多取几条候选。留一页，其余名额给原始串，
 /// 免得修键把词库候选整个挤掉。
 constexpr std::size_t kPerVariantCandidates = 5;
@@ -552,6 +574,40 @@ bool hasCorrection(const libime::SentenceResult &result) {
     return false;
 }
 
+/// 宽 n-best 的一条整句：文本、句子分、音节数。句子分逐词累加，
+/// 音节越多越吃亏，跨切法比较前先按音节数归一。
+struct WideSentence {
+    std::string text;
+    float score = 0.0f;
+    std::size_t syllables = 0;
+};
+
+/// 严格切分不过的串，libime 仍按整串的图解出句子，只是默认 n-best
+/// 太少，排在后面的整句看不到。这里按大 n-best 把整张图解一遍。
+std::vector<WideSentence>
+decodeWide(const libime::PinyinIME &ime, const std::string &keys,
+           std::size_t nbest) {
+    std::vector<WideSentence> out;
+    if (keys.empty() || ime.decoder() == nullptr || ime.model() == nullptr) {
+        return out;
+    }
+    const auto graph =
+        libime::PinyinEncoder::parseUserPinyin(keys, ime.fuzzyFlags());
+    libime::Lattice lattice;
+    if (!ime.decoder()->decode(lattice, graph, nbest,
+                               ime.model()->beginState(), ime.maxDistance(),
+                               ime.minPath(), ime.beamSize(),
+                               ime.frameSize())) {
+        return out;
+    }
+    for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
+        const auto &sentence = lattice.sentence(i);
+        out.push_back({sentence.toString(), sentence.score(),
+                       std::max<std::size_t>(1, sentence.size())});
+    }
+    return out;
+}
+
 } // namespace
 
 std::string stripKeySeparators(std::string_view keys) {
@@ -916,7 +972,8 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
                                std::vector<Candidate> &out,
                                double *topScore,
                                bool requireSyllables,
-                               std::vector<float> *scores) const {
+                               std::vector<float> *scores,
+                               std::size_t perVariant) const {
     if (!scratch_) {
         return;
     }
@@ -933,8 +990,12 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     if (topScore && !results.empty()) {
         *topScore = static_cast<double>(results[0].score());
     }
+    // 调用方没给名额时按通用上限取。
+    if (perVariant == 0) {
+        perVariant = kPerVariantCandidates;
+    }
     const std::size_t take = std::min<std::size_t>(
-        {results.size(), kPerVariantCandidates, kMaxCandidates - out.size()});
+        {results.size(), perVariant, kMaxCandidates - out.size()});
     for (std::size_t i = 0; i < take; ++i) {
         out.push_back(Candidate{results[i].toString(),
                                 correction || hasCorrection(results[i]),
@@ -986,6 +1047,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         ranked_.clear();
         contextEligible_.clear();
         phraseCount_ = 0;
+        recall_.clear();
+        recallScore_.clear();
+        recallRoute_.clear();
         cacheValid_ = true;
         return cache_;
     }
@@ -996,6 +1060,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         ranked_.clear();
         variants_.clear();
         phraseCount_ = 0;
+        recall_.clear();
+        recallScore_.clear();
         // 这里往下到 rerank() 之前都按新缓冲重建，见 cacheValid_ 的置位。
 
         // 双拼时原始键要还原成音节串再交给 libime；未配置双拼时
@@ -1013,6 +1079,18 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
         }
         std::unordered_set<std::string> seen;
+        // 解析类召回解出同一条文本时，把它标成纠错候选，与尾部召回一致。
+        const auto markCorrection = [this](const std::string &text,
+                                           const std::string &rule) {
+            for (auto &existing : cache_) {
+                if (existing.text != text) {
+                    continue;
+                }
+                existing.correction = true;
+                existing.rule = rule;
+                break;
+            }
+        };
         double correctionTop = 0.0;
         bool hasCorrectionTop = false;
         for (const auto &variant : variants_) {
@@ -1046,8 +1124,30 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             seen.clear();
             variants_.clear();
         }
+        // 无效串且不是缩写：切分与宽松两路先落位，原串的逐字碎片退到后面。
+        // 合法串、缩写串（abbrevIndex_ 命中）、带分隔符的串一个字节不变。
+        bool frontLoad =
+            corrector_ != nullptr &&
+            !Corrector::isValidPinyin(decodeKeys) &&
+            decodeKeys.size() >= kMinSegmentKeys &&
+            decodeKeys.size() <= kMaxRepairableKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !(abbrevIndex_ != nullptr &&
+              abbrevIndex_->find(keys_) != abbrevIndex_->end());
+        if (frontLoad) {
+            // 先收切分组。切分给不出整句时（bbbvv 这类），两路都按旧法子
+            // 接末尾，列表与关闭纠错时逐条一致。
+            appendSegmentCandidates(decodeKeys, true);
+            frontLoad = !recall_.empty();
+        }
+        if (frontLoad) {
+            appendLooseCandidates(decodeKeys, true);
+            ranked_.clear();
+        }
         // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
-        const std::size_t room = kMaxCandidates;
+        // 前置时已经占掉的位置算在同一份名额里，总量仍是 kMaxCandidates。
+        const std::size_t room =
+            cache_.size() < kMaxCandidates ? kMaxCandidates - cache_.size() : 0;
         std::size_t added = 0;
         const std::size_t originBegin = cache_.size();
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
@@ -1223,6 +1323,47 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     consumesKeysImpl(cache_[i].text, decodeKeys, *charPinyin_);
             }
         }
+        // 解析类召回落到最前：无效串按原样解得的多是逐字碎片，
+        // 切分与宽解给出的整句更可能是本意。两路各取前几名，
+        // 名额分开算，一路的高分条目不会把另一路的整句挤掉。
+        std::vector<Candidate> front;
+        std::vector<std::size_t> frontOrigin;
+        if (frontLoad && !recall_.empty()) {
+            std::size_t segTaken = 0;
+            std::size_t looseTaken = 0;
+            for (std::size_t i = 0; i < recall_.size(); ++i) {
+                const bool fromLoose = recallRoute_[i] != 0;
+                const std::size_t taken = fromLoose ? looseTaken : segTaken;
+                if (taken >= kFrontMaxPerRoute) {
+                    continue;
+                }
+                if (recall_[i].text.empty()) {
+                    continue;
+                }
+                if (!seen.insert(recall_[i].text).second) {
+                    // 原串已经解出同一条文本：标成纠错，与尾部召回的写法一致。
+                    markCorrection(recall_[i].text, recall_[i].rule);
+                    continue;
+                }
+                if (fromLoose) {
+                    ++looseTaken;
+                } else {
+                    ++segTaken;
+                }
+                front.push_back(std::move(recall_[i]));
+                frontOrigin.push_back(kCorrectionItem);
+            }
+        }
+        if (!front.empty()) {
+            // 原串首条占第 1，召回条目排第 2 名起：碎片原样解码的首条
+            // 常常就是逐字拼出来的那串，先让召回占住第 2、3 名。
+            const std::size_t at = std::min(cache_.size(), originBegin + 1);
+            cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                          front.begin(), front.end());
+            originIndex_.insert(
+                originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                frontOrigin.begin(), frontOrigin.end());
+        }
         base_ = cache_;
         rerank();
         cacheValid_ = true;
@@ -1273,6 +1414,26 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (!whole.empty()) {
             insertWhole(whole);
         }
+        // 解析类召回：整表排定之后再补，接在列表末尾，已有候选名次不动。
+        // 前置时两路已并入原串候选段，这里不再重复补。
+        if (!frontLoad) {
+            appendSegmentCandidates(decodeKeys);
+            appendLooseCandidates(decodeKeys);
+        }
+        // 前置时没进头部的那批，照旧接在列表末尾，已有名次不动。
+        for (auto &candidate : recall_) {
+            if (candidate.text.empty()) {
+                continue;
+            }
+            if (!seen.insert(candidate.text).second) {
+                markCorrection(candidate.text, candidate.rule);
+                continue;
+            }
+            cache_.push_back(std::move(candidate));
+            originIndex_.push_back(kCorrectionItem);
+        }
+        recall_.clear();
+        recallScore_.clear();
 
         // 简拼补档：首字母串交给 libime 只出前若干条，同键低频词进不了表。
         // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
@@ -1317,6 +1478,157 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
     }
     return cache_;
+}
+
+void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
+                                            bool collect) const {
+    if (!corrector_ || decodeKeys.size() < kMinSegmentKeys ||
+        decodeKeys.size() > kMaxRepairableKeys ||
+        Corrector::isValidPinyin(decodeKeys)) {
+        return;
+    }
+    // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+    // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    std::unordered_set<std::string> present;
+    present.reserve(cache_.size() + kMaxSegmentCandidates);
+    for (const auto &candidate : cache_) {
+        present.insert(candidate.text);
+    }
+    struct Hit {
+        Candidate candidate;
+        double score = 0.0;
+    };
+    // 容错切分：一种串常切出好几种音节划分。切法之间按 libime 自己的
+    // 句子分比，句子分是逐词累加的负对数，音节越多越吃亏，先除以音节数。
+    // 每种切法取头几条再轮转合并，免得最省的那种把名额吃光。
+    std::vector<std::vector<Hit>> perVariant;
+    for (const auto &variant :
+         corrector_->segments(decodeKeys, kMaxSegmentVariants)) {
+        std::vector<Candidate> decoded;
+        std::vector<float> scores;
+        // 切出来的串带撇号，音节合法性由切分本身保证，这里不再判定。
+        decodeInto(variant.keys, true, ruleName(variant.rule), decoded, nullptr,
+                   false, &scores, kPerSegmentVariant);
+        if (decoded.empty()) {
+            continue;
+        }
+        const std::size_t syllables = 1 + static_cast<std::size_t>(std::count(
+                                              variant.keys.begin(),
+                                              variant.keys.end(),
+                                              kKeySeparator));
+        std::vector<Hit> hits;
+        hits.reserve(decoded.size());
+        for (std::size_t i = 0; i < decoded.size() && i < scores.size(); ++i) {
+            hits.push_back({std::move(decoded[i]),
+                            static_cast<double>(scores[i]) /
+                                static_cast<double>(syllables)});
+        }
+        perVariant.push_back(std::move(hits));
+    }
+    std::stable_sort(perVariant.begin(), perVariant.end(),
+                     [](const std::vector<Hit> &a, const std::vector<Hit> &b) {
+                         return a.front().score > b.front().score;
+                     });
+    const std::size_t limit =
+        collect ? kMaxRecallCandidates : kMaxSegmentCandidates;
+    std::vector<Candidate> kept;
+    std::vector<double> keptScore;
+    kept.reserve(limit);
+    keptScore.reserve(limit);
+    for (std::size_t rank = 0;
+         rank < kPerSegmentVariant && kept.size() < limit; ++rank) {
+        for (auto &hits : perVariant) {
+            if (rank >= hits.size() || kept.size() >= limit) {
+                continue;
+            }
+            Hit &hit = hits[rank];
+            if (!present.insert(hit.candidate.text).second) {
+                // 原串已经解出同一条文本。它是切分后重解出的整句，
+                // 补上纠错标记即可；文本去重，不再多插一条重复项。
+                for (auto &existing : cache_) {
+                    if (existing.text != hit.candidate.text) {
+                        continue;
+                    }
+                    existing.correction = true;
+                    existing.rule = hit.candidate.rule;
+                    break;
+                }
+                continue;
+            }
+            // 学习按用户实际敲的串记，不按补出来的串记。
+            hit.candidate.source = keys_;
+            kept.push_back(std::move(hit.candidate));
+            keptScore.push_back(hit.score);
+        }
+    }
+    if (collect) {
+        // 只收集，不落位；调用方按句子分与原串候选并排比。
+        recall_.insert(recall_.end(), std::make_move_iterator(kept.begin()),
+                       std::make_move_iterator(kept.end()));
+        recallScore_.insert(recallScore_.end(), keptScore.begin(),
+                            keptScore.end());
+        recallRoute_.insert(recallRoute_.end(), kept.size(), 0);
+        return;
+    }
+    // 接在列表末尾，已有候选的名次一条不动。切法之间的先后已经由句子分
+    // 排定，这里不再改原串的位置。
+    cache_.insert(cache_.end(), kept.begin(), kept.end());
+    originIndex_.insert(originIndex_.end(), kept.size(), kCorrectionItem);
+    if (!scoresAligned) {
+        return;
+    }
+    // 补进来的条目参与重排，先补零分占位，长度与 cache_ 对齐。
+    std::vector<RankedIndex> placeholder(kept.size());
+    for (auto &score : placeholder) {
+        score.baseIndex = kCorrectionItem;
+    }
+    ranked_.insert(ranked_.end(), placeholder.begin(), placeholder.end());
+}
+
+void PinyinSession::appendLooseCandidates(const std::string &decodeKeys,
+                                           bool collect) const {
+    // 三个字母以内是简拼，缩写通道本来就解得开，宽解只会多出噪声条目。
+    if (!ime_ || decodeKeys.size() < kMinSegmentKeys ||
+        decodeKeys.size() > kMaxRepairableKeys ||
+        Corrector::isValidPinyin(decodeKeys)) {
+        return;
+    }
+    // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+    // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    std::unordered_set<std::string> present;
+    present.reserve(cache_.size() + kMaxLooseCandidates);
+    for (const auto &candidate : cache_) {
+        present.insert(candidate.text);
+    }
+    std::size_t loose = 0;
+    for (const auto &hit : decodeWide(*ime_, decodeKeys, kWideNBest)) {
+        if (loose >= kMaxLooseCandidates) {
+            break;
+        }
+        if (hit.text.empty() || !present.insert(hit.text).second) {
+            continue;
+        }
+        Candidate candidate{hit.text, false, utf8CharCount(hit.text) > 1, "",
+                            keys_, {}};
+        if (collect) {
+            recall_.push_back(std::move(candidate));
+            recallScore_.push_back(static_cast<double>(hit.score) /
+                                   static_cast<double>(hit.syllables));
+            recallRoute_.push_back(1);
+            ++loose;
+            continue;
+        }
+        cache_.push_back(std::move(candidate));
+        originIndex_.push_back(kCorrectionItem);
+        if (scoresAligned) {
+            RankedIndex ranked;
+            ranked.baseIndex = kCorrectionItem;
+            ranked_.push_back(ranked);
+        }
+        ++loose;
+    }
 }
 
 void PinyinSession::rerank() const {
@@ -1646,6 +1958,14 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
     }
     if (corrector_ && corrector_->shouldRepair(keys_)) {
         for (const auto &variant : corrector_->variants(keys_)) {
+            if (decodeHas(variant.keys)) {
+                return true;
+            }
+        }
+    }
+    // 容错切分补出来的串与候选列表同一口径。
+    if (corrector_ && !Corrector::isValidPinyin(keys_)) {
+        for (const auto &variant : corrector_->segments(keys_, kMaxSegmentVariants)) {
             if (decodeHas(variant.keys)) {
                 return true;
             }

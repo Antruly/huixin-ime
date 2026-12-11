@@ -16,6 +16,8 @@ enum class CorrectionRule {
     Delete,
     Insert,
     Neighbor,
+    /// 容错切分：按音节补成合法的带撇号串。
+    Segment,
 };
 
 const char *ruleName(CorrectionRule rule);
@@ -43,6 +45,13 @@ public:
     /// 最多 3 个修正串，按 typo → swap → delete → insert → neighbor 排。
     /// 原串是合法拼音且未命中敲错表时返回空。
     std::vector<CorrectionVariant> variants(std::string_view keys) const;
+
+    /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
+    /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
+    /// 最多 limit 条。合法串返回空。
+    /// 结果里音节之间用撇号断开，交给 libime 时不会串到相邻音节。
+    std::vector<CorrectionVariant> segments(std::string_view keys,
+                                            std::size_t limit) const;
 
     /// 合法串不修正；单键或空串也不修正。
     bool shouldRepair(std::string_view keys) const;

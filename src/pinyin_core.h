@@ -311,7 +311,8 @@ private:
                     std::vector<Candidate> &out,
                     double *topScore = nullptr,
                     bool requireSyllables = true,
-                    std::vector<float> *scores = nullptr) const;
+                    std::vector<float> *scores = nullptr,
+                    std::size_t perVariant = 0) const;
     /// 按键串按当前双拼方案还原成音节串。scheme 为 None 或还原失败时
     /// 返回 false，调用方按全拼处理。
     std::string analyzeKeys() const;
@@ -337,6 +338,16 @@ private:
     /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
     void injectContext(const std::string &decodeKeys,
                        std::unordered_set<std::string> &seen) const;
+    /// 解析类召回：严格切分不过的串，按音节补成合法串再解一遍。
+    /// 一般接在列表末尾；collect=true 时只收进 recall_，由调用方按句子分
+    /// 与原串候选并在一起落位。
+    void appendSegmentCandidates(const std::string &decodeKeys,
+                                 bool collect = false) const;
+    /// 整串图放宽 n-best，低名次的整句补在列表里，不进 base_，
+    /// 不改已有候选的名次；学习关闭时只补候选、不补得分占位。
+    /// collect 含义同 appendSegmentCandidates。
+    void appendLooseCandidates(const std::string &decodeKeys,
+                               bool collect = false) const;
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
@@ -384,6 +395,12 @@ private:
     /// 原始串候选在 context_->candidates() 里的下标，-1 表示修正串候选。
     mutable std::vector<std::size_t> originIndex_;
     mutable std::vector<Candidate> cache_;
+    /// 前置时收集的解析类候选，与 recallScore_ 同序：libime 句子分按字数
+    /// 归一后的值，越小越省。由调用方与原串候选一起按这个值落位。
+    mutable std::vector<Candidate> recall_;
+    mutable std::vector<double> recallScore_;
+    /// 与 recall_ 同序：0 = 切分组，1 = 宽解组。前置名额两路各一份。
+    mutable std::vector<int> recallRoute_;
     /// 未重排的基础列表。
     mutable std::vector<Candidate> base_;
     /// rank() 输出的基础下标顺序，与 cache_ 同序。
