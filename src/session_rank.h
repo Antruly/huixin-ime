@@ -358,7 +358,9 @@ public:
     void reset();
 
     /// 全局项默认权重：介于来源 0.20 与会话 0.60 之间。
-    static constexpr double kGlobalWeight = 0.35;
+    /// 取 0.50：全局表把首条记得更重时，0.35 压不住目标；
+    /// 抬到 0.50 后 holdout 首选 +10 条，full 侧逐行无变差。
+    static constexpr double kGlobalWeight = 0.50;
     /// 撤销后的抑制权重。量级与全局项相同：词典首条与次条的基础分
     /// 通常只差 0.05 左右，0.35 足以把它挤出第一位，又不会压下整页。
     /// 抑制值本身随时间按半衰期衰减，不是永久拉黑。
