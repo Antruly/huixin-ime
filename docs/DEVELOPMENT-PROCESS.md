@@ -50,8 +50,9 @@
 | 需求逐条对照 + 真机证据 | 审查任务 | 打回，PR 留评论 |
 | 名次位移清单 | 审查任务用 `huixin-replay --report-diff <a.tsv> <b.tsv>`（必要时 `--col base_rank\|session_rank`） | 打回；不许用 `paste` 人工数 |
 | 无工具名 / 署名正确 | 审查任务 | 打回 |
+| 审查放行标签 | 审查任务贴 `review-passed`；`scripts/merge-pr.sh` 缺标签直接跳过 | 不合并 |
 
-审查结论只有两种：**通过**（贴证据后 squash 合并）或**打回**（列出缺哪条，不合并）。没有「先合了再说」。
+审查结论只有两种：**通过**（贴证据、加 `review-passed` 标签后 squash 合并）或**打回**（列出缺哪条，立刻 `gh pr close`，分支保留；不关闭的 PR 会让驱动一直等，队列停在原地）。CI 全绿不算过审。
 
 ## 4.1 循环长什么样
 
@@ -70,8 +71,8 @@ watchdog（每 15 min）──确保──> driver（常驻）
                                   │
 审查任务（每 10 min，指纹不变不唤醒）
    ├─ 拉分支到 worktree → 本地构建 → 读 diff → 对照 issue
-   ├─ 通过 → squash 合并（自动关 issue）→ 报告
-   ├─ 打回 → 贴缺项，PR 留着
+   ├─ 通过 → 加 review-passed 标签 → squash 合并（自动关 issue）→ 报告
+   ├─ 打回 → 贴缺项 + 关 PR（分支保留）→ 队列补单
    └─ 队列空且阶段 issue 全关 → 建下一阶段 issue + 任务 + 入队
 ```
 

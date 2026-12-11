@@ -17,6 +17,10 @@ while true; do
   # 1) 合并：检查全绿的 PR 直接合，不占工位
   for pr in $(gh pr list --state open --json number --jq '.[].number' 2>/dev/null); do
     [ -f ".cc/merged/$pr" ] && continue
+    # 先看审查放行标签，再谈 CI 状态；打回的 PR 永远不带这个标签。
+    reviewed=$(gh pr view "$pr" --json labels \
+      --jq "[.labels[].name] | index(\"review-passed\") != null" 2>/dev/null || echo "")
+    [ "$reviewed" = "true" ] || continue
     st=$(gh pr view "$pr" --json mergeStateStatus --jq .mergeStateStatus 2>/dev/null || echo "")
     if [ "$st" = "CLEAN" ]; then
       ./scripts/merge-pr.sh "$pr" >>.cc/logs/merge.log 2>&1 && touch ".cc/merged/$pr"
