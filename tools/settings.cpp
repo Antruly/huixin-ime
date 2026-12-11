@@ -934,6 +934,32 @@ int learnDrop(const std::string &root, const std::string &pattern,
     return removed ? kExitOk : kExitNotFound;
 }
 
+/// 回滚最近一条学习并立即落盘；栈空返回 kExitNotFound，不碰盘。
+int learnUndo(const std::string &root, std::ostream &out, std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const huixin::UndoResult result = learner.undoLast();
+    if (!result.found) {
+        out << "found=0\n";
+        return kExitNotFound;
+    }
+    // undoLast() 只置脏，等后台写完才算数。
+    learner.flush();
+    char number[32];
+    std::snprintf(number, sizeof(number), "%.4f", result.w);
+    out << "found=1\tpattern=" << result.pattern
+        << "\ttarget=" << result.target
+        << "\tremoved=" << (result.removed ? 1 : 0) << "\tw=" << number
+        << '\n';
+    return kExitOk;
+}
+
 /// dump() 每行一条数据、行尾带 \n；空串算 0 条。
 std::size_t countDataLines(std::string_view text) {
     std::size_t count = 0;
@@ -1342,6 +1368,13 @@ int runLearn(int argc, char **argv) {
             return kExitUsage;
         }
         return learnDrop(root, argv[3], argv[4], std::cout, std::cerr);
+    }
+    if (command == "undo") {
+        if (argc != 3) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return learnUndo(root, std::cout, std::cerr);
     }
     if (command == "export") {
         if (argc != 4) {
@@ -2632,6 +2665,47 @@ int selftest() {
                       dry + yes + out.str());
     }
 
+    // 44. learn undo 跨进程回滚一条，栈空返回 4
+    {
+        const std::string root = home + "/learn-undo";
+        {
+            huixin::LearnConfig config;
+            config.dir = root;
+            config.enabled = true;
+            huixin::GlobalLearner a(config);
+            huixin::WeakSelection selection;
+            selection.pattern = "cs";
+            selection.target = "测试";
+            selection.session = 1;
+            a.noteSelection(selection);
+            a.flush();
+        }
+
+        // B 模拟新进程：构造时读盘，栈随 undo.tsv 一起载回。
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner b(config);
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnUndo(root, out, err);
+        const bool undone =
+            code == kExitOk &&
+            out.str() ==
+                "found=1\tpattern=cs\ttarget=测试\tremoved=1\tw=0.0000\n";
+
+        out.str("");
+        out.clear();
+        b.reload();
+        const bool empty = b.listEntries().empty();
+        const int againCode = learnUndo(root, out, err);
+        const bool gone = againCode == kExitNotFound &&
+                          out.str() == "found=0\n" && err.str().empty();
+        harness.check("learn undo 跨进程回滚与栈空",
+                      undone && empty && gone, out.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2653,6 +2727,7 @@ void usage(std::ostream &out) {
            "  learn list [--limit N]\n"
            "  learn stats（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
+           "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
            "  learn export <文件>\n"
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
@@ -2670,6 +2745,7 @@ void usage(std::ostream &out) {
            "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
            "输出 fixed=<n>，没问题时 fixed=0 且退出码 0。\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
+           "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
