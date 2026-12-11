@@ -1191,6 +1191,71 @@ int learnDoctor(const std::string &root, bool fix, long limit,
     return kExitOk;
 }
 
+/// 只读总览：一共学了多条、散在多少串、前 5 个串是谁。
+/// 只调 listEntries / listSuppressions，不写盘。
+int learnStats(const std::string &root, std::ostream &out,
+               std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const auto positives = learner.listEntries();
+    const auto suppressions = learner.listSuppressions();
+
+    // 每个串的正向条数与最高权重。
+    struct PatternRow {
+        std::string pattern;
+        std::size_t count = 0;
+        double best = 0.0;
+    };
+    std::map<std::string, PatternRow> groups;
+    for (const auto &row : positives) {
+        auto &group = groups[row.pattern];
+        group.pattern = row.pattern;
+        ++group.count;
+        if (row.w > group.best) {
+            group.best = row.w;
+        }
+    }
+    std::vector<PatternRow> ranked;
+    ranked.reserve(groups.size());
+    for (const auto &[pattern, row] : groups) {
+        ranked.push_back(row);
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const PatternRow &a, const PatternRow &b) {
+                  if (a.count != b.count) {
+                      return a.count > b.count;
+                  }
+                  return a.pattern < b.pattern;
+              });
+
+    // path 一律给绝对路径；拿不到就用原串。
+    const std::string raw = learner.path();
+    std::error_code absEc;
+    const auto absolute = std::filesystem::absolute(raw, absEc);
+    const std::string path = absEc ? raw : absolute.string();
+
+    char number[32];
+    out << "path=" << path << '\n'
+        << "entries=" << positives.size()
+        << "\tmax=" << config.maxEntries
+        << "\tsuppress=" << suppressions.size()
+        << "\tbad=" << learner.badLineCount() << '\n'
+        << "patterns=" << ranked.size() << '\n';
+    const std::size_t top = std::min<std::size_t>(ranked.size(), 5);
+    for (std::size_t i = 0; i < top; ++i) {
+        std::snprintf(number, sizeof(number), "%.4f", ranked[i].best);
+        out << "top\t" << ranked[i].pattern << '\t' << ranked[i].count
+            << '\t' << number << '\n';
+    }
+    return kExitOk;
+}
+
 int runLearn(int argc, char **argv) {
     if (argc < 3) {
         usage(std::cerr);
@@ -1201,6 +1266,13 @@ int runLearn(int argc, char **argv) {
     if (root.empty()) {
         std::cerr << "找不到用户数据目录\n";
         return kExitFail;
+    }
+    if (command == "stats") {
+        if (argc != 3) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return learnStats(root, std::cout, std::cerr);
     }
     if (command == "list") {
         long limit = -1;
@@ -2358,6 +2430,67 @@ int selftest() {
                       out.str());
     }
 
+    // 42. learn stats 总览计数、top 排序与只读
+    {
+        const std::string root = home + "/learn-stats";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string stamp = "2026-01-01T00:00:00";
+        const std::string fresh = isoNow();
+        writeAll(weights,
+                 "pian\t便\t0.5000\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "pian\t片\t0.2000\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "pian\t篇\t0.1000\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "chang\t长\t0.4800\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "chang\t厂\t0.0700\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "guo\t过\t0.0100\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                 "guo\t国\t0.3000\t0\t0\t" + fresh + "\t" + fresh +
+                     "\tsuppress\t0\n");
+        std::ostringstream listBefore;
+        std::ostringstream listErr;
+        const bool listedBefore =
+            learnList(root, -1, listBefore, listErr) == kExitOk;
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnStats(root, out, err);
+        const auto lines = splitLines(out.str());
+        const std::string wantPath =
+            "path=" + std::filesystem::absolute(weights).string();
+        const bool counted =
+            code == kExitOk && err.str().empty() && lines.size() == 6 &&
+            lines[0] == wantPath &&
+            lines[1] == "entries=6\tmax=2000\tsuppress=1\tbad=0" &&
+            lines[2] == "patterns=3" &&
+            lines[3] == "top\tpian\t3\t0.5000" &&
+            lines[4] == "top\tchang\t2\t0.4800" &&
+            lines[5] == "top\tguo\t1\t0.0100";
+
+        std::ostringstream listAfter;
+        const bool listedAfter =
+            learnList(root, -1, listAfter, listErr) == kExitOk;
+        const bool readOnly = listBefore.str() == listAfter.str();
+
+        // 空数据根：patterns=0，一行 top 都没有。
+        const std::string emptyRoot = home + "/learn-stats-empty";
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyCode = learnStats(emptyRoot, emptyOut, emptyErr);
+        const bool emptyOk =
+            emptyCode == kExitOk && emptyErr.str().empty() &&
+            emptyOut.str().find("patterns=0\n") != std::string::npos &&
+            emptyOut.str().find("top\t") == std::string::npos;
+        harness.check("learn stats 总览与只读",
+                      listedBefore && counted && listedAfter && readOnly &&
+                          emptyOk,
+                      out.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2377,6 +2510,7 @@ void usage(std::ostream &out) {
            "  phrase export <文件>\n"
            "  phrase import <文件>\n"
            "  learn list [--limit N]\n"
+           "  learn stats（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn export <文件>\n"
            "  learn import <文件>\n"
@@ -2386,6 +2520,7 @@ void usage(std::ostream &out) {
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
+           "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
