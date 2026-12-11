@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string_view>
 #include <system_error>
@@ -74,6 +75,26 @@ std::vector<std::string> splitTabs(std::string_view line) {
         fields.emplace_back(line.substr(start, tab - start));
         start = tab + 1;
     }
+}
+
+/// 读整份文件。文件不存在算空正文（ok=true）；打不开算失败（ok=false）。
+std::string readWholeFile(const std::filesystem::path &path, bool &ok) {
+    ok = true;
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return {};
+    }
+    std::ifstream input(path, std::ios::in | std::ios::binary);
+    if (!input) {
+        ok = false;
+        return {};
+    }
+    std::string text((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        ok = false;
+    }
+    return text;
 }
 
 /// 强信号给 0.30 档，弱信号给 0.08 档。选择只按次数累计，也归弱档。
@@ -197,6 +218,8 @@ std::size_t GlobalLearner::clear() {
         history_.clear();
         commits_ = 0;
         dirty_ = false;
+        // 文件随后整个删掉；同步基线跟着清零，下次写按空盘合并。
+        syncedDisk_.clear();
         rebuildIndexLocked();
     }
     if (!path_.empty()) {
@@ -451,34 +474,8 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
         if (line.empty() || line.front() == '#') {
             continue;
         }
-        const auto fields = splitTabs(line);
-        if (fields.size() != kColumns &&
-            fields.size() != kColumnsWithPicks) {
-            ++stats.bad;
-            continue;
-        }
         Entry entry;
-        entry.pattern = stripKeySeparators(fields[0]);
-        entry.target = fields[1];
-        try {
-            entry.w = std::stod(fields[2]);
-            entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
-            entry.sessions =
-                static_cast<std::size_t>(std::stoull(fields[4]));
-            if (fields.size() == kColumnsWithPicks) {
-                entry.picks =
-                    static_cast<std::size_t>(std::stoull(fields[8]));
-            }
-        } catch (...) {
-            ++stats.bad;
-            continue;
-        }
-        entry.first = parseIso(fields[5]);
-        entry.last = parseIso(fields[6]);
-        entry.decayedAt = entry.last;
-        entry.source = fields[7];
-        if (entry.pattern.empty() || entry.target.empty() ||
-            entry.w <= 0.0) {
+        if (!parseRowLocked(line, entry)) {
             ++stats.bad;
             continue;
         }
@@ -537,12 +534,16 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
         cv_.notify_one();
         cv_.wait(lock, [this] { return !dirty_ && !writing_; });
     } else {
-        const std::string outText = snapshotLocked();
+        const std::string local = snapshotLocked();
+        const std::string outText = mergeWithDiskLocked(local);
         const std::string journal = journalLocked();
         dirty_ = false;
         lock.unlock();
         writeJournal(journal);
-        writeFile(outText);
+        if (writeFile(outText)) {
+            std::lock_guard<std::mutex> done(mutex_);
+            syncedDisk_ = local;
+        }
     }
     return stats;
 }
@@ -1161,6 +1162,7 @@ bool GlobalLearner::reload() {
     std::ifstream input(path_);
     std::string line;
     std::size_t bad = 0;
+    std::vector<std::string> badLines;
     std::unordered_map<std::string, Entry> loaded;
     std::unordered_map<std::string, Entry> loadedSuppress;
     if (input) {
@@ -1171,35 +1173,10 @@ bool GlobalLearner::reload() {
             if (line.empty() || line.front() == '#') {
                 continue;
             }
-            const auto fields = splitTabs(line);
-            if (fields.size() != kColumns &&
-                fields.size() != kColumnsWithPicks) {
-                ++bad;
-                continue;
-            }
             Entry entry;
-            entry.pattern = stripKeySeparators(fields[0]);
-            entry.target = fields[1];
-            try {
-                entry.w = std::stod(fields[2]);
-                entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
-                entry.sessions =
-                    static_cast<std::size_t>(std::stoull(fields[4]));
-                if (fields.size() == kColumnsWithPicks) {
-                    entry.picks =
-                        static_cast<std::size_t>(std::stoull(fields[8]));
-                }
-            } catch (...) {
+            if (!parseRowLocked(line, entry)) {
                 ++bad;
-                continue;
-            }
-            entry.first = parseIso(fields[5]);
-            entry.last = parseIso(fields[6]);
-            entry.decayedAt = entry.last;
-            entry.source = fields[7];
-            if (entry.pattern.empty() || entry.target.empty() ||
-                entry.w <= 0.0) {
-                ++bad;
+                badLines.push_back(line);
                 continue;
             }
             const std::string key = entryKey(entry.pattern, entry.target);
@@ -1255,6 +1232,10 @@ bool GlobalLearner::reload() {
         badLines_ = bad;
         commits_ = 0;
         rebuildIndexLocked();
+        // 读盘成功：以这次读到的规范正文为同步基线。读不出的坏行也记下，
+        // 它们是本机已知的行，合并时不再当作外部新增。
+        syncedDisk_ = snapshotLocked();
+        syncedBad_ = std::move(badLines);
     }
     return true;
 }
@@ -1312,13 +1293,20 @@ void GlobalLearner::run() {
         }
         dirty_ = false;
         writing_ = true;
-        std::string text = snapshotLocked();
+        // local 是本次要写的本地正文，也作为下一次合并的基线：合并结果里
+        // 从盘上补进来的行没有进内存，拿合并结果当基线会把它们当成
+        // 「本地删除」，下一轮就被删掉。
+        const std::string local = snapshotLocked();
+        std::string text = mergeWithDiskLocked(local);
         std::string journal = journalLocked();
         lock.unlock();
         // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
         writeJournal(journal);
-        writeFile(text);
+        const bool wrote = writeFile(text);
         lock.lock();
+        if (wrote) {
+            syncedDisk_ = local;
+        }
         writing_ = false;
         cv_.notify_all();
         if (stopping_) {
@@ -1327,50 +1315,202 @@ void GlobalLearner::run() {
     }
 }
 
-std::string GlobalLearner::snapshotLocked() const {
+std::string GlobalLearner::serializeEntry(const Entry &entry) {
     std::string out;
     char number[32];
-    const auto appendRows = [&out, &number](
-                                const std::unordered_map<std::string, Entry>
-                                    &table) {
-        std::vector<const Entry *> rows;
-        rows.reserve(table.size());
-        for (const auto &[key, entry] : table) {
-            if (entry.w > 0.0) {
-                rows.push_back(&entry);
-            }
+    std::snprintf(number, sizeof(number), "%.4f", entry.w);
+    out += entry.pattern;
+    out += '\t';
+    out += entry.target;
+    out += '\t';
+    out += number;
+    out += '\t';
+    out += std::to_string(entry.nEff);
+    out += '\t';
+    out += std::to_string(entry.sessions);
+    out += '\t';
+    out += formatIso(entry.first);
+    out += '\t';
+    out += formatIso(entry.last);
+    out += '\t';
+    out += entry.source;
+    out += '\t';
+    out += std::to_string(entry.picks);
+    out += '\n';
+    return out;
+}
+
+std::string GlobalLearner::serializeTable(
+    const std::unordered_map<std::string, Entry> &table) {
+    std::string out;
+    std::vector<const Entry *> rows;
+    rows.reserve(table.size());
+    for (const auto &[key, entry] : table) {
+        if (entry.w > 0.0) {
+            rows.push_back(&entry);
         }
-        std::sort(rows.begin(), rows.end(),
-                  [](const Entry *a, const Entry *b) {
-                      if (a->pattern != b->pattern) {
-                          return a->pattern < b->pattern;
-                      }
-                      return a->target < b->target;
-                  });
-        for (const Entry *entry : rows) {
-            std::snprintf(number, sizeof(number), "%.4f", entry->w);
-            out += entry->pattern;
-            out += '\t';
-            out += entry->target;
-            out += '\t';
-            out += number;
-            out += '\t';
-            out += std::to_string(entry->nEff);
-            out += '\t';
-            out += std::to_string(entry->sessions);
-            out += '\t';
-            out += formatIso(entry->first);
-            out += '\t';
-            out += formatIso(entry->last);
-            out += '\t';
-            out += entry->source;
-            out += '\t';
-            out += std::to_string(entry->picks);
-            out += '\n';
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const Entry *a, const Entry *b) {
+                  if (a->pattern != b->pattern) {
+                      return a->pattern < b->pattern;
+                  }
+                  return a->target < b->target;
+              });
+    for (const Entry *entry : rows) {
+        out += serializeEntry(*entry);
+    }
+    return out;
+}
+
+std::string GlobalLearner::serializeTables(
+    const std::unordered_map<std::string, Entry> &entries,
+    const std::unordered_map<std::string, Entry> &suppress) {
+    std::string out = serializeTable(entries);
+    out += serializeTable(suppress);
+    return out;
+}
+
+std::string GlobalLearner::snapshotLocked() const {
+    return serializeTables(entries_, suppress_);
+}
+
+bool GlobalLearner::parseRowLocked(const std::string &line,
+                                   Entry &entry) const {
+    const auto fields = splitTabs(line);
+    if (fields.size() != kColumns && fields.size() != kColumnsWithPicks) {
+        return false;
+    }
+    entry = Entry{};
+    entry.pattern = stripKeySeparators(fields[0]);
+    entry.target = fields[1];
+    try {
+        entry.w = std::stod(fields[2]);
+        entry.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
+        entry.sessions = static_cast<std::size_t>(std::stoull(fields[4]));
+        if (fields.size() == kColumnsWithPicks) {
+            entry.picks = static_cast<std::size_t>(std::stoull(fields[8]));
         }
+    } catch (...) {
+        return false;
+    }
+    entry.first = parseIso(fields[5]);
+    entry.last = parseIso(fields[6]);
+    entry.decayedAt = entry.last;
+    entry.source = fields[7];
+    return !entry.pattern.empty() && !entry.target.empty() &&
+           entry.w > 0.0;
+}
+
+std::string GlobalLearner::mergeWithDiskLocked(const std::string &local) const {
+    if (path_.empty()) {
+        return local;
+    }
+    bool readOk = false;
+    const std::string disk = readWholeFile(path_, readOk);
+    if (!readOk) {
+        // 盘读不动（存在但打不开）：宁可写本地，也别丢这次的改动。
+        return local;
+    }
+    if (disk == syncedDisk_) {
+        // 盘没被外部改过：原样写本地，字节与以前一致。
+        return local;
+    }
+    // 三张表：key 带表前缀，正向与抑制同键互不覆盖。
+    struct RowSet {
+        std::unordered_map<std::string, Entry> rows;
+        std::vector<std::string> bad;
     };
-    appendRows(entries_);
-    appendRows(suppress_);
+    const auto collect = [this](std::string_view text) {
+        RowSet set;
+        std::istringstream input{std::string(text)};
+        std::string line;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+            Entry entry;
+            if (!parseRowLocked(line, entry)) {
+                set.bad.push_back(line);
+                continue;
+            }
+            const std::string key =
+                (isSuppressSource(entry.source) ? std::string("S\t")
+                                                : std::string("P\t")) +
+                entryKey(entry.pattern, entry.target);
+            set.rows.emplace(key, std::move(entry));
+        }
+        return set;
+    };
+    const RowSet base = collect(syncedDisk_);
+    const RowSet mine = collect(local);
+    const RowSet theirs = collect(disk);
+
+    // 逐键三方合并：本地动过（含本地删掉）取本地，没动过取盘上。
+    std::vector<std::string> keys;
+    keys.reserve(base.rows.size() + mine.rows.size() + theirs.rows.size());
+    for (const auto &[key, entry] : base.rows) {
+        (void)entry;
+        keys.push_back(key);
+    }
+    for (const auto &[key, entry] : mine.rows) {
+        (void)entry;
+        keys.push_back(key);
+    }
+    for (const auto &[key, entry] : theirs.rows) {
+        (void)entry;
+        keys.push_back(key);
+    }
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    std::unordered_map<std::string, Entry> mergedPositive;
+    std::unordered_map<std::string, Entry> mergedSuppress;
+    for (const auto &key : keys) {
+        const auto baseIter = base.rows.find(key);
+        const auto mineIter = mine.rows.find(key);
+        const auto theirsIter = theirs.rows.find(key);
+        // 本地与 base 相同（含两边都没有）→ 取盘上；不同 → 取本地。
+        const bool localChanged =
+            (mineIter == mine.rows.end()) != (baseIter == base.rows.end()) ||
+            (mineIter != mine.rows.end() &&
+             serializeEntry(mineIter->second) !=
+                 serializeEntry(baseIter->second));
+        if (localChanged) {
+            // 本地动过：取本地；本地删掉了就不写回。
+            if (mineIter == mine.rows.end()) {
+                continue;
+            }
+            Entry entry = mineIter->second;
+            auto &table = isSuppressSource(entry.source) ? mergedSuppress
+                                                         : mergedPositive;
+            table.emplace(entryKey(entry.pattern, entry.target),
+                          std::move(entry));
+            continue;
+        }
+        // 本地没动过：取盘上；盘上也删了就不写回。
+        if (theirsIter == theirs.rows.end()) {
+            continue;
+        }
+        Entry entry = theirsIter->second;
+        auto &table = isSuppressSource(entry.source) ? mergedSuppress
+                                                     : mergedPositive;
+        table.emplace(entryKey(entry.pattern, entry.target),
+                      std::move(entry));
+    }
+    std::string out = serializeTables(mergedPositive, mergedSuppress);
+    // 盘上解析不了的行：上次读盘就有的算本机已知，随整表重写清掉；
+    // 之后新出现的是外部写入，原样留在末尾，一行不丢。
+    for (const auto &line : theirs.bad) {
+        if (std::find(syncedBad_.begin(), syncedBad_.end(), line) !=
+            syncedBad_.end()) {
+            continue;
+        }
+        out += line;
+        out += '\n';
+    }
     return out;
 }
 
@@ -1596,15 +1736,22 @@ bool GlobalLearner::writeFileAt(const std::filesystem::path &target,
 void GlobalLearner::writeNow() {
     std::string text;
     std::string journal;
+    std::string local;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        text = snapshotLocked();
+        local = snapshotLocked();
+        text = mergeWithDiskLocked(local);
         journal = journalLocked();
         dirty_ = false;
     }
     // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
     writeJournal(journal);
-    writeFile(text);
+    const bool wrote = writeFile(text);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (wrote) {
+        // 基线取本地正文，理由同 run()。
+        syncedDisk_ = local;
+    }
 }
 
 bool GlobalLearner::writeJournal(const std::string &text) {

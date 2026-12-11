@@ -255,7 +255,23 @@ private:
     void startThread();
     void stopThread();
     void run();
+    /// 一行 → Entry。列数不对、数字解析失败、pattern/target 为空或 w<=0
+    /// 都返回 false，由调用方记坏行。
+    bool parseRowLocked(const std::string &line, Entry &entry) const;
+    /// 一条写成一行，字段与 %.4f 写法与盘上一致，含行尾换行。
+    static std::string serializeEntry(const Entry &entry);
+    /// 一张表按 snapshotLocked 的写法序列化：pattern、target 升序。
+    /// 坏行不在这里，调用方另接。
+    static std::string
+    serializeTable(const std::unordered_map<std::string, Entry> &table);
+    /// 两张表拼成正文：正向在前、抑制在后。
+    static std::string
+    serializeTables(const std::unordered_map<std::string, Entry> &entries,
+                    const std::unordered_map<std::string, Entry> &suppress);
     std::string snapshotLocked() const;
+    /// 写盘前与盘上正文做三方合并，返回真正要写的正文。
+    /// base 是 syncedDisk_；盘上没变时原样返回 local，不做任何解析。
+    std::string mergeWithDiskLocked(const std::string &local) const;
     /// 撤销栈的正文，格式见学习目录下 undo.tsv：每条快照一行 H，
     /// 再按需跟一行 P / S。
     std::string journalLocked() const;
@@ -304,6 +320,12 @@ private:
     /// 是否已经读过盘；运行中重新打开时不再 reload，免得覆盖内存。
     bool startedOnce_ = false;
     std::size_t badLines_ = 0;
+    /// 上一次成功读或写的 weights.tsv 正文，不含头行，与 snapshotLocked()
+    /// 同口径。写盘前拿它和盘上正文比对，判断有没有外部改动。
+    std::string syncedDisk_;
+    /// 上次读盘时认不出的坏行。合并时盘上同内容的坏行算本地已知，
+    /// 随整表重写一并清掉；此后新出现的坏行是外来的，原样保留。
+    std::vector<std::string> syncedBad_;
     std::thread thread_;
 };
 
