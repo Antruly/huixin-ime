@@ -3,7 +3,8 @@
 // 末行 total=<n> pass=<n> fail=<n>。
 // 覆盖：空栈、选择回滚、条目移除、栈空、拼装回滚、抑制回滚、
 // 栈深上限、学习关闭、撤销后落盘与重读一致；
-// 跨实例回滚选择 / 恢复旧值 / 回滚抑制、跨实例栈深、undo.tsv 截断容错。
+// 跨实例回滚选择 / 恢复旧值 / 回滚抑制、跨实例栈深、undo.tsv 截断容错、
+// learn drop（undo()）删掉的行跨实例回滚。
 // 退出码：0 全过，1 有失败，3 数据目录写不进去。
 
 #include "../src/global_learner.h"
@@ -410,6 +411,66 @@ void runTruncatedJournal(const std::filesystem::path &root) {
            ok);
 }
 
+/// 15：A 上学一条再用 undo() 删掉（learn drop 的路径）并落盘，B 回滚到删前。
+void runUnlearnDrop(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "unlearn-drop";
+    const std::string pattern = "cs";
+    const std::string target = "测试";
+    std::string beforeWeight;
+    {
+        auto learner = makeLearner(dir, clock);
+        huixin::WeakSelection selection;
+        selection.pattern = pattern;
+        selection.target = target;
+        selection.session = 1;
+        learner->noteSelection(selection);
+        const auto record = learner->find(pattern, target);
+        beforeWeight = weightText(record ? &*record : nullptr);
+        // learn drop 走的就是 undo()：删完立刻落盘，模拟 CLI 进程退出。
+        learner->undo(pattern, target);
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const auto result = fresh->undoLast();
+    const auto restored = fresh->find(pattern, target);
+    const std::string afterWeight =
+        weightText(restored ? &*restored : nullptr);
+    const bool ok = result.found && !result.removed && restored &&
+                    afterWeight == beforeWeight;
+    report("undo: unlearn_drop found=" +
+               std::to_string(result.found ? 1 : 0) + " removed=" +
+               std::to_string(result.removed ? 1 : 0) + " w=" + afterWeight +
+               " w_before=" + beforeWeight,
+           ok);
+}
+
+/// 16：A 上 unlearn() 造抑制、undo() 删掉并落盘，B 回滚后抑制回来。
+void runUnlearnSuppress(const std::filesystem::path &root) {
+    VirtualClock clock;
+    const auto dir = root / "unlearn-suppress";
+    const std::string pattern = "guo";
+    const std::string target = "国";
+    {
+        auto learner = makeLearner(dir, clock);
+        learner->unlearn(pattern, target);
+        learner->undo(pattern, target);
+        learner->flush();
+    }
+    auto fresh = makeLearner(dir, clock);
+    const auto result = fresh->undoLast();
+    const double suppression = fresh->suppression(pattern, target);
+    // 这条快照本来就没有正向条目，undoLast() 会顺手清一次空表，
+    // removed 因此是 1；这里只看抑制是否回来、正向表是否仍为空。
+    const bool ok = result.found && suppression > 0.0 && fresh->size() == 0;
+    report("undo: unlearn_suppress found=" +
+               std::to_string(result.found ? 1 : 0) + " removed=" +
+               std::to_string(result.removed ? 1 : 0) + " suppress=" +
+               std::to_string(static_cast<int>(suppression * 100)) +
+               " size=" + std::to_string(fresh->size()),
+           ok);
+}
+
 } // namespace
 
 int main() {
@@ -435,6 +496,8 @@ int main() {
     runCrossSuppress(root);
     runCrossDepth(root);
     runTruncatedJournal(root);
+    runUnlearnDrop(root);
+    runUnlearnSuppress(root);
 
     std::filesystem::remove_all(root, ec);
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

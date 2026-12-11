@@ -362,15 +362,18 @@ bool GlobalLearner::undo(const std::string &pattern,
         return false;
     }
     std::unique_lock<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
+    const bool hasEntry = entries_.find(key) != entries_.end();
+    const bool hasSuppress = suppress_.find(key) != suppress_.end();
+    if (!hasEntry && !hasSuppress) {
+        return false;
+    }
+    // 删之前先记旧状态：learn drop 走的就是这条，删掉的词也要能回滚。
+    pushSnapshotLocked(key, pattern, target);
     // 删正向权重时连抑制一起撤：用户要的是「回到没学过」，
     // 留下抑制等于换一种方式继续压它。
-    const std::size_t suppressed =
-        suppress_.erase(entryKey(pattern, target));
-    const auto iter = entries_.find(entryKey(pattern, target));
-    if (iter == entries_.end()) {
-        if (suppressed == 0) {
-            return false;
-        }
+    suppress_.erase(key);
+    if (!hasEntry) {
         // 只有抑制条目时也要落盘，否则重启后它又回来了。
         if (!running_) {
             dirty_ = false;
@@ -383,7 +386,7 @@ bool GlobalLearner::undo(const std::string &pattern,
         cv_.wait(lock, [this] { return !dirty_ && !writing_; });
         return true;
     }
-    entries_.erase(iter);
+    entries_.erase(key);
     rebuildIndexLocked();
     if (!running_) {
         dirty_ = false;
