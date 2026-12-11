@@ -135,6 +135,7 @@ GlobalLearner::GlobalLearner(LearnConfig config, SystemClock now)
         return;
     }
     path_ = std::filesystem::path(config_.dir) / "learning" / "weights.tsv";
+    journalPath_ = std::filesystem::path(config_.dir) / "learning" / "undo.tsv";
     if (!config_.enabled) {
         return;
     }
@@ -202,6 +203,11 @@ std::size_t GlobalLearner::clear() {
         std::error_code ec;
         std::filesystem::remove(path_, ec);
         std::filesystem::remove(path_.string() + ".tmp", ec);
+    }
+    if (!journalPath_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(journalPath_, ec);
+        std::filesystem::remove(journalPath_.string() + ".tmp", ec);
     }
     // 原本开着就继续开着，只是从空表重新开始。
     if (enabled_.load()) {
@@ -398,10 +404,14 @@ bool GlobalLearner::dropEntry(const std::string &pattern,
         return false;
     }
     std::unique_lock<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
     auto &table = suppressRow ? suppress_ : entries_;
-    if (table.erase(entryKey(pattern, target)) == 0) {
+    if (table.find(key) == table.end()) {
         return false;
     }
+    // 删之前先记旧状态，命令行删掉的行也能回滚。
+    pushSnapshotLocked(key, pattern, target);
+    table.erase(key);
     if (!suppressRow) {
         rebuildIndexLocked();
     }
@@ -515,6 +525,8 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
     if (!changed) {
         return stats;
     }
+    // 导入的值不该被导入前的快照顶掉，旧的撤销栈一并作废。
+    history_.clear();
     rebuildIndexLocked();
     // 导入立刻落盘，不等节流：用户要的就是「搬过来就在」。
     if (running_) {
@@ -523,8 +535,10 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
         cv_.wait(lock, [this] { return !dirty_ && !writing_; });
     } else {
         const std::string outText = snapshotLocked();
+        const std::string journal = journalLocked();
         dirty_ = false;
         lock.unlock();
+        writeJournal(journal);
         writeFile(outText);
     }
     return stats;
@@ -899,6 +913,11 @@ std::size_t GlobalLearner::size() const {
     return count;
 }
 
+std::size_t GlobalLearner::historySize() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return history_.size();
+}
+
 std::string GlobalLearner::path() const { return path_.string(); }
 
 std::size_t GlobalLearner::suppressCount() const {
@@ -1200,12 +1219,13 @@ bool GlobalLearner::reload() {
             return false;
         }
     }
+    std::deque<Snapshot> journal = loadJournal();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(loaded);
         suppress_ = std::move(loadedSuppress);
-        // 读盘等于换了整张表，旧快照没有意义了。
-        history_.clear();
+        // 撤销栈跟着权重一起换：读回盘上最新的快照，旧快照没有意义了。
+        history_ = std::move(journal);
         badLines_ = bad;
         commits_ = 0;
         rebuildIndexLocked();
@@ -1267,7 +1287,10 @@ void GlobalLearner::run() {
         dirty_ = false;
         writing_ = true;
         std::string text = snapshotLocked();
+        std::string journal = journalLocked();
         lock.unlock();
+        // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
+        writeJournal(journal);
         writeFile(text);
         lock.lock();
         writing_ = false;
@@ -1325,16 +1348,201 @@ std::string GlobalLearner::snapshotLocked() const {
     return out;
 }
 
+std::string GlobalLearner::journalLocked() const {
+    std::string out;
+    char number[32];
+    const auto appendEntry = [&out, &number](char marker,
+                                             const Entry &entry) {
+        std::snprintf(number, sizeof(number), "%.4f", entry.w);
+        out += marker;
+        out += '\t';
+        out += entry.pattern;
+        out += '\t';
+        out += entry.target;
+        out += '\t';
+        out += number;
+        out += '\t';
+        out += std::to_string(entry.nEff);
+        out += '\t';
+        out += std::to_string(entry.sessions);
+        out += '\t';
+        out += formatIso(entry.first);
+        out += '\t';
+        out += formatIso(entry.last);
+        out += '\t';
+        out += entry.source;
+        out += '\t';
+        out += std::to_string(entry.picks);
+        out += '\n';
+    };
+    for (const auto &snapshot : history_) {
+        out += 'H';
+        out += '\t';
+        out += snapshot.existed ? '1' : '0';
+        out += '\t';
+        out += snapshot.hadSuppress ? '1' : '0';
+        out += '\t';
+        out += snapshot.pattern;
+        out += '\t';
+        out += snapshot.target;
+        out += '\n';
+        if (snapshot.existed) {
+            appendEntry('P', snapshot.entry);
+        }
+        if (snapshot.hadSuppress) {
+            appendEntry('S', snapshot.suppress);
+        }
+    }
+    return out;
+}
+
+/// 解析 undo.tsv。坏行或截断的尾部整段丢弃，已读完的快照照常保留。
+std::deque<GlobalLearner::Snapshot> GlobalLearner::loadJournal() const {
+    std::deque<Snapshot> out;
+    if (journalPath_.empty()) {
+        return out;
+    }
+    std::ifstream input(journalPath_);
+    if (!input) {
+        return out;
+    }
+    Snapshot pending;
+    bool havePending = false;
+    bool stop = false;
+    // 当前 H 收齐了 P/S 就入栈。
+    const auto finalize = [&out, &pending, &havePending]() {
+        const bool complete =
+            (!pending.existed || !pending.entry.pattern.empty()) &&
+            (!pending.hadSuppress || !pending.suppress.pattern.empty());
+        if (complete) {
+            out.push_back(std::move(pending));
+        }
+        pending = Snapshot{};
+        havePending = false;
+    };
+    std::string line;
+    while (!stop && std::getline(input, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (line.empty()) {
+            continue;
+        }
+        const auto fields = splitTabs(line);
+        const char marker = fields.front().empty() ? '\0' : fields.front()[0];
+        auto parseEntry = [](const std::vector<std::string> &row,
+                             Entry &entry) {
+            if (row.size() != 10) {
+                return false;
+            }
+            entry.pattern = stripKeySeparators(row[1]);
+            entry.target = row[2];
+            try {
+                entry.w = std::stod(row[3]);
+                entry.nEff = static_cast<std::size_t>(std::stoull(row[4]));
+                entry.sessions =
+                    static_cast<std::size_t>(std::stoull(row[5]));
+                entry.picks =
+                    static_cast<std::size_t>(std::stoull(row[9]));
+            } catch (...) {
+                return false;
+            }
+            entry.first = parseIso(row[6]);
+            entry.last = parseIso(row[7]);
+            entry.decayedAt = entry.last;
+            entry.source = row[8];
+            return !entry.pattern.empty() && !entry.target.empty() &&
+                   entry.w >= 0.0 && std::isfinite(entry.w) &&
+                   entry.first.time_since_epoch().count() != 0 &&
+                   entry.last.time_since_epoch().count() != 0;
+        };
+        if (marker == 'H') {
+            // 上一条快照收齐了就入栈；没收齐说明它被截断，连同尾部丢掉。
+            if (havePending) {
+                if (pending.existed && pending.entry.pattern.empty()) {
+                    stop = true;
+                    break;
+                }
+                if (pending.hadSuppress && pending.suppress.pattern.empty()) {
+                    stop = true;
+                    break;
+                }
+                finalize();
+            }
+            if (fields.size() != 5 ||
+                (fields[1] != "0" && fields[1] != "1") ||
+                (fields[2] != "0" && fields[2] != "1") ||
+                fields[3].empty() || fields[4].empty()) {
+                stop = true;
+                break;
+            }
+            pending = Snapshot{};
+            pending.pattern = stripKeySeparators(fields[3]);
+            pending.target = fields[4];
+            pending.key = entryKey(pending.pattern, pending.target);
+            pending.existed = fields[1] == "1";
+            pending.hadSuppress = fields[2] == "1";
+            havePending = true;
+            continue;
+        }
+        if (!havePending) {
+            stop = true;
+            break;
+        }
+        if (marker == 'P') {
+            if (!pending.existed || pending.entry.pattern.size() > 0) {
+                stop = true;
+                break;
+            }
+            Entry entry;
+            if (!parseEntry(fields, entry)) {
+                stop = true;
+                break;
+            }
+            pending.entry = std::move(entry);
+            continue;
+        }
+        if (marker == 'S') {
+            if (!pending.hadSuppress || pending.suppress.pattern.size() > 0) {
+                stop = true;
+                break;
+            }
+            Entry entry;
+            if (!parseEntry(fields, entry)) {
+                stop = true;
+                break;
+            }
+            pending.suppress = std::move(entry);
+            continue;
+        }
+        stop = true;
+        break;
+    }
+    // 读到文件尾还挂着的快照：P/S 齐了才算完整。
+    if (havePending && !stop) {
+        finalize();
+    }
+    while (out.size() > kUndoDepth) {
+        out.pop_front();
+    }
+    return out;
+}
+
 bool GlobalLearner::writeFile(const std::string &text) {
-    if (path_.empty()) {
+    return writeFileAt(path_, text);
+}
+
+bool GlobalLearner::writeFileAt(const std::filesystem::path &target,
+                                const std::string &text) {
+    if (target.empty()) {
         return false;
     }
     std::error_code ec;
-    std::filesystem::create_directories(path_.parent_path(), ec);
+    std::filesystem::create_directories(target.parent_path(), ec);
     if (ec) {
         return false;
     }
-    const std::string tmp = path_.string() + ".tmp";
+    const std::string tmp = target.string() + ".tmp";
     {
         std::ofstream out(tmp, std::ios::out | std::ios::trunc |
                                    std::ios::binary);
@@ -1350,7 +1558,7 @@ bool GlobalLearner::writeFile(const std::string &text) {
         }
         out.close();
     }
-    std::filesystem::rename(tmp, path_, ec);
+    std::filesystem::rename(tmp, target, ec);
     if (ec) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
@@ -1361,12 +1569,24 @@ bool GlobalLearner::writeFile(const std::string &text) {
 
 void GlobalLearner::writeNow() {
     std::string text;
+    std::string journal;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         text = snapshotLocked();
+        journal = journalLocked();
         dirty_ = false;
     }
+    // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
+    writeJournal(journal);
     writeFile(text);
+}
+
+bool GlobalLearner::writeJournal(const std::string &text) {
+    if (text.empty() && !std::filesystem::exists(journalPath_)) {
+        // 栈空、盘上也没有：不建文件。
+        return true;
+    }
+    return writeFileAt(journalPath_, text);
 }
 
 void GlobalLearner::applyCapLocked() {
