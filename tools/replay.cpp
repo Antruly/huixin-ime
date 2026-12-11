@@ -8,8 +8,13 @@
 #include "../src/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
+#include <libime/core/datrie.h>
 #include <libime/core/languagemodel.h>
+#include <libime/core/lattice.h>
 #include <libime/core/userlanguagemodel.h>
+#include <libime/pinyin/pinyindecoder.h>
+#include <libime/pinyin/pinyindictionary.h>
+#include <libime/pinyin/pinyinencoder.h>
 #include <libime/pinyin/pinyinime.h>
 
 #include <algorithm>
@@ -23,11 +28,13 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
@@ -466,6 +473,8 @@ struct Options {
     std::string reportPath;
     /// --report-detail：报表追加通道、首条与目标候选的逐项得分。
     bool reportDetail = false;
+    /// --miss-audit：每个 miss 多打一行判因，只用于离线回放。
+    bool missAudit = false;
     bool byKeys = false;
     bool sample = false;
     bool help = false;
@@ -513,6 +522,7 @@ void printUsage() {
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
+                 " [--miss-audit]"
                  " [--sample N --seed S --out <path>]\n"
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
                  " [--col full_rank|base_rank|session_rank]\n"
@@ -818,9 +828,250 @@ int fullSpelling(const Event &event, const huixin::PinyinCore &core) {
     return 0;
 }
 
+/// 跳过一整个 UTF-8 字符，返回下一个字符的起点。
+std::size_t nextUtf8(std::string_view text, std::size_t pos) {
+    const auto lead = static_cast<unsigned char>(text[pos]);
+    std::size_t length = 1;
+    if ((lead & 0xE0) == 0xC0) {
+        length = 2;
+    } else if ((lead & 0xF0) == 0xE0) {
+        length = 3;
+    } else if ((lead & 0xF8) == 0xF0) {
+        length = 4;
+    }
+    return pos + std::min(length, text.size() - pos);
+}
+
+/// 目标文本是否含汉字。ASCII、emoji、标点都不算汉字。
+/// 汉字主要落在 CJK 基本区 U+4E00–U+9FFF，UTF-8 首字节 E4–E9。
+bool hasHanzi(std::string_view text) {
+    for (std::size_t pos = 0; pos < text.size(); pos = nextUtf8(text, pos)) {
+        const auto lead = static_cast<unsigned char>(text[pos]);
+        if (lead >= 0xE4 && lead <= 0xE9 && pos + 2 < text.size()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 单个汉字的读音。查不到返回空。
+std::vector<std::string> charReadings(const huixin::PinyinCore &core,
+                                      std::string_view unit) {
+    const auto iter = core.charPinyin().find(std::string(unit));
+    if (iter == core.charPinyin().end()) {
+        return {};
+    }
+    return iter->second;
+}
+
+/// 目标文本按字拼出的全部读音组合（带引号）。多音字各取一种，
+/// 组合数封顶，避免生僻长词把枚举摊开。
+std::vector<std::string> composedReadings(const huixin::PinyinCore &core,
+                                          std::string_view text) {
+    static constexpr std::size_t kMaxReadings = 64;
+    std::vector<std::string> out;
+    std::string current;
+    bool dead = false;
+    std::function<void(std::size_t)> walk = [&](std::size_t pos) {
+        if (dead || out.size() >= kMaxReadings) {
+            return;
+        }
+        if (pos >= text.size()) {
+            out.push_back(current);
+            return;
+        }
+        const std::size_t next = nextUtf8(text, pos);
+        const auto units = charReadings(core, text.substr(pos, next - pos));
+        if (units.empty()) {
+            dead = true;
+            return;
+        }
+        const std::size_t saved = current.size();
+        for (const auto &reading : units) {
+            if (out.size() >= kMaxReadings) {
+                return;
+            }
+            if (!current.empty()) {
+                current.push_back('\'');
+            }
+            current += reading;
+            walk(next);
+            current.resize(saved);
+        }
+    };
+    walk(0);
+    return out;
+}
+
+/// 词库键：编码拼音 + '!' + 词，例如 ni'hao!你好。
+/// 读音编码失败时返回空串。
+std::string dictKey(std::string_view pinyin, std::string_view text) {
+    std::string key;
+    try {
+        const auto encoded = libime::PinyinEncoder::encodeFullPinyin(pinyin);
+        key.assign(encoded.begin(), encoded.end());
+    } catch (const std::exception &) {
+        return {};
+    }
+    key.push_back('!');
+    key.append(text);
+    return key;
+}
+
+/// 词在系统词库里的命中情况。整词键在 trie 里即 hit。
+/// triple 记「命中词条」：hit 时是目标本身，miss 时是同音下已有的词条。
+struct DictProbe {
+    bool hit = false;
+    std::string triple;
+};
+
+DictProbe probeDict(const libime::PinyinIME &ime,
+                    const huixin::PinyinCore &core,
+                    std::string_view text) {
+    DictProbe out;
+    const auto *dict = ime.dict();
+    if (dict == nullptr) {
+        return out;
+    }
+    const auto *trie = dict->trie(libime::PinyinDictionary::SystemDict);
+    if (trie == nullptr) {
+        return out;
+    }
+    std::string samePinyin;
+    for (const auto &pinyin : composedReadings(core, text)) {
+        const std::string key = dictKey(pinyin, text);
+        if (key.empty()) {
+            continue;
+        }
+        if (libime::DATrie<float>::isValid(trie->exactMatchSearch(key))) {
+            out.hit = true;
+            out.triple.assign(text);
+            return out;
+        }
+        if (!samePinyin.empty()) {
+            continue;
+        }
+        // 同音词条：同一编码拼音下词典已有的词。命中目标本身说明
+        // 这条读音其实有词条，只是键没拼上（多音读法取了别的写法）。
+        std::vector<char> encoded;
+        try {
+            encoded = libime::PinyinEncoder::encodeFullPinyin(pinyin);
+        } catch (const std::exception &) {
+            continue;
+        }
+        dict->matchWords(
+            encoded.data(), encoded.size(),
+            [&samePinyin, text](std::string_view, std::string_view word,
+                                float) {
+                if (word.empty()) {
+                    return true;
+                }
+                if (word == text) {
+                    return true;
+                }
+                samePinyin.assign(word);
+                return false;
+            });
+    }
+    out.triple = samePinyin;
+    return out;
+}
+
+/// 判因表里的宽解深度：与 src/pinyin_core.cpp 的 kWideNBest 同值（main 值）。
+/// 本单不调深度，只在离线回放里复现同一条宽解路径。
+constexpr std::size_t kAuditWideNBest = 32;
+
+/// 宽解 n-best 里目标的最深下标；-1 表示没有。深度沿用 main 的 kWideNBest。
+/// 只走离线回放的解码路径，不进按键路径。
+long wideNbestIndex(const libime::PinyinIME &ime, std::string_view keys,
+                    const std::string &target) {
+    if (keys.empty() || ime.decoder() == nullptr || ime.model() == nullptr) {
+        return -1;
+    }
+    try {
+        const std::string text(keys);
+        const auto graph =
+            libime::PinyinEncoder::parseUserPinyin(text, ime.fuzzyFlags());
+        libime::Lattice lattice;
+        if (!ime.decoder()->decode(lattice, graph, kAuditWideNBest,
+                                   ime.model()->beginState(),
+                                   ime.maxDistance(), ime.minPath(),
+                                   ime.beamSize(), ime.frameSize())) {
+            return -1;
+        }
+        for (std::size_t i = 0; i < lattice.sentenceSize(); ++i) {
+            if (lattice.sentence(i).toString() == target) {
+                return static_cast<long>(i);
+            }
+        }
+    } catch (const std::exception &) {
+        return -1;
+    }
+    return -1;
+}
+
+/// --miss-audit 的判因：四类互斥，按顺序判定。
+///   parse  —— 严格切分不通且纠错通道解不出（b61 口径的解析类）；
+///   symbol —— 目标里没有汉字，不算词库缺口；
+///   dict   —— 目标含汉字且拼完的词条在 trie 里查不到；
+///   rank   —— 词条在 trie 里，但候选或解码 n-best 里没有它。
+enum class MissCat { Parse, Symbol, Dict, Rank };
+
+const char *missCatName(MissCat cat) {
+    switch (cat) {
+    case MissCat::Parse:
+        return "parse";
+    case MissCat::Symbol:
+        return "symbol";
+    case MissCat::Dict:
+        return "dict";
+    case MissCat::Rank:
+        break;
+    }
+    return "rank";
+}
+
+struct MissAudit {
+    MissCat cat = MissCat::Dict;
+    DictProbe dict;
+    long nbest = -1;
+};
+
+MissAudit auditMiss(const libime::PinyinIME &ime,
+                    const huixin::PinyinCore &core,
+                    const huixin::PinyinSession &session,
+                    const Event &event) {
+    MissAudit audit;
+    // 词典与宽解两列对所有 miss 都算，判因再按顺序定类。
+    audit.dict = probeDict(ime, core, event.text);
+    audit.nbest = wideNbestIndex(ime, event.keys, event.text);
+    const bool parsed = huixin::Corrector::isValidPinyin(event.keys);
+    if (!parsed && !session.decodesTarget(event.text)) {
+        audit.cat = MissCat::Parse;
+    } else if (!hasHanzi(event.text)) {
+        audit.cat = MissCat::Symbol;
+    } else if (!audit.dict.hit) {
+        audit.cat = MissCat::Dict;
+    } else {
+        audit.cat = MissCat::Rank;
+    }
+    return audit;
+}
+
+/// 一行判因：字段固定，用制表符分隔。
+void printMissAudit(const MissAudit &audit, const Event &event) {
+    std::cout << "key=" << event.keys << '\t' << "target=" << event.text
+              << '\t' << "cat=" << missCatName(audit.cat) << '\t'
+              << "dict=" << (audit.dict.hit ? "hit" : "miss") << '\t'
+              << "nbest=" << audit.nbest << '\t'
+              << "triple="
+              << (audit.dict.triple.empty() ? "-" : audit.dict.triple) << '\n';
+}
+
 /// 解析口径与解码路径一致：Corrector::isValidPinyin 为 false 即解析类。
+/// core 非空时（--miss-audit）额外打一行判因。
 void recordMiss(Stats &stats, const huixin::PinyinSession &session,
-                const Event &event) {
+                const Event &event, const huixin::PinyinCore *core) {
     static const bool debug = std::getenv("HUIXIN_DEBUG_MISS") != nullptr;
     // 解析不通过（按 Corrector 的严格切分）。
     if (!huixin::Corrector::isValidPinyin(event.keys)) {
@@ -833,6 +1084,10 @@ void recordMiss(Stats &stats, const huixin::PinyinSession &session,
             std::cerr << "miss_parse\t" << event.keys << '\t' << event.text
                       << '\n';
         }
+        if (core != nullptr) {
+            printMissAudit(auditMiss(*core->ime(), *core, session, event),
+                           event);
+        }
         return;
     }
     // 宽口径解码有目标串，说明是候选名额截断。
@@ -842,11 +1097,18 @@ void recordMiss(Stats &stats, const huixin::PinyinSession &session,
             std::cerr << "miss_truncated\t" << event.keys << '\t' << event.text
                       << '\n';
         }
+        if (core != nullptr) {
+            printMissAudit(auditMiss(*core->ime(), *core, session, event),
+                           event);
+        }
         return;
     }
     ++stats.missDict;
     if (debug) {
         std::cerr << "miss_dict\t" << event.keys << '\t' << event.text << '\n';
+    }
+    if (core != nullptr) {
+        printMissAudit(auditMiss(*core->ime(), *core, session, event), event);
     }
 }
 
@@ -889,11 +1151,12 @@ void recordRank(Stats &stats, long rank, std::size_t keyCount) {
 
 /// 记一条候选通道的结果：定位到就记名次，定位不到记 miss 并分桶。
 void recordCandidate(Stats &stats, const huixin::PinyinSession &session,
-                     const Event &event, long rank) {
+                     const Event &event, long rank,
+                     const huixin::PinyinCore *core) {
     recordRank(stats, rank, event.keys.size());
     debugTailRank(event, rank);
     if (rank < 0) {
-        recordMiss(stats, session, event);
+        recordMiss(stats, session, event, core);
     }
 }
 
@@ -1572,7 +1835,8 @@ int runBase(const std::vector<Event> &events, const Options &options,
         }
         const Path path = pathOf(event);
         if (path == Path::Candidate) {
-            recordCandidate(stats, session, event, rank);
+            recordCandidate(stats, session, event, rank,
+                            options.missAudit ? &core : nullptr);
         } else {
             recordOffList(stats, path, event, rank);
         }
@@ -1858,7 +2122,8 @@ int runSession(const std::vector<Event> &events, const Options &options,
         }
         if (evaluating) {
             if (path == Path::Candidate) {
-                recordCandidate(stats, session, event, rank);
+                recordCandidate(stats, session, event, rank,
+                                options.missAudit ? &core : nullptr);
             } else {
                 recordOffList(stats, path, event, rank);
             }
@@ -2653,6 +2918,8 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.byKeys = true;
         } else if (arg == "--report-detail") {
             options.reportDetail = true;
+        } else if (arg == "--miss-audit") {
+            options.missAudit = true;
         } else if (arg == "--weights-dir") {
             if (!value(options.weightsDir)) {
                 printUsage();
