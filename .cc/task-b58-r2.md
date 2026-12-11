@@ -46,6 +46,8 @@ b58 的缓存与宽解量是对的，落位那一步把排序赔进去了。审�
    恢复 main 的写法：切分/宽解召回的条目只 `push_back`，不改任何已有候选的次序，也不给
    已有候选补纠错标记。`kMaxCandidates`、`kMaxSegmentCandidates`、`kPerSegmentVariant` 保持 main 的值
    （b55-r3 把原始串名额改小过，b58 又改回去——这一处按 main 现状，不跟任何一轮走）。
+   若接上后 `worse≠0` 或 full `top1` 掉下 0.974，先把 `kMaxSegmentVariants` 回退到 8
+   （只保留按 `variant.keys` 去重），再测一次：缓存与去重本身不该改任何候选的次序。
 3. `VERSION` 第三位 +1：`0.2.39` → `0.2.40`（开工时 main 若已更高，按当时实值 +1）。
 
 ## 不许
@@ -76,7 +78,7 @@ b58 的缓存与宽解量是对的，落位那一步把排序赔进去了。审�
 
   | 指标 | 要求 |
   |---|---|
-  | full `top1` | ≥ 0.974（绝对命中 ≥ 2764） |
+  | full `top1` | ≥ 0.974（报表 `full_rank=0` 的行数 ≥ 2763，与 main 持平） |
   | full `top3` | ≥ 0.996 |
   | full `avg_rank` | ≤ 0.070 |
   | full `miss` / `miss_parse` | ≤ 12 / ≤ 3 |
