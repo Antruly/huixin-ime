@@ -16,6 +16,8 @@ expect	FuzzyNasal=false
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
+expect	SmartSet=true
+expect	SmartSetSeconds=3
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
 missing
@@ -31,6 +33,8 @@ expect	FuzzyNasal=false
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
+expect	SmartSet=true
+expect	SmartSetSeconds=3
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
 
@@ -182,3 +186,15 @@ set	Migration=true
 expect	Migration=true
 set	Migration=maybe
 expect	Migration=false
+
+case	备用集触发时长夹取
+expect	SmartSet=true
+expect	SmartSetSeconds=3
+set	SmartSetSeconds=0
+expect	SmartSetSeconds=1
+set	SmartSetSeconds=99
+expect	SmartSetSeconds=10
+set	SmartSetSeconds=5
+expect	SmartSetSeconds=5
+set	SmartSet=false
+expect	SmartSet=false
