@@ -1,4 +1,4 @@
-# 任务：学习数据清理——`settings learn prune`（task-b51，Closes #383）
+# 任务：学习数据清理——`settings learn prune`（task-b52，Closes #383）
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
