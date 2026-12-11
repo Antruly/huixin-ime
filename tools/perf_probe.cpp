@@ -2,8 +2,10 @@
 //   --log <path>    读 JSONL，逐条 commit 的新建会话，按字符逐键 type + candidates
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
+//   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
-// 退出码：0 正常，2 参数错或文件不可读，3 词库/语言模型不可用。
+// 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
+//         3 词库/语言模型不可用。
 
 #include "../src/pinyin_core.h"
 
@@ -27,6 +29,7 @@
 namespace {
 
 constexpr int kExitOk = 0;
+constexpr int kExitGate = 1;
 constexpr int kExitArg = 2;
 constexpr int kExitUnavailable = 3;
 
@@ -34,11 +37,13 @@ struct Options {
     std::string logPath;
     std::uint64_t repeat = 1;
     std::uint64_t limit = 0; // 0 表示全部。
+    double gateMs = 8.00;
     bool help = false;
 };
 
 void printUsage() {
-    std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N]\n";
+    std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
+                 "[--gate-ms MS]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -48,6 +53,30 @@ bool parseUnsigned(const std::string &text, std::uint64_t &value) {
     char *end = nullptr;
     const unsigned long long parsed = std::strtoull(text.c_str(), &end, 10);
     if (end == nullptr || *end != '\0') {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+bool parseDouble(const std::string &text, double &value) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    const double parsed = std::strtod(text.c_str(), &end);
+    if (end == nullptr || *end != '\0' || !std::isfinite(parsed)) {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+/// --gate-ms 取值须在 [0.01,1000]，越界或不是数都算参数错。
+bool parseGateMs(const std::string &text, double &value) {
+    double parsed = 0.0;
+    if (!parseDouble(text, parsed) || parsed < 0.01 || parsed > 1000.0) {
+        std::cerr << "--gate-ms 取值须在 [0.01,1000]\n";
         return false;
     }
     value = parsed;
@@ -297,6 +326,15 @@ bool parseArgs(int argc, char **argv, Options &options) {
                 options.limit == 0) {
                 return false;
             }
+        } else if (arg == "--gate-ms") {
+            std::string text;
+            if (!value(text) || !parseGateMs(text, options.gateMs)) {
+                return false;
+            }
+        } else if (arg.rfind("--gate-ms=", 0) == 0) {
+            if (!parseGateMs(arg.substr(10), options.gateMs)) {
+                return false;
+            }
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -387,5 +425,27 @@ int main(int argc, char **argv) {
               << " none="
               << static_cast<long long>(std::llround(median(nones)))
               << " commits=" << last.commits << '\n';
-    return kExitOk;
+
+    // 最差一轮与门槛判定：口径固定，验收只看这一行。
+    std::size_t worstIndex = 0;
+    std::uint64_t roundsOver = 0;
+    for (std::size_t i = 0; i < rounds.size(); ++i) {
+        if (rounds[i].p99 > rounds[worstIndex].p99) {
+            worstIndex = i;
+        }
+        if (rounds[i].p99 > options.gateMs) {
+            ++roundsOver;
+        }
+    }
+    const bool passed = roundsOver == 0;
+    std::cout << "worst_p99=" << std::fixed << std::setprecision(2)
+              << rounds[worstIndex].p99 << "ms worst_round="
+              << (worstIndex + 1) << '/' << rounds.size()
+              << " worst_first_p95="
+              << static_cast<long long>(
+                     std::llround(rounds[worstIndex].firstP95))
+              << " gate_ms=" << options.gateMs
+              << " rounds_over=" << roundsOver << " gate=" << (passed ? 1 : 0)
+              << '\n';
+    return passed ? kExitOk : kExitGate;
 }
