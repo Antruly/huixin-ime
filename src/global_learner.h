@@ -132,6 +132,10 @@ public:
     bool reload();
     /// 删掉单条并立即刷盘；不存在返回 false。
     bool undo(const std::string &pattern, const std::string &target);
+    /// 只删指定表里的一条并立即刷盘：suppressRow=false 删正向表，
+    /// true 删抑制表；另一张表里的同键条目不动。不存在返回 false。
+    bool dropEntry(const std::string &pattern, const std::string &target,
+                   bool suppressRow);
     /// 回滚最近一条学习（选择 / 拼装 / 会话结算 / 撤销抑制），一步一层。
     /// 栈深上限 kUndoDepth，超出丢最旧的。栈空返回 found=false，不写盘。
     UndoResult undoLast();
@@ -147,6 +151,11 @@ public:
     /// 列出全部正向条目，按 w 降序；同 w 按 pattern、target 字典序。
     /// 只读内存，不加锁以外的副作用，不改 entries_，不刷盘。
     std::vector<LearnedRecord> listEntries() const;
+    /// 列出全部抑制条目，按 w 降序；排序规则同 listEntries。
+    /// 同样只读内存，不改表、不刷盘。
+    std::vector<LearnedRecord> listSuppressions() const;
+    /// 上次读盘时跳过的坏行数；没读过盘为 0。
+    std::size_t badLineCount() const;
     /// 权重文件的正文：正向表在前、抑制表在后，与 weights.tsv 逐字节一致，
     /// 不含 `# huixin-weights v1` 头行。导出直接用它，别另写一套序列化。
     std::string dump() const;
