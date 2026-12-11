@@ -60,3 +60,9 @@ smde	shenmede	repair
 sjtu	shejitu	repair
 wmde	womende	repair
 zgdm	zhongguodongman	repair
+
+# 解析类召回补出的整句：本文件不支持的 `contains` 断言，按 --report 的 full_rank 核对
+# （b34 起 --cases 只认 repair / baseline，contains 断言写在这里留给报表口径）
+#   contains: sigjiao -> 四个角 full_rank=91（main 上 -1）
+#   contains: doujais -> 都就爱上 full_rank=55（main 上 -1）
+#   contains: dygwei -> 第一个为 full_rank=50（main 上 -1）
