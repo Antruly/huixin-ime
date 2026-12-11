@@ -1191,6 +1191,37 @@ int learnDoctor(const std::string &root, bool fix, long limit,
     return kExitOk;
 }
 
+/// 按地板清理正向表：先摊开会删什么，--yes 才真删。
+/// 干跑只用 belowFloor()，不写盘；确认后走 pruneBelow() 的原子写路径。
+int learnPrune(const std::string &root, double floor, bool confirmed,
+               std::ostream &out, std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const std::size_t entries = learner.listEntries().size();
+    const auto below = learner.belowFloor(floor);
+    const std::size_t kept = entries - below.size();
+    char floorText[32];
+    std::snprintf(floorText, sizeof(floorText), "%.4f", floor);
+    out << "floor=" << floorText << "\tbelow=" << below.size()
+        << "\tentries=" << entries << "\tkept=" << kept << '\n';
+    char number[32];
+    const std::size_t top = std::min<std::size_t>(below.size(), 5);
+    for (std::size_t i = 0; i < top; ++i) {
+        std::snprintf(number, sizeof(number), "%.4f", below[i].w);
+        out << "D\t" << below[i].pattern << '\t' << below[i].target << '\t'
+            << number << '\t' << below[i].last << '\n';
+    }
+    const std::size_t removed = confirmed ? learner.pruneBelow(floor) : 0;
+    out << "removed=" << removed << '\n';
+    return kExitOk;
+}
+
 /// 只读总览：一共学了多条、散在多少串、前 5 个串是谁。
 /// 只调 listEntries / listSuppressions，不写盘。
 int learnStats(const std::string &root, std::ostream &out,
@@ -1326,6 +1357,53 @@ int runLearn(int argc, char **argv) {
         }
         return learnImport(root, argv[3], std::cout, std::cerr);
     }
+    if (command == "prune") {
+        bool confirmed = false;
+        // 默认地板与抑制表同一个：0.01。
+        double floor = huixin::GlobalLearner::kSuppressFloor;
+        // argc 是 3–5；4 只有一个选项，5 最多两个。重复或多余参数都是用法错误。
+        int seen = 0;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            std::string value;
+            if (arg == "--yes") {
+                if (++seen > 2) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                confirmed = true;
+                continue;
+            }
+            if (arg == "--floor") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                value = argv[++i];
+            } else if (arg.rfind("--floor=", 0) == 0) {
+                value = arg.substr(8);
+            } else {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            if (++seen > 2) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            char *end = nullptr;
+            errno = 0;
+            const double parsed = std::strtod(value.c_str(), &end);
+            // 地板只认 (0, 1]：0 会删光，>1 永远删不到，都给用法错误。
+            if (end == value.c_str() || *end != '\0' || errno != 0 ||
+                !(parsed > 0.0 && parsed <= 1.0)) {
+                std::cerr << "--floor 只认 (0, 1]: " << value << '\n';
+                return kExitUsage;
+            }
+            floor = parsed;
+        }
+        return learnPrune(root, floor, confirmed, std::cout, std::cerr);
+    }
     if (command == "doctor") {
         bool fix = false;
         long limit = 10;
@@ -1434,6 +1512,17 @@ void writeAll(const std::string &path, const std::string &content) {
 /// 自检要一个「刚刚」的时间戳：抑制权重按 last 衰减，写死旧日期会衰到 0。
 std::string isoNow() {
     const std::time_t secs = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&secs, &tm);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+    return stamp;
+}
+
+/// 自检要「N 天前」的时间戳，用来造衰减到地板以下的老条目。
+std::string isoDaysAgo(int days) {
+    const std::time_t secs =
+        std::time(nullptr) - static_cast<std::time_t>(days) * 86400;
     std::tm tm{};
     localtime_r(&secs, &tm);
     char stamp[32];
@@ -2491,6 +2580,58 @@ int selftest() {
                       out.str());
     }
 
+    // 43. learn prune 干跑不写盘、--yes 只删地板以下的、幂等
+    {
+        const std::string root = home + "/learn-prune";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string fresh = isoNow();
+        const std::string old = isoDaysAgo(400);
+        // 0.5000 近期（衰减后仍在地板以上）与 0.0005 四百天前（衰减后更低）。
+        writeAll(weights,
+                 "pian\t片\t0.5000\t1\t1\t" + fresh + "\t" + fresh +
+                     "\tselect\t1\n"
+                     "pian\t便\t0.0005\t1\t1\t" + old + "\t" + old +
+                     "\tselect\t1\n");
+        const std::string before = readAll(weights);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int dryCode = learnPrune(root, 0.01, false, out, err);
+        const std::string dry = out.str();
+        const bool dryOk =
+            dryCode == kExitOk && err.str().empty() &&
+            dry.rfind("floor=0.0100\tbelow=1\tentries=2\tkept=1\n", 0) == 0 &&
+            dry.find("D\tpian\t便\t") != std::string::npos &&
+            dry.find("removed=0\n") != std::string::npos &&
+            readAll(weights) == before;
+
+        out.str("");
+        out.clear();
+        const int yesCode = learnPrune(root, 0.01, true, out, err);
+        const std::string yes = out.str();
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner probe(config);
+        const bool yesOk =
+            yesCode == kExitOk &&
+            yes.find("below=1\tentries=2\tkept=1\n") != std::string::npos &&
+            yes.find("removed=1\n") != std::string::npos &&
+            probe.size() == 1 && probe.find("pian", "片").has_value() &&
+            !probe.find("pian", "便").has_value();
+
+        out.str("");
+        out.clear();
+        const int againCode = learnPrune(root, 0.01, true, out, err);
+        const bool againOk =
+            againCode == kExitOk &&
+            out.str().rfind("floor=0.0100\tbelow=0\tentries=1\tkept=1\n", 0) ==
+                0 &&
+            out.str().find("removed=0\n") != std::string::npos &&
+            probe.size() == 1;
+        harness.check("learn prune 干跑与 --yes", dryOk && yesOk && againOk,
+                      dry + yes + out.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2517,6 +2658,7 @@ void usage(std::ostream &out) {
            "  learn reset [--yes]\n"
            "  learn doctor [--fix] [--limit N]\n"
            "  learn explain <缩写> [<词>]（查不到时退出码 4）\n"
+           "  learn prune [--yes] [--floor F]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
