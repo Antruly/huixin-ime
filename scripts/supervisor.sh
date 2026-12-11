@@ -77,8 +77,9 @@ TASKFILE=".cc/${task}"
 
 # 多个任务共用一个阶段 issue 时，只有最后一个能关它。任务单写 `closes: no`
 # 就只引用不关闭；否则合并即关 issue。
+# 判定在任务单全文里找，不要求独占一行——任务单常把 `closes: no` 写在标题括号里。
 closes_word="Closes"
-if grep -qE '^[[:space:]]*closes:[[:space:]]*no[[:space:]]*$' "$TASKFILE"; then
+if grep -qE 'closes:[[:space:]]*no([^[:alnum:]]|$)' "$TASKFILE"; then
   closes_word="Refs"
 fi
 
