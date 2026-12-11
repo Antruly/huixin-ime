@@ -96,8 +96,8 @@ constexpr std::size_t kMaxLooseCandidates = kWideNBest;
 /// 三条目标都已覆盖，这里不再开（0 = 关）。保留常量与代码，
 /// 重开只需改这一个值。
 constexpr std::size_t kPerSegmentWideVariant = 10;
-/// 只对前几个不同切法串做宽解。0 表示不做：`sigjiao` 的 si'ge'jiao
-/// 由整串宽解覆盖，逐键多 3 次格解码的代价换不到额外召回。
+/// 只对前几个不同切法串做宽解。0 表示不做：`sigjiao` 需要整串宽解
+/// 取到 64 条才看得到，代价超 p99，本阶段放弃。
 constexpr std::size_t kMaxSegmentWideVariants = 0;
 /// 切法串宽解合计最多接几条到末尾。只补召回、不进前置，
 /// 名额换完就停，别让八种切法把列表拉成几百条。
