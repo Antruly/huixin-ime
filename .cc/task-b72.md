@@ -57,7 +57,8 @@ $ ./build/huixin-probe --keys danshi      # 20 条，第 1 条就是 但是
 2. full `--report`：`full_rank==0` ≥ 2780、`<=2` ≥ 2828、`<0` ≤ 33。
 3. holdout `--report`：`full_rank==0` ≥ 490、`<=2` ≥ 522。
 4. `avg_rank` 不高于 0.136（full）/ 0.890（holdout）；逐行 worse = 0（同一 `keys+text` 不许从 ≤2 掉出去）。
-5. `huixin-perf-probe --repeat 3` 最差一轮 p99 ≤ 8.00 ms。
+5. `huixin-perf-probe --repeat 3` 最差一轮 p99 ≤ 8.00 ms。测量前确认机器空闲（没有并行构建、回放或
+   权重重建在跑），并把同机 `main` 的 p99 一并贴出来作对照；判定线不因此放宽，`main` 自身超标另案处理。
 6. 本单不许改评测口径、门槛数字、`--holdout` 比例，不许把这三条从分母里剔掉。
 
 ## 硬节奏（违反即停）
