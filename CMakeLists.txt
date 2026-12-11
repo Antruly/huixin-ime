@@ -180,6 +180,13 @@ target_compile_options(huixin-undo-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-undo-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 共存探针：两个实例共用数据目录时，写盘合并保住外部新增、外部删除不复活。
+add_executable(huixin-coexist-probe tools/coexist_probe.cpp)
+target_link_libraries(huixin-coexist-probe PRIVATE huixin-core)
+target_compile_options(huixin-coexist-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-coexist-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 简拼候选夹具：--list 逐串取前两条并与基线比对；--weights 验学习通道。
 add_executable(huixin-jianpin-probe tools/jianpin_probe.cpp)
 target_link_libraries(huixin-jianpin-probe PRIVATE huixin-core)
