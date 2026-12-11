@@ -128,6 +128,61 @@ std::string dataHome() {
     return {};
 }
 
+/// 一个音节与按键片段之间允许的最大编辑距离。漏元音、多打字母、
+/// 敲错一位（含邻键）各算一次编辑。
+constexpr int kMaxSyllableCost = 2;
+
+/// 整串容错切分允许的编辑总数。再多就是把整条句子重新编排，不再可信。
+constexpr int kMaxSegmentCost = 4;
+
+/// 每个位置留存的路径数。只按代价取最省的几条，够覆盖多解。
+constexpr std::size_t kMaxSegmentStates = 64;
+
+/// 音节分隔符，与 pinyin_core.h 的 kKeySeparator 同一字符。
+/// 这里单独写一份：pinyin_core.h 反过来包含本头文件，不能反向引用。
+constexpr char kSegmentSeparator = '\'';
+
+/// 两个字符串的编辑距离，超过 kMaxSyllableCost 时返回 -1。
+/// 长度差先挡一道，省掉大部分无用计算。
+/// 替换只认邻键：真正的敲错几乎都在相邻键上，远处换字母是在改词，
+/// 不能算手滑。非邻键替换按 3 计，超过上限即被拒。
+int alignCost(std::string_view syllable, std::string_view text,
+              const std::unordered_map<char, std::string> &neighbors) {
+    const auto near = [&neighbors](char a, char b) {
+        const auto iter = neighbors.find(a);
+        if (iter == neighbors.end()) {
+            return false;
+        }
+        return iter->second.find(b) != std::string::npos;
+    };
+    const std::size_t n = syllable.size();
+    const std::size_t m = text.size();
+    if (n > m + kMaxSyllableCost || m > n + kMaxSyllableCost) {
+        return -1;
+    }
+    std::vector<int> prev(m + 1);
+    std::vector<int> cur(m + 1);
+    for (std::size_t j = 0; j <= m; ++j) {
+        prev[j] = static_cast<int>(j);
+    }
+    for (std::size_t i = 1; i <= n; ++i) {
+        cur[0] = static_cast<int>(i);
+        for (std::size_t j = 1; j <= m; ++j) {
+            const char a = syllable[i - 1];
+            const char b = text[j - 1];
+            const int substitute =
+                prev[j - 1] +
+                (a == b ? 0 : (near(a, b) || near(b, a) ? 1 : 3));
+            const int drop = prev[j] + 1;
+            const int add = cur[j - 1] + 1;
+            cur[j] = std::min({substitute, drop, add});
+        }
+        std::swap(prev, cur);
+    }
+    const int cost = prev[m];
+    return cost <= kMaxSyllableCost ? cost : -1;
+}
+
 } // namespace
 
 const char *ruleName(CorrectionRule rule) {
@@ -142,6 +197,8 @@ const char *ruleName(CorrectionRule rule) {
         return "insert";
     case CorrectionRule::Neighbor:
         return "neighbor";
+    case CorrectionRule::Segment:
+        return "segment";
     case CorrectionRule::None:
         break;
     }
@@ -309,6 +366,126 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
         }
     }
 
+    return out;
+}
+
+std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
+                                                   std::size_t limit) const {
+    std::vector<CorrectionVariant> out;
+    if (!isLetters(keys) || keys.size() < 3 || limit == 0) {
+        return out;
+    }
+    // 能严格切开的串走原路径，这里只留切不开的。
+    if (splitValid(keys)) {
+        return out;
+    }
+    const std::string input(keys);
+    const auto &neighbors =
+        neighbors_.empty() ? builtinNeighbors() : neighbors_;
+    // 音节按首字母分组：匹配时只扫同组，省掉整表比对。
+    static const auto byFirst = [] {
+        std::unordered_map<char, std::vector<std::string>> groups;
+        for (const auto &syllable : syllables()) {
+            groups[syllable.front()].push_back(syllable);
+        }
+        for (auto &entry : groups) {
+            std::sort(entry.second.begin(), entry.second.end());
+        }
+        return groups;
+    }();
+
+    struct State {
+        int cost = 0;
+        std::size_t parts = 0;
+        std::string path;
+    };
+    // 代价小的优先；同代价时音节少的优先，再按串排，保证结果稳定。
+    const auto better = [](const State &a, const State &b) {
+        if (a.cost != b.cost) {
+            return a.cost < b.cost;
+        }
+        if (a.parts != b.parts) {
+            return a.parts < b.parts;
+        }
+        return a.path < b.path;
+    };
+    std::vector<std::vector<State>> front(input.size() + 1);
+    front[0].push_back(State{});
+    for (std::size_t i = 0; i < input.size(); ++i) {
+        auto &states = front[i];
+        if (states.empty()) {
+            continue;
+        }
+        std::sort(states.begin(), states.end(), better);
+        states.erase(std::unique(states.begin(), states.end(),
+                                 [](const State &a, const State &b) {
+                                     return a.path == b.path;
+                                 }),
+                     states.end());
+        if (states.size() > kMaxSegmentStates) {
+            states.resize(kMaxSegmentStates);
+        }
+        const std::size_t remain = input.size() - i;
+        const std::string_view rest = std::string_view(input).substr(i);
+        // 音节可能整段对上，也可能首字母被多打一位挤开：两种都试。
+        const char first[2] = {
+            input[i],
+            i + 1 < input.size() ? input[i + 1] : input[i],
+        };
+        for (std::size_t k = 0; k < 2; ++k) {
+            if (k == 1 && first[1] == first[0]) {
+                continue;
+            }
+            const auto group = byFirst.find(first[k]);
+            if (group == byFirst.end()) {
+                continue;
+            }
+            for (const auto &syllable : group->second) {
+                // 片段长度在音节长度上下 kMaxSyllableCost 以内。
+                const std::size_t low =
+                    syllable.size() > kMaxSyllableCost
+                        ? syllable.size() - kMaxSyllableCost
+                        : 1;
+                const std::size_t high = std::min(
+                    remain, syllable.size() + kMaxSyllableCost);
+                for (std::size_t len = low; len <= high; ++len) {
+                    const int cost = alignCost(syllable, rest.substr(0, len),
+                                           neighbors);
+                    if (cost < 0) {
+                        continue;
+                    }
+                    for (const auto &state : states) {
+                        if (state.cost + cost > kMaxSegmentCost) {
+                            continue;
+                        }
+                        State next;
+                        next.cost = state.cost + cost;
+                        next.parts = state.parts + 1;
+                        next.path = state.path;
+                        if (!next.path.empty()) {
+                            next.path.push_back(kSegmentSeparator);
+                        }
+                        next.path.append(syllable);
+                        front[i + len].push_back(std::move(next));
+                    }
+                }
+            }
+        }
+    }
+
+    auto &last = front[input.size()];
+    std::sort(last.begin(), last.end(), better);
+    last.erase(std::unique(last.begin(), last.end(),
+                           [](const State &a, const State &b) {
+                               return a.path == b.path;
+                           }),
+               last.end());
+    for (const auto &state : last) {
+        if (out.size() >= limit) {
+            break;
+        }
+        out.push_back({state.path, CorrectionRule::Segment});
+    }
     return out;
 }
 
