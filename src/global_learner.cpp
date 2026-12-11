@@ -392,6 +392,31 @@ bool GlobalLearner::undo(const std::string &pattern,
     return true;
 }
 
+bool GlobalLearner::dropEntry(const std::string &pattern,
+                              const std::string &target, bool suppressRow) {
+    if (!enabled_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    auto &table = suppressRow ? suppress_ : entries_;
+    if (table.erase(entryKey(pattern, target)) == 0) {
+        return false;
+    }
+    if (!suppressRow) {
+        rebuildIndexLocked();
+    }
+    if (!running_) {
+        lock.unlock();
+        writeNow();
+        return true;
+    }
+    dirty_ = true;
+    cv_.notify_one();
+    // 与 undo 一样，等这次写完再返回，调用方随后读到的一定是新盘。
+    cv_.wait(lock, [this] { return !dirty_ && !writing_; });
+    return true;
+}
+
 std::string GlobalLearner::dump() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return snapshotLocked();
@@ -958,6 +983,43 @@ std::vector<LearnedRecord> GlobalLearner::listEntries() const {
                   return a.target < b.target;
               });
     return out;
+}
+
+std::vector<LearnedRecord> GlobalLearner::listSuppressions() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<LearnedRecord> out;
+    out.reserve(suppress_.size());
+    for (const auto &[key, entry] : suppress_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        LearnedRecord record;
+        record.pattern = entry.pattern;
+        record.target = entry.target;
+        record.w = entry.w;
+        record.nEff = entry.nEff;
+        record.sessions = entry.sessions;
+        record.first = formatIso(entry.first);
+        record.last = formatIso(entry.last);
+        record.source = entry.source;
+        out.push_back(std::move(record));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const LearnedRecord &a, const LearnedRecord &b) {
+                  if (a.w != b.w) {
+                      return a.w > b.w;
+                  }
+                  if (a.pattern != b.pattern) {
+                      return a.pattern < b.pattern;
+                  }
+                  return a.target < b.target;
+              });
+    return out;
+}
+
+std::size_t GlobalLearner::badLineCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return badLines_;
 }
 
 bool GlobalLearner::reload() {

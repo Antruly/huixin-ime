@@ -24,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -990,6 +991,132 @@ int learnReset(const std::string &root, bool confirmed, std::ostream &out,
     return kExitOk;
 }
 
+/// 一条体检明细。suppressRow 决定 --fix 删哪张表。
+struct DoctorRow {
+    std::string pattern;
+    std::string target;
+    double w = 0.0;
+    std::string source;
+    bool suppressRow = false;
+};
+
+/// 一档体检结果。rows 按 w 升序，front 就是该档权重最低的一条。
+struct DoctorBucket {
+    std::size_t count = 0;
+    std::vector<DoctorRow> rows;
+};
+
+/// 只读体检：conflict / truncated / mixed / bad 四档。
+/// --fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘。
+int learnDoctor(const std::string &root, bool fix, long limit,
+                std::ostream &out, std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const auto positives = learner.listEntries();
+    const auto suppressions = learner.listSuppressions();
+
+    // 正向表按 pattern 归组。listEntries 已按 w 降序，组内顺序可直接用。
+    std::map<std::string, std::vector<huixin::LearnedRecord>> groups;
+    for (const auto &row : positives) {
+        groups[row.pattern].push_back(row);
+    }
+
+    DoctorBucket conflict;
+    DoctorBucket truncated;
+    DoctorBucket mixed;
+    for (const auto &[pattern, rows] : groups) {
+        // 组内 [0]、[1] 就是权重最高的两条。
+        if (rows.size() >= 2 && rows[0].w - rows[1].w <= 0.05 + 1e-9) {
+            ++conflict.count;
+            conflict.rows.push_back(
+                {pattern, rows[1].target, rows[1].w, rows[1].source, false});
+        }
+        if (rows.size() > config.maxTargetsPerPattern) {
+            ++truncated.count;
+            const auto &lowest = rows.back();
+            truncated.rows.push_back({pattern, lowest.target, lowest.w,
+                                      lowest.source, false});
+        }
+    }
+    for (const auto &row : suppressions) {
+        const auto group = groups.find(row.pattern);
+        if (group == groups.end()) {
+            continue;
+        }
+        const bool sameTarget =
+            std::any_of(group->second.begin(), group->second.end(),
+                        [&row](const huixin::LearnedRecord &positive) {
+                            return positive.target == row.target;
+                        });
+        if (!sameTarget) {
+            continue;
+        }
+        ++mixed.count;
+        mixed.rows.push_back({row.pattern, row.target, row.w, row.source,
+                              true});
+    }
+
+    const auto sortRows = [](DoctorBucket &bucket) {
+        std::sort(bucket.rows.begin(), bucket.rows.end(),
+                  [](const DoctorRow &a, const DoctorRow &b) {
+                      if (a.w != b.w) {
+                          return a.w < b.w;
+                      }
+                      if (a.pattern != b.pattern) {
+                          return a.pattern < b.pattern;
+                      }
+                      return a.target < b.target;
+                  });
+    };
+    sortRows(conflict);
+    sortRows(truncated);
+    sortRows(mixed);
+
+    const auto printBucket = [&out, limit](const char *name,
+                                           const DoctorBucket &bucket) {
+        out << name << '=' << bucket.count << '\n';
+        char number[32];
+        long shown = 0;
+        for (const auto &row : bucket.rows) {
+            if (shown >= limit) {
+                break;
+            }
+            std::snprintf(number, sizeof(number), "%.4f", row.w);
+            out << row.pattern << '\t' << row.target << '\t' << number << '\t'
+                << row.source << '\n';
+            ++shown;
+        }
+    };
+    printBucket("conflict", conflict);
+    printBucket("truncated", truncated);
+    printBucket("mixed", mixed);
+    out << "bad=" << learner.badLineCount() << '\n';
+
+    if (fix) {
+        std::size_t fixed = 0;
+        const auto dropOne = [&learner, &fixed](const DoctorBucket &bucket) {
+            if (bucket.rows.empty()) {
+                return;
+            }
+            const DoctorRow &row = bucket.rows.front();
+            if (learner.dropEntry(row.pattern, row.target, row.suppressRow)) {
+                ++fixed;
+            }
+        };
+        dropOne(conflict);
+        dropOne(truncated);
+        dropOne(mixed);
+        out << "fixed=" << fixed << '\n';
+    }
+    return kExitOk;
+}
+
 int runLearn(int argc, char **argv) {
     if (argc < 3) {
         usage(std::cerr);
@@ -1052,6 +1179,41 @@ int runLearn(int argc, char **argv) {
             return kExitUsage;
         }
         return learnImport(root, argv[3], std::cout, std::cerr);
+    }
+    if (command == "doctor") {
+        bool fix = false;
+        long limit = 10;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            std::string value;
+            if (arg == "--fix") {
+                fix = true;
+                continue;
+            }
+            if (arg == "--limit") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                value = argv[++i];
+            } else if (arg.rfind("--limit=", 0) == 0) {
+                value = arg.substr(8);
+            } else {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            char *end = nullptr;
+            errno = 0;
+            const long parsed = std::strtol(value.c_str(), &end, 10);
+            if (end == value.c_str() || *end != '\0' || errno != 0 ||
+                parsed <= 0) {
+                std::cerr << "--limit 只认正整数: " << value << '\n';
+                return kExitUsage;
+            }
+            limit = parsed;
+        }
+        return learnDoctor(root, fix, limit, std::cout, std::cerr);
     }
     if (command == "reset") {
         bool confirmed = false;
@@ -1961,6 +2123,66 @@ int selftest() {
                           !std::filesystem::exists(phrases));
     }
 
+    // 40. learn doctor 四档计数与 --fix 每档只删一条
+    {
+        const std::string root = home + "/learn-doctor";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights,
+                 "pian\t片\t0.5000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "pian\t便\t0.4800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t长\t0.4000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t厂\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t场\t0.1900\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t常\t0.1800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t唱\t0.1700\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t尝\t0.1600\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t昌\t0.1500\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t畅\t0.1400\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t肠\t0.1300\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "jian\t件\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "jian\t件\t0.3000\t0\t0\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tsuppress\t0\n"
+                 "broken\trow\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int before = learnDoctor(root, false, 10, out, err);
+        const bool counted =
+            before == kExitOk &&
+            out.str() ==
+                "conflict=1\n"
+                "pian\t便\t0.4800\tselect\n"
+                "truncated=1\n"
+                "chang\t肠\t0.1300\tselect\n"
+                "mixed=1\n"
+                "jian\t件\t0.3000\tsuppress\n"
+                "bad=1\n";
+        out.str("");
+        out.clear();
+        const int fixedCode = learnDoctor(root, true, 10, out, err);
+        const bool fixed = fixedCode == kExitOk &&
+                           out.str().find("fixed=3\n") != std::string::npos;
+        out.str("");
+        out.clear();
+        const int after = learnDoctor(root, false, 10, out, err);
+        const bool healed =
+            after == kExitOk &&
+            out.str() == "conflict=0\ntruncated=0\nmixed=0\nbad=0\n";
+        harness.check("learn doctor 四档与 --fix", counted && fixed && healed,
+                      out.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1984,9 +2206,14 @@ void usage(std::ostream &out) {
            "  learn export <文件>\n"
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
+           "  learn doctor [--fix] [--limit N]\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
+           "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
+           "每档最多 N 条明细（默认 10），只读不写盘；\n"
+           "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
+           "输出 fixed=<n>，没问题时 fixed=0 且退出码 0。\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
