@@ -41,7 +41,10 @@
   }
   ```
   `kPerVariantCandidates = 5` 已在 `src/pinyin_core.cpp:127`，`decodeInto` 签名见 `:1520`。
-  **本轮从这个状态继续，不要从 main 的旧分块代码从零重写**；取不到分支就把上面这段原样重放。
+  **本轮从这个状态继续，不要从 main 的旧分块代码从零重写**。取法：`git apply` 本单末尾
+  「附：第 2 轮 diff 原文」那块（存成 `/tmp/b78-r2.patch` 后 `git apply /tmp/b78-r2.patch`，
+  已在 `origin/main` 上 `git apply --check` 验证干净）；分支还能取到时也可
+  `git show d4eab15 -- src/pinyin_core.cpp` 对照。
 - **本轮审查基线**（worktree 自建自跑，`./scripts/build.sh` 退出码 0，`origin/main f95e029`）：
   ```text
   $ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl --retype-audit | tail -2
@@ -125,3 +128,59 @@
 第 40 分钟前跑完全量 `--retype-audit` 与 full / holdout 并写进验收文档。
 到第 40 分钟仍 <18，就把本轮试过的方向与各自 41 条进出结果写进 §5，代码留在工作区，
 不要用「自动项全过」收尾。
+
+## 附：第 2 轮 diff 原文（`git apply` 用）
+
+```diff
+diff --git a/src/pinyin_core.cpp b/src/pinyin_core.cpp
+index 03dcb83..3fc0c66 100644
+--- a/src/pinyin_core.cpp
++++ b/src/pinyin_core.cpp
+@@ -1656,20 +1656,36 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
+         };
+         double correctionTop = 0.0;
+         bool hasCorrectionTop = false;
++        // 修正串候选按名次轮转落位，不按串分块。
++        // 分块时第二个修正串的头一条要排在首串五条之后，目标明明排在
++        // 第二串第 1 条，名次却被压到第 6。轮转让各串的同名次并列，
++        // 串内次序原样保留；不挑串、不看字，任何串走同一条。
++        std::vector<std::vector<Candidate>> variantCands;
++        variantCands.reserve(variants_.size());
+         for (const auto &variant : variants_) {
+-            const std::size_t before = cache_.size();
++            std::vector<Candidate> decoded;
+             double topScore = 0.0;
+-            decodeInto(variant.keys, true, ruleName(variant.rule), cache_,
+-                       &topScore);
+-            if (cache_.size() > before) {
+-                if (!hasCorrectionTop || topScore > correctionTop) {
+-                    correctionTop = topScore;
+-                    hasCorrectionTop = true;
++            decodeInto(variant.keys, true, ruleName(variant.rule), decoded,
++                       &topScore, true, nullptr, kPerVariantCandidates);
++            if (decoded.empty()) {
++                continue;
++            }
++            if (!hasCorrectionTop || topScore > correctionTop) {
++                correctionTop = topScore;
++                hasCorrectionTop = true;
++            }
++            variantCands.push_back(std::move(decoded));
++        }
++        for (std::size_t rank = 0; rank < kPerVariantCandidates; ++rank) {
++            for (auto &decoded : variantCands) {
++                if (rank >= decoded.size()) {
++                    continue;
+                 }
+-                for (std::size_t i = before; i < cache_.size(); ++i) {
+-                    originIndex_.push_back(kCorrectionItem);
+-                    seen.insert(cache_[i].text);
++                if (!seen.insert(decoded[rank].text).second) {
++                    continue;
+                 }
++                cache_.push_back(std::move(decoded[rank]));
++                originIndex_.push_back(kCorrectionItem);
+             }
+         }
+ 
+```
