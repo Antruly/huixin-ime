@@ -479,6 +479,8 @@ struct Options {
     bool retypeAudit = false;
     /// --retype-unlocated：再给解不出目标的 102 条判因，只用于离线回放。
     bool retypeUnlocated = false;
+    /// --retype-truncated：truncated 桶按 after 键串补判名次，只用于离线回放。
+    bool retypeTruncated = false;
     /// --mode 是否显式给了；--retype-audit 单给时只跑审计。
     bool modeGiven = false;
     /// --wide-cost：合法串宽解回捞的代价核算，只用于离线回放。
@@ -531,6 +533,7 @@ void printUsage() {
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--miss-audit] [--retype-audit] [--retype-unlocated]"
+                 " [--retype-truncated]"
                  " [--wide-cost]"
                  " [--sample N --seed S --out <path>]\n"
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
@@ -1910,9 +1913,11 @@ std::size_t retypeCommit(const std::vector<Event> &events,
 /// --retype-audit：每条 retype 判一桶；truncated 之外的桶再判 before 能否
 /// 解出该 commit 的目标文本。只读日志，不建学习、不改引擎。
 /// unlocated 非空时，解不出的再判因，明细打进 stdout。
+/// truncated 非空时，truncated 桶按 after 键串补判名次，另发明细与汇总行。
 int runRetypeAudit(const std::vector<Event> &events,
                    const Options *options = nullptr) {
     const bool wantUnlocated = options && options->retypeUnlocated;
+    const bool wantTruncated = options && options->retypeTruncated;
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -1932,6 +1937,9 @@ int runRetypeAudit(const std::vector<Event> &events,
     std::uint64_t savable = 0;
     std::uint64_t savableTop3 = 0;
     std::uint64_t unlocated[5] = {};
+    std::uint64_t truncatedLocated = 0;
+    std::uint64_t truncatedTop3 = 0;
+    std::uint64_t truncatedUnlocated = 0;
     for (std::size_t index = 0; index < events.size(); ++index) {
         const Event &event = events[index];
         if (event.type != "retype") {
@@ -1965,6 +1973,32 @@ int runRetypeAudit(const std::vector<Event> &events,
             } else if (wantUnlocated && reason != UnlocatedReason::None) {
                 ++unlocated[static_cast<std::size_t>(reason)];
             }
+        } else if (wantTruncated) {
+            // 删尾后的键串：after 去掉撇号，其余字符原样保留。
+            std::string afterKeys;
+            for (const char c : event.after) {
+                if (c != '\'') {
+                    afterKeys.push_back(c);
+                }
+            }
+            long afterRank = -1;
+            const UnlocatedReason afterReason =
+                probeRetype(core, afterKeys, text, afterRank);
+            if (afterRank >= 0) {
+                ++truncatedLocated;
+                if (afterRank <= 2) {
+                    ++truncatedTop3;
+                }
+            } else {
+                ++truncatedUnlocated;
+            }
+            std::cout << "retype_truncated_line\tbefore=" << event.before
+                      << "\tafter=" << event.after << "\tkeys=" << afterKeys
+                      << "\ttext=" << text << "\trank=" << afterRank;
+            if (afterRank < 0) {
+                std::cout << "\treason=" << unlocatedReasonName(afterReason);
+            }
+            std::cout << '\n';
         }
         std::cout << "retype\tbucket=" << retypeBucketName(bucket)
                   << "\tbefore=" << event.before << "\tafter=" << event.after
@@ -1995,6 +2029,16 @@ int runRetypeAudit(const std::vector<Event> &events,
     if (truncated + extended + typo + redo != total ||
         savableTop3 > savable || savable > audited) {
         return 1;
+    }
+    if (wantTruncated) {
+        std::cout << "retype_truncated total=" << truncated
+                  << " located=" << truncatedLocated
+                  << " top3=" << truncatedTop3
+                  << " unlocated=" << truncatedUnlocated << '\n';
+        if (truncatedTop3 > truncatedLocated ||
+            truncatedLocated + truncatedUnlocated != truncated) {
+            return 1;
+        }
     }
     if (wantUnlocated) {
         std::cout << "retype_unlocated audited=" << audited
@@ -3278,6 +3322,10 @@ int parseArgs(int argc, char **argv, Options &options) {
         } else if (arg == "--retype-unlocated") {
             // 单给时等价于「只跑审计 + 缺口判因」。
             options.retypeUnlocated = true;
+            options.retypeAudit = true;
+        } else if (arg == "--retype-truncated") {
+            // 单给时等价于「只跑审计 + truncated 名次」。
+            options.retypeTruncated = true;
             options.retypeAudit = true;
         } else if (arg == "--wide-cost") {
             options.wideCost = true;
