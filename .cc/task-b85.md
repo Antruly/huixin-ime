@@ -33,10 +33,51 @@ libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦�
 
 **本轮先量再改，不许再叠一道「看着稳」的门了事。**
 
+## 上一轮打回（第 2 轮分支 `4ca8afe`，PR #550，已关）
+
+同一台机器、同一份夹具，审查侧独立 worktree 全新构建后实跑（`origin/main = df67a9c`，`VERSION=0.3.1`）。
+代码方向对，门不再恒关，下列三条没做完，其余已到线、原样保留。
+
+```text
+retype_audit_savable audited=143 savable=50 savable_top3=26
+retype_nearby_gate audited=140 exact_hit=34 decode_full=132 passed=106 blocked_total=34
+retype_unlocated audited=143 located=50 invalid_keys=3 empty_decode=0 target_missing=90 other=0
+retype bucket=redo before=tub    after=tup     of=53  keys=tup     text=图片 rank=-1
+retype bucket=redo before=yguai  after=ygai    of=21  keys=ygai    text=应该 rank=-1
+retype bucket=redo before=henping after=hengping of=86 keys=hengping text=横屏 rank=1
+retype bucket=redo before=fanda  after=fangda  of=62  keys=fangda  text=放大 rank=1
+```
+
+1. `located=50`，离 55 差 5；点名 4 条只救回 2 条（`henping` 1、`fanda` 1），`tub→图片`、`yguai→应该`
+   仍 `rank=-1`。文档 §2.2 写的「`tub` 修成 `tup` 后『图片』成立」与实跑不符——这两个正是被本轮
+   `fits()` 判据挡在落位之前的。
+2. `retype_nearby_gate audited=140` 与 `retype_audit_savable audited=143` 差 3（与 `invalid_keys=3`
+   同数）。任务单要求「不许各门自己一套分母」，守衡检查只查了 `34+106=140`，没查与 143 的关系。
+3. holdout / full 两份 `--report` 与 main 逐行 `moved=0`（`rows=588` / `rows=2941`，`a_top1==b_top1`、
+   `a_top3==b_top3`）。审计路径救回的 9 条在会话路径上一条都没进候选：要么逐条说明是被哪道判据拦掉的，
+   要么在 §5 写明「这一路在会话路径上恒关」，不许当成已生效交付。
+4. `docs/verification/b85.md` 只有 §1、§2，没有 `## 3. 原始输出`、`## 4` 冷热与位移对照、`## 5 结论`，
+   PR 正文「验证」因此是空的。
+5. p99 三轮 8.76 / 8.99 / 9.05 ms，`worst_p99=9.05ms`；跑时 1 分钟负载 3.48，按任务单不作判据，
+   但也拿不出 ≤8.00 的证据。
+
+下一轮只补这五条：
+
+- 让 `tub→图片`、`yguai→应该` 至少进前 5，`located ≥ 55`；点名 4 条逐条贴原行。
+- `retype_nearby_gate` 的分母与 143 对齐，或写清差的那 3 条去哪了。
+- 逐条列出被 `fits()` / 前置条件拦掉的借词与拦它的代码位置。
+- 补全 §3 / §4 / §5，原始行不许改写。
+- p99 等负载 < 1.0 再测；等不到就写「无空闲窗口」。
+
+已到线、不要重跑：不接 `--weights-dir` 时 `41 / 18 / located=41` 逐字一致且不出 `retype_nearby_gate` 行；
+holdout `top3=0.950` `<=2=33` `avg_rank=0.538`；full `rank0=2784` `avg_rank=0.131`；cases 34/34、
+session 37/37；`VERSION` 只动第三位；`tools/replay.cpp` 只加只读接线。
+
 ## 已核实事实
 
 下面每条都是我在 `origin/main = 8e3e1a4`（`VERSION=0.2.53`）与本轮分支 `edc54d0` 上、
 各自独立 worktree 全新构建后实跑的原始输出，开工先复跑核对。
+其中 `origin/main` 的 sha 与 `VERSION` 已随阶段推进作废，以开工时 `git log -1` 与 `cat VERSION` 为准。
 
 - main holdout / full：
 
