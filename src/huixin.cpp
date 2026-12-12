@@ -1177,6 +1177,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
         learner_->unlearn(std::string(pattern), std::string(target));
     });
+    // 当场纠正：重打 / 撤回改选按强信号入表，重开应用后仍生效。
+    // 与撤销一样只写内存，落盘走节流。
+    session->setCorrectionHook([this](std::string_view pattern,
+                                      std::string_view target) {
+        if (!learner_ || !learner_->enabled()) {
+            return;
+        }
+        learner_->noteCorrection(std::string(pattern), std::string(target));
+    });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {

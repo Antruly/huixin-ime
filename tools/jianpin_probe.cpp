@@ -186,6 +186,8 @@ void checkAbbrevLearned(huixin::PinyinCore &core, const std::string &keys,
         huixin::WeakSelection weak;
         weak.pattern = clean.front().pattern;
         weak.target = clean.front().target;
+        weak.sibling = clean.front().sibling;
+        weak.primary = clean.front().primary;
         weak.session = 1;
         learner.noteSelection(weak);
     }
@@ -194,6 +196,8 @@ void checkAbbrevLearned(huixin::PinyinCore &core, const std::string &keys,
     huixin::PinyinSession session(core.ime(), &core.corrector());
     session.setLearningEnabled(true);
     session.setAbbrevIndex(&core.abbrevIndex());
+    session.setCharPinyin(&core.charPinyin());
+    session.setWordIndex(&core.wordIndex());
     wireLearner(session, learner);
     if (!session.available() || !session.type(keys)) {
         report("jp: keys=" + keys + " learned=" + target + " first=-", false);
@@ -482,7 +486,16 @@ int main(int argc, char **argv) {
         }
     }
 
-    huixin::PinyinCore core;
+    // 夹具落在 build/ 下：不读用户权重，候选序可复现。
+    const std::filesystem::path fixture("build/jianpin-fixture");
+    std::error_code fixtureEc;
+    std::filesystem::remove_all(fixture, fixtureEc);
+    std::filesystem::create_directories(fixture / "learning", fixtureEc);
+    if (fixtureEc) {
+        std::fprintf(stderr, "夹具目录写不进去: %s\n", fixture.c_str());
+        return 3;
+    }
+    huixin::PinyinCore core(fixture.string());
     core.setupCorrection();
     if (!core.available()) {
         std::fprintf(stderr, "词库或语言模型不可用\n");

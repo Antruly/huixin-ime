@@ -280,7 +280,15 @@ constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 constexpr std::size_t kMaxLearnedSyllables = 4;
 
 /// 学习词形要前置的最低权重。低于它只进尾部补档，不占第 1 条。
+/// 按来源档分开给：选择信号的权重是 0.004 一档累加的，导入是 1.0 一档。
+/// 用同一个门槛，用户当场选过的词永远够不着前置，只有迁移数据能占第 1。
 constexpr double kPromoteMinWeight = 0.5;
+/// 普通选择与全拼转记（sibling）一档：一次「yigu → 一股」的转记增量
+/// 约 0.0032，门槛取它以下，跨表示授过权的词一次就能进简拼前三。
+/// 普通选择也要累到同一量级才够，一次误点不会把某词钉在第 1。
+constexpr double kPromoteMinSiblingWeight = 0.0025;
+/// 拼装、重打、撤回一档：强信号一次约 0.3，取 0.05 留出衰减余量。
+constexpr double kPromoteMinStrongWeight = 0.04;
 
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
@@ -559,7 +567,40 @@ struct LearnedWeightRow {
     std::string pattern;
     std::string target;
     double w = 0.0;
+    /// 来源列（第 8 列）：select / sibling / assemble / retype / retract /
+    /// import。简拼前置按来源定优先级，数字大小不是唯一依据。
+    std::string source;
 };
+
+/// 来源的置信档：用户当场纠正 > 亲手拼装 > 全拼转记 / 跨会话选择 >
+/// 迁移导入。同一简拼键下前置名额有限，按这一档先排，再比权重。
+int sourceRank(std::string_view source) {
+    if (source == "retype" || source == "retract") {
+        return 3;
+    }
+    if (source == "assemble") {
+        return 2;
+    }
+    if (source == "sibling") {
+        return 1;
+    }
+    if (source == "select") {
+        return 1;
+    }
+    return 0;
+}
+
+/// 按来源置信档取前置门槛。导入（档 0）保持旧值 0.5；
+/// 拼装与当场纠正（档 2、3）同按强信号门槛。
+double promoteMinWeight(int rank) {
+    if (rank >= 2) {
+        return kPromoteMinStrongWeight;
+    }
+    if (rank == 1) {
+        return kPromoteMinSiblingWeight;
+    }
+    return kPromoteMinWeight;
+}
 
 /// 按 tab 拆列，行尾 \r 去掉。
 std::vector<std::string> splitTabFields(std::string_view line) {
@@ -602,6 +643,7 @@ bool parseLearnedWeightRow(std::string_view line, LearnedWeightRow &out) {
     }
     out.pattern = stripKeySeparators(fields[0]);
     out.target = fields[1];
+    out.source = fields[7];
     if (out.pattern.empty() || out.target.empty()) {
         return false;
     }
@@ -1133,10 +1175,12 @@ void PinyinCore::loadLearnedAbbrev() {
                      << path.string();
         return;
     }
-    // 目标 → (最大权重, 全部 pattern)。同一目标可能有多条 pattern，
-    // 权重取最大：学得最实的那份代表这个目标。
+    // 目标 → (代表权重, 来源置信档, 全部 pattern)。同一目标可能有多条
+    // pattern：权重取来源档最高的那条，档相同取最大。只按最大权重会让
+    // 一次迁移导入盖掉用户刚做的选择；档位先比，导入永远排在后面。
     struct TargetGroup {
         double w = 0.0;
+        int rank = -1;
         std::vector<std::string> patterns;
     };
     std::unordered_map<std::string, TargetGroup> groups;
@@ -1149,7 +1193,11 @@ void PinyinCore::loadLearnedAbbrev() {
         }
         ++learnedStats_.rows;
         TargetGroup &group = groups[row.target];
-        group.w = std::max(group.w, row.w);
+        const int rank = sourceRank(row.source);
+        if (rank > group.rank || (rank == group.rank && row.w > group.w)) {
+            group.rank = rank;
+            group.w = row.w;
+        }
         if (std::find(group.patterns.begin(), group.patterns.end(),
                       row.pattern) == group.patterns.end()) {
             group.patterns.push_back(std::move(row.pattern));
@@ -1168,6 +1216,7 @@ void PinyinCore::loadLearnedAbbrev() {
     struct Entry {
         std::string target;
         double w = 0.0;
+        int rank = 0;
         std::vector<std::string> keys;
     };
     std::vector<Entry> entries;
@@ -1188,11 +1237,12 @@ void PinyinCore::loadLearnedAbbrev() {
         Entry entry;
         entry.target = target;
         entry.w = group.w;
+        entry.rank = group.rank;
         entry.keys = learnedKeysFor(group.patterns, split.split);
         entries.push_back(std::move(entry));
     }
-    // 每个键下学习权重最高的目标打 promote；同权重按文本升序取第一个，
-    // 保证同一份权重表每次构造得到的表一致。
+    // 每个键下按「来源置信档 → 权重 → 文本升序」取第一个打 promote；
+    // 同一份权重表每次构造得到的表一致。
     std::unordered_map<std::string, std::size_t> bestByKey;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         for (const auto &key : entries[i].keys) {
@@ -1203,8 +1253,10 @@ void PinyinCore::loadLearnedAbbrev() {
             }
             const Entry &best = entries[iter->second];
             const Entry &current = entries[i];
-            if (current.w > best.w ||
-                (current.w == best.w && current.target < best.target)) {
+            if (current.rank > best.rank ||
+                (current.rank == best.rank &&
+                 (current.w > best.w ||
+                  (current.w == best.w && current.target < best.target)))) {
                 iter->second = i;
             }
         }
@@ -1212,8 +1264,10 @@ void PinyinCore::loadLearnedAbbrev() {
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const Entry &entry = entries[i];
         for (const auto &key : entry.keys) {
-            const bool promote =
-                bestByKey[key] == i && entry.w >= kPromoteMinWeight;
+            // 前置的最低权重按来源档分：选择信号量级只有 0.01 上下，
+            // 导入是 1.0，用同一个门槛等于只给导入开前置。
+            const bool promote = bestByKey[key] == i &&
+                                 entry.w >= promoteMinWeight(entry.rank);
             abbrevIndex_[key].push_back(AbbrevForm{
                 entry.target, static_cast<float>(entry.w), true, promote});
             ++learnedStats_.forms;
@@ -1955,6 +2009,32 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
                 frontOrigin.begin(), frontOrigin.end());
         }
+        // 简拼学习词形前置：该键下来源档最高的学习目标，候选表原本
+        // 没有它就补进解码段最前。落位在 rerank() 之前：重打置顶、
+        // 撤销抑制与上下文都在排序器里统一调序，这里不硬钉第 1 条。
+        // 键窗口与尾部补档同一口径。
+        if (abbrevIndex_ != nullptr &&
+            keys_.size() >= kMinAbbrevKeys &&
+            keys_.size() <= kMaxAbbrevKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !Corrector::isValidPinyin(keys_)) {
+            const auto forms = abbrevIndex_->find(keys_);
+            if (forms != abbrevIndex_->end()) {
+                for (const auto &form : forms->second) {
+                    if (!form.learned || !form.promote) {
+                        continue;
+                    }
+                    if (!seen.insert(form.text).second) {
+                        break;
+                    }
+                    cache_.insert(cache_.begin(),
+                                  Candidate{form.text, false, false, "",
+                                            keys_, {}});
+                    originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+                    break;
+                }
+            }
+        }
         base_ = cache_;
         rerank();
         cacheValid_ = true;
@@ -2042,8 +2122,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
         // 不插到任何已有候选之前，不参与 rerank() 加分，排序交给学习。
         // 补档项不进 base_，只在 cache_ 尾部，下一次重建就没了。
-        // 学习词形例外一处：该键下权重最高且 ≥ 0.5 的那条（promote）、
-        // 候选表原本没有它时前置到第 1 条；每键最多一条，其余照旧接尾部。
+        // 学习词形只按权重排尾；前置已在 rerank() 之前做完，这里不再
+        // 往第 1 条插，免得绕过重打置顶与撤销抑制。
         if (abbrevIndex_ != nullptr &&
             keys_.size() >= kMinAbbrevKeys &&
             keys_.size() <= kMaxAbbrevKeys &&
@@ -2059,38 +2139,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 for (const auto &candidate : cache_) {
                     present.insert(candidate.text);
                 }
-                // 前置：只认标了 promote 的那条，且候选表里原本没有它。
-                // 插到第 1 条之前，不删任何已有候选；补零分占位与补档一致。
-                for (const auto &form : forms->second) {
-                    if (!form.learned || !form.promote) {
-                        continue;
-                    }
-                    if (!present.insert(form.text).second) {
-                        break;
-                    }
-                    cache_.insert(cache_.begin(),
-                                  Candidate{form.text, false, false, "",
-                                            keys_, {}});
-                    originIndex_.insert(originIndex_.begin(), kCorrectionItem);
-                    if (scoresAligned) {
-                        RankedIndex score;
-                        score.baseIndex = kCorrectionItem;
-                        ranked_.insert(ranked_.begin(), score);
-                    }
-                    break;
-                }
                 std::size_t added = 0;
                 std::size_t learnedAdded = 0;
                 for (const auto &form : forms->second) {
                     if (added >= kMaxAbbrevSupplements) {
                         break;
                     }
-                    if (form.learned) {
-                        // 非前置的学习词形每键最多补 8 条；前置那条不占这个名额。
-                        if (form.promote ||
-                            learnedAdded >= kMaxLearnedAbbrevSupplements) {
-                            continue;
-                        }
+                    if (form.learned &&
+                        learnedAdded >= kMaxLearnedAbbrevSupplements) {
+                        continue;
                     }
                     if (!present.insert(form.text).second) {
                         continue;
