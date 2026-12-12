@@ -1666,9 +1666,31 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         const std::string decodeKeys = converts() ? converted_ : keys_;
 
         // 合法串不修；只有不合法或命中敲错表才进修键。
+        // 冷启动（没有全局权重）时，libime 把某个合法串切成了裸鼻音音节
+        // （laingji → lai + ng + ji）也试换位读法：那种切法往往是少打一位
+        // 凑出来的，目标其实是 liang'ji。正常读法的串（jiankang、qingkuang）
+        // 不受影响。
+        const bool coldStart = !ranker_.hasGlobalLookup();
+        const auto &originTop = context_->candidates();
+        bool bareNasalTop = false;
+        if (coldStart && !originTop.empty() &&
+            Corrector::isValidPinyin(decodeKeys)) {
+            for (const auto &syllable :
+                 splitPinyin(context_->candidateFullPinyin(originTop[0]))) {
+                if (syllable == "ng") {
+                    bareNasalTop = true;
+                    break;
+                }
+            }
+        }
+        const bool repairValid =
+            coldStart && Corrector::isValidPinyin(decodeKeys) && bareNasalTop;
         if (corrector_ && decodeKeys.size() <= kMaxRepairableKeys &&
-            corrector_->shouldRepair(decodeKeys)) {
-            for (const auto &variant : corrector_->variants(decodeKeys)) {
+            (corrector_->shouldRepair(decodeKeys) ||
+             (repairValid && decodeKeys.size() >= kMinSegmentKeys &&
+              keys_.find(kKeySeparator) == std::string::npos))) {
+            for (const auto &variant :
+                 corrector_->variants(decodeKeys, repairValid)) {
                 variants_.push_back(variant);
                 if (variants_.size() >= kMaxDecodedVariants) {
                     break;
@@ -1738,9 +1760,18 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         const auto &results = context_->candidates();
         // 规则修正只是猜测。原串自己的解码离修正结果不远时，按简拼处理，
         // 不拿修正候选把它挤下去；敲错表命中的显式修复不受此限。
+        // 原串不是合法全拼、换位首条是合法全拼（jiek → jike），且原串首条
+        // 是凑出来的（接口：读音 jie+kou 比按键长）时，换位读法是真读法，
+        // 不受余量门限制；合法串（haiy）不在此列，换位只是次选。
         const bool explicitTypo =
             !variants_.empty() && variants_.front().rule == CorrectionRule::Typo;
-        if (!explicitTypo && hasCorrectionTop && !results.empty() &&
+        const bool trustSwap =
+            coldStart && !Corrector::isValidPinyin(decodeKeys) &&
+            !variants_.empty() &&
+            variants_.front().rule == CorrectionRule::Swap &&
+            Corrector::isValidPinyin(variants_.front().keys) &&
+            !results.empty() && topPartiallyConsumes(results[0], decodeKeys);
+        if (!explicitTypo && !trustSwap && hasCorrectionTop && !results.empty() &&
             correctionTop < static_cast<double>(results[0].score()) +
                                 kCorrectionMargin) {
             cache_.clear();

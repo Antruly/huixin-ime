@@ -44,7 +44,11 @@ public:
 
     /// 最多 3 个修正串，按 typo → swap → delete → insert → neighbor 排。
     /// 原串是合法拼音且未命中敲错表时返回空。
-    std::vector<CorrectionVariant> variants(std::string_view keys) const;
+    /// repairValid=true 时合法串也试一遍，但只保留换位：冷启动下 libime
+    /// 把 laingji 切成 lai+ng+ji 时，换位读法 liang'ji 才是本意。命中仍由
+    /// 候选侧的余量门把关。
+    std::vector<CorrectionVariant> variants(std::string_view keys,
+                                            bool repairValid = false) const;
 
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，

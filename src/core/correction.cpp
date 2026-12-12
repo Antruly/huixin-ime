@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <string>
 #include <unordered_set>
@@ -275,7 +276,8 @@ bool Corrector::shouldRepair(std::string_view keys) const {
     return !isValidPinyin(keys);
 }
 
-std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const {
+std::vector<CorrectionVariant> Corrector::variants(std::string_view keys,
+                                                   bool repairValid) const {
     std::vector<CorrectionVariant> out;
     if (!isLetters(keys)) {
         return out;
@@ -288,8 +290,8 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
         return out;
     }
 
-    // 合法拼音不动，这是不回归的底线。
-    if (isValidPinyin(input)) {
+    // 合法拼音不动，这是不回归的底线；冷启动补读法时放行。
+    if (!repairValid && isValidPinyin(input)) {
         return out;
     }
 
@@ -325,6 +327,11 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
         std::string candidate = input;
         std::swap(candidate[i], candidate[i + 1]);
         push(std::move(candidate), CorrectionRule::Swap);
+    }
+    // 冷启动给合法串补读法时只认换位：增删与邻键在合法串上代价太散，
+    // 会把不相关候选顶上来（zhongguo 的 红果、宏国）。
+    if (repairValid && isValidPinyin(input)) {
+        return out;
     }
 
     // 3. 删掉一位。
