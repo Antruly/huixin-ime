@@ -42,9 +42,14 @@ using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
 /// 缩写串下的一个词形。prob 是词库给出的词频；系统词库这一档恒为 0，
 /// 同键内实际按文本升序排。见 buildDictionaries() 的注释。
+/// 学习数据并进来的词形 prob 是学习权重（> 0），排在系统词形之前。
 struct AbbrevForm {
     std::string text;
     float prob = 0.0f;
+    /// 来自学习数据。系统词库这一档为 false。
+    bool learned = false;
+    /// 该简拼键只有这一个学过的目标：候选组装时前置到第 1 条。
+    bool promote = false;
 };
 
 /// 音节首字母序列 → 词形，如 `yigu` → `yg`、`zhengchang` → `zc`。
