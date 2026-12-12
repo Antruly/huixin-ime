@@ -72,3 +72,79 @@
 - `keyEvent` 里不许文件 IO
 - 提交只加本单文件（不许 `git add -A`）
 - `VERSION` 第三位 +1（开工时 `cat VERSION` 现读，别照抄文中的 0.3.1）
+
+## 审查意见（第 1 次打回，2026-12-13）
+
+上一轮 PR #557（分支 `task/task-b91-1213014913`，commit `3570d9f`）判打回，PR 已关、分支保留。
+用户可见的判据是下面两条；与上文冲突时以本节为准。
+
+复核口径：`/tmp/hx-rev-1` detach 在 `3570d9f`，基线 `/tmp/hx-rev-base` = `origin/main a66edc8`（0.3.1），
+两边各自 `./scripts/build.sh` 后跑同一批探针。已过项见「已复核通过」一节，不得回退。
+
+### 打回项 1：默认配置下混输候选重复
+
+`src/core/config.h:40` 的 `Learning{false}` 是默认值（隐私默认关）。此时 `ranked_` 为空，
+`candidates()` 里按同名剔除的代码被 `ranked_.size() == cache_.size()` 挡掉，混输条目插到第 1 条后，
+原串碎片还留在表里：
+
+```text
+$ ./build/huixin-probe --keys vim | grep -n 'vim'
+0	vim	correction=false	rule=mixed	source=vim
+11	vim	correction=false	rule=-	source=vim
+
+$ ./build/huixin-probe --keys vvv
+0	vvv	correction=false	rule=mixed	source=vvv
+1	vvv	correction=false	rule=-	source=vvv
+```
+
+基线 `--keys vim` 只有 `10 vim` 一条，`--keys vvv` 只有 `0 vvv` 一条。`docs/verification/b91.md`
+§2.2 写的「混输文本与已有候选同名时只留混合那条」在默认配置下不成立。
+
+### 打回项 2：「整串含 v 就判英文」越过规则，抢掉纠错与 libime 自身解码
+
+规则 1/2 只允许「片段 ≥2 个字母、且该片段不构成合法拼音」判英文。实现另加了
+`looksLikeEnglish()`：整串含 `v` 就原样上屏。`lv`/`nv` 本身是合法拼音（ü），于是多打一个键整串变拉丁：
+
+| keys | 基线首条 | 本 PR 首条 |
+| --- | --- | --- |
+| `lvx` | `旅行` | `lvx`（rule=mixed） |
+| `nvx` | `女性` | `nvx`（rule=mixed） |
+| `nihaov` | `你好` | `nihaov`（rule=mixed） |
+| `hev` | `和` | `hev`（rule=mixed） |
+| `vde` | `的` | `vde`（rule=mixed） |
+| `dvde` | `的vde` | `dvde`（rule=mixed） |
+
+`lvx`/`nvx` 原来是 libime 自己的解码结果，也被一并夺走。这是规则 4（纠错/模糊通道不许抢）
+和规则 2 切分口径的违反，不是「英文片段判定」。
+
+### 需补 3：纯拼音按键路径新增每键两次拷贝
+
+`type()` 现在每键都 `toLowerAscii(text)` 构造一次 `std::string`，再 `rawKeys_ += text` 一次。
+规则 3 要求「纯拼音路径一个分支都不许多」，`AGENTS.md` 第 6 条「keyEvent 里不做大分配」。
+改法二选一：大小写信息只在真出现大写时才另存（小写时直接引用 `keys()`），
+或补 `huixin-perf-probe` 前后数字说明影响可忽略。
+
+### 已复核通过（不得回退）
+
+- `./scripts/build.sh`、`--deb` 出 `huixin-ime_0.3.2_amd64.deb`、`check-deb.sh` `total=36 pass=36`、`check-core-purity: ok`。
+- `huixin-mixed-probe` 9/9，逐行与上文验收一致。
+- `huixin-session-probe --cases tests/session/cases.tsv` `total=37 pass=37`；
+  `huixin-probe --cases tests/correction/cases.tsv` `total=34 pass=34`；两者与基线**逐行 diff 为空**。
+- split 12/12、smartpunct 99/99、punct 75/75、emoji 9/9、fuzzy 17/17、jianpin 11/11、xrep 6/6、
+  retop 7/7、context 4/4、assoc 14/14、phrase 10/10、undo 16/16、coexist 5/5、smartset 13/13、
+  shuangpin 92/92、paging 8/8、assemble 6/6。
+- `huixin-replay --log tests/replay/full.jsonl --mode full --weights-dir tests/replay/full-weights`
+  → `commits=29 top1=0.897 top3=1.000 mrr=0.943 avg_rank=0.138 miss=1`，与基线逐项相同。
+- `VERSION` 0.3.1→0.3.2 只动第三位，署名正确，无夹带文件。
+
+### 本轮判定线
+
+1. 默认 `Learning=false` 下混输条目在候选表里只出现一次：贴 `--keys vim`、`--keys vvv` 的完整输出，
+   并额外贴一条 `--keys hello`（同名碎片表现同上）。
+2. 上表 6 条串首条回到基线（`旅行`/`女性`/`你好`/`和`/`的`/`的vde`）；
+   若认为某条应判英文，必须按规则 1/2 讲清是哪一段片段、长度多少、为何不是合法拼音。
+3. 删掉「整串含 v / 含双写辅音 / 长度 3 无元音」这类形态捷径，英文判定只走片段规则；
+   `vim`/`npm`/`hello` 仍要按片段规则判成英文（这三条是上文验收硬项，不许为此放宽成捷径）。
+4. 纯拼音按键路径不再新增每键堆分配，或附 perf 数字。
+5. 已复核通过一节全部重跑并贴原始输出。
+
