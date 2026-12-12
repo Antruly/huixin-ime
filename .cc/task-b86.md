@@ -1,0 +1,123 @@
+# 任务：冷启动候选表补回七个常用词——解出候选这一层别漏（b86，Closes #527）
+
+约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
+
+## 背景
+
+`--mode full`（带学习权重）这七个词都排得上，`--mode session`（冷启动、没有本机学习）里目标
+在候选表里根本不存在：`dianda→颠倒`、`tuan→图案`、`suca→素材`、`jiek→即可`、`jdie→记得`、
+`laingji→量级`、`qunju→全局`。用户第一天用就撞上，比排序差更难受。本单只做一件事：
+判清这七条卡在哪一步，挑一处落地，让至少 3 条进前 10。
+
+## 已核实事实
+
+下面每条都是我在 `origin/main = ef08139`（`VERSION=0.2.53`）的独立 worktree 里
+`./scripts/build.sh` 全新构建后实跑的原始输出，开工先复跑核对。
+
+- 冷启动口径（会话内学习，无本机权重）：
+
+  ```text
+  $ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+      --mode session --weights-dir build/m9-weights
+  commits=2806 top1=0.789 top3=0.908 mrr=0.857 avg_rank=0.864 miss=30
+  miss_parse=15 miss_dict=15 miss_truncated=0
+  miss_parse_decodable=2
+  ```
+
+- 七条在 `--miss-audit` 里全是 `cat=rank` 且 `dict=hit`（词库有词，候选表没有）：
+
+  ```text
+  key=dianda   target=颠倒  cat=rank  dict=hit  nbest=-1  triple=颠倒
+  key=tuan     target=图案  cat=rank  dict=hit  nbest=-1  triple=图案
+  key=suca     target=素材  cat=rank  dict=hit  nbest=-1  triple=素材
+  key=jiek     target=即可  cat=rank  dict=hit  nbest=-1  triple=即可
+  key=jdie     target=记得  cat=rank  dict=hit  nbest=-1  triple=记得
+  key=laingji  target=量级  cat=rank  dict=hit  nbest=-1  triple=量级
+  key=qunju    target=全局  cat=rank  dict=hit  nbest=-1  triple=全局
+  ```
+
+- `huixin-probe` 的候选表前八（目标不在表内，这就是要补的那一层）：
+
+  ```text
+  $ ./build/huixin-probe --keys dianda
+  0 电大  1 电打  2 点  3 店  4 电  5 殿  6 碘  7 垫
+  $ ./build/huixin-probe --keys tuan
+  0 团    1 揣    2 鏄  3 彖  4 抟  5 疃  6 湪  7 湍
+  $ ./build/huixin-probe --keys jdie
+  0 间谍  1 基地恶  2 句帝俄  3 饥饿  4 几碟  5 几叠  6 金蝶  7 急跌
+  ```
+
+  注意 `tuan` 前 8 里有一半是生僻字（`鏄 / 彖 / 抟 / 疃 / 湪`），说明解出候选的顺序本身也偏。
+
+- 现状基线（同一 worktree，`--weights-dir` 指主工作区 `build/m9-weights`）：
+
+  ```text
+  full    : commits=2834 top1=0.978 top3=0.995 mrr=0.987 avg_rank=0.131 miss=2
+  holdout0.2: commits=559  top1=0.893 top3=0.950 mrr=0.925 avg_rank=0.538 miss=2
+  --report 行级：full 2941 行（rank0 2784 / <=2 2833 / <0 31）
+                holdout 588 行（rank0 512 / <=2 545 / <0 3）
+  ```
+
+  full 的 31 条 `<0` 里除 `sigjiao→四个角` 外全是 ASCII 直通（`api` / `ui` / `ai`），不是本轮范围。
+
+- 相关入口（`origin/main` 行号，动手前 `grep -n` 复核）：`src/pinyin_core.cpp` 里
+  `appendLooseCandidates()`（宽松回捞）与 `appendSegmentCandidates()`（切分分组），
+  探针输出的 `rule=` 字段就是来源；`kMinSegmentKeys` 是宽松通道的键数下限。
+  `--keys dianda` 前八全部 `rule=-`（键串本身不合法、走宽松一路），`jdie` 前四条带
+  `correction=true`。判因时先看目标键的代串走哪一路，别按「排序差」直接调权重。
+
+- 词库侧只读入口：`PinyinCore::wordIndex()`（`src/pinyin_core.h:116`）与 `charPinyin()`
+  （`:113`）。`sc.dict` 是压缩格式，`strings` / 子串匹配一律查不到，别在这上面耗轮次。
+
+- 全套探针现状：25 个探针 `fail=0`（`huixin-punct-probe 75/75`、`huixin-shuangpin-probe 92/92`、
+  `huixin-smartpunct-probe 99/99` 等）。改动后不许新增任何红项。
+
+## 要做
+
+1. 逐条判因，先写表格再动代码：七条各一行，写清「键串走哪一路（`rule=` 值）、目标在哪一层丢的
+   （切分没造出音节组合 / 宽松回捞没覆盖 / 造出来了但被截断）、对应代码位置」。
+2. 从判因里挑**一处**能覆盖 ≥3 条的改动落地（只在 `src/` 里改一处分支或一个门槛常量）。
+   不许按具体键串写特判，也不许往 `data/typos.tsv` 塞这七条。
+3. 改完把七条的 `huixin-probe` / `--miss-audit` 输出重贴一遍，逐条对验收表打勾。
+
+## 不许
+
+- 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
+- 不改 `--holdout` 比例、不改评测口径、不重新生成权重表、不动排序权重数值。
+- 不改 `tests/` 既有用例的期望值；不跑 `fcitx5`、`fcitx5-remote`、`dpkg`、`apt`、`systemctl`；不动 `~/.config/fcitx5/`。
+- 文档、注释、提交信息里不出现代理/IDE 工具名。
+
+## 交付物
+
+- `src/` 里那一处改动（加 `VERSION` 第三位 +1：开工时 `cat VERSION` 现读，按当时 `origin/main` 递推）。
+- `docs/verification/b86.md`，必须有 `## 3. 原始输出`（PR 正文会自动摘这一节）：
+  - 七条的判因表与 `--miss-audit` 原始输出；
+  - 改动前后 `huixin-probe --keys <串>` 的前 10 条；
+  - 改动前后 `--mode full` 与 `--holdout 0.2` 各一次 `--report`，以及逐行对比 `awk`；
+  - `huixin-perf-probe --repeat 3` 三次整行，附 `uptime`（忙机数字不作判据，等空闲再测）；
+  - 全套探针 `total=/pass=/fail=` 汇总与 `./scripts/build.sh` 末尾 8 行。
+- `## 4. 结论` 一节逐条核对下面验收表。
+
+**不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
+
+## 预算
+
+最多 40 轮，构建最多 3 次。第 15 轮前必须改过 `src/`，否则只交判死文档。
+
+**第 10 分钟前先建 `docs/verification/b86.md` 骨架**（节标题 + 口径写满），再动 `src/`。
+交付自检只认 `docs/verification/` 本轮有改动：文档缺失时整轮判废，代码连同分支一起丢。
+数字边跑边填，收尾必须给真实输出，不许只写「自动项全过」。
+
+## 验收（逐条给数字，缺一条就是没做完）
+
+| # | 判据 | 线 |
+|---|---|---|
+| 1 | 七条每条都有判因行（路、丢的层、代码位置） | 7/7 |
+| 2 | 冷启动候选前 10 里出现目标的条数（`huixin-probe --keys <串>`） | ≥3 |
+| 3 | 剩下 4 条给出判死理由（词库无此词 / 切分不可达），带原始输出 | 4/4 |
+| 4 | full `--report` 第 7 列绝对数 | `rank0 ≥ 2784`、`<=2 ≥ 2833`、`<0 ≤ 31` |
+| 5 | holdout `--report` 绝对数 | `rank0 ≥ 512`、`<=2 ≥ 545` |
+| 6 | 逐行 worse（main 上 ≤3 的事件改动后仍 ≤3） | 0 条 |
+| 7 | `avg_rank`（full / holdout） | ≤ 0.131 / ≤ 0.538 |
+| 8 | `huixin-perf-probe --repeat 3` 最差一轮 p99（机器空闲） | ≤ 8.00 ms |
+| 9 | 全套探针 | 新增红项 0 |
