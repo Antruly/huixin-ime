@@ -1151,6 +1151,14 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         }
         return learner_->targets(pattern);
     });
+    // 距离 1 的已学 pattern：用户敲错一位时，把那个串学到的目标补进来。
+    // 与上一路同一条件、同一只读口径。
+    session->setGlobalNearbyTargets([this](std::string_view pattern) {
+        if (!learner_ || !learner_->enabled()) {
+            return std::vector<std::string>();
+        }
+        return learner_->nearbyTargets(pattern);
+    });
     // 选择提位：跨会话攒够次数的目标进前 2 / 置顶，同样只查内存。
     session->setGlobalPromotion([this](std::string_view pattern,
                                        std::string_view target) {

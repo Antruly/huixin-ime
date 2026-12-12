@@ -213,6 +213,11 @@ public:
     void setGlobalTargets(GlobalTargets lookup) {
         globalTargets_ = std::move(lookup);
     }
+    /// 按 pattern 列编辑距离 1 的已学 pattern 的目标；默认空。
+    /// 候选组装时与 setGlobalTargets 的结果合并去重，缺这个钩子就不补。
+    void setGlobalNearbyTargets(GlobalNearbyTargets lookup) {
+        globalNearbyTargets_ = std::move(lookup);
+    }
     /// 上下文 bigram 查询，透传给排序器；默认空。
     void setContextLookup(ContextLookup lookup) {
         ranker_.setContextLookup(std::move(lookup));
@@ -442,6 +447,7 @@ private:
     SessionClock clock_;
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
+    GlobalNearbyTargets globalNearbyTargets_;
     ContextPredict contextPredict_;
     std::function<void(std::string_view, std::string_view)> unlearnHook_;
     /// 重打 / 撤回的全局学习钩子；空时不记。
