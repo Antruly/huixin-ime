@@ -14,6 +14,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace huixin {
@@ -147,6 +148,9 @@ public:
     /// 同一次输入分多次选词拼出的整串。权重按强信号记，
     /// 下次同 keys 直接提位；立即落盘，重开应用也还在。
     void noteAssembly(const std::string &pattern, const std::string &target);
+    /// 用户当场纠正（退格重打 / 撤回改选）的目标。按强信号记，
+    /// 立即入表并请求落盘：一次纠正重开应用后也要还在，不等会话结算。
+    void noteCorrection(const std::string &pattern, const std::string &target);
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -314,11 +318,13 @@ private:
                             const std::string &target);
     /// 一次选择落表：正向累计 + 简拼降权的公共实现。
     /// ratio 乘在 etaSelect 上，简拼转记用 kSiblingRatio。
+    /// source 记来源列：全拼转记的简拼键记 sibling，本键选择记 select。
     void recordSelectionLocked(std::string_view pattern,
                                std::string_view target,
                                std::uint64_t session,
                                std::string_view leading,
-                               double ratio = 1.0);
+                               double ratio = 1.0,
+                               std::string_view source = "select");
     static constexpr std::size_t kUndoDepth = 32;
 
     LearnConfig config_;
@@ -353,6 +359,8 @@ private:
     /// 上次读盘时认不出的坏行。合并时盘上同内容的坏行算本地已知，
     /// 随整表重写一并清掉；此后新出现的坏行是外来的，原样保留。
     std::vector<std::string> syncedBad_;
+    /// 本进程里已按当场纠正入过表的键。同一会话再走会话结算时不重复算。
+    std::unordered_set<std::string> corrected_;
     std::thread thread_;
 };
 

@@ -249,6 +249,13 @@ public:
         ranker_.setRetopSeconds(seconds);
         cacheValid_ = false;
     }
+    /// 重打 / 撤回交给全局学习。会话里判定为纠错的每次上屏调用一次；
+    /// 钩子只写内存，落盘走学习器自己的节流。空钩子什么都不记。
+    void setCorrectionHook(
+        std::function<void(std::string_view, std::string_view)> hook) {
+        correctionHook_ = std::move(hook);
+        tracker_.setCorrectionHook(correctionHook_);
+    }
     SessionTracker &tracker() { return tracker_; }
     const SessionTracker &tracker() const { return tracker_; }
 
@@ -437,6 +444,8 @@ private:
     GlobalTargets globalTargets_;
     ContextPredict contextPredict_;
     std::function<void(std::string_view, std::string_view)> unlearnHook_;
+    /// 重打 / 撤回的全局学习钩子；空时不记。
+    std::function<void(std::string_view, std::string_view)> correctionHook_;
     const PinyinOfChar *charPinyin_ = nullptr;
     const WordIndex *wordIndex_ = nullptr;
     const AbbrevIndex *abbrevIndex_ = nullptr;

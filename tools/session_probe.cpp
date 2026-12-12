@@ -9,7 +9,8 @@
 // 会话判定全部走 PinyinSession 里的同一套代码，这里只做脚本驱动与断言。
 //
 // 指令：type / backspace / select / enter / delete / idle / dual /
-//       expect-top1 / expect-list / expect-marks / expect-label /
+//       select-text / expect-top1 / expect-contains /
+//       expect-list / expect-marks / expect-label /
 //       expect-empty-evidence / expect-buffer / expect-commit /
 //       expect-pending / expect-clean。
 // select 与引擎一致：整段选完才清缓冲，只选了一部分就保留剩余拼音。
@@ -195,6 +196,10 @@ CaseResult runCase(const Case &testCase, bool trace,
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
     session->setDualTrack(defaultDual);
+    // 与引擎一致：简拼补档与上下文资格都要读音表 / 词形表。
+    session->setCharPinyin(&core.charPinyin());
+    session->setWordIndex(&core.wordIndex());
+    session->setAbbrevIndex(&core.abbrevIndex());
     if (!session->available()) {
         result.failures.push_back("会话不可用");
         return result;
@@ -325,6 +330,51 @@ CaseResult runCase(const Case &testCase, bool trace,
             if (trace) {
                 std::cout << "  expect-top1\t" << step.argument << "\tgot="
                           << got << '\n';
+            }
+        } else if (step.command == "select-text") {
+            // 按文本选中，不按固定名次：夹具里目标的顺序随词库版本变。
+            std::size_t index = 0;
+            const auto &candidates = session->candidates();
+            bool found = false;
+            for (; index < candidates.size(); ++index) {
+                if (candidates[index].text == step.argument) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                fail("select-text 找不到: " + step.argument);
+                continue;
+            }
+            std::string text;
+            bool complete = false;
+            if (!session->select(index, text, &complete) ||
+                text != step.argument) {
+                fail("select-text 选中不符: " + step.argument);
+            }
+            if (complete) {
+                session->clear();
+            }
+            if (trace) {
+                std::cout << "  select-text\t" << step.argument << "\tindex="
+                          << index << '\n';
+            }
+        } else if (step.command == "expect-contains") {
+            // 候选里必须有这一条：用来断言「只降位、不删除」。
+            const auto &candidates = session->candidates();
+            bool found = false;
+            for (const auto &candidate : candidates) {
+                if (candidate.text == step.argument) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                fail("expect-contains 缺 " + step.argument);
+            }
+            if (trace) {
+                std::cout << "  expect-contains\t" << step.argument << "\t"
+                          << (found ? "PASS" : "FAIL") << '\n';
             }
         } else if (step.command == "expect-list") {
             const auto &candidates = session->candidates();
@@ -783,7 +833,16 @@ int main(int argc, char **argv) {
         return kExitUnavailable;
     }
 
-    huixin::PinyinCore core;
+    // 批量用例用 build/ 下的空数据目录：不读用户权重，结果可复现。
+    const std::filesystem::path root("build/session-cases-fixture");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "learning", ec);
+    if (ec) {
+        std::cerr << "夹具目录写不进去: " << root.string() << '\n';
+        return kExitUnavailable;
+    }
+    huixin::PinyinCore core(root.string());
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return kExitUnavailable;

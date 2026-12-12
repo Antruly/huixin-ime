@@ -1,5 +1,5 @@
 // huixin-xrep-probe：全拼 ↔ 简拼权重传递的离线断言。
-// 四个场景各自一份 build/ 下的临时数据目录，不读写用户数据：
+// 每个场景各自一份数据目录，不读写用户数据：
 //   xrep: full=yigu pick=一股 then abbrev=yg rank_after=<n> ok=<0|1>
 //       全拼里选「一股」后，同词的简拼 yg 名次上升。
 //   xrep: abbrev=yg picked_rank=1 suppressed=<词> w_before=<x> w_after=<y> ok=<0|1>
@@ -8,8 +8,14 @@
 //       简拼侧降权不改变全拼键的候选顺序。
 //   xrep: no_cross_keys keys=zg rank=<n> unchanged=<0|1> ok=<0|1>
 //       不串到没有学过的键。
+//   xrep: cold_start pick=yigu->一股 file=<n> yg_rank=<n> ok=<0|1>
+//       写盘后新建 PinyinCore（新进程同一条路），yg 前三里有「一股」。
+//   xrep: cold_start_my my->没有 file=<n> my_top=<词> ok=<0|1>
+//       重打纠正落盘后，新实例的 my 第一条是「没有」。
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用 / 夹具目录写不进去。
+// 用法：huixin-xrep-probe [--dir <夹具根目录>]
+//   --dir 默认 build/xrep-fixture，必须落在 build/ 下，绝不写用户目录。
 
 #include "../src/global_learner.h"
 #include "../src/pinyin_core.h"
@@ -97,6 +103,13 @@ void wireLearner(huixin::PinyinSession &session,
         }
         return learner.suppression(std::string(pattern),
                                    std::string(target));
+    });
+    session.setCorrectionHook([&learner](std::string_view pattern,
+                                         std::string_view target) {
+        if (!learner.enabled()) {
+            return;
+        }
+        learner.noteCorrection(std::string(pattern), std::string(target));
     });
 }
 
@@ -344,26 +357,159 @@ void runNoCrossKeys(huixin::PinyinCore &core,
            rank >= 0 && unchanged && noCross);
 }
 
+/// 冷启动 A：全拼选「一股」→ 权重落盘 → 新实例（同一条加载路径）
+/// 重读同一目录，yg 前三里必须有「一股」。
+void runColdStartFullToAbbrev(const std::filesystem::path &root) {
+    auto learner = makeLearner(root);
+    if (!learner->enabled()) {
+        report("xrep: cold_start pick=yigu->一股 file=0 yg_rank=-1", false);
+        return;
+    }
+    {
+        huixin::PinyinCore core(root.string());
+        core.setupCorrection();
+        if (!core.available()) {
+            report("xrep: cold_start pick=yigu->一股 file=0 yg_rank=-1", false);
+            return;
+        }
+        auto session = makeSession(core);
+        wireLearner(*session, *learner);
+        if (!pick(*session, "yigu", "一股")) {
+            report("xrep: cold_start pick=yigu->一股 file=0 yg_rank=-1",
+                   false);
+            return;
+        }
+        feedSelections(*session, *learner);
+    }
+    learner->flush();
+    const bool fileOk =
+        std::filesystem::is_regular_file(learner->path());
+    // 新实例：不共用内存表，只从同一目录读盘，等价于重启后的第一次按键。
+    huixin::PinyinCore fresh(root.string());
+    fresh.setupCorrection();
+    long rank = -1;
+    if (fresh.available()) {
+        auto session = makeSession(fresh);
+        if (session->available() && session->type("yg")) {
+            rank = rankOf(*session, "一股");
+        }
+    }
+    const bool ok = fileOk && rank >= 0 && rank < 3;
+    report("xrep: cold_start pick=yigu->一股 file=" + std::to_string(fileOk)
+               + " yg_rank=" + std::to_string(rank),
+           ok);
+}
+
+/// 冷启动 B：my → 上屏密钥 → 退格重打选「没有」→ 权重落盘 →
+/// 新实例第一条是「没有」，且「密钥」还在候选里，只是降位。
+/// 这条走的是会话的真实纠正判定：deleteCommitted 之后 3 秒内重打同串，
+/// noteCommit 里的重打门把它定性为纠正，钩子写全局。
+void runColdStartRetype(const std::filesystem::path &root) {
+    auto learner = makeLearner(root);
+    if (!learner->enabled()) {
+        report("xrep: cold_start_my my->没有 file=0 my_top=(空)", false);
+        return;
+    }
+    bool committed = false;
+    {
+        huixin::PinyinCore core(root.string());
+        core.setupCorrection();
+        if (!core.available()) {
+            report("xrep: cold_start_my my->没有 file=0 my_top=(空)", false);
+            return;
+        }
+        auto session = makeSession(core);
+        wireLearner(*session, *learner);
+        // 第一次：选「密钥」，模拟用户最初的上屏。它在干净词库里排得深，
+        // 按文本找，不写死名次。
+        if (!pick(*session, "my", "密钥")) {
+            report("xrep: cold_start_my my->没有 file=0 my_top=(空)", false);
+            return;
+        }
+        feedSelections(*session, *learner);
+        // 上屏后缓冲清掉（引擎在 commitCandidate 里做同一件事）。
+        session->clear();
+        // 退格删掉刚上屏的字：缓冲是空的，删的是已上屏文本。
+        session->deleteCommitted(1);
+        // 重打 my，选「没有」。这一次是当场纠正，走 noteCommit 的重打门。
+        if (!pick(*session, "my", "没有")) {
+            report("xrep: cold_start_my my->没有 file=0 my_top=(空)", false);
+            return;
+        }
+        committed = true;
+        feedSelections(*session, *learner);
+        session->clear();
+    }
+    learner->flush();
+    const bool fileOk = std::filesystem::is_regular_file(learner->path());
+    huixin::PinyinCore fresh(root.string());
+    fresh.setupCorrection();
+    std::string top;
+    bool kept = false;
+    if (fresh.available()) {
+        auto session = makeSession(fresh);
+        if (session->available() && session->type("my")) {
+            const auto &candidates = session->candidates();
+            if (!candidates.empty()) {
+                top = candidates.front().text;
+            }
+            kept = rankOf(*session, "密钥") >= 0;
+        }
+    }
+    const bool ok = committed && fileOk && top == "没有" && kept;
+    report("xrep: cold_start_my my->没有 file=" + std::to_string(fileOk) +
+               " my_top=" + (top.empty() ? std::string("(空)") : top),
+           ok);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
 
-    huixin::PinyinCore core;
-    core.setupCorrection();
-    if (!core.available()) {
-        std::fprintf(stderr, "词库或语言模型不可用\n");
-        return 3;
-    }
-
     // 夹具只写 build/ 下，绝不碰用户数据目录。
-    const std::filesystem::path root("build/xrep-fixture");
+    std::filesystem::path root("build/xrep-fixture");
+    bool dirGiven = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (arg == "--dir" && i + 1 < argc) {
+            root = argv[++i];
+            dirGiven = true;
+        } else if (arg.rfind("--dir=", 0) == 0) {
+            root = arg.substr(6);
+            dirGiven = true;
+        } else {
+            std::fprintf(stderr, "用法: huixin-xrep-probe [--dir <目录>]\n");
+            return 3;
+        }
+    }
+    // 显式给的目录只认 build/ 下的，和 learn-probe 一条规矩。
+    if (dirGiven) {
+        std::error_code pathEc;
+        const auto normalized =
+            std::filesystem::weakly_canonical(root, pathEc);
+        const auto buildDir =
+            std::filesystem::weakly_canonical("build", pathEc);
+        if (pathEc ||
+            normalized.string().rfind(buildDir.string(), 0) != 0) {
+            std::fprintf(stderr, "--dir 必须指到 build/ 下: %s\n",
+                         root.string().c_str());
+            return 3;
+        }
+    }
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
     std::filesystem::create_directories(root, ec);
     if (ec) {
         std::fprintf(stderr, "夹具目录写不进去: %s\n", root.c_str());
+        return 3;
+    }
+
+    huixin::PinyinCore core(root.string());
+    core.setupCorrection();
+    if (!core.available()) {
+        std::fprintf(stderr, "词库或语言模型不可用\n");
         return 3;
     }
 
@@ -374,6 +520,8 @@ int main() {
     runAbbrevDemote(core, root / "demote", fullBefore, zgBefore, suppressed);
     runFullKeyUnaffected(core, root / "demote", fullBefore);
     runNoCrossKeys(core, root / "demote", zgBefore, suppressed);
+    runColdStartFullToAbbrev(root / "cold-full");
+    runColdStartRetype(root / "cold-my");
 
     std::filesystem::remove_all(root, ec);
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

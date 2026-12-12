@@ -330,3 +330,27 @@ backspace	1
 idle	60000
 type	jie
 expect-top1	节
+
+case	重打置顶-同会话
+type	my
+select-text	密钥
+idle	500
+backspace	1
+type	my
+select-text	没有
+idle	500
+type	my
+expect-top1	没有
+
+case	重打置顶-密钥不删只降位
+type	my
+select-text	密钥
+idle	500
+backspace	1
+type	my
+select-text	没有
+idle	500
+type	my
+expect-top1	没有
+expect-contains	密钥
+expect-marks	●,

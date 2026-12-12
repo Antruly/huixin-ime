@@ -492,6 +492,13 @@ public:
                                         : cleanSelections_.back().target;
     }
 
+    /// 当场纠正（重打 / 撤回改选）交给全局学习。参数是最终解码用的串
+    /// 与上屏文本。空钩子时不记。
+    void setCorrectionHook(
+        std::function<void(std::string_view, std::string_view)> hook) {
+        correctionHook_ = std::move(hook);
+    }
+
 private:
     struct Abandoned {
         bool valid = false;
@@ -534,6 +541,8 @@ private:
 
     SessionRanker &ranker_;
     SessionClock clock_;
+    /// 当场纠正的全局学习钩子；空时不记。
+    std::function<void(std::string_view, std::string_view)> correctionHook_;
     /// 本会话的序号，全局学习按它区分重复选择。
     std::uint64_t sessionId_ = 0;
     Run run_;

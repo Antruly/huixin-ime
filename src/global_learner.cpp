@@ -97,7 +97,8 @@ std::string readWholeFile(const std::filesystem::path &path, bool &ok) {
     return text;
 }
 
-/// 强信号给 0.30 档，弱信号给 0.08 档。选择只按次数累计，也归弱档。
+/// 强信号给 0.30 档，弱信号给 0.08 档。选择与重打（按会话结算的老路径）
+/// 归弱档；重打另有 noteCorrection 的当场入表路径，settle 时跳过。
 bool isWeakSource(std::string_view source) {
     return source == "retype" || source == "select";
 }
@@ -609,7 +610,8 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
                                           std::string_view target,
                                           std::uint64_t session,
                                           std::string_view leading,
-                                          double ratio) {
+                                          double ratio,
+                                          std::string_view source) {
     const auto now = currentTime();
     const std::string key = entryKey(pattern, target);
     // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
@@ -643,9 +645,13 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
     ++entry.picks;
     ++entry.nEff;
     entry.last = now;
-    // 选择是弱信号：source 标成 select，读盘和强信号共用一张表。
-    if (entry.source.empty() || entry.source == kSelectSource) {
-        entry.source = kSelectSource;
+    // 选择是弱信号：source 落到来源列，读盘和强信号共用一张表。
+    // 普通选择记 select；全拼转记的简拼键记 sibling。
+    // 已是当场纠正（retype / retract）的条目不被一次普通选择降档，
+    // 否则纠正完再点一次，重启后又回到没纠正过。
+    if (entry.source.empty() || entry.source == kSelectSource ||
+        (entry.source == "sibling" && source == kSelectSource)) {
+        entry.source = std::string(source);
     }
     // 第 n 次增量按 1/sqrt(n) 收缩，刷次数刷不出线性权重。
     const double delta = ratio * config_.etaSelect /
@@ -691,9 +697,10 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
     // 只有调用方明确给出 sibling 才转记（引擎在真实选词时填），
     // 直接构造 WeakSelection 的老调用方行为不变。
     // 增量乘 kSiblingRatio，按同一口径 1/sqrt(n) 收缩，同会话只计一次。
+    // 来源列记 sibling：跨表示授过权的目标在简拼键下优先级高于普通选择。
     if (!sibling.empty() && sibling != stripKeySeparators(selection.pattern)) {
         recordSelectionLocked(sibling, selection.target, selection.session,
-                              std::string_view(), kSiblingRatio);
+                              std::string_view(), kSiblingRatio, "sibling");
     }
     applyPatternCapLocked();
     applyCapLocked();
@@ -743,6 +750,50 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     applyPatternCapLocked();
     applyCapLocked();
     rebuildIndexLocked();
+    requestWriteLocked();
+}
+
+void GlobalLearner::noteCorrection(const std::string &pattern,
+                                   const std::string &target) {
+    if (!enabled_ || pattern.empty() || target.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = entryKey(pattern, target);
+    pushSnapshotLocked(key, pattern, target);
+    // 纠正后重新选回这个词：该键下对它的抑制到此为止。
+    suppress_.erase(key);
+    auto [iter, fresh] = entries_.try_emplace(key);
+    Entry &entry = iter->second;
+    if (fresh) {
+        entry.pattern = stripKeySeparators(pattern);
+        entry.target = target;
+        entry.first = now;
+        entry.decayedAt = now;
+    } else {
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (entry.w > 0.0 && days > 0.0) {
+            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        }
+        entry.decayedAt = now;
+    }
+    // 当场纠正是强信号：来源记 retype，与拼装同档，不被弱选择覆盖。
+    entry.source = "retype";
+    ++entry.nEff;
+    ++entry.sessions;
+    entry.last = now;
+    const double delta = config_.etaStrong * (1.0 - entry.w / config_.wMax);
+    if (delta > 0.0) {
+        entry.w = std::min(config_.wMax, entry.w + delta);
+    }
+    applyPatternCapLocked();
+    applyCapLocked();
+    rebuildIndexLocked();
+    // 记下这次当场纠正：同一会话结束结算时不再算一遍。
+    corrected_.insert(key);
     requestWriteLocked();
 }
 
@@ -876,6 +927,10 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
             continue;
         }
         Entry &entry = iter->second;
+        // 本进程里已按当场纠正入过表的键：结算不再重复记一遍。
+        if (corrected_.contains(key)) {
+            continue;
+        }
         const auto conf = confidence.find(entry.pattern);
         if (conf == confidence.end()) {
             continue;
@@ -901,6 +956,8 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
     }
     applyCapLocked();
     rebuildIndexLocked();
+    // 本会话的纠正已经结清：清掉标记，下一段会话仍可正常结算。
+    corrected_.clear();
     if (wrote) {
         requestWriteLocked();
     }
@@ -1008,8 +1065,17 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
     if (entry.source == "assemble") {
         return 2;
     }
-    // 只有跨会话攒下来的选择才提位。强信号与迁移数据走原有打分，
+    // 只有跨会话攒下来的选择才提位。迁移数据走原有打分，
     // 免得一次导入就把候选序整个翻掉。
+    // 重打 / 撤回是用户当场纠正：同一串再打就该回到前面。
+    // 纠正在 noteCorrection 里当场按强信号入表，一次就够进前 2。
+    if (entry.source == "retype" || entry.source == "retract") {
+        return entry.sessions >= 2 ? 2 : 1;
+    }
+    // 全拼转记到简拼的授权：一次就够进前 2，不置顶。
+    if (entry.source == "sibling") {
+        return entry.sessions >= 2 ? 2 : 1;
+    }
     if (entry.source != kSelectSource) {
         return 0;
     }
@@ -1275,6 +1341,7 @@ bool GlobalLearner::reload() {
         history_ = std::move(journal);
         badLines_ = bad;
         commits_ = 0;
+        corrected_.clear();
         rebuildIndexLocked();
         // 读盘成功：以这次读到的规范正文为同步基线。读不出的坏行也记下，
         // 它们是本机已知的行，合并时不再当作外部新增。

@@ -1648,6 +1648,9 @@ void SessionTracker::noteCommit(const std::string &text,
     // 有退格时 pending 已被清空，这里看到的一定是干净的。
     settlePendingSelections(true);
 
+    // 本次上屏是不是一次当场纠正。重打 / 撤回都算：会话里已置顶，
+    // 全局也要落一条强信号，重开应用后这个纠正还在。
+    bool corrected = false;
     // 撤回重选：上屏后 5s 内删掉并改选别的词。
     if (retractPending_ && lastCommitValid_ &&
         current - lastCommitAt_ <= kRetractWindow &&
@@ -1662,6 +1665,7 @@ void SessionTracker::noteCommit(const std::string &text,
         ranker_.observe(signal);
         queueStrong(SignalKind::Retract, keys, text);
         ++retractSignals_;
+        corrected = true;
     }
     retractPending_ = false;
     deleteRun_ = 0;
@@ -1678,6 +1682,7 @@ void SessionTracker::noteCommit(const std::string &text,
         ranker_.observe(signal);
         queueStrong(SignalKind::Retype, keys, text);
         ++retypeSignals_;
+        corrected = true;
     }
     truncatedKeys_.clear();
 
@@ -1694,6 +1699,7 @@ void SessionTracker::noteCommit(const std::string &text,
         queueStrong(SignalKind::Retype, keys, text);
         ++retypeSignals_;
         abandoned_.valid = false;
+        corrected = true;
     }
 
     // run：相邻上屏间隔 < 3s 算同一段，否则另起一段。
@@ -1758,6 +1764,12 @@ void SessionTracker::noteCommit(const std::string &text,
     }
 
     emitSplit();
+
+    // 当场纠正要跨进程留下：每次会话判定为重打 / 撤回都写一条强信号。
+    // 钩子只写内存，落盘走学习器自己的节流；没接钩子时什么都不做。
+    if (corrected && correctionHook_) {
+        correctionHook_(keys, committed);
+    }
 
     lastCommitValid_ = true;
     lastCommitText_ = committed;
