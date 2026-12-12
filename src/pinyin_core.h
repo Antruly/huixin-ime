@@ -42,14 +42,40 @@ using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
 /// 缩写串下的一个词形。prob 是词库给出的词频；系统词库这一档恒为 0，
 /// 同键内实际按文本升序排。见 buildDictionaries() 的注释。
+/// 学习数据并进来的词形 prob 是学习权重（> 0），排在同键系统词形之前。
 struct AbbrevForm {
     std::string text;
     float prob = 0.0f;
+    /// 来自学习数据。系统词库这一档为 false。
+    bool learned = false;
+    /// 该键下学习权重最高且 ≥ 0.5：候选表原本没有它时前置到第 1 条。
+    bool promote = false;
+};
+
+/// 学习权重表的读盘结果，只给启动日志与探针看。按键路径不碰。
+struct LearnedAbbrevStats {
+    /// 读到的正权重行数。
+    std::size_t rows = 0;
+    /// 不同目标词数。
+    std::size_t targets = 0;
+    /// 入表的简拼键数与词形数。
+    std::size_t keys = 0;
+    std::size_t forms = 0;
+    /// 缺全拼锚点、音节数不符、键超长的目标数（互斥计数，一条目标只记一类）。
+    std::size_t noAnchor = 0;
+    std::size_t syllableMismatch = 0;
+    std::size_t keyTooLong = 0;
+    /// 行格式坏、权重非正的跳过数。
+    std::size_t badRows = 0;
 };
 
 /// 音节首字母序列 → 词形，如 `yigu` → `yg`、`zhengchang` → `zc`。
 /// 只收 2–4 个汉字、音节数与字数一致的词形；构造时排好，按键路径只查表。
 using AbbrevIndex = std::unordered_map<std::string, std::vector<AbbrevForm>>;
+
+/// 该键下有没有系统词库来的词形。简拼串的解析类前置判断只看这一档：
+/// 学习词形的入表不改变「这个键本来有没有简拼候选」的结论。
+bool hasSystemAbbrev(const AbbrevIndex *index, std::string_view key);
 
 /// 键串里的音节分隔符。用户打 `ji'an` 时撇号只断音节，不进学习键串。
 /// 新增分隔符只改这一处。
@@ -96,6 +122,14 @@ public:
     /// 文件不存在时为空，重排不受影响。
     void loadBigram();
 
+    /// 加载 <数据目录>/learning/weights.tsv，把学过的词并进简拼表。
+    /// 文件不存在、读不动、坏行都不影响启动，只记数。
+    void loadLearnedAbbrev();
+
+    const LearnedAbbrevStats &learnedAbbrevStats() const {
+        return learnedStats_;
+    }
+
     const BigramModel *bigram() const { return bigram_.get(); }
 
     /// 表情/符号表，启动时读一次；文件缺失时表为空。
@@ -110,6 +144,7 @@ private:
     PinyinOfChar charPinyin_;
     WordIndex wordIndex_;
     AbbrevIndex abbrevIndex_;
+    LearnedAbbrevStats learnedStats_;
     EmojiTable emoji_;
 };
 
