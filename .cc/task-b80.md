@@ -27,8 +27,8 @@ b76 / b77 把 189 条 retype 分成四桶（`docs/verification/b76.md`、`b77.md
   retype_audit_savable audited=143 savable=41 savable_top3=13
   retype_unlocated audited=143 located=41 invalid_keys=3 empty_decode=0 target_missing=99 other=0
   ```
-- 四桶判定 `tools/replay.cpp:1782` `classifyRetype()`：`truncated` 的判据是
-  `isProperPrefix(after, before)`（`:1765` 起 `isProperPrefix`）——`after` 是 `before` 的真前缀。
+- 四桶判定 `tools/replay.cpp:1783` `classifyRetype()`：`truncated` 的判据是
+  `isProperPrefix(after, before)`（`:1777` `isProperPrefix`）——`after` 是 `before` 的真前缀。
 - **跳过名次的就这一行**：`tools/replay.cpp:1954` `if (bucket != RetypeBucket::Truncated) {`。
   本单把 `truncated` 也纳入，但**只在给了新开关时**，默认行为不动。
 - 复用现成入口，不许另写解码器：`retypeRank()` `:1855`（内部 `setLearningEnabled(false)`、
