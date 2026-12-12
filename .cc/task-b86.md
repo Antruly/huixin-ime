@@ -73,6 +73,32 @@ fcitx5 适配层在 `src/fcitx5/`。
 - 词库侧只读入口：`PinyinCore::wordIndex()`（`src/core/pinyin_core.h`，行号以 `grep -n` 为准）与 `charPinyin()`
   （`:113`）。`sc.dict` 是压缩格式，`strings` / 子串匹配一律查不到，别在这上面耗轮次。
 
+- **22.04 的 libime 没有 `candidateFullPinyin(const SentenceResult&)` 重载**，只有下标形式
+  `candidateFullPinyin(size_t)`。本机 libime 1.1.15 两个重载都在，`./scripts/build.sh` 全绿
+  不代表 CI 绿；上一轮 PR #567 就死在这一行：
+
+  ```text
+  src/core/pinyin_core.cpp:1679:59: error: cannot convert 'const value_type'
+    {aka 'const libime::SentenceResult'} to 'size_t' {aka 'long unsigned int'}
+   1679 |   splitPinyin(context_->candidateFullPinyin(originTop[0]))) {
+  note: initializing argument 1 of
+    'std::string libime::PinyinContext::candidateFullPinyin(size_t) const'
+  ```
+
+  用下标：`candidateFullPinyin(0)`（`context_->candidates()[0]` 就是第 0 条，等价）。
+
+- 冷启动口径的基线（本机实跑，`--mode session`，判定改动是否真的生效就看它）：
+
+  ```text
+  $ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
+      --mode session --weights-dir build/m9-weights
+  commits=2792 top1=0.787 top3=0.904 mrr=0.854 avg_rank=1.367 miss=44
+  --report 行级：2941 行（top1 2209 / <=2 2535 / <0 73）
+  ```
+
+  `ranker_.hasGlobalLookup()` 为真时新分支不触发，`--mode full` / `--holdout 0.2` 的不回归
+  证据对冷启动改动一律无效——这两组数字在改动前后必然相同。
+
 - 全套探针现状：25 个探针 `fail=0`（`huixin-punct-probe 75/75`、`huixin-shuangpin-probe 92/92`、
   `huixin-smartpunct-probe 99/99` 等）。改动后不许新增任何红项。
 
@@ -83,6 +109,9 @@ fcitx5 适配层在 `src/fcitx5/`。
 2. 从判因里挑**一处**能覆盖 ≥3 条的改动落地（只在 `src/` 里改一处分支或一个门槛常量）。
    不许按具体键串写特判，也不许往 `data/typos.tsv` 塞这七条。
 3. 改完把七条的 `huixin-probe` / `--miss-audit` 输出重贴一遍，逐条对验收表打勾。
+4. 改动只在冷启动生效时，必须用 `--mode session --report` 与主线逐行比（`--report-diff` +
+   `awk` 比第 6 列 `session_rank`），贴 `a_top1/a_top3/b_top1/b_top3` 与 `worse/better`
+   绝对条数。只贴 `--mode full` / `--holdout` 的「零差异」按未验证处理。
 
 ## 不许
 
@@ -131,9 +160,39 @@ fcitx5 适配层在 `src/fcitx5/`。
 | 1 | 七条每条都有判因行（路、丢的层、代码位置） | 7/7 |
 | 2 | 冷启动候选前 10 里出现目标的条数（`huixin-probe --keys <串>`） | ≥3 |
 | 3 | 剩下 4 条给出判死理由（词库无此词 / 切分不可达），带原始输出 | 4/4 |
-| 4 | full `--report` 第 7 列绝对数 | `rank0 ≥ 2784`、`<=2 ≥ 2833`、`<0 ≤ 31` |
-| 5 | holdout `--report` 绝对数 | `rank0 ≥ 512`、`<=2 ≥ 545` |
-| 6 | 逐行 worse（main 上 ≤3 的事件改动后仍 ≤3） | 0 条 |
-| 7 | `avg_rank`（full / holdout） | ≤ 0.131 / ≤ 0.538 |
-| 8 | `huixin-perf-probe --repeat 3` 最差一轮 p99（机器空闲） | ≤ 8.00 ms |
-| 9 | 全套探针 | 新增红项 0 |
+| 4 | 冷启动口径 `--mode session --report` 逐行比主线 | `worse=0`、绝对 `top1 ≥ 2209`、`top3 ≥ 2535` |
+| 5 | 常用词不许换名额：`jiek → 接口`、`jdie → 间谍`、`haiy → 还有`、`jru → 进入`、`muq → 目前`、`diaoy → 调研`、`nihais → 你还是` 的首条/名次 | 与主线相同 |
+| 6 | full `--report` 第 7 列绝对数（补充项：该模式不触发冷启动分支，必与主线同） | `rank0 ≥ 2784`、`<=2 ≥ 2833`、`<0 ≤ 31` |
+| 7 | holdout `--report` 绝对数（同上，补充项） | `rank0 ≥ 512`、`<=2 ≥ 545` |
+| 8 | `avg_rank`（full / holdout / 冷启动 session） | ≤ 0.131 / ≤ 0.538 / ≤ 1.367 |
+| 9 | `huixin-perf-probe --repeat 3` 最差一轮 p99（机器空闲，`uptime` load < 2） | ≤ 8.00 ms |
+| 10 | 全套探针 | 新增红项 0 |
+| 11 | CI `build (ubuntu-22.04)` | 绿（libime 接口用 22.04 有的形式） |
+
+## 审查意见（第 2 轮，PR #567 打回）
+
+PR #567（`e9a0eac`）本机构建通过、全套探针 `fail=0`、七条里 3 条进了前 10
+（`即可@1`、`记得@0`、`量级@6`），但两处硬伤：
+
+1. **CI `build (ubuntu-22.04)` 编译失败**（`candidateFullPinyin(originTop[0])`，见上一节）。
+2. **冷启动整体倒退**。改动被 `!ranker_.hasGlobalLookup()` 门住，只在冷启动生效；
+   文档 §3.5 却用 `--mode full` / `--holdout 0.2` 证明「零差异」，而这两个模式该分支不触发。
+   按真正生效的口径复跑（主线与分支各自全新构建）：
+
+   ```text
+   main   : commits=2792 top1=0.787 top3=0.904 avg_rank=1.367 miss=44
+   branch : commits=2795 top1=0.737 top3=0.854 avg_rank=1.949 miss=41
+   --report-diff --col session_rank: a_top1=2209 a_top3=2535 / b_top1=2073 b_top3=2398
+   moved_out_of_top3=139 moved=169；逐行 worse=167 better=0
+   ```
+
+   三条目标是靠「换位抢首条」换来的：`jiek` 的「接口」0→10、`jdie` 的「间谍」0→10，
+   另有 `haiy → 还有` 0→8、`jru → 进入` 0→8、`muq → 目前` 0→8、`diaoy → 调研` 0→7、
+   `nihais → 你还是` 0→6。
+
+下一轮只改触发面、不改方向：
+
+- 换位只在「换位串正好把键吃完（音节数 × 音节长度对齐、无剩余字母）、原串首条至少丢掉
+  2 个字母」时生效；`haiy / jru / muq / diaoy / nihais` 五条必须与主线同名次。
+- 七条目标 ≥3 条进前 10 仍要达到，但不许再牺牲 `接口`、`间谍` 的第 1。
+- 冷启动口径逐行 `worse=0` 是硬线；p99 等机器空载再测。
