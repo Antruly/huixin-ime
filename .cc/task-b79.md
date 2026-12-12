@@ -1,83 +1,100 @@
-# 任务：retype 目标缺失 99 条按词库归因分桶，挑可救桶落地（b79，Closes #496）
+# 任务：retype 目标缺失 99 条归因分桶——只落表与只读查询（b79 第 2 轮）
+
+closes: no
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
 ## 背景
 
-b76 / b77 把 189 条 retype 判完（`docs/verification/b76.md`、`b77.md` 已合）：`audited=143`，
-其中 `savable=41`、`savable_top3=13`，而 **`target_missing=99`** 占了绝大多数——串能解出候选表，
-目标文本却不在表里。这是词典 / 生成缺口，排序改动救不了它。本单先把这 99 条按「目标词在哪儿」
-归因分桶，再挑最大可救桶落地一处通用召回改动。
+第 1 轮 12:13 起跑，用满 45 分钟墙钟（`scripts/supervisor.sh:94` 的 `timeout 2700`）：
+日志 `.cc/logs/cc-task-b79.md-1212130117.log` 里 309 条 assistant 消息，工具调用只有 `Bash`×192，
+`Edit` / `Write` 各 0 次；`src/` 零改动，`docs/verification/b79.md` 没建，工作区干净，
+supervisor 按「未产出改动」出队（`.cc/failed.txt` 末行）。
+
+根因是单子太大：99 条判因和「落地一处召回改动」塞在同一个 45 分钟窗口里。第 2 轮拆开——
+**只交判因表和一个只读词库查询模式，不改 `src/`、不动 `VERSION`**。本轮 `located` 仍是 41，
+issue 本轮不关闭（`closes: no`，等下一轮按 §5 的方案落地代码后再关）。
 
 ## 已核实事实
 
-- 语料只读：`~/.local/share/qingjian/records/input-log.jsonl`（1028710 字节，mtime 2026-12-10 23:13）。
-- 基线（b77 合入后 main，本轮以开工时实跑为准，先跑一遍拿 `located0`）：
+- 语料只读：`~/.local/share/qingjian/records/input-log.jsonl`（判因只需跑审计命令，不要另写日志解析器）。
+- 汇总基线（本轮实测，退出码 0）：
   ```text
-  $ ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
-      --retype-audit --retype-unlocated | tail -3
   retype_audit total=189 truncated=46 extended=8 typo=17 redo=118
   retype_audit_savable audited=143 savable=41 savable_top3=13
   retype_unlocated audited=143 located=41 invalid_keys=3 empty_decode=0 target_missing=99 other=0
   ```
-- 明细行格式（制表符分隔）：`retype_unlocated_line\tbucket=<桶>\treason=target_missing\tkeys=<串>`，
-  共 99 行；`bucket` 取 `extended` / `typo` / `redo` 三值。
-- 判因入口 `tools/replay.cpp:1824` `probeRetype()`（`:1835` `setLearningEnabled(false)`），
-  汇总在 `:1913` `runRetypeAudit()`；本单**只读**这两处，不改口径。
-- 词典建表 `src/pinyin_core.cpp:380` `buildDictionaries()`（`:1061` 调用），
-  宽解 `:1499` `wideDecoded()`，切分组 `:2103` `appendSegmentCandidates()`，
-  学习词插入位 `src/session_rank.cpp:752` `learnedInsertPosition()`（`pinyin_core.cpp:1849` 调用）。
-- 完整排序指标（b78 任务单实测，本单开工时重跑核对：`--mode full --weights-dir build/m9-weights`）：
-  `commits=2832 top1=0.978 top3=0.995 avg_rank=0.132 miss=4`（`miss_parse=1 miss_dict=3`），
-  holdout 0.2：`commits=558 top1=0.884 top3=0.943 avg_rank=0.701 miss=3`。
-- `VERSION` 开工时以 `origin/main` 为准（b78 合入前是 `0.2.50`）：动 `src/` 就按当时值 +1 第三位。
+- **目标文本不用猜，`retype` 明细里就有**。字段顺序（制表符分隔）：
+  `1=retype 2=bucket= 3=before= 4=after= 5=of= 6=keys= 7=text= 8=rank=`，例：
+  ```text
+  retype	bucket=redo	before=tub	after=tup	of=53	keys=tup	text=图片	rank=-1
+  retype_unlocated_line	bucket=redo	before=tub	reason=target_missing	keys=tup
+  ```
+  99 条 `retype_unlocated_line ... reason=target_missing` 与 `retype` 明细按 `(bucket, before, keys)`
+  一对一 join，**99 条全部取得到 `text`，无空值**（本轮已验证）。
+- 目标长度分布：1 字 5 条、2 字 83、3 字 8、4 字 2、7 字 1。98 条落在下面两张词库表的覆盖范围内；
+  7 字那条是拉丁字母串（`waijian`），词库表不覆盖。
+- 桶分布见 `docs/verification/b77.md` §2：`target_missing` 里 `extended=2 typo=12 redo=85`。
+- 词库成员查询的现成数据（`src/` 里已有，只读调用，不必碰 libime 的 trie）：
+  `PinyinCore::wordIndex()`（`src/pinyin_core.h:116`，值类型 `WordIndex = unordered_map<首字, vector<WordForm>>`，
+  `pinyin_core.h:41`，`WordForm{text, pinyin}`）；单字读音表 `PinyinCore::charPinyin()`（`pinyin_core.h:113`）。
+  两张表都由 `buildDictionaries()`（`src/pinyin_core.cpp:380`）从 `PinyinDictionary::SystemDict` 的 trie 建，
+  只收单字（`:416`）与 2–4 字词（`:439`），5 字以上不入表。
+- `tools/probe.cpp` 现在只有 `--keys` / `--cases` 两个模式：`main()` 里 `argc != 3` 直接拒，`usage()`
+  在文件末尾，`runKeys(core, arg)` 已经拿得到 `core.charPinyin()` 与 `core.wordIndex()`。
+- `VERSION` 在 `origin/main`（`48a5aa8`）是 `0.2.50`。本单只动 `tools/` 与 `docs/`，
+  **不要改 `VERSION`**（`version-bump` 只查 `src/`、`data/`、图标 PNG、`CMakeLists.txt`）。
 
 ## 要做
 
-1. 99 条 `target_missing` 归因分桶，一次一条不许合并行，四列：
-   `keys` / 目标文本（同串 `--keys` 里能对上的那条 commit 文本） / 归因桶 / 依据。
-   归因桶固定三类：
-   - `dict_present`：目标词在系统词典里（`libime_pinyin` 词典或 `data/` 词表命中），
-     但 `./build/huixin-probe --keys <keys>` 的候选表里没有；依据写「在词典、候选表缺」。
-   - `user_only`：目标只在用户学习表（`build/m9-weights/learning/weights.tsv` 或
-     `~/.local/share/huixin/learning/` 里有该 `keys → 文本`），系统词典没有。
-   - `outside`：两边都没有（词库外 / 新词）；依据写清查过哪几个词表。
-2. 挑条目最多且有救的那一桶（优先 `dict_present`），落地**一处**通用改动让它进候选表，
-   回归必须走末尾追加通道或已有前置规则，不许按具体键串 / 汉字 / 词特判。
-3. 改动前后各跑一次 `--retype-audit --retype-unlocated`，给出 `target_missing` 与 `located`
-   的变化，以及新落位条目各自的 `--keys` 名次（谁进前 5、谁只离开 -1）。
+1. 给 `tools/probe.cpp` 加**只读**模式 `--dict-lookup <词>[,<词>...]`，一个词一行：
+   `word=<词>\tsingle=<0|1>\tforms=<n>\tpinyin=<读法,逗号分隔>`。
+   单字查 `core.charPinyin()`；多字取 `core.wordIndex()` 里首字桶中 `form.text == 词` 的条目。
+   不改 `--keys` / `--cases` 的输出行与退出码，不新增源文件，不加第三方依赖。
+2. 生成 99 行表写进 `docs/verification/b79.md` §2，列：
+   `序号 / bucket / before / keys / text / 词长 / 词库成员(是/否) / forms 条数 / 学习表命中(是/否) / 归因桶`。
+   归因桶三值，先命中先算：
+   - `user_only`：学习表命中（`grep -F -n` 查 `build/m9-weights/learning/weights.tsv` 与
+     `~/.local/share/huixin/learning/*.tsv`），依据列写文件名与行号；目录或文件不存在就写「无该文件」。
+   - `dict_present`：词库成员=是、候选表（`--keys <keys>`）里没有该词；依据写 `forms` 条数与读法。
+   - `outside`：词库与学习表都没有；依据写查过哪几张表。目标含 ASCII 字母/数字的（如 `apk`、`waijian`）
+     一律 `outside`，依据写 `non_cjk`，并在 §4 单列计数。
+3. 三个桶的计数写进 §2 表头（相加必须等于 99）；挑条目最多且能用通用规则救的桶，在 §5 写
+   「拟落地改动」：一句机制 + 改哪一处（文件:函数）+ 点名的 4 条事件
+   （`before` / `keys` / `text` / 现在 `--keys <keys>` 的名次）。**只写方案，不改 `src/`。**
 
 ## 不许
 
+- 不改 `src/`、`data/`、`tests/`、`VERSION`、`build/m9-weights/`、`.github/`。
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
-- 不改 `tools/replay.cpp` 的输出格式与口径，不改 `tests/`、`.github/`、`build/m9-weights/`。
-- 不为具体串、字、词加条件分支；不按 `after` 反查日志或词典凑名次。
-- 不许让 full / holdout 任何一项绝对条数倒退（`full_rank==0`、`<=2` 各少 1 条即判否），
-  逐行 `worse` 必须为 0；`avg_rank` 不许升高。
+- **不许在 `/tmp` 写模拟器、自造评测程序或自造计数**：判据只认 `./build/huixin-replay`
+  与 `./build/huixin-probe` 的原始输出。第 1 轮的 45 分钟就是这样烧掉的（192 次 Bash、0 次写文件）。
+- 只允许用 shell / `awk` 单行循环把 `--dict-lookup` 的真实输出拼进文档，不许另写评测脚本。
+- 不许合并行、不许少行：表必须 99 行；某行取不到 `text` 就写进 §4 并计数，不许静默跳过。
 - 文档、注释、提交信息里不出现代理 / IDE 工具名。
 
 ## 交付物
 
-- `src/` 一处改动 + `VERSION` 第三位 +1。
-- `docs/verification/b79.md`，五节齐全，`## 3. 原始输出`（PR 正文自动摘这一节）至少包含：
-  - 改动前后 `--retype-audit --retype-unlocated | tail -3` 的两组三行汇总，退出码；
-  - 99 行分桶表所在的 §2，以及每桶条数与依据；
-  - 新落位条目的 `./build/huixin-probe --keys <keys>` 前后 `名次` 对照（进前 5 的单列）；
-  - `... --mode full --weights-dir build/m9-weights` 的 `commits=` / `miss_*` 行；
-  - `... --mode full --weights-dir build/m9-weights --holdout 0.2` 的 `commits=` 行；
-  - `--report` 两份 tsv 的逐行 `full_rank` 比对（`worse` 条数、位移清单）；
-  - `./build/huixin-session-probe --cases tests/session/cases.tsv` 与
-    `./build/huixin-probe --cases tests/correction/cases.tsv` 的汇总行；
-  - `./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3` 三轮与 `worst_p99`
-    （机器忙时与 main 同机成对量，两列并排）；
-  - `./scripts/build.sh` 末尾 8 行、`./scripts/build.sh --deb` 产物名、`./scripts/check-deb.sh` 汇总行。
-- `## 4. 结论` 逐条核对验收点，每项「是 / 否」并指向 §3 的具体行。
-- `## 5. 没做到的事` 写清词库外那批为什么救不了（带 grep 与 `--keys` 原始输出）。
+- `tools/probe.cpp` 的 `--dict-lookup` 模式（只读，`--keys` / `--cases` 行为不变）。
+- `docs/verification/b79.md`，五节：`1 口径` / `2 99 行归因表（含桶计数）` / `3 原始输出` /
+  `4 取不到目标与 non_cjk 的条目` / `5 拟落地改动 + 结论`。
+  `## 3. 原始输出`（PR 正文自动摘这一节）至少包含：
+  - `--retype-audit --retype-unlocated | tail -3` 的三行与退出码；
+  - `--dict-lookup` 的一条真实样例输出（≥5 个词）；
+  - 三个桶的 `grep -c` 计数，以及 `wc -l` 与 99 对齐；
+  - §2 表的生成命令（可复制复跑）；
+  - `./build/huixin-probe --keys wrzs` 与 `./build/huixin-probe --cases tests/correction/cases.tsv`
+    的汇总行（证明原模式没被改坏）；
+  - `./scripts/build.sh` 末尾 8 行。
+- `## 5` 的结论逐条回答：表是否 99 行、三桶计数、最大桶是哪个、拟改一处的位置。
+- **不改 `VERSION`，不在 `docs/verification/` 之外新增文档。**
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
 ## 预算
 
-最多 14 轮，构建最多 3 次。第 4 轮前必须落下 99 行分桶表；到第 12 轮
-`located` 仍 < `located0 + 4` 或任何一项 full / holdout 倒退没修回来，就只交判死文档
-（写清卡在哪一桶、哪一行），不要继续试。
+墙钟 45 分钟（`scripts/supervisor.sh:94` 的 `timeout 2700`），构建最多 3 次。
+硬节奏：**前 10 分钟** `docs/verification/b79.md` 五节骨架 + §1 口径落盘（先有文件，后补内容）；
+**前 25 分钟** `--dict-lookup` 编译通过并打出第一条真实输出，桶计数进 §2 表头；
+**前 40 分钟** 99 行表填满、§5 方案落盘。到第 40 分钟表还填不满，就把已填行数与卡住的那一类写进 §4
+交判死文档，不要继续试。
