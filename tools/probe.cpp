@@ -5,8 +5,8 @@
 //   --dict-lookup <词,...> 只读查词库成员，一个词一行
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 
-#include "../src/correction.h"
-#include "../src/pinyin_core.h"
+#include "core/correction.h"
+#include "core/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
 

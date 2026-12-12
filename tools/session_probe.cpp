@@ -17,8 +17,8 @@
 // enter 模拟回车原样上屏。expect-commit 比对本用例累计上屏的文本，
 // expect-buffer 比对当前原始按键缓冲。
 
-#include "../src/pinyin_core.h"
-#include "../src/session_rank.h"
+#include "core/pinyin_core.h"
+#include "core/session_rank.h"
 
 #include <fcitx-utils/log.h>
 

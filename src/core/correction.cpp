@@ -1,5 +1,7 @@
 #include "correction.h"
 
+#include "platform.h"
+
 #include <libime/pinyin/pinyindata.h>
 
 #include <algorithm>
@@ -116,16 +118,6 @@ void loadTypoFile(const std::string &path,
             typos[from] = to;
         }
     }
-}
-
-std::string dataHome() {
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        return xdg;
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/.local/share";
-    }
-    return {};
 }
 
 /// 一个音节与按键片段之间允许的最大编辑距离。漏元音、多打字母、
@@ -521,11 +513,11 @@ std::string defaultSystemTyposPath() {
 }
 
 std::string defaultUserTyposPath() {
-    const std::string base = dataHome();
+    const std::string base = platform::dataDir();
     if (base.empty()) {
         return {};
     }
-    return base + "/huixin/learning/typos.tsv";
+    return base + "/learning/typos.tsv";
 }
 
 } // namespace huixin

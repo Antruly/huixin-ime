@@ -3,8 +3,8 @@
 // 探针自己造的临时文件只用于坏行与缺文件两项。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用（会话部分跑不了）。
 
-#include "../src/emoji_table.h"
-#include "../src/pinyin_core.h"
+#include "core/emoji_table.h"
+#include "core/pinyin_core.h"
 
 #include <unistd.h>
 

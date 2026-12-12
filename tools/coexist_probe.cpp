@@ -5,7 +5,7 @@
 // 无外部改动时两次刷盘字节不变。
 // 退出码：0 全过，1 有失败，3 数据目录写不进去。
 
-#include "../src/global_learner.h"
+#include "core/global_learner.h"
 
 #include <chrono>
 #include <cmath>

@@ -1,6 +1,7 @@
 #include "global_learner.h"
 
 #include "pinyin_core.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -136,18 +137,13 @@ double suppressedWeight(double w, std::chrono::system_clock::time_point at,
 } // namespace
 
 bool GlobalLearner::enabledFromEnv() {
-    const char *value = std::getenv("HUIXIN_LEARN");
-    return value && std::strcmp(value, "1") == 0;
+    return platform::envFlag("HUIXIN_LEARN");
 }
 
 LearnConfig GlobalLearner::configFromEnv() {
     LearnConfig config;
     config.enabled = enabledFromEnv();
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        config.dir = std::string(xdg) + "/huixin";
-    } else if (const char *home = std::getenv("HOME"); home && *home) {
-        config.dir = std::string(home) + "/.local/share/huixin";
-    }
+    config.dir = platform::dataDir();
     return config;
 }
 
