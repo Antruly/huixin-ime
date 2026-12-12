@@ -1714,7 +1714,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 分块时第二个修正串的头一条要排在首串五条之后，目标明明排在
         // 第二串第 1 条，名次却被压到第 6。轮转让各串的同名次并列，
         // 串内次序原样保留；不挑串、不看字，任何串走同一条。
-        std::vector<std::vector<Candidate>> variantCands;
+        // 串与串之间按首条候选的句子分排先后：首条分高的串更贴原意，
+        // 轮转时先给它名额。只比串的首条分，不看键、不看字。
+        struct VariantBlock {
+            std::vector<Candidate> candidates;
+            double topScore = 0.0;
+        };
+        std::vector<VariantBlock> variantCands;
         variantCands.reserve(variants_.size());
         for (const auto &variant : variants_) {
             std::vector<Candidate> decoded;
@@ -1728,10 +1734,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 correctionTop = topScore;
                 hasCorrectionTop = true;
             }
-            variantCands.push_back(std::move(decoded));
+            variantCands.push_back({std::move(decoded), topScore});
         }
+        std::stable_sort(variantCands.begin(), variantCands.end(),
+                         [](const VariantBlock &a, const VariantBlock &b) {
+                             return a.topScore > b.topScore;
+                         });
         for (std::size_t rank = 0; rank < kPerVariantCandidates; ++rank) {
-            for (auto &decoded : variantCands) {
+            for (auto &block : variantCands) {
+                auto &decoded = block.candidates;
                 if (rank >= decoded.size()) {
                     continue;
                 }
