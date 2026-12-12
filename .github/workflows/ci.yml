@@ -68,6 +68,8 @@ jobs:
           if git grep -nP '\t' -- '*.cpp' '*.h'; then
             echo "::error::源码使用制表符，请用 4 空格"; exit 1
           fi
+      - name: core 纯度
+        run: scripts/check-core-purity.sh
       - name: docs 路径脱敏
         run: |
           hits=$(git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs || true)

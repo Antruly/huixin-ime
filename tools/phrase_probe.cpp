@@ -4,8 +4,8 @@
 // 逐项打印固定前缀的行与 PASS / FAIL，末行汇总。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用（会话部分跑不了）。
 
-#include "../src/phrase_table.h"
-#include "../src/pinyin_core.h"
+#include "core/phrase_table.h"
+#include "core/pinyin_core.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/log.h>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include <fcitx-utils/key.h>
+#include "key.h"
 
 #include <chrono>
 #include <cstddef>
@@ -54,7 +54,7 @@ void appendTail(std::string &tail, std::string_view text);
 /// 除 Shift / CapsLock / NumLock 外无修饰键），就把这个字符追加进尾巴并
 /// 返回 true。`/`、`&`、`=` 这类不进拼音的键靠它进尾巴，URL 的 `://`
 /// 才拼得起来；`:` 是 Shift + `;` 打出来的，Shift 不算修饰。
-bool appendTailKey(std::string &tail, const fcitx::Key &key);
+bool appendTailKey(std::string &tail, const Key &key);
 
 /// 一次标点键的转换结果。
 struct PunctuationHit {
@@ -66,7 +66,7 @@ struct PunctuationHit {
 
 /// 半角键 → 全角标点。只认没有 Shift / Ctrl / Alt 的十个键；
 /// 其余一律返回空。
-std::optional<std::string> mapPunctuation(const fcitx::Key &key);
+std::optional<std::string> mapPunctuation(const Key &key);
 
 /// 情境标点用的上文。previous 只放已上屏的文本尾巴；
 /// 还没上屏的拼音缓冲不参与判定。
@@ -84,7 +84,7 @@ struct PunctuationContext {
 
 /// keyEvent 用的完整判定：映射 + 是否先提交候选。
 /// composing 为缓冲非空。不认识的键、带修饰键的键返回空。
-std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
+std::optional<PunctuationHit> punctuationForKey(const Key &key,
                                                 bool composing);
 
 /// 带情境的判定。smart 打开时先看 codeLine：整行可见文本都是 ASCII
@@ -92,13 +92,13 @@ std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
 /// 没有可见行（拿不到 surroundingText）才退化为按 previous 的尾巴判。
 /// preferFullWidth（RestoreLevel 不是 None）优先于以上所有。
 std::optional<PunctuationHit>
-punctuationForKey(const fcitx::Key &key, bool composing,
+punctuationForKey(const Key &key, bool composing,
                   const PunctuationContext &context);
 
 /// 这一键在上文里属于哪个半角场景，形如 `digit:.`、`letter:;`、
 /// `url::`、`term::`。空串表示没有场景，一律走全角。
 /// 调用方交给 notePunctuationDelete() 按场景记还原。
-std::string punctuationScenario(const fcitx::Key &key,
+std::string punctuationScenario(const Key &key,
                                 std::string_view previous);
 
 } // namespace huixin

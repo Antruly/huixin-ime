@@ -3,10 +3,10 @@
 // reload 只调外部命令，不在自检里执行。
 // 退出码：0 成功，1 取值或 IO 失败，2 用法错误，4 learn drop 找不到条目。
 
-#include "../src/config.h"
-#include "../src/global_learner.h"
-#include "../src/phrase_table.h"
-#include "../src/pinyin_core.h"
+#include "core/config.h"
+#include "core/global_learner.h"
+#include "core/phrase_table.h"
+#include "core/pinyin_core.h"
 #include "config_keys.h"
 #include "import_core.h"
 

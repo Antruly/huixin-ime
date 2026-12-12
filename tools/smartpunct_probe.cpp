@@ -1,5 +1,5 @@
 // huixin-smartpunct-probe：情境标点的离线断言。
-// 只构造 fcitx::Key 与内存里的上文，不接输入法、不读文件。
+// 只构造 core 的 Key 与内存里的上文，不接输入法、不读文件。
 // 输出固定前缀，便于 grep：
 //   smart: prev=3 key=. out=. ok=1
 //   smart: digit=3 key=: out=: ok=1
@@ -8,11 +8,8 @@
 //   smart: off prev=3 key=. out=。 ok=1
 // 末行 total=<n> pass=<n> fail=<n>。
 
-#include "../src/config.h"
-#include "../src/punctuation.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
+#include "core/config.h"
+#include "core/punctuation.h"
 
 #include <chrono>
 #include <cstdio>
@@ -43,14 +40,14 @@ struct Session {
     std::chrono::steady_clock::time_point now =
         std::chrono::steady_clock::now();
 
-    std::string scenario(const fcitx::Key &key, std::string_view previous) const {
+    std::string scenario(const huixin::Key &key, std::string_view previous) const {
         return smart ? huixin::punctuationScenario(key, previous)
                      : std::string();
     }
 
     /// 退格删掉刚上屏的标点。halfWidth 表示删的是半角标点。
     /// 判定层只认「删的是不是全角」，所以这里取反传进去。
-    void backspace(const fcitx::Key &key, std::string_view previous,
+    void backspace(const huixin::Key &key, std::string_view previous,
                    bool halfWidth = true) {
         huixin::notePunctuationDelete(marks, scenario(key, previous),
                                       !halfWidth, now);
@@ -64,7 +61,7 @@ struct Session {
         huixin::notePunctuationDelete(marks, name, !halfWidth, now);
     }
 
-    std::string press(const fcitx::Key &key, std::string_view previous) {
+    std::string press(const huixin::Key &key, std::string_view previous) {
         huixin::PunctuationContext context;
         context.previous = previous;
         context.smart = smart;
@@ -77,7 +74,7 @@ struct Session {
     }
 
     /// surroundingText 可见行版的按键：行级代码判定走这条。
-    std::string pressLine(const fcitx::Key &key, std::string_view previous,
+    std::string pressLine(const huixin::Key &key, std::string_view previous,
                           std::string_view line, bool hasLine = true) {
         huixin::PunctuationContext context;
         context.previous = previous;
@@ -91,20 +88,20 @@ struct Session {
 
 struct KeyName {
     const char *name;
-    fcitx::KeySym sym;
+    huixin::KeySym sym;
 };
 
 constexpr KeyName kKeys[] = {
-    {".", FcitxKey_period},
-    {",", FcitxKey_comma},
-    {";", FcitxKey_semicolon},
-    {":", FcitxKey_colon},
-    {"?", FcitxKey_question},
-    {"!", FcitxKey_exclam},
-    {"(", FcitxKey_parenleft},
+    {".", huixin::kSymPeriod},
+    {",", huixin::kSymComma},
+    {";", huixin::kSymSemicolon},
+    {":", huixin::kSymColon},
+    {"?", huixin::kSymQuestion},
+    {"!", huixin::kSymExclam},
+    {"(", huixin::kSymParenLeft},
 };
 
-fcitx::KeySym symOf(std::string_view name) {
+huixin::KeySym symOf(std::string_view name) {
     for (const auto &item : kKeys) {
         if (name == item.name) {
             return item.sym;
@@ -114,17 +111,17 @@ fcitx::KeySym symOf(std::string_view name) {
     if (name.size() == 1) {
         const unsigned char ch = static_cast<unsigned char>(name[0]);
         if (ch >= 0x21 && ch <= 0x7e) {
-            return static_cast<fcitx::KeySym>(ch);
+            return static_cast<huixin::KeySym>(ch);
         }
     }
-    return FcitxKey_None;
+    return huixin::kSymNone;
 }
 
 /// 一次断言：给上文与键，要得到的输出。
 void expect(const std::string &label, std::string_view previous,
             std::string_view keyName, std::string_view want,
             Session &session) {
-    const fcitx::Key key(symOf(keyName));
+    const huixin::Key key(symOf(keyName));
     const std::string out = session.press(key, previous);
     const std::string prefix =
         label.empty() ? std::string() : " " + label;
@@ -137,7 +134,7 @@ void expect(const std::string &label, std::string_view previous,
 /// 和任务单里的逐条格式一致。
 void expectDigit(std::string_view previous, std::string_view keyName,
                  std::string_view want, Session &session) {
-    const fcitx::Key key(symOf(keyName));
+    const huixin::Key key(symOf(keyName));
     const std::string out = session.press(key, previous);
     report("smart: digit=" + std::string(previous) + " key=" +
                std::string(keyName) + " out=" + out,
@@ -147,7 +144,7 @@ void expectDigit(std::string_view previous, std::string_view keyName,
 /// 场景名断言：看判定落进哪一组，而不是只看输出。
 void expectScenario(std::string_view previous, std::string_view keyName,
                     std::string_view want, Session &session) {
-    const std::string name = session.scenario(fcitx::Key(symOf(keyName)),
+    const std::string name = session.scenario(huixin::Key(symOf(keyName)),
                                               previous);
     report("smart: scenario prev=" + std::string(previous) + " key=" +
                std::string(keyName) + " name=" +
@@ -160,7 +157,7 @@ void expectScenario(std::string_view previous, std::string_view keyName,
 void expectLine(const std::string &prefix, std::string_view line,
                 std::string_view keyName, std::string_view want,
                 Session &session, std::string_view previous = "") {
-    const fcitx::Key key(symOf(keyName));
+    const huixin::Key key(symOf(keyName));
     const std::string out =
         session.pressLine(key, previous, line, !line.empty());
     report(prefix + " line=" + std::string(line) + " key=" +
@@ -171,7 +168,7 @@ void expectLine(const std::string &prefix, std::string_view line,
 } // namespace
 
 int main() {
-    huixin::HuixinConfig config;
+    huixin::CoreConfig config;
     report(std::string("smart: config=default value=") +
                (config.SmartPunctuation.value() ? "true" : "false"),
            config.SmartPunctuation.value());
@@ -275,7 +272,7 @@ int main() {
     // 被删才升到会话级，之后一直全角。
     {
         Session bs;
-        const fcitx::Key dot(symOf("."));
+        const huixin::Key dot(symOf("."));
         const std::string first = bs.press(dot, "3");
         bs.backspace(dot, "3");
         const std::string second = bs.press(dot, "3");
@@ -285,7 +282,7 @@ int main() {
         const std::string third = bs.press(dot, "3");
         report("smart: bs1next prev=3 key=. out=" + third, third == ".");
         // 只影响被删的那个场景：英文分号仍半角。
-        const std::string other = bs.press(fcitx::Key(symOf(";")), "abc");
+        const std::string other = bs.press(huixin::Key(symOf(";")), "abc");
         report("smart: backspaced=1 prev=abc key=; out=" + other,
                other == ";");
     }
@@ -293,7 +290,7 @@ int main() {
         // 同一场景 2 分钟内删掉两次**全角**结果：升到会话级。
         // 删半角只是「我要全角」，不计入升级；删全角才是撤销这次例外。
         Session bs;
-        const fcitx::Key dot(symOf("."));
+        const huixin::Key dot(symOf("."));
         bs.press(dot, "3");
         bs.backspace(dot, "3");
         const std::string once = bs.press(dot, "3");
@@ -313,14 +310,14 @@ int main() {
         const std::string keep = bs.press(dot, "3");
         report("smart: bs2keep prev=3 key=. out=" + keep, keep == "。");
         // 数字场景升级不影响 letter 场景。
-        const std::string letter = bs.press(fcitx::Key(symOf(";")), "abc");
+        const std::string letter = bs.press(huixin::Key(symOf(";")), "abc");
         report("smart: bs2scope prev=abc key=; out=" + letter,
                letter == ";");
     }
     {
         // 超过 2 分钟的退格重新按第一次算，只给一次全角。
         Session bs;
-        const fcitx::Key dot(symOf("."));
+        const huixin::Key dot(symOf("."));
         bs.press(dot, "3");
         bs.backspace(dot, "3");
         const std::string first = bs.press(dot, "3");
@@ -336,9 +333,9 @@ int main() {
     // 全角本来就不记场景；退格删全角不会误伤别的。
     {
         Session plain;
-        const std::string out = plain.press(fcitx::Key(symOf(",")), "中文");
+        const std::string out = plain.press(huixin::Key(symOf(",")), "中文");
         const std::string name =
-            huixin::punctuationScenario(fcitx::Key(symOf(",")), "中文");
+            huixin::punctuationScenario(huixin::Key(symOf(",")), "中文");
         report("smart: prev=中文 key=, scenario=" +
                    (name.empty() ? "<none>" : name) + " out=" + out,
                out == "，" && name.empty());
@@ -350,7 +347,7 @@ int main() {
         context.previous = "3";
         context.smart = true;
         const auto hit = huixin::punctuationForKey(
-            fcitx::Key(FcitxKey_period), true, context);
+            huixin::Key(huixin::kSymPeriod), true, context);
         report(std::string("smart: prev=3 key=. composing=1 out=") +
                    (hit ? hit->text : "<none>") + " commitFirst=" +
                    (hit && hit->commitFirst ? "1" : "0"),
@@ -362,8 +359,8 @@ int main() {
     // 只有 appendTailKey 会把它记下来；两个 `/` 之后尾巴里才出现 `://`。
     const auto feed = [](std::string &tail, std::string_view text) {
         for (const char c : text) {
-            const fcitx::Key key(
-                static_cast<fcitx::KeySym>(static_cast<unsigned char>(c)));
+            const huixin::Key key(
+                static_cast<huixin::KeySym>(static_cast<unsigned char>(c)));
             huixin::appendTailKey(tail, key);
         }
     };
@@ -371,7 +368,7 @@ int main() {
         Session seq;
         std::string tail;
         feed(tail, "http://x");
-        const fcitx::Key dot(symOf("."));
+        const huixin::Key dot(symOf("."));
         const std::string out = seq.press(dot, tail);
         report("smart: chain prev=" + tail + " key=. out=" + out,
                tail == "http://x" && out == ".");
@@ -385,7 +382,7 @@ int main() {
         Session seq;
         std::string tail;
         feed(tail, "https://");
-        const std::string out = seq.press(fcitx::Key(symOf(".")), tail);
+        const std::string out = seq.press(huixin::Key(symOf(".")), tail);
         report("smart: chain prev=" + tail + " key=. out=" + out,
                tail == "https://" && out == ".");
     }
@@ -393,7 +390,7 @@ int main() {
         Session seq;
         std::string tail;
         feed(tail, "https://a");
-        const std::string out = seq.press(fcitx::Key(symOf(":")), tail);
+        const std::string out = seq.press(huixin::Key(symOf(":")), tail);
         report("smart: chain prev=" + tail + " key=: out=" + out,
                tail == "https://a" && out == ":");
     }
@@ -402,17 +399,17 @@ int main() {
     // Ctrl / Alt / Super 与功能键不记。
     {
         std::string tail;
-        const fcitx::Key colonShift(FcitxKey_colon, fcitx::KeyState::Shift);
+        const huixin::Key colonShift(huixin::kSymColon, huixin::KeyState::Shift);
         huixin::appendTailKey(tail, colonShift);
         report("smart: tail key=shift+colon value=" + tail,
                tail == ":");
-        const fcitx::Key slashCtrl(FcitxKey_slash, fcitx::KeyState::Ctrl);
+        const huixin::Key slashCtrl(huixin::kSymSlash, huixin::KeyState::Ctrl);
         huixin::appendTailKey(tail, slashCtrl);
-        const fcitx::Key slashSuper(FcitxKey_slash, fcitx::KeyState::Super);
+        const huixin::Key slashSuper(huixin::kSymSlash, huixin::KeyState::Super);
         huixin::appendTailKey(tail, slashSuper);
-        const fcitx::Key f1(FcitxKey_F1);
+        const huixin::Key f1(static_cast<huixin::KeySym>(0xffbe));
         huixin::appendTailKey(tail, f1);
-        const fcitx::Key space(FcitxKey_space);
+        const huixin::Key space(static_cast<huixin::KeySym>(0x20));
         huixin::appendTailKey(tail, space);
         report("smart: tail modifiers skipped value=" + tail, tail == ":");
     }
@@ -449,11 +446,11 @@ int main() {
     {
         Session plain;
         const std::string out =
-            plain.pressLine(fcitx::Key(symOf(";")), "", "", false);
+            plain.pressLine(huixin::Key(symOf(";")), "", "", false);
         report(std::string("empty: no-surrounding key=; out=") + out,
                out == "；");
         const std::string fallback =
-            plain.pressLine(fcitx::Key(symOf(";")), "abc", "", false);
+            plain.pressLine(huixin::Key(symOf(";")), "abc", "", false);
         report("empty: fallback prev=abc key=; out=" + fallback,
                fallback == ";");
     }
@@ -462,15 +459,15 @@ int main() {
         Session off;
         off.smart = false;
         const std::string out =
-            off.pressLine(fcitx::Key(symOf(";")), "", "int a = f(x");
+            off.pressLine(huixin::Key(symOf(";")), "", "int a = f(x");
         report("off: code key=; out=" + out, out == "；");
     }
 
     // 多段小数与还原可逆。按引擎的顺序走：按键 → 上屏 → 尾巴追加；
     // 退格 → 按按键当时的场景记一次删除 → 尾巴弹掉一个字符。
-    const fcitx::Key dot(symOf("."));
+    const huixin::Key dot(symOf("."));
     const auto pressAppend = [](Session &s, std::string &tail,
-                                    const fcitx::Key &key,
+                                    const huixin::Key &key,
                                     std::string &scenarioOut) {
         scenarioOut = huixin::punctuationScenario(key, tail);
         const std::string out = s.press(key, tail);

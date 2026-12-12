@@ -1,5 +1,7 @@
 #include "actions.h"
 
+#include "core/platform.h"
+
 #include <fcitx-utils/log.h>
 #include <fcitx-utils/keysym.h>
 #include <fcitx/statusarea.h>

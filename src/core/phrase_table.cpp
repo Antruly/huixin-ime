@@ -1,6 +1,6 @@
 #include "phrase_table.h"
 
-#include <sys/stat.h>
+#include "platform.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -30,41 +30,19 @@ std::string_view trim(std::string_view text) {
     return text.substr(begin, end - begin);
 }
 
-/// 一次 stat 的当前值。文件不存在或不是普通文件时 valid 为 false。
-struct FileStat {
-    bool valid = false;
-    std::int64_t mtimeSec = 0;
-    std::int64_t mtimeNsec = 0;
-    std::int64_t size = 0;
-};
+/// 文件状态由宿主给，core 不直接 stat。
+using FileStat = platform::FileStamp;
 
-FileStat statOf(const std::string &path) {
-    FileStat result;
-    struct stat info {};
-    if (path.empty() || ::stat(path.c_str(), &info) != 0) {
-        return result;
-    }
-    if (!S_ISREG(info.st_mode)) {
-        return result;
-    }
-    result.valid = true;
-    result.mtimeSec = static_cast<std::int64_t>(info.st_mtim.tv_sec);
-    result.mtimeNsec = static_cast<std::int64_t>(info.st_mtim.tv_nsec);
-    result.size = static_cast<std::int64_t>(info.st_size);
-    return result;
-}
+FileStat statOf(const std::string &path) { return platform::fileStamp(path); }
 
 } // namespace
 
 std::string defaultPhrasesPath() {
-    const std::string name = "/huixin/phrases.txt";
-    if (const char *xdg = std::getenv("XDG_CONFIG_HOME"); xdg && *xdg) {
-        return std::string(xdg) + name;
+    const std::string base = platform::configDir();
+    if (base.empty()) {
+        return {};
     }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/.config" + name;
-    }
-    return {};
+    return base + "/phrases.txt";
 }
 
 PhraseTable::PhraseTable(std::string path) : path_(std::move(path)) {

@@ -10,9 +10,9 @@
 // 只读词库、清单与给定权重表，不读写用户数据目录。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用 / 参数不对。
 
-#include "../src/global_learner.h"
-#include "../src/pinyin_core.h"
-#include "../src/session_rank.h"
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
+#include "core/session_rank.h"
 
 #include <fcitx-utils/log.h>
 

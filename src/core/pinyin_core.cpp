@@ -1,6 +1,8 @@
 #include "pinyin_core.h"
 
-#include <fcitx-utils/log.h>
+#include "platform.h"
+#include "system_data.h"
+
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
 #include <libime/core/userlanguagemodel.h>
@@ -25,6 +27,8 @@
 #include <functional>
 #include <iterator>
 #include <memory>
+#include <source_location>
+#include <sstream>
 #include <system_error>
 #include <unordered_map>
 #include <unordered_set>
@@ -34,21 +38,14 @@ namespace huixin {
 
 namespace {
 
-/// 系统拼音词库的常见位置。前两条是仓库约定的顺序，后两条是
-/// Ubuntu/Debian 实际安装名，兜底用。
-const char *const kDictPaths[] = {
-    "/usr/share/fcitx5/pinyin/dictionaries/pinyin.dict",
-    "/usr/share/libime/pinyin.dict",
-    "/usr/share/fcitx5/pinyin/dictionaries/sc.dict",
-    "/usr/share/libime/sc.dict",
-};
-
-/// 语言模型的位置。最后一条是 Debian 系 libime-data 的实际目录。
-const char *const kModelPaths[] = {
-    "/usr/share/fcitx5/pinyin/dictionaries/zh_CN.lm",
-    "/usr/share/libime/zh_CN.lm",
-    "/usr/lib/x86_64-linux-gnu/libime/zh_CN.lm",
-};
+/// 拼一条日志。where 由调用点显式传入，日志里保留 core 的源文件名与行号。
+template <typename... Args>
+void logLine(std::source_location where, platform::LogLevel level,
+             const Args &...args) {
+    std::ostringstream out;
+    (out << ... << args);
+    platform::appendLog(out.str(), level, where);
+}
 
 /// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
@@ -290,23 +287,12 @@ constexpr double kPromoteMinSiblingWeight = 0.0025;
 /// 拼装、重打、撤回一档：强信号一次约 0.3，取 0.05 留出衰减余量。
 constexpr double kPromoteMinStrongWeight = 0.04;
 
-std::string firstExisting(const char *const *paths, std::size_t count) {
+std::string firstExisting(const std::vector<std::string> &paths) {
     std::error_code ec;
-    for (std::size_t i = 0; i < count; ++i) {
-        if (std::filesystem::is_regular_file(paths[i], ec)) {
-            return paths[i];
+    for (const auto &path : paths) {
+        if (std::filesystem::is_regular_file(path, ec)) {
+            return path;
         }
-    }
-    return {};
-}
-
-/// 数据根目录，与 huixin-import 的 --to 缺省一致。
-std::string dataHome() {
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        return std::string(xdg) + "/huixin";
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return std::string(home) + "/.local/share/huixin";
     }
     return {};
 }
@@ -1064,15 +1050,13 @@ bool hasSystemAbbrev(const AbbrevIndex *index, std::string_view key) {
 }
 
 PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
-    const auto dictPath =
-        firstExisting(kDictPaths, std::size(kDictPaths));
+    const auto dictPath = firstExisting(platform::systemDictionaryPaths());
     if (dictPath.empty()) {
-        FCITX_WARN() << "找不到拼音词库，拼音输入退化为无候选";
+        logLine(std::source_location::current(), platform::LogLevel::Warn, "找不到拼音词库，拼音输入退化为无候选");
         return;
     }
 
-    const auto modelPath =
-        firstExisting(kModelPaths, std::size(kModelPaths));
+    const auto modelPath = firstExisting(platform::systemModelPaths());
 
     try {
         auto dict = std::make_unique<libime::PinyinDictionary>();
@@ -1092,10 +1076,10 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
 
         ime_ = std::make_shared<libime::PinyinIME>(std::move(dict),
                                                    std::move(model));
-        FCITX_INFO() << "拼音词库: " << dictPath << " 语言模型: "
-                     << (modelPath.empty() ? "libime 默认" : modelPath);
+        logLine(std::source_location::current(), platform::LogLevel::Info, "拼音词库: ", dictPath, " 语言模型: ",
+                (modelPath.empty() ? "libime 默认" : modelPath));
     } catch (const std::exception &e) {
-        FCITX_WARN() << "拼音资源加载失败，退化为无候选: " << e.what();
+        logLine(std::source_location::current(), platform::LogLevel::Warn, "拼音资源加载失败，退化为无候选: ", e.what());
         ime_.reset();
     }
     // 单字读音表与词形表在构造时建好，上下文补词只查内存。
@@ -1111,34 +1095,33 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
             (void)key;
             abbrevForms += forms.size();
         }
-        FCITX_INFO() << "单字读音表: " << charPinyin_.size() << " 字，词形 "
-                     << words << " 条，简拼索引 " << abbrevIndex_.size()
-                     << " 键 / " << abbrevForms << " 条";
+        logLine(std::source_location::current(), platform::LogLevel::Info, "单字读音表: ", charPinyin_.size(), " 字，词形 ", words,
+                " 条，简拼索引 ", abbrevIndex_.size(), " 键 / ", abbrevForms,
+                " 条");
     }
     loadBigram();
     // 学习权重并进简拼表：与 ngram 同一个根、同一个时机，只在这里读盘。
     loadLearnedAbbrev();
-    FCITX_INFO() << "简拼学习表: 权重 " << learnedStats_.rows << " 条 / 目标 "
-                 << learnedStats_.targets << " 个，入表 "
-                 << learnedStats_.keys << " 键 / " << learnedStats_.forms
-                 << " 词形，跳过 缺全拼 " << learnedStats_.noAnchor
-                 << " / 音节数不符 " << learnedStats_.syllableMismatch
-                 << " / 键超长 " << learnedStats_.keyTooLong << "，坏行 "
-                 << learnedStats_.badRows;
+    logLine(std::source_location::current(), platform::LogLevel::Info, "简拼学习表: 权重 ", learnedStats_.rows, " 条 / 目标 ",
+            learnedStats_.targets, " 个，入表 ", learnedStats_.keys, " 键 / ",
+            learnedStats_.forms, " 词形，跳过 缺全拼 ",
+            learnedStats_.noAnchor, " / 音节数不符 ",
+            learnedStats_.syllableMismatch, " / 键超长 ",
+            learnedStats_.keyTooLong, "，坏行 ", learnedStats_.badRows);
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
     emoji_.load(defaultEmojiPath());
     emoji_.load(defaultSymbolsPath());
     if (emoji_.enabled()) {
-        FCITX_INFO() << "huixin: 表情 " << emoji_.size() << " 条，符号 "
-                     << emoji_.symbolCount() << " 条，坏行 "
-                     << emoji_.badLines();
+        logLine(std::source_location::current(), platform::LogLevel::Info, "huixin: 表情 ", emoji_.size(), " 条，符号 ",
+                emoji_.symbolCount(), " 条，坏行 ", emoji_.badLines());
     }
 }
 
 PinyinCore::~PinyinCore() = default;
 
 void PinyinCore::loadBigram() {
-    const std::string root = dataRoot_.empty() ? dataHome() : dataRoot_;
+    const std::string root =
+        dataRoot_.empty() ? platform::dataDir() : dataRoot_;
     if (root.empty()) {
         bigram_.reset();
         return;
@@ -1159,7 +1142,8 @@ void PinyinCore::loadBigram() {
 
 void PinyinCore::loadLearnedAbbrev() {
     learnedStats_ = LearnedAbbrevStats{};
-    const std::string root = dataRoot_.empty() ? dataHome() : dataRoot_;
+    const std::string root =
+        dataRoot_.empty() ? platform::dataDir() : dataRoot_;
     if (root.empty()) {
         return;
     }
@@ -1171,8 +1155,7 @@ void PinyinCore::loadLearnedAbbrev() {
     }
     std::ifstream input(path);
     if (!input) {
-        FCITX_WARN() << "学习权重表读不动，简拼表不并学习数据: "
-                     << path.string();
+        logLine(std::source_location::current(), platform::LogLevel::Warn, "学习权重表读不动，简拼表不并学习数据: ", path.string());
         return;
     }
     // 目标 → (代表权重, 来源置信档, 全部 pattern)。同一目标可能有多条
@@ -1204,8 +1187,7 @@ void PinyinCore::loadLearnedAbbrev() {
         }
     }
     if (!input.eof() && input.bad()) {
-        FCITX_WARN() << "学习权重表读到一半出错，已读部分照样入表: "
-                     << path.string();
+        logLine(std::source_location::current(), platform::LogLevel::Warn, "学习权重表读到一半出错，已读部分照样入表: ", path.string());
     }
     learnedStats_.targets = groups.size();
     if (groups.empty()) {
@@ -1298,12 +1280,10 @@ void PinyinCore::setupCorrection() {
         ime_->setCorrectionProfile(std::move(profile));
     }
     corrector_.setNeighborMap(neighbors);
-    FCITX_INFO() << "纠错档: libime Qwerty, 敲错表 " << corrector_.typoCount()
-                 << " 条";
+    logLine(std::source_location::current(), platform::LogLevel::Info, "纠错档: libime Qwerty, 敲错表 ", corrector_.typoCount(), " 条");
 #else
     corrector_.setNeighborMap({});
-    FCITX_INFO() << "纠错档: 内置邻键表, 敲错表 " << corrector_.typoCount()
-                 << " 条";
+    logLine(std::source_location::current(), platform::LogLevel::Info, "纠错档: 内置邻键表, 敲错表 ", corrector_.typoCount(), " 条");
 #endif
 }
 

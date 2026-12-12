@@ -2,12 +2,13 @@
 
 #include "actions.h"
 #include "config.h"
-#include "global_learner.h"
+#include "core/config.h"
+#include "core/global_learner.h"
 #include "log.h"
-#include "phrase_table.h"
-#include "pinyin_core.h"
-#include "punctuation.h"
-#include "smartset.h"
+#include "core/phrase_table.h"
+#include "core/pinyin_core.h"
+#include "core/punctuation.h"
+#include "core/smartset.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx/inputcontextproperty.h>

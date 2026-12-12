@@ -1,7 +1,5 @@
 #include "punctuation.h"
 
-#include <fcitx-utils/keysym.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,34 +12,34 @@ namespace huixin {
 namespace {
 
 struct PunctuationRule {
-    fcitx::KeySym sym;
+    KeySym sym;
     std::string_view text;
     char ascii;
 };
 
 /// 十个键的全角输出与对应的半角字符。顺序只影响查表时间，不影响行为。
 constexpr std::array<PunctuationRule, 10> kRules{{
-    {FcitxKey_comma, "，", ','},
-    {FcitxKey_period, "。", '.'},
-    {FcitxKey_question, "？", '?'},
-    {FcitxKey_exclam, "！", '!'},
-    {FcitxKey_semicolon, "；", ';'},
-    {FcitxKey_colon, "：", ':'},
-    {FcitxKey_parenleft, "（", '('},
-    {FcitxKey_parenright, "）", ')'},
-    {FcitxKey_bracketleft, "【", '['},
-    {FcitxKey_bracketright, "】", ']'},
+    {kSymComma, "，", ','},
+    {kSymPeriod, "。", '.'},
+    {kSymQuestion, "？", '?'},
+    {kSymExclam, "！", '!'},
+    {kSymSemicolon, "；", ';'},
+    {kSymColon, "：", ':'},
+    {kSymParenLeft, "（", '('},
+    {kSymParenRight, "）", ')'},
+    {kSymBracketLeft, "【", '['},
+    {kSymBracketRight, "】", ']'},
 }};
 
 /// 带 Shift / Ctrl / Alt 一律不转换，交回应用。
-bool modified(const fcitx::Key &key) {
-    const fcitx::KeyStates states = key.states();
-    return states.testAny(fcitx::KeyState::Shift) ||
-           states.testAny(fcitx::KeyState::Ctrl) ||
-           states.testAny(fcitx::KeyState::Alt);
+bool modified(const Key &key) {
+    const KeyStates states = key.states();
+    return states.testAny(KeyState::Shift) ||
+           states.testAny(KeyState::Ctrl) ||
+           states.testAny(KeyState::Alt);
 }
 
-const PunctuationRule *ruleOf(fcitx::KeySym sym) {
+const PunctuationRule *ruleOf(KeySym sym) {
     for (const auto &rule : kRules) {
         if (rule.sym == sym) {
             return &rule;
@@ -51,23 +49,23 @@ const PunctuationRule *ruleOf(fcitx::KeySym sym) {
 }
 
 /// URL 里可以半角直出的键：. / : ? & =
-bool urlKey(fcitx::KeySym sym) {
-    return sym == FcitxKey_period || sym == FcitxKey_slash ||
-           sym == FcitxKey_colon || sym == FcitxKey_question ||
-           sym == FcitxKey_ampersand || sym == FcitxKey_equal;
+bool urlKey(KeySym sym) {
+    return sym == kSymPeriod || sym == kSymSlash ||
+           sym == kSymColon || sym == kSymQuestion ||
+           sym == kSymAmpersand || sym == kSymEqual;
 }
 
 /// 场景键里用的字符，和 ASCII 输出一致；查不到返回 0。
-char scenarioChar(fcitx::KeySym sym) {
+char scenarioChar(KeySym sym) {
     if (const PunctuationRule *rule = ruleOf(sym)) {
         return rule->ascii;
     }
     switch (sym) {
-    case FcitxKey_slash:
+    case kSymSlash:
         return '/';
-    case FcitxKey_ampersand:
+    case kSymAmpersand:
         return '&';
-    case FcitxKey_equal:
+    case kSymEqual:
         return '=';
     default:
         break;
@@ -233,23 +231,23 @@ std::string_view currentLine(std::string_view previous) {
 
 /// 代码行里一律半角的八个键。`?` `!` 不在内：代码里也少见，保持全角。
 /// `{` `}` 不经标点表，本来就直通半角。
-char codeChar(fcitx::KeySym sym) {
+char codeChar(KeySym sym) {
     switch (sym) {
-    case FcitxKey_comma:
+    case kSymComma:
         return ',';
-    case FcitxKey_period:
+    case kSymPeriod:
         return '.';
-    case FcitxKey_semicolon:
+    case kSymSemicolon:
         return ';';
-    case FcitxKey_colon:
+    case kSymColon:
         return ':';
-    case FcitxKey_parenleft:
+    case kSymParenLeft:
         return '(';
-    case FcitxKey_parenright:
+    case kSymParenRight:
         return ')';
-    case FcitxKey_bracketleft:
+    case kSymBracketLeft:
         return '[';
-    case FcitxKey_bracketright:
+    case kSymBracketRight:
         return ']';
     default:
         break;
@@ -276,7 +274,7 @@ bool codeLine(const PunctuationContext &context) {
 
 } // namespace
 
-std::optional<std::string> mapPunctuation(const fcitx::Key &key) {
+std::optional<std::string> mapPunctuation(const Key &key) {
     if (modified(key)) {
         return std::nullopt;
     }
@@ -293,16 +291,16 @@ void appendTail(std::string &tail, std::string_view text) {
     }
 }
 
-bool appendTailKey(std::string &tail, const fcitx::Key &key) {
+bool appendTailKey(std::string &tail, const Key &key) {
     // Shift / CapsLock / NumLock 不算：`:` 本来就是 Shift + `;` 打出来的，
     // sym 已经是应用真正收到的字符。Ctrl / Alt / Super 等一律不记。
     constexpr auto kAllowed =
-        fcitx::KeyStates({fcitx::KeyState::Shift, fcitx::KeyState::CapsLock,
-                          fcitx::KeyState::NumLock});
+        KeyStates({KeyState::Shift, KeyState::CapsLock,
+                          KeyState::NumLock});
     if (static_cast<bool>(key.states() & ~kAllowed)) {
         return false;
     }
-    const fcitx::KeySym sym = key.sym();
+    const KeySym sym = key.sym();
     // 只认可见 ASCII；空格、控制键、功能键都不记。
     if (sym < 0x21 || sym > 0x7e) {
         return false;
@@ -312,9 +310,9 @@ bool appendTailKey(std::string &tail, const fcitx::Key &key) {
     return true;
 }
 
-std::string punctuationScenario(const fcitx::Key &key,
+std::string punctuationScenario(const Key &key,
                                 std::string_view previous) {
-    const fcitx::KeySym sym = key.sym();
+    const KeySym sym = key.sym();
     const char keyChar = scenarioChar(sym);
     if (keyChar == 0 || previous.empty()) {
         return {};
@@ -323,13 +321,13 @@ std::string punctuationScenario(const fcitx::Key &key,
     if (inUrl(previous) && urlKey(sym)) {
         return std::string("url:") + keyChar;
     }
-    if (sym == FcitxKey_colon && endsWithScheme(previous)) {
+    if (sym == kSymColon && endsWithScheme(previous)) {
         return std::string("term:") + keyChar;
     }
     const std::uint32_t last = lastChar(previous);
-    const bool digitKey = sym == FcitxKey_period || sym == FcitxKey_comma ||
-                          sym == FcitxKey_colon ||
-                          sym == FcitxKey_semicolon;
+    const bool digitKey = sym == kSymPeriod || sym == kSymComma ||
+                          sym == kSymColon ||
+                          sym == kSymSemicolon;
     if (asciiDigit(last)) {
         // 数字后面 `:` `;` 也半角：时间、编号。
         if (digitKey) {
@@ -344,15 +342,15 @@ std::string punctuationScenario(const fcitx::Key &key,
     }
     if (asciiLetter(last)) {
         // 只认这四个键；其它标点不激进，保持全角。
-        if (sym == FcitxKey_semicolon || sym == FcitxKey_comma ||
-            sym == FcitxKey_period || sym == FcitxKey_colon) {
+        if (sym == kSymSemicolon || sym == kSymComma ||
+            sym == kSymPeriod || sym == kSymColon) {
             return std::string("letter:") + keyChar;
         }
     }
     return {};
 }
 
-std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
+std::optional<PunctuationHit> punctuationForKey(const Key &key,
                                                 bool composing) {
     auto text = mapPunctuation(key);
     if (!text) {
@@ -365,7 +363,7 @@ std::optional<PunctuationHit> punctuationForKey(const fcitx::Key &key,
 }
 
 std::optional<PunctuationHit>
-punctuationForKey(const fcitx::Key &key, bool composing,
+punctuationForKey(const Key &key, bool composing,
                   const PunctuationContext &context) {
     auto text = mapPunctuation(key);
     if (!text) {

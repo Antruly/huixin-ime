@@ -3,8 +3,8 @@
 // 退出码：0 全过，1 有用例失败，3 配置路径不可用。
 // 配置与学习数据一律落在 build/ 下，绝不写用户配置目录。
 
-#include "../src/config.h"
-#include "../src/global_learner.h"
+#include "core/config.h"
+#include "core/global_learner.h"
 #include "config_keys.h"
 
 #include <fcitx-config/iniparser.h>

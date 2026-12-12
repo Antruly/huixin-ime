@@ -8,13 +8,17 @@
 #include <cstddef>
 #include <string>
 
-#include "fuzzy.h"
-#include "session_rank.h"
-#include "shuangpin.h"
+#include "core/config.h"
+#include "core/fuzzy.h"
+#include "core/session_rank.h"
+#include "core/shuangpin.h"
 
 namespace huixin {
 
 class GlobalLearner;
+
+/// 出厂值只写一处：core 的 CoreConfig。宿主的配置描述从这里取。
+inline constexpr CoreConfig kCoreDefaults{};
 
 /// 带悬停说明的布尔项。fcitx5 的说明走 ToolTipAnnotation，
 /// 5.0 起就有；不用 OptionWithAnnotation 别名，老版本没有。
@@ -27,100 +31,108 @@ using ToolTipInt =
     fcitx::Option<int, fcitx::IntConstrain, fcitx::DefaultMarshaller<int>,
                    fcitx::ToolTipAnnotation>;
 
-/// 双拼方案。写进 conf 的字符串与值一一对应，见下面的表。
+/// 双拼方案：枚举本体在 core/config.h，这里只补 fcitx5 要的字符串映射。
 /// 设置页会按 dumpDescription 里的 Enum 列表列出来。
-FCITX_CONFIG_ENUM(ShuangpinScheme, none, flypy, ms, abc);
+FCITX_CONFIG_ENUM_NAME(ShuangpinScheme, "none", "flypy", "ms", "abc");
 
 using ToolTipShuangpin =
     fcitx::Option<ShuangpinScheme, fcitx::NoConstrain<ShuangpinScheme>,
                    fcitx::DefaultMarshaller<ShuangpinScheme>,
                    fcitx::ToolTipAnnotation>;
 
-/// 页大小的边界。配置、probe、会话三处共用。
-constexpr int kPageSizeMin = 3;
-constexpr int kPageSizeMax = 9;
-
-/// 备用集触发空闲的边界，单位秒。
-constexpr int kSmartSetSecondsMin = 1;
-constexpr int kSmartSetSecondsMax = 10;
-
 /// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
 /// 三个模糊音开关默认全关，展开成 FuzzyOptions 交给会话。
 FCITX_CONFIGURATION(
     HuixinConfig,
     ToolTipInt PageSize{
-        this, "PageSize", "每页候选数", 5,
+        this, "PageSize", "每页候选数", kCoreDefaults.PageSize.value(),
         fcitx::IntConstrain(kPageSizeMin, kPageSizeMax), {},
         fcitx::ToolTipAnnotation("每页候选数，取值 3–9，默认 5。")};
     ToolTipBool DualTrack{
-        this, "DualTrack", "双轨展示", false, {}, {},
+        this, "DualTrack", "双轨展示",
+        kCoreDefaults.DualTrack.value(), {}, {},
         fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
                                  "出学习排序与原始顺序两条轨，默认 false。")};
     ToolTipInt RetopSeconds{
-        this, "RetopSeconds", "重打置顶时长", 90,
+        this, "RetopSeconds", "重打置顶时长",
+        kCoreDefaults.RetopSeconds.value(),
         fcitx::IntConstrain(kRetopSecondsMin, kRetopSecondsMax), {},
         fcitx::ToolTipAnnotation(
             "重打置顶时长（秒），取值 0–600，默认 90。退格重打或撤回改选后，"
             "该串在此时长内第一条固定为改选的目标；0 关闭，只走加权。")};
     ToolTipBool Learning{
-        this, "Learning", "全局学习", false, {}, {},
+        this, "Learning", "全局学习",
+        kCoreDefaults.Learning.value(), {}, {},
         fcitx::ToolTipAnnotation("全局学习，取值 true/false；打开后按你的"
                                  "退格、重选与撤回调整候选顺序，默认 false。")};
     ToolTipBool Migration{
-        this, "Migration", "从现用输入法迁移", false, {}, {},
+        this, "Migration", "从现用输入法迁移",
+        kCoreDefaults.Migration.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "从现用输入法迁移，取值 true/false；打开后 "
             "huixin-settings migrate --apply 才会写入学习数据，默认 false。")};
     ToolTipBool EventLog{
-        this, "EventLog", "事件日志", false, {}, {},
+        this, "EventLog", "事件日志",
+        kCoreDefaults.EventLog.value(), {}, {},
         fcitx::ToolTipAnnotation("事件日志，取值 true/false；打开后把按键"
                                  "与选择写成 JSONL 便于回放，默认 false。")};
     ToolTipBool ClearLearning{
-        this, "ClearLearning", "清空学习数据", false, {}, {},
+        this, "ClearLearning", "清空学习数据",
+        kCoreDefaults.ClearLearning.value(), {}, {},
         fcitx::ToolTipAnnotation("清空学习数据，取值 true/false；置 true 后"
                                  "下次退出时清空并写回 false，默认 false。")};
     ToolTipShuangpin Shuangpin{
-        this, "Shuangpin", "双拼方案", ShuangpinScheme::none, {}, {},
+        this, "Shuangpin", "双拼方案",
+        kCoreDefaults.Shuangpin.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "双拼方案，取值 none / flypy / ms / abc，默认 none（全拼）。")};
     ToolTipBool ShowFullPinyin{
-        this, "ShowFullPinyin", "显示全拼", false, {}, {},
+        this, "ShowFullPinyin", "显示全拼",
+        kCoreDefaults.ShowFullPinyin.value(), {}, {},
         fcitx::ToolTipAnnotation("双拼时 preedit 同时显示还原后的全拼音节，"
                                  "默认关，只显示敲的原始键。")};
     ToolTipBool Punctuation{
-        this, "Punctuation", "中文标点", true, {}, {},
+        this, "Punctuation", "中文标点",
+        kCoreDefaults.Punctuation.value(), {}, {},
         fcitx::ToolTipAnnotation("打开后中文状态下打 , . ? ! ; : ( ) [ ] "
                                  "输出全角标点；Shift + 同键仍输出半角。默认开。")};
     ToolTipBool SmartPunctuation{
-        this, "SmartPunctuation", "情境标点", true, {}, {},
+        this, "SmartPunctuation", "情境标点",
+        kCoreDefaults.SmartPunctuation.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "情境标点，取值 true/false；打开后数字后面打 . 出小数点、"
             "英文后面打 ; , . : 出半角、网址里的标点也出半角，其余仍用全角。"
             "同一场景里的半角标点被退格删掉一次后改回全角。默认开。")};
     ToolTipBool Assoc{
-        this, "Assoc", "联想下一词", false, {}, {},
+        this, "Assoc", "联想下一词",
+        kCoreDefaults.Assoc.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "上屏后按上文列出几条下一词，标记 ↳ 显示在候选序号后；按字母、"
             "退格、Esc、空格、回车或失焦即收起。词对来自学习数据，默认关。")};
     ToolTipBool SmartSet{
-        this, "SmartSet", "智能备用集", true, {}, {},
+        this, "SmartSet", "智能备用集",
+        kCoreDefaults.SmartSet.value(), {}, {},
         fcitx::ToolTipAnnotation("智能备用集，取值 true/false；打开后组句时按 "
                                  "↑ 切到另一组候选，默认开。")};
     ToolTipInt SmartSetSeconds{
-        this, "SmartSetSeconds", "备用集触发空闲", 3,
+        this, "SmartSetSeconds", "备用集触发空闲",
+        kCoreDefaults.SmartSetSeconds.value(),
         fcitx::IntConstrain(kSmartSetSecondsMin, kSmartSetSecondsMax), {},
         fcitx::ToolTipAnnotation("备用集触发空闲（秒），取值 1–10，默认 3。")};
     ToolTipBool FuzzyZhiChiShi{
-        this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s", false, {}, {},
+        this, "FuzzyZhiChiShi", "模糊音 zh/z ch/c sh/s",
+        kCoreDefaults.FuzzyZhiChiShi.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "打开后 zh、ch、sh 与 z、c、s 互通，模糊出来的候选排在精确"
             "候选之后。默认关。")};
     ToolTipBool FuzzyNL{
-        this, "FuzzyNL", "模糊音 n/l", false, {}, {},
+        this, "FuzzyNL", "模糊音 n/l",
+        kCoreDefaults.FuzzyNL.value(), {}, {},
         fcitx::ToolTipAnnotation("打开后音节开头的 n 与 l 互通，模糊出来的"
                                  "候选排在精确候选之后。默认关。")};
     ToolTipBool FuzzyNasal{
-        this, "FuzzyNasal", "模糊音前后鼻音", false, {}, {},
+        this, "FuzzyNasal", "模糊音前后鼻音",
+        kCoreDefaults.FuzzyNasal.value(), {}, {},
         fcitx::ToolTipAnnotation("打开后 en/eng、in/ing、an/ang 互通，模糊"
                                  "出来的候选排在精确候选之后。默认关。")};);
 

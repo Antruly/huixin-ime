@@ -6,9 +6,9 @@
 //   perf:  expand_us=<n> max=<n> ok=<0|1>
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用。
 
-#include "../src/correction.h"
-#include "../src/fuzzy.h"
-#include "../src/pinyin_core.h"
+#include "core/correction.h"
+#include "core/fuzzy.h"
+#include "core/pinyin_core.h"
 
 #include <algorithm>
 #include <chrono>

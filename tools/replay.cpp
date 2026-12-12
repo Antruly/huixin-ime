@@ -4,8 +4,8 @@
 //   --mode session 按日志时间推进虚拟时钟，回放 commit / retype / retract。
 // 只读 JSONL 文件，文件外不写东西。
 
-#include "../src/global_learner.h"
-#include "../src/pinyin_core.h"
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
 #include <libime/core/datrie.h>

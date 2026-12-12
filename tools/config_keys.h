@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../src/config.h"
+#include "fcitx5/config.h"
 
 #include <string>
 #include <string_view>

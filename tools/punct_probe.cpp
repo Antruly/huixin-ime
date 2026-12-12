@@ -1,5 +1,5 @@
 // huixin-punct-probe：中文标点的离线断言。
-// 只构造 fcitx::Key 与内存里的拼音会话，不接输入法、不读文件。
+// 只构造 core 的 Key 与内存里的拼音会话，不接输入法、不读文件。
 // 输出固定前缀，便于 grep：
 //   punct: key=comma shift=0 composed=0 out=， ok=1
 //   punct: key=comma shift=1 composed=0 out=<none> ok=1
@@ -7,12 +7,9 @@
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库不可用。
 
-#include "../src/config.h"
-#include "../src/pinyin_core.h"
-#include "../src/punctuation.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
+#include "core/config.h"
+#include "core/pinyin_core.h"
+#include "core/punctuation.h"
 
 #include <cstdio>
 #include <optional>
@@ -40,54 +37,54 @@ std::string shown(const std::optional<huixin::PunctuationHit> &hit) {
 /// keyEvent 的两道门：英文状态不进来，配置关着不转换。
 /// 其余与线上一致，交给 punctuationForKey。
 std::optional<huixin::PunctuationHit>
-handleKey(bool active, const huixin::HuixinConfig &config, bool composing,
-          const fcitx::Key &key) {
+handleKey(bool active, const huixin::CoreConfig &config, bool composing,
+          const huixin::Key &key) {
     if (!active || !config.Punctuation.value()) {
         return std::nullopt;
     }
     return huixin::punctuationForKey(key, composing);
 }
 
-fcitx::KeyStates statesOf(bool shift, bool ctrl, bool alt) {
-    fcitx::KeyStates states;
+huixin::KeyStates statesOf(bool shift, bool ctrl, bool alt) {
+    huixin::KeyStates states;
     if (shift) {
-        states |= fcitx::KeyState::Shift;
+        states = states | huixin::KeyState::Shift;
     }
     if (ctrl) {
-        states |= fcitx::KeyState::Ctrl;
+        states = states | huixin::KeyState::Ctrl;
     }
     if (alt) {
-        states |= fcitx::KeyState::Alt;
+        states = states | huixin::KeyState::Alt;
     }
     return states;
 }
 
 struct Rule {
     const char *name;
-    fcitx::KeySym sym;
+    huixin::KeySym sym;
     const char *text;
 };
 
 constexpr Rule kRules[] = {
-    {"comma", FcitxKey_comma, "，"},
-    {"period", FcitxKey_period, "。"},
-    {"question", FcitxKey_question, "？"},
-    {"exclam", FcitxKey_exclam, "！"},
-    {"semicolon", FcitxKey_semicolon, "；"},
-    {"colon", FcitxKey_colon, "："},
-    {"parenleft", FcitxKey_parenleft, "（"},
-    {"parenright", FcitxKey_parenright, "）"},
-    {"bracketleft", FcitxKey_bracketleft, "【"},
-    {"bracketright", FcitxKey_bracketright, "】"},
+    {"comma", huixin::kSymComma, "，"},
+    {"period", huixin::kSymPeriod, "。"},
+    {"question", huixin::kSymQuestion, "？"},
+    {"exclam", huixin::kSymExclam, "！"},
+    {"semicolon", huixin::kSymSemicolon, "；"},
+    {"colon", huixin::kSymColon, "："},
+    {"parenleft", huixin::kSymParenLeft, "（"},
+    {"parenright", huixin::kSymParenRight, "）"},
+    {"bracketleft", huixin::kSymBracketLeft, "【"},
+    {"bracketright", huixin::kSymBracketRight, "】"},
 };
 
 /// 同一键的七种组合：激活 / 未激活、缓冲空 / 非空、
 /// Shift / Ctrl / Alt、配置开 / 关。
-void runRule(const Rule &rule, const huixin::HuixinConfig &config,
-             const huixin::HuixinConfig &off) {
+void runRule(const Rule &rule, const huixin::CoreConfig &config,
+             const huixin::CoreConfig &off) {
     // 1. 激活、无修饰、缓冲空。
     {
-        const fcitx::Key key(rule.sym);
+        const huixin::Key key(rule.sym);
         const auto hit = handleKey(true, config, false, key);
         const bool ok = hit && hit->text == rule.text && !hit->commitFirst;
         report(std::string("punct: key=") + rule.name +
@@ -96,7 +93,7 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
     }
     // 2. 激活、Shift：半角原样交回应用。
     {
-        const fcitx::Key key(rule.sym, statesOf(true, false, false));
+        const huixin::Key key(rule.sym, statesOf(true, false, false));
         const auto hit = handleKey(true, config, false, key);
         report(std::string("punct: key=") + rule.name +
                    " shift=1 composed=0 out=" + shown(hit),
@@ -104,7 +101,7 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
     }
     // 3. Ctrl / Alt 同样不拦。
     for (const bool ctrl : {true, false}) {
-        const fcitx::Key key(rule.sym, statesOf(false, ctrl, !ctrl));
+        const huixin::Key key(rule.sym, statesOf(false, ctrl, !ctrl));
         const auto hit = handleKey(true, config, false, key);
         report(std::string("punct: key=") + rule.name +
                    (ctrl ? " ctrl=1" : " alt=1") + " composed=0 out=" +
@@ -113,7 +110,7 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
     }
     // 4. 缓冲非空：先上屏候选再出标点。
     {
-        const fcitx::Key key(rule.sym);
+        const huixin::Key key(rule.sym);
         const auto hit = handleKey(true, config, true, key);
         const bool ok = hit && hit->text == rule.text && hit->commitFirst;
         report(std::string("punct: key=") + rule.name +
@@ -123,7 +120,7 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
     }
     // 5. 英文状态：引擎不接这一键。
     {
-        const fcitx::Key key(rule.sym);
+        const huixin::Key key(rule.sym);
         const auto hit = handleKey(false, config, false, key);
         report(std::string("punct: key=") + rule.name +
                    " active=0 composed=0 out=" + shown(hit),
@@ -131,7 +128,7 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
     }
     // 6. 配置关：原样交回应用。
     {
-        const fcitx::Key key(rule.sym);
+        const huixin::Key key(rule.sym);
         const auto hit = handleKey(true, off, false, key);
         report(std::string("punct: key=") + rule.name +
                    " config=0 composed=0 out=" + shown(hit),
@@ -141,15 +138,15 @@ void runRule(const Rule &rule, const huixin::HuixinConfig &config,
 
 /// 字母、空格这些不在表里，缓冲非空时也不能拦。
 void runUnmapped() {
-    const std::pair<const char *, fcitx::KeySym> cases[] = {
-        {"a", FcitxKey_a},
-        {"space", FcitxKey_space},
-        {"slash", FcitxKey_slash},
+    const std::pair<const char *, huixin::KeySym> cases[] = {
+        {"a", static_cast<huixin::KeySym>(0x61)},
+        {"space", static_cast<huixin::KeySym>(0x20)},
+        {"slash", huixin::kSymSlash},
     };
-    huixin::HuixinConfig config;
+    huixin::CoreConfig config;
     for (const auto &item : cases) {
         const auto hit =
-            huixin::punctuationForKey(fcitx::Key(item.second), true);
+            huixin::punctuationForKey(huixin::Key(item.second), true);
         report(std::string("punct: key=") + item.first +
                    " shift=0 composed=1 out=" + shown(hit),
                !hit);
@@ -167,7 +164,7 @@ void runComposed(const huixin::PinyinCore &core) {
     const std::string first = list.empty() ? "-" : list.front().text;
     const bool composing = !session.empty();
     const auto hit =
-        huixin::punctuationForKey(fcitx::Key(FcitxKey_comma), composing);
+        huixin::punctuationForKey(huixin::Key(huixin::kSymComma), composing);
     std::string committed;
     bool complete = false;
     const bool picked =
@@ -182,8 +179,8 @@ void runComposed(const huixin::PinyinCore &core) {
 } // namespace
 
 int main() {
-    huixin::HuixinConfig config;
-    huixin::HuixinConfig off;
+    huixin::CoreConfig config;
+    huixin::CoreConfig off;
     off.Punctuation.setValue(false);
     report(std::string("punct: config=default value=") +
                (config.Punctuation.value() ? "true" : "false"),

@@ -1,7 +1,10 @@
 #include "huixin.h"
 
 #include "panel_notify.h"
-#include "punctuation.h"
+
+#include "core/platform.h"
+#include "core/punctuation.h"
+#include "key_convert.h"
 
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
@@ -1403,7 +1406,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // SmartPunctuation 打开时按本行 / 已上屏文本的尾巴决定半角还是全角。
     // [ ] 从这里起归标点，翻页只剩 - / = 与 PageUp / PageDown。
     if (config_.Punctuation.value()) {
-        if (mapPunctuation(key)) {
+        if (mapPunctuation(toCoreKey(key))) {
             // 缓冲非空时这一键会先上屏候选，surroundingText 还停在上一帧，
             // 不能拿它判代码行；让判定层用刚更新过的尾巴。
             const bool wasComposing = !session->empty();
@@ -1431,13 +1434,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             context.smart = config_.SmartPunctuation.value();
             const std::string scenario =
                 context.smart
-                    ? punctuationScenario(key, context.previous)
+                    ? punctuationScenario(toCoreKey(key), context.previous)
                     : std::string();
             // 会话级一直全角；Once 取走即清空，这一下用完就回半角。
             const RestoreLevel level =
                 takeRestoreLevel(state->restoreMarks, scenario);
             context.preferFullWidth = level != RestoreLevel::None;
-            auto hit = punctuationForKey(key, false, context);
+            auto hit = punctuationForKey(toCoreKey(key), false, context);
             if (hit) {
                 inputContext->commitString(hit->text);
                 // 上屏的标点一律进尾巴：客户端确实多了这个字符，退格时
@@ -1651,7 +1654,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     if (const char digit = digitOf(key); digit != 0) {
         appendContextTail(state, std::string_view(&digit, 1));
     } else {
-        appendTailKey(state->contextTail, key);
+        appendTailKey(state->contextTail, toCoreKey(key));
     }
 
     // 没接住的键原样交给客户端。只在上屏缓冲非空时记，免得把日常按键记满。

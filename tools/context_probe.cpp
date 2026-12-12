@@ -6,8 +6,8 @@
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，2 参数错，3 词库或 ngram 不可用。
 
-#include "../src/pinyin_core.h"
-#include "../src/session_rank.h"
+#include "core/pinyin_core.h"
+#include "core/session_rank.h"
 
 #include <fcitx-utils/log.h>
 

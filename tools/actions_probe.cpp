@@ -3,7 +3,7 @@
 // 只验证动作名、快捷键、回调与失败路径。
 // 退出码：0 全过，1 有失败。
 
-#include "../src/actions.h"
+#include "fcitx5/actions.h"
 
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>

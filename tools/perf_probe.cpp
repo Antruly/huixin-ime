@@ -7,7 +7,7 @@
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
 
-#include "../src/pinyin_core.h"
+#include "core/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
 

@@ -7,7 +7,7 @@
 // 逐条打印 PASS / FAIL，末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败。
 
-#include "../src/huixin.h"
+#include "fcitx5/huixin.h"
 
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>

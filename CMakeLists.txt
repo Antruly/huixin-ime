@@ -36,53 +36,83 @@ if(HUIXIN_LIBIME_INCLUDE_DIR)
                         "${HUIXIN_LIBIME_INCLUDE_DIR}")
 endif()
 
-# 引擎的编解码与修键部分，插件和 probe 共用。
-add_library(huixin-core STATIC
-  src/actions.cpp
-  src/actions.h
-  src/candidate.h
-  src/config.cpp
-  src/config.h
-  src/correction.cpp
-  src/correction.h
-  src/emoji_table.cpp
-  src/emoji_table.h
-  src/fuzzy.cpp
-  src/fuzzy.h
-  src/global_learner.cpp
-  src/global_learner.h
-  src/phrase_table.cpp
-  src/phrase_table.h
-  src/pinyin_core.cpp
-  src/pinyin_core.h
-  src/punctuation.cpp
-  src/punctuation.h
-  src/session_rank.cpp
-  src/session_rank.h
-  src/shuangpin.cpp
-  src/shuangpin.h
-  src/smartset.cpp
-  src/smartset.h
+# 平台无关的引擎核心：编解码、排序、学习、短语、标点、双拼、备用集。
+# 只依赖标准库与 libime；宿主（fcitx5 / Windows / macOS / Android）另接。
+# 目录规则：src/core/ 下不许出现 fcitx 头文件，scripts/check-core-purity.sh 把关。
+add_library(huixin_core STATIC
+  src/core/candidate.h
+  src/core/config.h
+  src/core/correction.cpp
+  src/core/correction.h
+  src/core/emoji_table.cpp
+  src/core/emoji_table.h
+  src/core/fuzzy.cpp
+  src/core/fuzzy.h
+  src/core/global_learner.cpp
+  src/core/global_learner.h
+  src/core/key.h
+  src/core/phrase_table.cpp
+  src/core/phrase_table.h
+  src/core/pinyin_core.cpp
+  src/core/pinyin_core.h
+  src/core/platform.h
+  src/core/punctuation.cpp
+  src/core/punctuation.h
+  src/core/session_rank.cpp
+  src/core/session_rank.h
+  src/core/shuangpin.cpp
+  src/core/shuangpin.h
+  src/core/smartset.cpp
+  src/core/smartset.h
+  src/core/system_data.h
 )
-target_link_libraries(huixin-core PUBLIC LibIME::Pinyin Fcitx5::Config
-                      Fcitx5::Core Threads::Threads)
-target_compile_options(huixin-core PRIVATE -Wall -Wextra)
-set_target_properties(huixin-core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# 头文件用 "core/xxx.h" 引用，工具与宿主都从 src/ 找。
+target_include_directories(huixin_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# Linux 平台实现单独一个库：core 只依赖 platform.h / system_data.h 的声明。
+# Windows / macOS / Android 换同名的实现目标，core 与探针一行不用改。
+add_library(huixin_platform STATIC
+  src/fcitx5/platform_posix.cpp
+)
+target_link_libraries(huixin_platform PUBLIC huixin_core Fcitx5::Utils)
+target_compile_options(huixin_platform PRIVATE -Wall -Wextra)
+set_target_properties(huixin_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# 探针只写 huixin_core，平台实现随链接传递过来。
+target_link_libraries(huixin_core PUBLIC huixin_platform LibIME::Pinyin
+                      Threads::Threads)
+target_compile_options(huixin_core PRIVATE -Wall -Wextra)
+set_target_properties(huixin_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 敲错表的安装路径与源码目录，供找不到安装文件时兜底。
-target_compile_definitions(huixin-core PRIVATE
+target_compile_definitions(huixin_core PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
-add_library(huixin MODULE
-  src/huixin.cpp
-  src/huixin.h
-  src/log.cpp
-  src/log.h
-  src/panel_notify.cpp
-  src/panel_notify.h
+# fcitx5 宿主公共件：配置读写、事件日志、状态栏动作、平台实现。
+# 设置命令行与配置探针复用，不依赖插件入口。
+add_library(huixin_host STATIC
+  src/fcitx5/actions.cpp
+  src/fcitx5/actions.h
+  src/fcitx5/config.cpp
+  src/fcitx5/config.h
+  src/fcitx5/log.cpp
+  src/fcitx5/log.h
+  src/fcitx5/panel_notify.cpp
+  src/fcitx5/panel_notify.h
 )
-target_link_libraries(huixin PRIVATE huixin-core Fcitx5::Core Fcitx5::Config
+target_include_directories(huixin_host PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(huixin_host PUBLIC huixin_core Fcitx5::Core Fcitx5::Config
+                      LibIME::Pinyin Threads::Threads)
+target_compile_options(huixin_host PRIVATE -Wall -Wextra)
+# 插件是 SHARED，静态库里的目标文件必须按 PIC 编。
+set_target_properties(huixin_host PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# fcitx5 插件入口：候选 Word 包装、addon 注册。链路层只放宿主适配。
+add_library(huixin SHARED
+  src/fcitx5/huixin.cpp
+  src/fcitx5/huixin.h
+  src/fcitx5/key_convert.h
+)
+target_link_libraries(huixin PRIVATE huixin_host Fcitx5::Core Fcitx5::Config
                       LibIME::Pinyin Threads::Threads)
 target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
@@ -91,7 +121,7 @@ install(TARGETS huixin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
 
 # 离线回放器：读 JSONL，base / session 模式要重新解码。
 add_executable(huixin-replay tools/replay.cpp)
-target_link_libraries(huixin-replay PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-replay PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-replay PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-replay PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -104,6 +134,7 @@ add_library(huixin-import-core STATIC
   tools/import_core.cpp
   tools/import_core.h
 )
+target_include_directories(huixin-import-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_options(huixin-import-core PRIVATE -Wall -Wextra)
 
 # 冷启动迁移：只读现用输入法的选择史，产物写 --to 下的 learning/。
@@ -115,7 +146,7 @@ install(TARGETS huixin-import RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 验收工具：--keys / --cases。
 add_executable(huixin-probe tools/probe.cpp)
-target_link_libraries(huixin-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-probe PRIVATE -Wall -Wextra)
 # 构建树里直接跑 probe 时也能找到 data/typos.tsv，不依赖当前目录。
 target_compile_definitions(huixin-probe PRIVATE
@@ -126,7 +157,7 @@ install(TARGETS huixin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 会话学习验收工具：--trace / --cases，虚拟时钟由脚本推进。
 add_executable(huixin-session-probe tools/session_probe.cpp)
-target_link_libraries(huixin-session-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-session-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-session-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-session-probe PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -136,7 +167,7 @@ install(TARGETS huixin-session-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 
 # 备用候选集探针：虚拟时间驱动 SmartController，不建输入框、不睡真实时间。
 add_executable(huixin-smartset-probe tools/smartset_probe.cpp)
-target_link_libraries(huixin-smartset-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-smartset-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-smartset-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-smartset-probe PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -146,72 +177,64 @@ install(TARGETS huixin-smartset-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR
 
 # 重打置顶探针：一次重打即置顶、过期回落、不跨串、关掉时的兜底。
 add_executable(huixin-retop-probe tools/retop_probe.cpp)
-target_link_libraries(huixin-retop-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-retop-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-retop-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-retop-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 撤销探针：候选上按 Delete 撤会话置顶与全局权重，没权重时改记抑制。
-add_executable(huixin-unlearn-probe
-  tools/unlearn_probe.cpp
-  src/huixin.cpp
-  src/log.cpp
-  src/panel_notify.cpp
-)
-target_link_libraries(huixin-unlearn-probe PRIVATE huixin-core Fcitx5::Core
-                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
-target_compile_definitions(huixin-unlearn-probe PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+add_executable(huixin-unlearn-probe tools/unlearn_probe.cpp)
+# 集成探针要起真实 Engine：链插件本体，宿主头文件随 huixin_host 传递。
+target_link_libraries(huixin-unlearn-probe PRIVATE huixin huixin_host)
 target_compile_options(huixin-unlearn-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-unlearn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 全局学习验收工具：--cases，带 --dir 与 --max-entries。
 add_executable(huixin-learn-probe tools/learn_probe.cpp)
-target_link_libraries(huixin-learn-probe PRIVATE huixin-core)
+target_link_libraries(huixin-learn-probe PRIVATE huixin_core)
 target_compile_options(huixin-learn-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-learn-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 回滚探针：Ctrl+Shift+Z 一步一层回滚选择、拼装、结算与抑制。
 add_executable(huixin-undo-probe tools/undo_probe.cpp)
-target_link_libraries(huixin-undo-probe PRIVATE huixin-core)
+target_link_libraries(huixin-undo-probe PRIVATE huixin_core)
 target_compile_options(huixin-undo-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-undo-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 共存探针：两个实例共用数据目录时，写盘合并保住外部新增、外部删除不复活。
 add_executable(huixin-coexist-probe tools/coexist_probe.cpp)
-target_link_libraries(huixin-coexist-probe PRIVATE huixin-core)
+target_link_libraries(huixin-coexist-probe PRIVATE huixin_core)
 target_compile_options(huixin-coexist-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-coexist-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 简拼候选夹具：--list 逐串取前两条并与基线比对；--weights 验学习通道。
 add_executable(huixin-jianpin-probe tools/jianpin_probe.cpp)
-target_link_libraries(huixin-jianpin-probe PRIVATE huixin-core)
+target_link_libraries(huixin-jianpin-probe PRIVATE huixin_core)
 target_compile_options(huixin-jianpin-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-jianpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 全拼 ↔ 简拼权重传递探针：单向增强、简拼降权、全拼键不受影响、不串键。
 add_executable(huixin-xrep-probe tools/xrep_probe.cpp)
-target_link_libraries(huixin-xrep-probe PRIVATE huixin-core)
+target_link_libraries(huixin-xrep-probe PRIVATE huixin_core)
 target_compile_options(huixin-xrep-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-xrep-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 设置项验收工具：--conf / --set / --get / --cases，只写 build/ 下。
 add_executable(huixin-config-probe tools/config_probe.cpp tools/config_keys.cpp)
-target_link_libraries(huixin-config-probe PRIVATE huixin-core Fcitx5::Config)
+target_link_libraries(huixin-config-probe PRIVATE huixin_host huixin-import-core)
 target_compile_options(huixin-config-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-config-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 设置命令行：list / get / set / reload / migrate / phrase / --selftest。
 add_executable(huixin-settings tools/settings.cpp tools/config_keys.cpp)
-target_link_libraries(huixin-settings PRIVATE huixin-core Fcitx5::Config
-                      huixin-import-core)
+target_link_libraries(huixin-settings PRIVATE huixin_host huixin-import-core)
 target_compile_options(huixin-settings PRIVATE -Wall -Wextra)
 # 自检要读仓库里的导入夹具。
 target_compile_definitions(huixin-settings PRIVATE
@@ -221,7 +244,7 @@ install(TARGETS huixin-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 性能探针：逐键 type + candidates 的耗时分布与首次出候选的键序号。
 add_executable(huixin-perf-probe tools/perf_probe.cpp)
-target_link_libraries(huixin-perf-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-perf-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-perf-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-perf-probe PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -231,7 +254,7 @@ install(TARGETS huixin-perf-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 模糊音探针：三条规则的开与关、合并顺序与展开耗时。
 add_executable(huixin-fuzzy-probe tools/fuzzy_probe.cpp)
-target_link_libraries(huixin-fuzzy-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-fuzzy-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-fuzzy-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-fuzzy-probe PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -246,49 +269,51 @@ target_compile_options(huixin-paging-probe PRIVATE -Wall -Wextra)
 
 # 中文标点探针：逐键断言激活 / 未激活、缓冲空 / 非空、Shift 与修饰键。
 add_executable(huixin-punct-probe tools/punct_probe.cpp)
-target_link_libraries(huixin-punct-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-punct-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-punct-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-punct-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 情境标点探针：按上文尾巴断言数字、英文、URL 后的半角与退格还原。
 add_executable(huixin-smartpunct-probe tools/smartpunct_probe.cpp)
-target_link_libraries(huixin-smartpunct-probe PRIVATE huixin-core)
+target_link_libraries(huixin-smartpunct-probe PRIVATE huixin_core)
 target_compile_options(huixin-smartpunct-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-smartpunct-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 用户短语探针：--file，自造临时表，断言解析、命中、热重载与候选插入。
 add_executable(huixin-phrase-probe tools/phrase_probe.cpp)
-target_link_libraries(huixin-phrase-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-phrase-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-phrase-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-phrase-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 联想探针：自造 build/ 下的临时 ngram，断言上屏后的下一词与链式查询。
 add_executable(huixin-assoc-probe tools/assoc_probe.cpp)
-target_link_libraries(huixin-assoc-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-assoc-probe PRIVATE huixin_core Fcitx5::Core
+                      Fcitx5::Config LibIME::Pinyin)
 target_compile_options(huixin-assoc-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-assoc-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 整串组装与多词上下文探针：分次选词、上下文长者优先与不污染。
 add_executable(huixin-assemble-probe tools/assemble_probe.cpp)
-target_link_libraries(huixin-assemble-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-assemble-probe PRIVATE huixin_core Fcitx5::Core
+                      LibIME::Pinyin)
 target_compile_options(huixin-assemble-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-assemble-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 上文探针：自造临时 ngram，断言「然后 + dal / dl」的首条与无上文时的原序。
 add_executable(huixin-context-probe tools/context_probe.cpp)
-target_link_libraries(huixin-context-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-context-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-context-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-context-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 表情/符号探针：读仓库 data/ 下的两张表，逐项断言命中、隔离与坏行。
 add_executable(huixin-emoji-probe tools/emoji_probe.cpp)
-target_link_libraries(huixin-emoji-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-emoji-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-emoji-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-emoji-probe PRIVATE
   HUIXIN_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -298,7 +323,7 @@ install(TARGETS huixin-emoji-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 双拼解码探针：三套方案各验 25 个音节，另验与简拼/纠错/模糊音/短语/v 的共存。
 add_executable(huixin-shuangpin-probe tools/shuangpin_probe.cpp)
-target_link_libraries(huixin-shuangpin-probe PRIVATE huixin-core LibIME::Pinyin)
+target_link_libraries(huixin-shuangpin-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-shuangpin-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-shuangpin-probe PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
@@ -308,52 +333,31 @@ install(TARGETS huixin-shuangpin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDI
 
 # 状态栏动作探针：名字、快捷键、无 GUI 下的回调与密码框。
 add_executable(huixin-actions-probe tools/actions_probe.cpp)
-target_link_libraries(huixin-actions-probe PRIVATE huixin-core)
+target_link_libraries(huixin-actions-probe PRIVATE huixin_host)
 target_compile_options(huixin-actions-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-actions-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 数字选择键探针：起真实 Engine，从 keyEvent 验证 6–9 选词与越界兜底。
-add_executable(huixin-selection-probe
-  tools/selection_probe.cpp
-  src/huixin.cpp
-  src/log.cpp
-  src/panel_notify.cpp
-)
-target_link_libraries(huixin-selection-probe PRIVATE huixin-core Fcitx5::Core
-                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
-target_compile_definitions(huixin-selection-probe PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+add_executable(huixin-selection-probe tools/selection_probe.cpp)
+# 集成探针要起真实 Engine：链插件本体，宿主头文件随 huixin_host 传递。
+target_link_libraries(huixin-selection-probe PRIVATE huixin huixin_host)
 target_compile_options(huixin-selection-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-selection-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 翻页到头与标点还原探针：起真实 Engine，从 keyEvent 验证吞键与两档还原。
-add_executable(huixin-key-probe
-  tools/key_probe.cpp
-  src/huixin.cpp
-  src/log.cpp
-  src/panel_notify.cpp
-)
-target_link_libraries(huixin-key-probe PRIVATE huixin-core Fcitx5::Core
-                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
-target_compile_definitions(huixin-key-probe PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+add_executable(huixin-key-probe tools/key_probe.cpp)
+# 集成探针要起真实 Engine：链插件本体，宿主头文件随 huixin_host 传递。
+target_link_libraries(huixin-key-probe PRIVATE huixin huixin_host)
 target_compile_options(huixin-key-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-key-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 撇号分词与跨形态复用探针：起真实 Engine，验证学过 ji'an 后 jian 也能补上目标。
-add_executable(huixin-split-probe
-  tools/split_probe.cpp
-  src/huixin.cpp
-  src/log.cpp
-  src/panel_notify.cpp
-)
-target_link_libraries(huixin-split-probe PRIVATE huixin-core Fcitx5::Core
-                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
-target_compile_definitions(huixin-split-probe PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+add_executable(huixin-split-probe tools/split_probe.cpp)
+# 集成探针要起真实 Engine：链插件本体，宿主头文件随 huixin_host 传递。
+target_link_libraries(huixin-split-probe PRIVATE huixin huixin_host)
 target_compile_options(huixin-split-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-split-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

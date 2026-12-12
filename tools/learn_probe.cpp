@@ -6,9 +6,9 @@
 // 判定全部走 GlobalLearner 的同一套代码，这里只做脚本驱动与断言。
 // --dir 必须指到 build/ 下，绝不写用户目录。
 
-#include "../src/global_learner.h"
-#include "../src/pinyin_core.h"
-#include "../src/session_rank.h"
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
+#include "core/session_rank.h"
 
 #include <fcitx-utils/log.h>
 

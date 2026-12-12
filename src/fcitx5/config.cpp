@@ -1,6 +1,6 @@
 #include "config.h"
 
-#include "global_learner.h"
+#include "core/global_learner.h"
 
 #include <fcitx-config/iniparser.h>
 #include <fcitx-utils/standardpath.h>

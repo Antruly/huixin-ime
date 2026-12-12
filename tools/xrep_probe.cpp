@@ -17,9 +17,9 @@
 // 用法：huixin-xrep-probe [--dir <夹具根目录>]
 //   --dir 默认 build/xrep-fixture，必须落在 build/ 下，绝不写用户目录。
 
-#include "../src/global_learner.h"
-#include "../src/pinyin_core.h"
-#include "../src/session_rank.h"
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
+#include "core/session_rank.h"
 
 #include <fcitx-utils/log.h>
 
