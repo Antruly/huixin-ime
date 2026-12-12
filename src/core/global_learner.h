@@ -243,6 +243,18 @@ public:
     /// 按 pattern 列目标，按 w 从大到小；只读内存索引，不读盘。
     /// 候选组装时用来补 libime 没给出的已学词。无记录返回空。
     std::vector<std::string> targets(std::string_view pattern) const;
+    /// 表里与 pattern 编辑距离正好 1 的 pattern 学到的目标，按 w 降序、
+    /// 目标去重，最多 limit 条。只读内存，不读盘、不加线程。
+    /// 距离 0 的 pattern 不在这里，交给 targets()。
+    std::vector<std::string> nearbyTargets(std::string_view pattern,
+                                           std::size_t limit = 8) const;
+    /// 两个串的编辑距离是否正好 1（一处替换 / 插入 / 删除）。
+    /// 相等或差两处以上返回 false。候选组装与探针共用这一份判据。
+    static bool oneEditApart(std::string_view a, std::string_view b);
+    /// 编辑距离 1 的 pattern 能否借给 wanted：再排除「只差首 / 尾一个字符」
+    /// 这种「还没打完 / 多敲了开头」的情形。候选组装与探针共用。
+    static bool borrowableNeighbor(std::string_view near,
+                                   std::string_view wanted);
 
 private:
     struct Entry {
