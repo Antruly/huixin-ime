@@ -9,6 +9,10 @@
 `laingji→量级`、`qunju→全局`。用户第一天用就撞上，比排序差更难受。本单只做一件事：
 判清这七条卡在哪一步，挑一处落地，让至少 3 条进前 10。
 
+目录已分层（`#546`）：引擎核心在 `src/core/`，`appendLooseCandidates()` /
+`appendSegmentCandidates()` 与 `PinyinCore` 都在 `src/core/pinyin_core.cpp`；
+fcitx5 适配层在 `src/fcitx5/`。
+
 ## 已核实事实
 
 下面每条都是我在 `origin/main = ef08139`（`VERSION=0.2.53`）的独立 worktree 里
@@ -60,13 +64,13 @@
 
   full 的 31 条 `<0` 里除 `sigjiao→四个角` 外全是 ASCII 直通（`api` / `ui` / `ai`），不是本轮范围。
 
-- 相关入口（`origin/main` 行号，动手前 `grep -n` 复核）：`src/pinyin_core.cpp` 里
+- 相关入口（`origin/main` 行号，动手前 `grep -n` 复核）：`src/core/pinyin_core.cpp` 里
   `appendLooseCandidates()`（宽松回捞）与 `appendSegmentCandidates()`（切分分组），
   探针输出的 `rule=` 字段就是来源；`kMinSegmentKeys` 是宽松通道的键数下限。
   `--keys dianda` 前八全部 `rule=-`（键串本身不合法、走宽松一路），`jdie` 前四条带
   `correction=true`。判因时先看目标键的代串走哪一路，别按「排序差」直接调权重。
 
-- 词库侧只读入口：`PinyinCore::wordIndex()`（`src/pinyin_core.h:116`）与 `charPinyin()`
+- 词库侧只读入口：`PinyinCore::wordIndex()`（`src/core/pinyin_core.h`，行号以 `grep -n` 为准）与 `charPinyin()`
   （`:113`）。`sc.dict` 是压缩格式，`strings` / 子串匹配一律查不到，别在这上面耗轮次。
 
 - 全套探针现状：25 个探针 `fail=0`（`huixin-punct-probe 75/75`、`huixin-shuangpin-probe 92/92`、

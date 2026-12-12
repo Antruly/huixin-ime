@@ -11,6 +11,9 @@ closes: no
 直接打印 `Corrector::segments()` 的切法列表。同时量出结论：卡点不是 8 条名额，
 而是「四段全缩写路径根本进不了 `segments()` 的 DP」。本单只补这一段。
 
+目录已分层（`#546`）：`Corrector` 等引擎核心在 `src/core/`（`src/core/correction.cpp`），
+fcitx5 适配层在 `src/fcitx5/`。下文行号按分层后的文件复核。
+
 ## 已核实事实
 
 下面每条都能用仓库现有二进制复跑，开工先核对，数字要逐字一致。
@@ -43,12 +46,12 @@ closes: no
   但 `wu'r'z'shou` / `wu'r'zhi'shou` 仍各 0 条。当前 `origin/main` 未放开窗口，全表更少：
   `--segments wrzs:100000` = `count=820`、`--segments wurzs:100000` = `count=986`，
   两串全表里 `shou` 一条都没有（`grep -c shou` = 0）。
-- 源码上的两道门（行号即当前 `origin/main`，动手前 `git fetch && git merge --ff-only origin/main` 复核）：
-  1. `src/correction.cpp:443-452`：音节片段长度必须落在
+- 源码上的两道门（行号即当前 `origin/main`，分层后行号会平移，动手前 `git fetch && git merge --ff-only origin/main` + `grep -n` 复核）：
+  1. `src/core/correction.cpp`（分层前 `443-452`）：音节片段长度必须落在
      `[syllable.size() - kMaxSyllableCost, syllable.size() + kMaxSyllableCost]`，
      `kMaxSyllableCost = 2`（`:133`）。`shou`(4 字母) 的下界是 2，**1 字母片段直接不进内层循环**——
      这是比名额更靠前的一道门。
-  2. `src/correction.cpp:425-426`：每个位置按 `(cost, parts, path)` 排序后只留
+  2. `src/core/correction.cpp`（分层前 `425-426`）：每个位置按 `(cost, parts, path)` 排序后只留
      `kMaxSegmentStates = 64`（`:139`）条；`parts=4` 的路径在 `path` 字典序上靠后，中间位置就被挤掉。
      另有一道总代价门 `state.cost + cost > kMaxSegmentCost`（`:458`，`kMaxSegmentCost = 4`，`:136`）。
 - 冷启动现状（空数据根，用 `mktemp -d`）：
@@ -68,7 +71,7 @@ closes: no
 ## 要做
 
 1. 先复跑上面五条事实，把输出贴进 `docs/verification/b84-r3.md` §1，再动代码。
-2. 只改 `src/correction.cpp` 一处，二选一（挑能过验收的最小的那个，不要两个都上）：
+2. 只改 `src/core/correction.cpp` 一处，二选一（挑能过验收的最小的那个，不要两个都上）：
    - **A：放开长度窗口**——片段长度 `== 1` 且该字母等于某个音节的**首字母**时，不套
      `kMaxSyllableCost` 窗口（仍要付代价，且必须满足「整串吃完」）。注意别把
      「1 字母片段对任意音节」都放进来，否则 `sa`/`se` 这类噪声切法会暴涨。
@@ -86,7 +89,7 @@ closes: no
 
 - 不动学习通道（`globalTargets_`、局部 `learned` 插入块），不许让热数据 `md5sum` 漂移。
 - 不许只抬 `kMaxSegmentVariants` / `kMaxSegmentStates` / `kMaxSegmentCost` 当解法（上一轮已证无效）。
-- 不改 `data/typos.tsv`、`src/smartset.cpp`、标点判定、翻页键、候选键位，不改 `tests/` 既有期望值。
+- 不改 `data/typos.tsv`、`src/core/smartset.cpp`、标点判定、翻页键、候选键位，不改 `tests/` 既有期望值。
 - 不许在 `/tmp` 写独立 `g++` 试验程序、不许反查 libime 内部表、不许写一次性脚本；
   判据只认 `./build/huixin-probe`、`./build/huixin-replay`、`./build/huixin-perf-probe`、
   `./build/huixin-session-probe` 的原始输出。
@@ -95,7 +98,7 @@ closes: no
 
 ## 交付物
 
-- `src/correction.cpp`（必要时 `src/correction.h`）的最小改动。
+- `src/core/correction.cpp`（必要时 `src/core/correction.h`）的最小改动。
 - `VERSION` 第三位 +1。
 - `docs/verification/b84-r3.md`，`## 3. 原始输出` 至少包含：
   - `--segments wrzs` / `--segments wurzs` 的改动后列表（`head -12` 与 `grep -n "shou"`）；

@@ -9,6 +9,9 @@
 前 3 名绝对条数 33 → 24，`avg_rank` 0.538 → 0.603。已按判据打回（PR 已关，分支保留）。
 本单只做一件事：给这条通道加**前置条件**，让它在「本来解不出来」的串上生效，在「本来就排对了」的串上让位。
 
+目录已分层（`#546`）：引擎核心在 `src/core/`，fcitx5 适配层在 `src/fcitx5/`。
+本单动到的实现都在 `src/core/`，`huixin.cpp`（插件入口）在 `src/fcitx5/`。
+
 ## 上一轮实测（第 1 轮分支 `2076d81`，PR #535，已打回）
 
 第 1 轮把两道门（「本串一条已学目标都没有」+「候选表里没有整串吃完的候选」）与「最多借 2 条」一起实现了，
@@ -65,9 +68,9 @@ libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦�
   点名 4 条 `tub→图片`、`yguai→应该`、`henping→横屏`、`fangda→放大` 都已救回（名次 1 / 5 / 2 / 1）。
   **这些结论可原样复用，不要重跑判因。**
 - 实现落点（`edc54d0` 上已存在，取法见 §要做 1）：
-  - `GlobalLearner::nearbyTargets()`（`src/global_learner.{h,cpp}`，只读、按权重降序、去重、上限 8）；
-  - `PinyinSession` 第二个查询钩子（`src/session_rank.h` + `src/pinyin_core.h`）；
-  - 接入块在 `src/pinyin_core.cpp`「权重表里学过、这一轮 libime 没给出的目标，补进候选头部」那一段；
+  - `GlobalLearner::nearbyTargets()`（`src/core/global_learner.{h,cpp}`，只读、按权重降序、去重、上限 8）；
+  - `PinyinSession` 第二个查询钩子（`src/core/session_rank.h` + `src/core/pinyin_core.h`）；
+  - 接入块在 `src/core/pinyin_core.cpp`「权重表里学过、这一轮 libime 没给出的目标，补进候选头部」那一段；
   - `tools/replay.cpp` 在 main 上**还没有**这条接线：`runRetypeAudit()` 不接任何学习钩子，审计模式下
     `--weights-dir` 只被解析、不使用（实测仍是 `located=41`）。要量这条通道，必须把 `edc54d0` 里那段
     只读接线一并带回（`openAuditLearner()`、`probeRetype(..., learner)`、`runSession()` 里的
@@ -77,7 +80,8 @@ libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦�
 
 ## 要做
 
-1. **取回实现**：`git show edc54d0:src/global_learner.cpp` 等逐文件取改动（不要 `git switch`、不要整支 merge，
+1. **取回实现**：`git show edc54d0:src/global_learner.cpp` 等逐文件取改动（历史路径是分层前的，
+   取回后落到 `src/core/` 同名文件；不要 `git switch`、不要整支 merge，
    该分支基线落后 main 一个 docs 提交，会显示假删除）。只在取回的代码上加条件，不要重写。
    同一支里把 `tools/replay.cpp` 的只读接线也带回（范围见交付物），这是本轮唯一允许的 `tools/` 改动。
 2. **先加计量，再加条件**：
@@ -98,7 +102,7 @@ libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦�
 
 ## 不许
 
-- 不改 `Corrector`、`data/typos.tsv`、标点判定、翻页键、候选键位、`src/smartset.cpp`、`tests/` 既有期望值。
+- 不改 `Corrector`、`data/typos.tsv`、标点判定、翻页键、候选键位、`src/core/smartset.cpp`、`tests/` 既有期望值。
 - 只许新增那几处只读接线；不改审计 / 回放的既有输出字段与默认数字、不改门槛、不剔分母、不放宽 `--holdout` 分割点。
 - 不在 `keyEvent` 里加 IO / 网络 / 大分配；查询只在候选组装阶段跑。
 - 不许只贴「调参选出来的那一档」；不许拿「分母稀释」解释 `worse`。
@@ -109,7 +113,8 @@ libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦�
 
 ## 交付物
 
-- `src/global_learner.{h,cpp}`、`src/pinyin_core.{h,cpp}`、`src/huixin.cpp`、`src/session_rank.h` 的最小改动
+- `src/core/global_learner.{h,cpp}`、`src/core/pinyin_core.{h,cpp}`、`src/fcitx5/huixin.cpp`、
+  `src/core/session_rank.h` 的最小改动
   （取回 `edc54d0` 的内容 + 本单的前置条件）。
 - `tools/replay.cpp`：只带回 `edc54d0` 里的那段只读接线（`openAuditLearner()`、`probeRetype(..., learner)`、
   `--retype-audit` 主入口传参、`runSession()` 里的 `setGlobalNearbyTargets`）。不新增命令行选项；
