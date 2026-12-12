@@ -1,6 +1,6 @@
 你在仓库 `~/dev/huixin-ime` 里工作。先读 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
-# 任务：B73 第 3 轮——全首字母切法单独生成（`wrzs` / `wurzs` 冷启动进前 5）
+# 任务：B84 第 3 轮——全首字母切法单独生成（`wrzs` / `wurzs` 冷启动进前 5）
 
 closes: no
 
