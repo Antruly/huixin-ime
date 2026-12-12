@@ -249,3 +249,61 @@ main 9.89ms / 10.39ms / 9.85ms
 墙钟 60 分钟，`./scripts/build.sh` 最多 3 次。第 10 分钟前改过
 `src/core/correction.cpp`（`limit` 占用 + 成本），第 25 分钟前 `--segments …:8` 判据落地，
 第 45 分钟前交替 p99 两组跑完。
+
+## 审查意见（第 3 次打回，2026-12-13）
+
+PR #563（分支 `task/task-b84-r3-1213041302`，commit `b427fcb`）打回，两条理由：
+验收文档只有骨架；验收 6（p99）仍比 main 慢。本节与上文冲突时听本节。
+
+### 审查方实测（独立 worktree 全新构建，可直接复跑）
+
+通过的：
+
+```text
+./scripts/build.sh 通过；--deb + check-deb: total=36 pass=36 fail=0
+--segments wrzs:8 / wurzs:8: count=8，各含 wu'r'z'shou（limit 占用已修好）
+冷启动（XDG_DATA_HOME=空目录）wrzs / wurzs: 无人值守 名次 1
+热数据（真实根）md5: wrzs 5ba22da7985e38353069483d233632f2、
+                    wurzs 044c809d8da22e65abaf6a19e1c7e69a，与 main 逐字相同
+full: main 与本单均 commits=2834 top1=0.978；awk rank0/<=2/<0 = 2784 49 31 两列相同；
+      report-diff moved=1（dygwei 50→48）worse=0
+holdout: commits 555→557；绝对 top1 505=505、top3 34→36、miss 7→5
+20 条合法串 md5: 20/20 相同
+cases 34/34；session 37/37；split 13/13（含新增 learned_key 用例）
+```
+
+不通过的：
+
+```text
+验收 6（同机交替，各 --repeat 3，看 worst_p99）
+main 8.37ms / 8.16ms / 8.00ms
+本单 9.59ms / 9.01ms / 9.23ms      gate_ms=8.00，本单每轮 rounds_over=3 gate=0
+```
+
+比上一轮（+2.2–3.0 ms）好，但仍稳定高 0.8–1.2 ms，`p50` 持平、只有 p99 抬。
+文档：`docs/verification/b84-r3.md` 只有 34 行，§2–§5 全是「（待填）」，
+PR 正文「## 验证」同样只有「（待填）」——门禁 1/2 不满足。
+
+### 第 4 轮怎么做（覆盖上文 B 路线）
+
+1. **不要从零重做。** 本轮 `src/` 改动已被审查方实测通过（除 p99），接回来再压：
+   `git show b427fcb:src/core/correction.cpp > src/core/correction.cpp`、
+   `git show b427fcb:src/core/correction.h > src/core/correction.h`、
+   `git show b427fcb:tools/split_probe.cpp > tools/split_probe.cpp`，
+   然后只动 `segments()` 里缩写路径的生成时机与成本。
+2. **根因线索**：每条 4–6 键串多出 1–2 条 segment 变体，
+   `src/core/pinyin_core.cpp` 对每条变体各做一次 libime 整句解码，所以 p50 不动、p99 抬。
+   方向（选一条，先量再改）：只在 DP 结果里**没有能吃完整串的切法**时才生成缩写路径
+   （`wrzs` 就是这种）；或把缩写变体延后到主候选不足时才解码。
+   不许用减少 `--mode full` / holdout 已达标数字的办法换 p99。
+3. **判定线**：同机 main / 本单交替各 ≥3 轮 `--repeat 3`，本单每轮 `worst_p99` 与两侧
+   main 均值的差 **≤ 0.3 ms**，且不得有单轮高出 > 0.5 ms；同时贴 `uptime`。
+   绝对 8.00 ms 线在忙机（1 分钟负载 > 1.0）只作参考，不能当唯一判据，也不能当挡箭牌。
+4. **文档先落地**：第 1 次 Bash 之后立刻建 `docs/verification/b84-r3.md` 五节骨架，
+   §3 从第一条探针输出开始逐条追加；提交里出现「（待填）」即判废。
+5. 验收 1–5、7 的写法不变，按上节判据复跑并贴原始输出。
+
+### 预算（覆盖上文）
+
+墙钟 45 分钟，`./scripts/build.sh` 最多 3 次。第 15 分钟前接回代码并改过
+`src/core/correction.cpp`，第 30 分钟前交替 p99 两组跑完，第 40 分钟前文档 §3 写满。
