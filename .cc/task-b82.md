@@ -1,4 +1,4 @@
-# 任务：编辑距离 1 的已学 pattern 召回——把 39 条 target_missing 捞回候选（b81）
+# 任务：编辑距离 1 的已学 pattern 召回——把 39 条 target_missing 捞回候选（b82）
 
 closes: no
 
@@ -85,7 +85,7 @@ b79（`docs/verification/b79.md`，PR #506 已合）把 99 条 `target_missing` 
    保持「第 1 条永远留给解码原序」。
    **只加这一路**：不改解码顺序、不改 `Corrector`、不改 `kMaxTotalCandidates` 与模糊音上限、不改 `keyEvent` 路径（那里不许任何新增开销）。
 4. `VERSION` → `0.2.51`。
-5. `docs/verification/b81.md`，五节：`1 口径` / `2 改动点与不变量` / `3 原始输出` / `4 39 条逐条结果` / `5 结论`。
+5. `docs/verification/b82.md`，五节：`1 口径` / `2 改动点与不变量` / `3 原始输出` / `4 39 条逐条结果` / `5 结论`。
    - §3 至少包含：审计三行（含退出码）；`--mode full` 的 `commits/avg_rank` 行与 `awk` 数出的
      `rank0 / <=2 / <0`；`--holdout 0.2` 的 `rebuilt_weights` 与 `commits` 行；
      12 个键的 `--keys <k> | head -1` 对比（同时贴 md5 与首条文本）；
@@ -123,13 +123,13 @@ b79（`docs/verification/b79.md`，PR #506 已合）把 99 条 `target_missing` 
 
 - `src/global_learner.{h,cpp}`、`src/pinyin_core.{h,cpp}`、`src/huixin.cpp`、`src/session_rank.h` 的最小改动（按 §要做）。
 - `VERSION` = `0.2.51`。
-- `docs/verification/b81.md`（`## 3. 原始输出` 会被摘进 PR 正文）。
+- `docs/verification/b82.md`（`## 3. 原始输出` 会被摘进 PR 正文）。
 - **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
 ## 预算
 
 墙钟 45 分钟（`scripts/supervisor.sh:94` 的 `timeout 2700`），构建最多 3 次。
-硬节奏：**前 10 分钟**建 `docs/verification/b81.md` 骨架 + 复跑四个基线；
+硬节奏：**前 10 分钟**建 `docs/verification/b82.md` 骨架 + 复跑四个基线；
 **前 25 分钟** `src/` 改完并 `./scripts/build.sh` 通过，打出第一条「补进候选」的真实输出；
 **前 40 分钟** 39 条表填完、五个门槛数字落盘。到第 40 分钟门槛还差，就把实测值与差值写进 §5 交判死文档，
 不要继续试，也不要改任务范围。
