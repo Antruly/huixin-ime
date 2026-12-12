@@ -190,3 +190,62 @@ $ ./build/huixin-probe --segments wrzs:100000 | grep -c "r'shou"
 
 墙钟 75 分钟，`./scripts/build.sh` 最多 4 次。第 10 分钟前必须改过 `src/core/correction.cpp`，
 第 45 分钟前 `--segments` 判据落地，第 65 分钟前七个验收数字全部落盘。
+
+## 审查意见（第 2 次打回，2026-12-13）
+
+上一轮 PR #559（分支 `task/task-b84-r3-1213022448`，commit `ab0d17c`）功能做出来了，
+验收 1–5、7 全部通过，卡在两处。本节与上文冲突时听本节。
+
+### 审查方实测（这些数字可以直接复跑）
+
+通过的：
+
+```text
+冷启动 wrzs / wurzs：无人值守 名次都是 1（rule=segment）
+热数据 md5：5ba22da7985e38353069483d233632f2 / 044c809d8da22e65abaf6a19e1c7e69a
+full：top1=0.978 / 0.978，avg_rank 0.130 / 0.131，report-diff moved=1 better(dygwei 50→48) worse=0
+holdout：top1=0.893 / 0.893，avg_rank 0.535 / 0.538
+20 条合法串 md5：20/20 与 main 相同
+cases 34/34，session 37/37
+check-deb：total=36 pass=36 fail=0
+```
+
+不通过的（同机交替跑，main 构建与交付构建各 `--repeat 3`，看 `worst_p99`）：
+
+```text
+main 9.89ms / 10.39ms / 9.85ms
+本单 12.04ms / 13.39ms / 12.46ms      gate_ms=8.00 rounds_over=3 gate=0（每轮）
+```
+
+三次交替本单都比 main 高 2.2–3.0 ms（约 +25%），`p50` 持平、`p95` 高 0.4–0.6 ms。
+本机 1 分钟负载 3.1–4.3（常驻虚拟机进程占 ~83% CPU），8.00 ms 的绝对线测不了，
+但「比 main 慢」不吃绝对线，仍是缺陷。
+
+### 下一轮必须做的
+
+1. **`segments()` 不许超 `limit`。** 头文件写「最多 limit 条」，实测冷启动
+   `--segments wrzs`（limit=8）返回 `count=11`——DP 8 条 + 缩写 3 条；
+   `src/core/pinyin_core.cpp:2199`、`:2745` 会按返回值逐条 `decodeInto()`，
+   等于每个切不开的 4–6 键串多解 3 次 libime 句子分，这就是第 1 条的回退来源。
+   缩写条数要占名额：DP 只取 `limit - abbrevPaths.size()`，DP 前缀顺序不动。
+   判据：冷启动 `--segments wrzs:8` 与 `--segments wurzs:8` 的 `count<=8`
+   且仍含 `wu'r'z'shou`。
+2. **降缩写 DFS 的单位成本。** 现在每个节点新建 `std::string`（`bare`）、
+   每层 `abbrevChoices()` 返回新 `vector`、每个后缀做 `syllables().contains()`
+   查表，节点上限 512 对「最多出 3 条」过宽。复用缓冲、节点上限降到 64 量级。
+3. **给 `learnedKeys_` 补一条用例**（有学习记录的键不出缩写路径）。
+   现在热数据不漂移只靠人工 `md5sum` 复核，以后改权重表格式会静默漂移。
+4. 清掉 `src/core/correction.cpp` 新段之间的三行连续空行。
+5. 验收文档 §3.8 要贴 **main / 本单交替各 ≥2 轮**的 p99 原始行；
+   只贴单向顺序的两轮不算同档证据。
+
+### 不许
+
+- 不许把 p99 这条记成「忙机不可测」就结案：交替对照是能做的，回退是实测的。
+- 不许为了压 p99 去砍 `--mode full` / `--holdout` 已经拿到的数字（验收 3、4 已过，不许回流）。
+
+### 预算（覆盖上文）
+
+墙钟 60 分钟，`./scripts/build.sh` 最多 3 次。第 10 分钟前改过
+`src/core/correction.cpp`（`limit` 占用 + 成本），第 25 分钟前 `--segments …:8` 判据落地，
+第 45 分钟前交替 p99 两组跑完。
