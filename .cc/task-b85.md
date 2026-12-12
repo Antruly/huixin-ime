@@ -47,13 +47,17 @@
   - `GlobalLearner::nearbyTargets()`（`src/global_learner.{h,cpp}`，只读、按权重降序、去重、上限 8）；
   - `PinyinSession` 第二个查询钩子（`src/session_rank.h` + `src/pinyin_core.h`）；
   - 接入块在 `src/pinyin_core.cpp`「权重表里学过、这一轮 libime 没给出的目标，补进候选头部」那一段；
-  - `tools/replay.cpp` 的 retype 审计已能接 `--weights-dir`（`located` 就是它数出来的）。
+  - `tools/replay.cpp` 在 main 上**还没有**这条接线：`runRetypeAudit()` 不接任何学习钩子，审计模式下
+    `--weights-dir` 只被解析、不使用（实测仍是 `located=41`）。要量这条通道，必须把 `edc54d0` 里那段
+    只读接线一并带回（`openAuditLearner()`、`probeRetype(..., learner)`、`runSession()` 里的
+    `setGlobalNearbyTargets`），**默认（不给 `--weights-dir`）的输出与数字必须逐字不变**。
 - `VERSION` 基数开工时现读（`cat VERSION`，本单落笔时 `0.2.53`）。本单改 `src/`，**第三位 +1**。
 
 ## 要做
 
 1. **取回实现**：`git show edc54d0:src/global_learner.cpp` 等逐文件取改动（不要 `git switch`、不要整支 merge，
    该分支基线落后 main 一个 docs 提交，会显示假删除）。只在取回的代码上加条件，不要重写。
+   同一支里把 `tools/replay.cpp` 的只读接线也带回（范围见交付物），这是本轮唯一允许的 `tools/` 改动。
 2. **加前置条件（只此一处）**：只有「本串本来就解不出来」时才用 nearby 通道进候选：
    - 判据用「当前候选表里没有任何整串吃完的合法候选」——即解码还没给出可接受结果（`--retype-unlocated`
      判 `rank=-1` 的那一类）；
@@ -66,7 +70,7 @@
 ## 不许
 
 - 不改 `Corrector`、`data/typos.tsv`、标点判定、翻页键、候选键位、`src/smartset.cpp`、`tests/` 既有期望值。
-- 不改评测口径、不改门槛、不剔分母、不放宽 `--holdout` 分割点。
+- 只许新增那几处只读接线；不改审计 / 回放的既有输出字段与默认数字、不改门槛、不剔分母、不放宽 `--holdout` 分割点。
 - 不在 `keyEvent` 里加 IO / 网络 / 大分配；查询只在候选组装阶段跑。
 - 不许只贴「调参选出来的那一档」；不许拿「分母稀释」解释 `worse`。
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
@@ -76,6 +80,9 @@
 
 - `src/global_learner.{h,cpp}`、`src/pinyin_core.{h,cpp}`、`src/huixin.cpp`、`src/session_rank.h` 的最小改动
   （取回 `edc54d0` 的内容 + 本单的前置条件）。
+- `tools/replay.cpp`：只带回 `edc54d0` 里的那段只读接线（`openAuditLearner()`、`probeRetype(..., learner)`、
+  `--retype-audit` 主入口传参、`runSession()` 里的 `setGlobalNearbyTargets`）。不新增命令行选项；
+  不给 `--weights-dir` 时输出与 main 逐字一致（`located=41`、`savable_top3=18`、退出码 0）。
 - `VERSION` 第三位 +1。
 - `docs/verification/b85.md`，`## 3. 原始输出` 至少包含（原始行，不许改写）：
   - 审计三行（不接权重，应与 main 的 `41 / 18` 逐字一致）+ 接 `--weights-dir` 的三行（含退出码）；
@@ -99,9 +106,12 @@
 
 1. `--retype-audit --retype-unlocated --weights-dir /home/zwy/dev/huixin-ime/build/m9-weights`：
    `located ≥ 55`（main 41、上轮 71）、`savable_top3 ≥ 25`（main 18、上轮 43）。
-2. `--mode full --holdout 0.2`：`top3` 绝对条数 **≥ 33**、`avg_rank ≤ 0.538`，逐行 `worse = 0`（这三项是对上轮打回的正面回应）。
+2. `--mode full --holdout 0.2`：`top3` **≥ 0.950**、`0 < rank <= 2` 的条数 **≥ 33**、`avg_rank ≤ 0.538`，
+   逐行 `worse = 0`（这三项是对上轮打回的正面回应）。
 3. `--mode full --weights-dir ...`：`rank0 ≥ 2784`、`avg_rank ≤ 0.131`，逐行 `worse = 0`。
 4. 39 条里仍 **≥6 条**从 `rank=-1` 变成 `rank≥0` 且 **≥1 条进前三**；点名 4 条
    `tub→图片`、`yguai→应该`、`henping→横屏`、`fangda→放大` 的名次要逐条贴（回退也不许超出前 5）。
 5. `--cases tests/correction/cases.tsv` = `total=34 pass=34 fail=0`；`huixin-session-probe --cases tests/session/cases.tsv` 全过。
 6. `huixin-perf-probe --repeat 3`：先 `uptime` 确认 1 分钟负载 < 1.0；三次 p99 最大值 **≤ 8.00 ms**，贴每一行。
+   负载降不到 1.0 就不要跑、不要贴忙机数字，直接在 §5 写明「无空闲窗口」并按预算停手
+   （本机 `qemu-system-x86` 常驻，负载常在 4–9）。
