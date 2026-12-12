@@ -85,6 +85,10 @@ inline constexpr char kKeySeparator = '\'';
 /// 只给权重表的读写与检索用；切分、缓冲、退格仍保留用户敲的原样。
 std::string stripKeySeparators(std::string_view keys);
 
+/// 只把 A–Z 折成小写，别的字节原样。缓冲只吃小写，
+/// 用户敲的原样串另存在 rawKeys()。
+std::string toLowerAscii(std::string_view text);
+
 /// 词能否按当前按键串打出来：逐字查读音，每个音节至少吃一键、键正好分完。
 /// 与候选组装、上下文补词同一口径。给备用集的上下文词做兼容判定。
 bool textConsumesKeys(std::string_view text, std::string_view keys,
@@ -177,8 +181,15 @@ public:
     bool backspace();
     void clear();
 
+    /// 只把 a–z 喂进缓冲；type() 先过一遍大小写再走这里。
+    bool typeLower(const std::string &text);
+
     /// 原始按键串（只有 a–z），日志的 keys 字段。
     const std::string &keys() const { return keys_; }
+
+    /// 用户实际敲的原样串：只在大写字母进来时与 keys() 不同。
+    /// 混输英文片段与英文整串都按它保留大小写。
+    const std::string &rawKeys() const { return rawKeys_; }
 
     /// 修正串候选在前，按 text 去重，总量不超过 20。
     const std::vector<Candidate> &candidates() const;
@@ -355,6 +366,19 @@ public:
     bool showFullPinyin() const { return showFullPinyin_; }
 
 private:
+    /// 混输的一条结果：拼好的上屏文本，或只判「串走不走混输路径」。
+    struct MixedSplit {
+        std::string text;
+        /// 至少含一个英文片段。
+        bool english = false;
+    };
+    /// 混输判定：整串不合法时按拼音 / 英文片段切开。
+    /// 纯拼音串调用前已经被挡掉，这里只处理不合法串。
+    bool mixedSplit(std::string_view keys, MixedSplit &out) const;
+    /// 英文片段判定：长度 ≥2、全字母、整段不是合法拼音。
+    static bool englishFragment(std::string_view piece);
+    /// 一段拼音片段解出的首条文本。
+    std::string decodeFragment(std::string_view piece) const;
     /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
     /// requireSyllables=false 时放行切不出音节的串，简拼补充候选要它。
     /// scores 非空时逐条回传 libime 句子分，与 out 追加的部分一一对应。
@@ -433,6 +457,8 @@ private:
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;
     std::string keys_;
+    /// 用户敲的原样串；只在大写字母进来时与 keys_ 不同。
+    std::string rawKeys_;
     /// 分次选词时的原始整串与已拼出的文本；输入 / 退格 / 清空即作废。
     std::string assemblyKeys_;
     std::string assemblyText_;

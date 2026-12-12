@@ -56,6 +56,11 @@ public:
     /// 合法串不修正；单键或空串也不修正。
     bool shouldRepair(std::string_view keys) const;
 
+    /// 整串命中敲错表：用户显式教过的映射，优先于其他猜测。
+    bool isExplicitTypo(std::string_view keys) const {
+        return typos_.contains(std::string(keys));
+    }
+
     /// 整个串能切成若干合法音节。
     static bool isValidPinyin(std::string_view keys);
 

@@ -1015,7 +1015,93 @@ decodeWide(const libime::PinyinIME &ime, const std::string &keys,
     return out;
 }
 
+/// 混输判定的最小拼音片段长度。两字母片段（vi、he）太短，
+/// 既可能是拼音首字母，也可能是英文的残余，切了就乱。
+constexpr std::size_t kMinMixedPinyin = 4;
+
+/// 混合整串的最短长度。再短的串交给纠错与简拼，不判英文。
+constexpr std::size_t kMinMixedKeys = 3;
+
+/// 混输整段（全英文）的最短长度。
+constexpr std::size_t kMinEnglishKeys = 3;
+
+/// 前缀从 from 起能否切成若干合法拼音音节。只用于混输判定，
+/// 与 Corrector::isValidPinyin 同一套音节表，不另立口径。
+bool splitsAsPinyin(std::string_view keys) {
+    return Corrector::isValidPinyin(keys);
+}
+
+/// 混输里单个英文片段的判定：长度 ≥2、全 ASCII 字母、
+/// 整段不是任何合法拼音切分。
+bool isEnglishFragment(std::string_view piece) {
+    if (piece.size() < 2) {
+        return false;
+    }
+    for (const char c : piece) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+            return false;
+        }
+    }
+    return !Corrector::isValidPinyin(toLowerAscii(piece));
+}
+
+/// 整串按英文处理的长相：含 v、含双写辅音、长度为 3 且没有元音。
+/// 明确的英文形态才整串原样上屏，`he` `nide` 这类仍走旧通道。
+bool looksLikeEnglish(std::string_view keys) {
+    if (keys.size() < kMinEnglishKeys) {
+        return false;
+    }
+    const std::string lower = toLowerAscii(keys);
+    bool hasVowel = false;
+    bool doubled = false;
+    for (std::size_t i = 0; i < lower.size(); ++i) {
+        const char c = lower[i];
+        if (c == 'v') {
+            return true;
+        }
+        if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u') {
+            hasVowel = true;
+        }
+        if (i > 0 && lower[i] == lower[i - 1] &&
+            !(c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u')) {
+            doubled = true;
+        }
+    }
+    if (doubled && hasVowel && lower.size() >= 4) {
+        return true;
+    }
+    return lower.size() == kMinEnglishKeys && !hasVowel;
+}
+
+/// 混输切分门槛：拼音片段与英文片段都够长。短的串留给纠错通道，
+/// `shjian` 这类要切成 sh + jian 的漏键串不算混输。
+constexpr std::size_t kMinMixedEnglish = 3;
+
+/// 完整拼音前缀 + 英文后缀：拼音在前时要求两边都够长。
+/// end 是拼音片段终点，返回是否成立。
+bool prefixBoundary(std::string_view keys, std::size_t end) {
+    if (end < kMinMixedPinyin || keys.size() - end < kMinMixedEnglish) {
+        return false;
+    }
+    if (!Corrector::isValidPinyin(keys.substr(0, end))) {
+        return false;
+    }
+    return isEnglishFragment(keys.substr(end));
+}
+
 } // namespace
+
+/// 只把 A–Z 折成小写，别的字节原样。纯小写串返回同一份内容，
+/// 调用方按值拷一次即可，不在按键路径上多做分配。
+std::string toLowerAscii(std::string_view text) {
+    std::string out(text);
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
 
 std::string stripKeySeparators(std::string_view keys) {
     std::string out;
@@ -1311,6 +1397,86 @@ bool PinyinSession::empty() const {
     return !context_ || context_->empty();
 }
 
+bool PinyinSession::englishFragment(std::string_view piece) {
+    return isEnglishFragment(piece);
+}
+
+std::string PinyinSession::decodeFragment(std::string_view piece) const {
+    // 解到独立上下文，不污染 scratch_ 与解码缓存：混输只在按键时跑，
+    // 片段都很短，一次临时解码的代价可以接受。
+    if (!ime_ || piece.empty()) {
+        return {};
+    }
+    libime::PinyinContext probe(ime_.get());
+    probe.setMaxSentenceLength(35);
+    if (!probe.type(std::string(piece))) {
+        return {};
+    }
+    const auto &results = probe.candidates();
+    return results.empty() ? std::string() : results.front().toString();
+}
+
+bool PinyinSession::mixedSplit(std::string_view keys, MixedSplit &out) const {
+    // 带分隔符的串不判：撇号是用户显式划的音节边界。
+    if (keys.size() < kMinMixedKeys || !ime_) {
+        return false;
+    }
+    for (const char c : keys) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    // 纯拼音串不进来；调用方已经挡过，这里再守一道。
+    if (splitsAsPinyin(keys)) {
+        return false;
+    }
+    // 判定看小写串，输出取原样串：两串等长时按同一位置切片，
+    // 英文片段保用户敲的大小写。
+    const std::string_view raw =
+        rawKeys_.size() == keys.size() ? std::string_view(rawKeys_) : keys;
+    // 1. 最长合法拼音前缀：拼音片段够长、剩余整段是英文片段。
+    //    从最长的头开始试，第一个成立的就是最长前缀。
+    std::size_t bestPrefix = 0;
+    if (keys.size() >= kMinMixedPinyin + kMinMixedEnglish) {
+        for (std::size_t end = keys.size() - kMinMixedEnglish;
+             end >= kMinMixedPinyin; --end) {
+            if (prefixBoundary(keys, end)) {
+                bestPrefix = end;
+                break;
+            }
+        }
+    }
+    if (bestPrefix > 0) {
+        out.text = decodeFragment(keys.substr(0, bestPrefix));
+        if (out.text.empty()) {
+            return false;
+        }
+        out.text.append(raw.substr(bestPrefix));
+        out.english = true;
+        return true;
+    }
+    // 2. 最长合法拼音后缀：`vimnihao` 这类英文在前的串。
+    if (keys.size() >= kMinMixedEnglish + kMinMixedPinyin) {
+        for (std::size_t start = keys.size() - kMinMixedPinyin;
+             start >= kMinMixedEnglish; --start) {
+            if (isEnglishFragment(keys.substr(0, start)) &&
+                splitsAsPinyin(keys.substr(start))) {
+                out.text = std::string(raw.substr(0, start));
+                out.text.append(decodeFragment(keys.substr(start)));
+                out.english = true;
+                return true;
+            }
+        }
+    }
+    // 3. 整串英文：只有明确形态才原样上屏。
+    if (looksLikeEnglish(keys)) {
+        out.text = std::string(raw);
+        out.english = true;
+        return true;
+    }
+    return false;
+}
+
 bool PinyinSession::type(std::string_view text) {
     if (!context_) {
         return false;
@@ -1318,6 +1484,16 @@ bool PinyinSession::type(std::string_view text) {
     // 按键打断分次选词：已有的前缀不再是同一次输入。
     assemblyKeys_.clear();
     assemblyText_.clear();
+    // 用户敲的原样串先记下：大写要留给混输路径。缓冲只吃小写。
+    const std::string typed = toLowerAscii(text);
+    const bool ok = typeLower(typed);
+    if (ok) {
+        rawKeys_ += text;
+    }
+    return ok;
+}
+
+bool PinyinSession::typeLower(const std::string &text) {
     // 双拼：缓冲存原始键，context_ 里是还原过的音节串。
     // 还原不了就按全拼走，旧路径不变。
     if (shuangpin_ != Scheme::None) {
@@ -1381,6 +1557,9 @@ bool PinyinSession::backspace() {
         return false;
     } else if (!keys_.empty()) {
         keys_.pop_back();
+        if (!rawKeys_.empty()) {
+            rawKeys_.pop_back();
+        }
     }
     if (learning_) {
         tracker_.noteBackspace(before, keys_);
@@ -1504,6 +1683,7 @@ void PinyinSession::setFuzzy(const FuzzyOptions &options) {
 
 void PinyinSession::clear() {
     keys_.clear();
+    rawKeys_.clear();
     variants_.clear();
     converted_.clear();
     hasConverted_ = false;
@@ -1748,6 +1928,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             seen.clear();
             variants_.clear();
         }
+        // 混输：整串不合法、且不在敲错表里显式教过时，先算一次切分。
+        // 合法串与带分隔符串不进这一段；纯拼音路径一个分支都不多。
+        MixedSplit mixed;
+        const bool mixedHit =
+            !Corrector::isValidPinyin(decodeKeys) &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !(corrector_ != nullptr && corrector_->isExplicitTypo(keys_)) &&
+            !hasSystemAbbrev(abbrevIndex_, keys_) &&
+            mixedSplit(decodeKeys, mixed);
         // 无效串且不是缩写：切分与宽松两路先落位，原串的逐字碎片退到后面。
         // 合法串、缩写串（abbrevIndex_ 命中）、带分隔符的串一个字节不变。
         bool frontLoad =
@@ -2000,6 +2189,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
                 frontOrigin.begin(), frontOrigin.end());
         }
+        // 混输判定在纠错之后：第 1 条让给混合结果，整段一次上屏。
+        // 纠错、切分与宽解仍按原序排在后面，不抢第 1 条。
         // 简拼学习词形前置：该键下来源档最高的学习目标，候选表原本
         // 没有它就补进解码段最前。落位在 rerank() 之前：重打置顶、
         // 撤销抑制与上下文都在排序器里统一调序，这里不硬钉第 1 条。
@@ -2026,8 +2217,46 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
+        // 混输文本与已有候选同名时只留混合那条：裸串 / 解码碎片不再重复。
+        // base_ 与 ranked_ 同步剔除（学习关着时 ranked_ 为空，上面已守住）。
+        if (mixedHit) {
+            if (ranked_.size() == base_.size() && ranked_.size() == cache_.size()) {
+                std::vector<Candidate> kept;
+                std::vector<std::size_t> keptOrigin;
+                std::vector<RankedIndex> keptScores;
+                kept.reserve(cache_.size());
+                keptOrigin.reserve(cache_.size());
+                keptScores.reserve(cache_.size());
+                for (std::size_t i = 0; i < cache_.size(); ++i) {
+                    if (cache_[i].text == mixed.text) {
+                        continue;
+                    }
+                    kept.push_back(std::move(cache_[i]));
+                    keptOrigin.push_back(originIndex_[i]);
+                    keptScores.push_back(ranked_[i]);
+                }
+                cache_ = std::move(kept);
+                originIndex_ = std::move(keptOrigin);
+                ranked_ = std::move(keptScores);
+            }
+            seen.insert(mixed.text);
+        }
         base_ = cache_;
         rerank();
+        // 混输候选固定第 1 条：纠错 / 模糊通道只排在它后面。
+        // rerank() 只重排 base_，这里把混合条目补到最前，排序器不动。
+        if (mixedHit) {
+            cache_.insert(cache_.begin(),
+                          Candidate{mixed.text, false,
+                                    utf8CharCount(mixed.text) > 1,
+                                    "mixed", keys_, {}});
+            originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+            if (ranked_.size() == base_.size()) {
+                RankedIndex score;
+                score.baseIndex = kCorrectionItem;
+                ranked_.insert(ranked_.begin(), score);
+            }
+        }
         cacheValid_ = true;
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。
@@ -2810,8 +3039,14 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                 converts() ? rawOffsetForConverted(consumed) : consumed;
             if (drop <= keys_.size()) {
                 keys_.erase(0, drop);
+                if (drop <= rawKeys_.size()) {
+                    rawKeys_.erase(0, drop);
+                } else {
+                    rawKeys_.clear();
+                }
             } else {
                 keys_.clear();
+                rawKeys_.clear();
             }
             // 剩下的键按当前方案重新还原，再灌回缓冲。
             if (shuangpin_ != Scheme::None && !refillContext(keys_)) {
