@@ -116,7 +116,7 @@ fcitx5 适配层在 `src/fcitx5/`。下文行号按分层后的文件复核。
 
 ## 预算
 
-墙钟 45 分钟，构建最多 3 次。上一轮教训是「分析吃掉整窗」：
+墙钟 45 分钟，构建最多 3 次（第 1 次打回后改为见文末「审查意见」：75 分钟 / 4 次）。上一轮教训是「分析吃掉整窗」：
 **第 3 次 Bash 之前必须先写出 `docs/verification/b84-r3.md` 骨架**（五节标题 + 口径写满），
 **第 8 次 Bash 之前必须改过 `src/`**。一次 Bash 只跑一条命令。
 第 30 分钟 `./scripts/build.sh` 必须通过；第 40 分钟四个门槛数字落盘。
@@ -133,3 +133,60 @@ fcitx5 适配层在 `src/fcitx5/`。下文行号按分层后的文件复核。
 5. 20 条合法串（含 `wrz`、`wrzsx`、`wurenzhishou`、`wrzs` 之外的 3–6 键串）解码不变。
 6. `huixin-perf-probe --repeat 3`：`uptime` 1 分钟负载 < 1.0 后跑，三次 p99 最大值 **≤ 8.00 ms**。
 7. `--cases tests/correction/cases.tsv` = `total=34 pass=34 fail=0`；session 全过。
+
+## 审查意见（第 1 次打回，2026-12-13）
+
+上一轮（PR #555，分支 `task/task-b84-r3-1213004713`，commit `4f1dee7`）的交付物是
+**只有一份验收文档、`src/` 零改动**，冷启动两条串里目标都没进候选表。原型试完就回退，
+等于没做。本轮以本节为准，与上文冲突时听本节。
+
+### 已由审查方复核的事实
+
+```text
+$ git diff --stat origin/main -- src/ data/ CMakeLists.txt VERSION
+（空）
+$ XDG_DATA_HOME=$(mktemp -d) ./build/huixin-probe --keys wrzs | head -5
+0	污染指数	correction=true	rule=-	source=wrzs
+1	我日杂	correction=true	rule=segment	source=wrzs
+2	污染砸	correction=true	rule=segment	source=wrzs
+3	蛙人砸	correction=true	rule=segment	source=wrzs
+4	围绕自身	correction=false	rule=-	source=wrzs
+$ ./build/huixin-probe --segments wrzs:100000 | grep -c "r'shou"
+0
+```
+
+也就是说 `origin/main` 上全表都没有 `…shou` 切法。
+
+### 本轮直接走 B 路线，不要再试 A
+
+上文「已核实事实」里已有结论：把单字母片段代价改成 1、放开长度窗口后，
+`--segments wrzs:3000` 能出 2983 条，`r'shou` 在第 29 位、`wu'r'shou` 在第 1812 位，
+但 `wu'r'z'shou` / `wu'r'zhi'shou` 仍各 0 条——DP 在**中间位置**就被
+`(cost, parts, path)` 的 64 条截断挤掉了，放开窗口只是把噪声切法一起抬上来。
+所以本轮：
+
+1. 只做 B：在 `segments()` 返回前，对「每个键各当一个音节首字母」这条路径**单独构造一次**，
+   不进入 64 条截断、不进 `state.cost + cost > kMaxSegmentCost` 门。
+2. 构造方式：键序 → 每位取以该字母开头的音节集合（`shou`/`shao`/`sheng` 等都要有），
+   笛卡尔展开后按既有 `CorrectionVariant` 结构追加在 DP 结果之后；DP 结果一条不动、顺序不变。
+   展开数量要封顶（取每个位置候选音节的高频前几个，上限写进代码常量），
+   不许让 `--segments wrzs:100000` 从 821 条暴涨到几万条。
+3. 判定线（必须逐条贴原始输出）：
+   - `./build/huixin-probe --segments wrzs | grep -c "wu'r'z'shou\|wu'r'zhi'shou"` ≥ 1；
+   - `--segments wurzs` 同上 ≥ 1；
+   - 冷启动 `--keys wrzs` / `wurzs` 前 5 条里有 `无人值守`（名次 ≤4）。
+4. **不许再以「原型失败」回退成零改动结案**。B 若在预算内做不出来，就把 B 的中间态
+   （改了一半的代码 + 实测差值 + 卡在哪一行）留在 `src/` 和验收文档 §5 里交判，
+   由审查方决定下一步；空交付不可接受。
+
+### 其余必跑项（上一轮跳过的）
+
+- `uptime` 1 分钟负载 ≥1.0 时**等**：`sleep 60` 后重看，最多等 15 分钟再跑 perf；不许跳过。
+- `--mode full` 与 `--holdout 0.2` 必须跑，与同机 `origin/main` 对照，贴 `better`/`worse` 条数。
+- 20 条合法串要贴**改动前**与**改动后**两列 `md5sum`，只贴一列视为没测。
+- `VERSION` 第三位 +1（动 `src/` 就必须改）。
+
+### 预算（覆盖上文）
+
+墙钟 75 分钟，`./scripts/build.sh` 最多 4 次。第 10 分钟前必须改过 `src/core/correction.cpp`，
+第 45 分钟前 `--segments` 判据落地，第 65 分钟前七个验收数字全部落盘。
