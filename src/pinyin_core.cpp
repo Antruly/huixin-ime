@@ -17,9 +17,12 @@
 #endif
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <fstream>
+#include <functional>
 #include <iterator>
 #include <memory>
 #include <system_error>
@@ -269,6 +272,16 @@ constexpr std::size_t kMaxAbbrevSupplements = 128;
 constexpr std::size_t kMinAbbrevKeys = 2;
 constexpr std::size_t kMaxAbbrevKeys = 6;
 
+/// 学习词形在候选表尾部最多补几条，与学习键下其它补档同档位。
+/// 前置每键最多 1 条，名额由 AbbrevForm::promote 显式标记，单独算。
+constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
+
+/// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
+constexpr std::size_t kMaxLearnedSyllables = 4;
+
+/// 学习词形要前置的最低权重。低于它只进尾部补档，不占第 1 条。
+constexpr double kPromoteMinWeight = 0.5;
+
 std::string firstExisting(const char *const *paths, std::size_t count) {
     std::error_code ec;
     for (std::size_t i = 0; i < count; ++i) {
@@ -344,6 +357,24 @@ std::vector<std::string> splitPinyin(std::string_view pinyin) {
     return out;
 }
 
+/// 同键内按词频降序、文本升序，构造后不再改。系统词库这一档 prob 对同键词形
+/// 恒为 0，排序实际退化为文本升序；学过的词形 prob 带权重，排在同键系统词形之前。
+/// 同一词形多音读法会重复入键，排完按文本去重，留排在最前的那条。
+void sortAbbrevForms(std::vector<AbbrevForm> &forms) {
+    std::stable_sort(forms.begin(), forms.end(),
+                     [](const AbbrevForm &a, const AbbrevForm &b) {
+                         if (a.prob != b.prob) {
+                             return a.prob > b.prob;
+                         }
+                         return a.text < b.text;
+                     });
+    forms.erase(std::unique(forms.begin(), forms.end(),
+                            [](const AbbrevForm &a, const AbbrevForm &b) {
+                                return a.text == b.text;
+                            }),
+                forms.end());
+}
+
 /// 从词库建单字读音表、按首字索引的词形表与首字母缩写表：
 /// 键格式是「编码拼音 + ! + 词」。一次约 40ms，构造时跑一遍，按键路径只查内存。
 void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
@@ -416,19 +447,341 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
     // 同一词形多音读法会重复入键，排完按文本去重，留排在最前的那条。
     for (auto &[key, forms] : abbrev) {
         (void)key;
-        std::stable_sort(forms.begin(), forms.end(),
-                         [](const AbbrevForm &a, const AbbrevForm &b) {
-                             if (a.prob != b.prob) {
-                                 return a.prob > b.prob;
-                             }
-                             return a.text < b.text;
-                         });
-        forms.erase(std::unique(forms.begin(), forms.end(),
-                                [](const AbbrevForm &a, const AbbrevForm &b) {
-                                    return a.text == b.text;
-                                }),
-                    forms.end());
+        sortAbbrevForms(forms);
     }
+}
+
+/// 一个词的全部音节切法。只收「音节数 = 字数」的全拼读法，
+/// 每种切法拼回带撇号的串，用来给学习词形生成简拼键。
+/// 同一目标词可能有多条全拼 pattern：先按 pattern 归组，再取唯一的那条。
+struct SyllableSplit {
+    std::vector<std::string> syllables;
+    std::string pinyin;
+};
+
+/// 判断 pattern 能否正好切成 syllables 个音节；能就写进 out。
+/// 切法用 libime 的贪心长音节优先，与 session_rank 的 parseSyllables 同一口径：
+/// `wurenzhishou` → wu + ren + zhi + shou。音节数不等于字数就算切不开，
+/// 不拿别的切法凑数，也不猜读音。
+bool splitFullPinyin(std::string_view pattern, std::size_t syllables,
+                     SyllableSplit &out) {
+    if (pattern.empty() || syllables == 0 || syllables > kMaxLearnedSyllables) {
+        return false;
+    }
+    for (const char c : pattern) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    std::vector<std::string> picked;
+    std::size_t pos = 0;
+    while (pos < pattern.size()) {
+        const std::size_t maxLen =
+            std::min<std::size_t>(6, pattern.size() - pos);
+        std::size_t take = 0;
+        for (std::size_t len = maxLen; len >= 1; --len) {
+            if (Corrector::isPinyinSyllable(pattern.substr(pos, len))) {
+                take = len;
+                break;
+            }
+        }
+        if (take == 0) {
+            return false;
+        }
+        picked.emplace_back(pattern.substr(pos, take));
+        pos += take;
+    }
+    if (picked.size() != syllables) {
+        return false;
+    }
+    out.syllables = std::move(picked);
+    out.pinyin.clear();
+    for (const auto &syllable : out.syllables) {
+        if (!out.pinyin.empty()) {
+            out.pinyin.push_back(kKeySeparator);
+        }
+        out.pinyin += syllable;
+    }
+    return true;
+}
+
+/// 学习词形生成简拼键：音节首字母。键长要落在补档的 2–6 键窗口里。
+std::string abbrevKeyOf(const SyllableSplit &split) {
+    std::string key;
+    key.reserve(split.syllables.size());
+    for (const auto &syllable : split.syllables) {
+        key.push_back(syllable.front());
+    }
+    return key;
+}
+
+/// 学习键串能否整串吃完这条全拼读音：每个音节至少吃一键、键正好分完。
+/// `wurzs` 对 `wu'ren'zhi'shou` 为真（wu + r + z + s）。
+/// 用「每段两个下标」的集合形式，只保留可达位置，不做笛卡尔积。
+bool keysConsumeReading(std::string_view keys, const SyllableSplit &split) {
+    if (keys.empty() || split.syllables.empty()) {
+        return false;
+    }
+    for (const char c : keys) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    std::vector<bool> reach(keys.size() + 1, false);
+    reach[0] = true;
+    for (const auto &syllable : split.syllables) {
+        std::vector<bool> next(keys.size() + 1, false);
+        for (std::size_t pos = 0; pos < keys.size(); ++pos) {
+            if (!reach[pos]) {
+                continue;
+            }
+            const std::size_t limit =
+                std::min(syllable.size(), keys.size() - pos);
+            for (std::size_t take = 1; take <= limit; ++take) {
+                if (keys.substr(pos, take) !=
+                    std::string_view(syllable).substr(0, take)) {
+                    break;
+                }
+                next[pos + take] = true;
+            }
+        }
+        reach = std::move(next);
+        if (std::none_of(reach.begin(), reach.end(),
+                         [](bool hit) { return hit; })) {
+            return false;
+        }
+    }
+    return reach[keys.size()];
+}
+
+/// 学习权重表的一行。只留正向、非抑制、有汉字目标的。
+struct LearnedWeightRow {
+    std::string pattern;
+    std::string target;
+    double w = 0.0;
+};
+
+/// 按 tab 拆列，行尾 \r 去掉。
+std::vector<std::string> splitTabFields(std::string_view line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.emplace_back(line.substr(start));
+            return fields;
+        }
+        fields.emplace_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+/// 读一行权重。列数与 GlobalLearner 的落盘格式一致：pattern / target / w
+/// 之后是次数、时间、来源；至少 8 列才认。抑制行与坏行返回 false。
+bool parseLearnedWeightRow(std::string_view line, LearnedWeightRow &out) {
+    while (!line.empty() && line.back() == '\r') {
+        line.remove_suffix(1);
+    }
+    if (line.empty() || line.front() == '#') {
+        return false;
+    }
+    const auto fields = splitTabFields(line);
+    if (fields.size() < 8) {
+        return false;
+    }
+    if (fields[7] == "suppress") {
+        return false;
+    }
+    try {
+        out.w = std::stod(fields[2]);
+    } catch (const std::exception &) {
+        return false;
+    }
+    if (!(out.w > 0.0) || !std::isfinite(out.w)) {
+        return false;
+    }
+    out.pattern = stripKeySeparators(fields[0]);
+    out.target = fields[1];
+    if (out.pattern.empty() || out.target.empty()) {
+        return false;
+    }
+    // 目标必须全是汉字之外的 UTF-8 字母也挡掉：这里只要求有汉字。
+    bool hasHanzi = false;
+    for (const auto unit : utf8Units(out.target)) {
+        if (unit.size() >= 3) {
+            hasHanzi = true;
+            break;
+        }
+    }
+    return hasHanzi;
+}
+
+/// 目标词能否由词库里的整词恰好拼成，读音是什么。
+/// 只认「整词、至少 2 字、逐段正好盖满」，不查单字表、不猜读音；
+/// 超过 64 种走法或出现两种以上读法就放弃。全拼 pattern 缺位时用它当锚点。
+std::vector<std::string> dictionaryReadings(const WordIndex &index,
+                                            const std::string &target) {
+    std::vector<std::string> readings;
+    const auto units = utf8Units(target);
+    std::size_t visited = 0;
+    std::string current;
+    std::function<void(std::size_t)> step = [&](std::size_t charPos) {
+        if (readings.size() > 1 || ++visited > 64) {
+            return;
+        }
+        if (charPos >= units.size()) {
+            readings.push_back(current);
+            return;
+        }
+        const auto iter = index.find(std::string(units[charPos]));
+        if (iter == index.end()) {
+            return;
+        }
+        for (const auto &form : iter->second) {
+            if (readings.size() > 1) {
+                return;
+            }
+            const auto formUnits = utf8Units(form.text);
+            if (formUnits.size() < 2 ||
+                charPos + formUnits.size() > units.size()) {
+                continue;
+            }
+            bool prefix = true;
+            for (std::size_t i = 0; i < formUnits.size(); ++i) {
+                if (formUnits[i] != units[charPos + i]) {
+                    prefix = false;
+                    break;
+                }
+            }
+            if (!prefix) {
+                continue;
+            }
+            const std::size_t saved = current.size();
+            if (!current.empty()) {
+                current.push_back(kKeySeparator);
+            }
+            current += form.pinyin;
+            step(charPos + formUnits.size());
+            current.resize(saved);
+        }
+    };
+    step(0);
+    return readings;
+}
+
+/// 一条目标词的全部候选读音：由它的全拼 pattern 得到。要唯一、
+/// 音节数等于字数，且键长落在补档窗口里。拿不到就不入表，不猜。
+struct LearnedSplit {
+    SyllableSplit split;
+    bool ok = false;
+    /// 跳过原因：1 缺全拼、2 音节数不符、3 键超长。
+    int skip = 0;
+};
+
+/// 把一条「带撇号读音」按全拼切回音节。只作校验，不猜。
+bool splitReading(std::string_view pinyin, std::size_t syllables,
+                  SyllableSplit &out) {
+    SyllableSplit split;
+    split.syllables = splitPinyin(pinyin);
+    if (split.syllables.size() != syllables) {
+        return false;
+    }
+    for (const auto &syllable : split.syllables) {
+        if (!Corrector::isPinyinSyllable(syllable)) {
+            return false;
+        }
+    }
+    split.pinyin = std::string(pinyin);
+    out = std::move(split);
+    return true;
+}
+
+/// 一条学习目标的锚点读音。先按全拼 pattern 切；pattern 里找不到或
+/// 切不出「音节数 = 字数」的，再用词库整词拼出的读音兜底。
+/// 两路都拿不到就跳过，不猜读音、不按单字表拼。
+LearnedSplit resolveLearnedSplit(const std::string &target,
+                                 const std::vector<std::string> &patterns,
+                                 const WordIndex &index) {
+    LearnedSplit out;
+    const auto units = utf8Units(target);
+    if (units.size() < kMinAbbrevKeys) {
+        out.skip = 1;
+        return out;
+    }
+    if (units.size() > kMaxLearnedSyllables) {
+        out.skip = 3;
+        return out;
+    }
+    // 先按全拼 pattern 切；多条 pattern 可能给出不同读法，按读法去重。
+    std::vector<SyllableSplit> splits;
+    for (const auto &pattern : patterns) {
+        SyllableSplit split;
+        if (!splitFullPinyin(pattern, units.size(), split)) {
+            continue;
+        }
+        bool duplicate = false;
+        for (const auto &kept : splits) {
+            if (kept.pinyin == split.pinyin) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            splits.push_back(std::move(split));
+        }
+    }
+    // 全拼 pattern 缺位：用词库整词拼出的读音，要求唯一且音节数等于字数。
+    if (splits.empty() && !index.empty()) {
+        const auto readings = dictionaryReadings(index, target);
+        if (readings.size() == 1) {
+            SyllableSplit split;
+            if (splitReading(readings.front(), units.size(), split)) {
+                splits.push_back(std::move(split));
+            }
+        }
+    }
+    if (splits.empty()) {
+        out.skip = 1;
+        return out;
+    }
+    // 取能放进补档窗口的第一个读法：多条读法都放不下才算超长。
+    for (auto &split : splits) {
+        const std::string key = abbrevKeyOf(split);
+        if (key.size() < kMinAbbrevKeys || key.size() > kMaxAbbrevKeys) {
+            continue;
+        }
+        out.split = std::move(split);
+        out.ok = true;
+        return out;
+    }
+    out.skip = 3;
+    return out;
+}
+
+/// 一条目标词的简拼键集合：锚点全拼按首字母生成的键一律入表；
+/// 另外每条能整串吃完锚点读音、又不是合法全拼的 pattern（`wurzs`）也按原串入表。
+/// 合法全拼串不入表：它本来就由解码器给出，补档只补首字母串。
+std::vector<std::string> learnedKeysFor(
+    const std::vector<std::string> &patterns, const SyllableSplit &split) {
+    std::vector<std::string> keys;
+    keys.push_back(abbrevKeyOf(split));
+    for (const auto &pattern : patterns) {
+        // 合法全拼串不入表：它本来由解码器给出，补档只补首字母串。
+        if (Corrector::isValidPinyin(pattern)) {
+            continue;
+        }
+        if (!keysConsumeReading(pattern, split)) {
+            continue;
+        }
+        if (pattern.size() < kMinAbbrevKeys ||
+            pattern.size() > kMaxAbbrevKeys) {
+            continue;
+        }
+        if (std::find(keys.begin(), keys.end(), pattern) == keys.end()) {
+            keys.push_back(pattern);
+        }
+    }
+    return keys;
 }
 
 /// 按键串能否按顺序吃掉这段拼音：每个音节至少吃一个键，吃掉的键必须是
@@ -652,6 +1005,22 @@ bool textConsumesKeys(std::string_view text, std::string_view keys,
     return consumesKeysImpl(text, keys, chars);
 }
 
+bool hasSystemAbbrev(const AbbrevIndex *index, std::string_view key) {
+    if (index == nullptr) {
+        return false;
+    }
+    const auto forms = index->find(std::string(key));
+    if (forms == index->end()) {
+        return false;
+    }
+    for (const auto &form : forms->second) {
+        if (!form.learned) {
+            return true;
+        }
+    }
+    return false;
+}
+
 PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
     const auto dictPath =
         firstExisting(kDictPaths, std::size(kDictPaths));
@@ -705,6 +1074,15 @@ PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
                      << " 键 / " << abbrevForms << " 条";
     }
     loadBigram();
+    // 学习权重并进简拼表：与 ngram 同一个根、同一个时机，只在这里读盘。
+    loadLearnedAbbrev();
+    FCITX_INFO() << "简拼学习表: 权重 " << learnedStats_.rows << " 条 / 目标 "
+                 << learnedStats_.targets << " 个，入表 "
+                 << learnedStats_.keys << " 键 / " << learnedStats_.forms
+                 << " 词形，跳过 缺全拼 " << learnedStats_.noAnchor
+                 << " / 音节数不符 " << learnedStats_.syllableMismatch
+                 << " / 键超长 " << learnedStats_.keyTooLong << "，坏行 "
+                 << learnedStats_.badRows;
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
     emoji_.load(defaultEmojiPath());
     emoji_.load(defaultSymbolsPath());
@@ -735,6 +1113,118 @@ void PinyinCore::loadBigram() {
         return;
     }
     bigram_ = std::move(model);
+}
+
+void PinyinCore::loadLearnedAbbrev() {
+    learnedStats_ = LearnedAbbrevStats{};
+    const std::string root = dataRoot_.empty() ? dataHome() : dataRoot_;
+    if (root.empty()) {
+        return;
+    }
+    const auto path =
+        std::filesystem::path(root) / "learning" / "weights.tsv";
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        FCITX_WARN() << "学习权重表读不动，简拼表不并学习数据: "
+                     << path.string();
+        return;
+    }
+    // 目标 → (最大权重, 全部 pattern)。同一目标可能有多条 pattern，
+    // 权重取最大：学得最实的那份代表这个目标。
+    struct TargetGroup {
+        double w = 0.0;
+        std::vector<std::string> patterns;
+    };
+    std::unordered_map<std::string, TargetGroup> groups;
+    std::string line;
+    while (std::getline(input, line)) {
+        LearnedWeightRow row;
+        if (!parseLearnedWeightRow(line, row)) {
+            ++learnedStats_.badRows;
+            continue;
+        }
+        ++learnedStats_.rows;
+        TargetGroup &group = groups[row.target];
+        group.w = std::max(group.w, row.w);
+        if (std::find(group.patterns.begin(), group.patterns.end(),
+                      row.pattern) == group.patterns.end()) {
+            group.patterns.push_back(std::move(row.pattern));
+        }
+    }
+    if (!input.eof() && input.bad()) {
+        FCITX_WARN() << "学习权重表读到一半出错，已读部分照样入表: "
+                     << path.string();
+    }
+    learnedStats_.targets = groups.size();
+    if (groups.empty()) {
+        return;
+    }
+    // 只为本数据根下的简拼表补词形：键已存在就并进去，没有就新建。
+    // 每条目标先算出锚点读法与全部键，再统一打 promote。
+    struct Entry {
+        std::string target;
+        double w = 0.0;
+        std::vector<std::string> keys;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(groups.size());
+    for (auto &[target, group] : groups) {
+        LearnedSplit split =
+            resolveLearnedSplit(target, group.patterns, wordIndex_);
+        if (!split.ok) {
+            if (split.skip == 2) {
+                ++learnedStats_.syllableMismatch;
+            } else if (split.skip == 3) {
+                ++learnedStats_.keyTooLong;
+            } else {
+                ++learnedStats_.noAnchor;
+            }
+            continue;
+        }
+        Entry entry;
+        entry.target = target;
+        entry.w = group.w;
+        entry.keys = learnedKeysFor(group.patterns, split.split);
+        entries.push_back(std::move(entry));
+    }
+    // 每个键下学习权重最高的目标打 promote；同权重按文本升序取第一个，
+    // 保证同一份权重表每次构造得到的表一致。
+    std::unordered_map<std::string, std::size_t> bestByKey;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        for (const auto &key : entries[i].keys) {
+            const auto iter = bestByKey.find(key);
+            if (iter == bestByKey.end()) {
+                bestByKey.emplace(key, i);
+                continue;
+            }
+            const Entry &best = entries[iter->second];
+            const Entry &current = entries[i];
+            if (current.w > best.w ||
+                (current.w == best.w && current.target < best.target)) {
+                iter->second = i;
+            }
+        }
+    }
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const Entry &entry = entries[i];
+        for (const auto &key : entry.keys) {
+            const bool promote =
+                bestByKey[key] == i && entry.w >= kPromoteMinWeight;
+            abbrevIndex_[key].push_back(AbbrevForm{
+                entry.target, static_cast<float>(entry.w), true, promote});
+            ++learnedStats_.forms;
+        }
+    }
+    learnedStats_.keys = bestByKey.size();
+    // 并入后整键重排：学习词形按权重排在同键系统词形之前，文本去重。
+    for (auto &[key, forms] : abbrevIndex_) {
+        (void)key;
+        sortAbbrevForms(forms);
+    }
 }
 
 void PinyinCore::setupCorrection() {
@@ -1205,8 +1695,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             decodeKeys.size() >= kMinSegmentKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
-            !(abbrevIndex_ != nullptr &&
-              abbrevIndex_->find(keys_) != abbrevIndex_->end());
+            !hasSystemAbbrev(abbrevIndex_, keys_);
         if (frontLoad) {
             // 先收切分组。切分给不出整句时（bbbvv 这类），两路都按旧法子
             // 接末尾，列表与关闭纠错时逐条一致。
@@ -1537,6 +2026,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 在整表排定之后追加，低频词只补不退：不改已有候选的相对顺序，
         // 不插到任何已有候选之前，不参与 rerank() 加分，排序交给学习。
         // 补档项不进 base_，只在 cache_ 尾部，下一次重建就没了。
+        // 学习词形例外一处：该键下权重最高且 ≥ 0.5 的那条（promote）、
+        // 候选表原本没有它时前置到第 1 条；每键最多一条，其余照旧接尾部。
         if (abbrevIndex_ != nullptr &&
             keys_.size() >= kMinAbbrevKeys &&
             keys_.size() <= kMaxAbbrevKeys &&
@@ -1552,10 +2043,38 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 for (const auto &candidate : cache_) {
                     present.insert(candidate.text);
                 }
+                // 前置：只认标了 promote 的那条，且候选表里原本没有它。
+                // 插到第 1 条之前，不删任何已有候选；补零分占位与补档一致。
+                for (const auto &form : forms->second) {
+                    if (!form.learned || !form.promote) {
+                        continue;
+                    }
+                    if (!present.insert(form.text).second) {
+                        break;
+                    }
+                    cache_.insert(cache_.begin(),
+                                  Candidate{form.text, false, false, "",
+                                            keys_, {}});
+                    originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+                    if (scoresAligned) {
+                        RankedIndex score;
+                        score.baseIndex = kCorrectionItem;
+                        ranked_.insert(ranked_.begin(), score);
+                    }
+                    break;
+                }
                 std::size_t added = 0;
+                std::size_t learnedAdded = 0;
                 for (const auto &form : forms->second) {
                     if (added >= kMaxAbbrevSupplements) {
                         break;
+                    }
+                    if (form.learned) {
+                        // 非前置的学习词形每键最多补 8 条；前置那条不占这个名额。
+                        if (form.promote ||
+                            learnedAdded >= kMaxLearnedAbbrevSupplements) {
+                            continue;
+                        }
                     }
                     if (!present.insert(form.text).second) {
                         continue;
@@ -1563,6 +2082,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     cache_.push_back(Candidate{form.text, false, false, "",
                                                keys_, {}});
                     originIndex_.push_back(kCorrectionItem);
+                    if (form.learned) {
+                        ++learnedAdded;
+                    }
                     if (scoresAligned) {
                         // 补档项不参与打分，补零分占位；baseIndex 记修正项
                         // 标记，与短语、表情插入后的占位写法一致。
