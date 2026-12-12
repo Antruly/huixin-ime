@@ -477,6 +477,8 @@ struct Options {
     bool missAudit = false;
     /// --retype-audit：每条 retype 判四桶并试判可救回，只用于离线回放。
     bool retypeAudit = false;
+    /// --retype-unlocated：再给解不出目标的 102 条判因，只用于离线回放。
+    bool retypeUnlocated = false;
     /// --mode 是否显式给了；--retype-audit 单给时只跑审计。
     bool modeGiven = false;
     /// --wide-cost：合法串宽解回捞的代价核算，只用于离线回放。
@@ -528,7 +530,7 @@ void printUsage() {
                  " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
-                 " [--miss-audit] [--retype-audit]"
+                 " [--miss-audit] [--retype-audit] [--retype-unlocated]"
                  " [--wide-cost]"
                  " [--sample N --seed S --out <path>]\n"
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
@@ -1798,22 +1800,63 @@ RetypeBucket classifyRetype(const std::string &before,
     return RetypeBucket::Redo;
 }
 
-/// before 串按现有解码路径能给出的目标名次；-1 表定位不到。
-/// 与 runBase 的逐条口径相同：每条单独建会话，学习关掉。
-long retypeRank(const huixin::PinyinCore &core, const std::string &before,
-                const std::string &target) {
+/// 解不出目标时的判因。None 表示目标在候选里。
+enum class UnlocatedReason { None, InvalidKeys, EmptyDecode, TargetMissing, Other };
+
+const char *unlocatedReasonName(UnlocatedReason reason) {
+    switch (reason) {
+    case UnlocatedReason::None:
+        break;
+    case UnlocatedReason::InvalidKeys:
+        return "invalid_keys";
+    case UnlocatedReason::EmptyDecode:
+        return "empty_decode";
+    case UnlocatedReason::TargetMissing:
+        return "target_missing";
+    case UnlocatedReason::Other:
+        return "other";
+    }
+    return "other";
+}
+
+/// 解一次 before 串，同时给出目标名次与缺口判因。
+/// 名次口径就是 retypeRank 的名次：-1 表定位不到。
+UnlocatedReason probeRetype(const huixin::PinyinCore &core,
+                            const std::string &before,
+                            const std::string &target, long &rank) {
+    rank = -1;
     for (const char c : before) {
         // 敲不出来的串不解码：与 typeKeys 同一口径，撇号只当分隔符。
         if (c != '\'' && (c < 'a' || c > 'z')) {
-            return -1;
+            return UnlocatedReason::InvalidKeys;
         }
     }
     huixin::PinyinSession session(core.ime(), &core.corrector());
     session.setLearningEnabled(false);
-    if (!typeKeys(session, spellLetters(before))) {
-        return -1;
+    const bool typed = typeKeys(session, spellLetters(before));
+    const auto &candidates = session.candidates();
+    if (!typed) {
+        // 原路径这里直接返回 -1，不解候选；判因只看候选是否为空。
+        return candidates.empty() ? UnlocatedReason::EmptyDecode
+                                  : UnlocatedReason::Other;
     }
-    return locate(session.candidates(), target);
+    if (candidates.empty()) {
+        return UnlocatedReason::EmptyDecode;
+    }
+    rank = locate(candidates, target);
+    if (rank < 0) {
+        return UnlocatedReason::TargetMissing;
+    }
+    return UnlocatedReason::None;
+}
+
+/// before 串按现有解码路径能给出的目标名次；-1 表定位不到。
+/// 与 runBase 的逐条口径相同：每条单独建会话，学习关掉。
+long retypeRank(const huixin::PinyinCore &core, const std::string &before,
+                const std::string &target) {
+    long rank = -1;
+    probeRetype(core, before, target, rank);
+    return rank;
 }
 
 /// 跳到相邻的 commit 下标；遇会话边界或到头返回 false。
@@ -1866,7 +1909,10 @@ std::size_t retypeCommit(const std::vector<Event> &events,
 
 /// --retype-audit：每条 retype 判一桶；truncated 之外的桶再判 before 能否
 /// 解出该 commit 的目标文本。只读日志，不建学习、不改引擎。
-int runRetypeAudit(const std::vector<Event> &events) {
+/// unlocated 非空时，解不出的再判因，明细打进 stdout。
+int runRetypeAudit(const std::vector<Event> &events,
+                   const Options *options = nullptr) {
+    const bool wantUnlocated = options && options->retypeUnlocated;
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
@@ -1885,6 +1931,7 @@ int runRetypeAudit(const std::vector<Event> &events) {
     std::uint64_t counts[4] = {};
     std::uint64_t savable = 0;
     std::uint64_t savableTop3 = 0;
+    std::uint64_t unlocated[5] = {};
     for (std::size_t index = 0; index < events.size(); ++index) {
         const Event &event = events[index];
         if (event.type != "retype") {
@@ -1903,13 +1950,20 @@ int runRetypeAudit(const std::vector<Event> &events) {
         }
 
         long rank = -1;
-        if (bucket != RetypeBucket::Truncated && !text.empty()) {
-            rank = retypeRank(core, event.before, text);
+        UnlocatedReason reason = UnlocatedReason::None;
+        if (bucket != RetypeBucket::Truncated) {
+            if (wantUnlocated) {
+                reason = probeRetype(core, event.before, text, rank);
+            } else if (!text.empty()) {
+                rank = retypeRank(core, event.before, text);
+            }
             if (rank >= 0) {
                 ++savable;
                 if (rank <= 2) {
                     ++savableTop3;
                 }
+            } else if (wantUnlocated && reason != UnlocatedReason::None) {
+                ++unlocated[static_cast<std::size_t>(reason)];
             }
         }
         std::cout << "retype\tbucket=" << retypeBucketName(bucket)
@@ -1918,6 +1972,13 @@ int runRetypeAudit(const std::vector<Event> &events) {
                                             : std::string("0"))
                   << "\tkeys=" << keys << "\ttext=" << text
                   << "\trank=" << rank << '\n';
+        if (wantUnlocated && rank < 0 && reason != UnlocatedReason::None) {
+            std::cout << "retype_unlocated_line\tbucket="
+                      << retypeBucketName(bucket) << "\tbefore="
+                      << event.before << "\treason="
+                      << unlocatedReasonName(reason) << "\tkeys=" << keys
+                      << '\n';
+        }
     }
 
     const std::uint64_t truncated = counts[0];
@@ -1934,6 +1995,19 @@ int runRetypeAudit(const std::vector<Event> &events) {
     if (truncated + extended + typo + redo != total ||
         savableTop3 > savable || savable > audited) {
         return 1;
+    }
+    if (wantUnlocated) {
+        std::cout << "retype_unlocated audited=" << audited
+                  << " located=" << savable
+                  << " invalid_keys=" << unlocated[1]
+                  << " empty_decode=" << unlocated[2]
+                  << " target_missing=" << unlocated[3]
+                  << " other=" << unlocated[4] << '\n';
+        const std::uint64_t sum =
+            unlocated[1] + unlocated[2] + unlocated[3] + unlocated[4];
+        if (sum != audited - savable) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -3201,6 +3275,10 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.missAudit = true;
         } else if (arg == "--retype-audit") {
             options.retypeAudit = true;
+        } else if (arg == "--retype-unlocated") {
+            // 单给时等价于「只跑审计 + 缺口判因」。
+            options.retypeUnlocated = true;
+            options.retypeAudit = true;
         } else if (arg == "--wide-cost") {
             options.wideCost = true;
         } else if (arg == "--weights-dir") {
@@ -3490,7 +3568,7 @@ int main(int argc, char **argv) {
 
     // --retype-audit 单给时只跑审计；同时给了 --mode 就先审计再照常回放。
     if (options.retypeAudit && !options.modeGiven) {
-        return runRetypeAudit(events);
+        return runRetypeAudit(events, &options);
     }
 
     Report report;
@@ -3502,12 +3580,12 @@ int main(int argc, char **argv) {
 
     switch (options.mode) {
     case Mode::Logged:
-        if (options.retypeAudit && runRetypeAudit(events) != 0) {
+        if (options.retypeAudit && runRetypeAudit(events, &options) != 0) {
             return 1;
         }
         return runLogged(events, malformed, options, report);
     case Mode::Base:
-        if (options.retypeAudit && runRetypeAudit(events) != 0) {
+        if (options.retypeAudit && runRetypeAudit(events, &options) != 0) {
             return 1;
         }
         return runBase(events, options, report);
@@ -3516,7 +3594,7 @@ int main(int argc, char **argv) {
         // 审计先打；审计本身失败时仍跑完回放，最后以审计的退出码报错。
         {
             const int auditStatus =
-                options.retypeAudit ? runRetypeAudit(events) : 0;
+                options.retypeAudit ? runRetypeAudit(events, &options) : 0;
             const int replayStatus = runSession(events, options, report);
             if (replayStatus != 0) {
                 return replayStatus;
