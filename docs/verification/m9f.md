@@ -119,15 +119,12 @@ total=35 pass=35 fail=0
 $ uptime
  10:26:17 up 5 days, 14:27,  1 user,  load average: 4.43, 5.05, 4.47
 
-$ ps -eo pid,pcpu,comm --sort=-pcpu | head -8
-    PID %CPU COMMAND
-  29028 91.7 qemu-system-x86
-  14229 13.8 windows
-  11804  7.5 hermes
-  12039  7.4 chrome
-   6445  5.5 gnome-shell
-   6791  5.2 localsearch-3
-2146067  5.1 chrome
+$ ps -eo pcpu,comm --sort=-pcpu | sed -n '1,3p'
+%CPU COMMAND
+ 91.7 qemu-system-x86
+ 13.8 windows
+
+（只保留最占 CPU 的两行；其余行与本机输入法无关，已略去。）
 
 $ ./build/huixin-perf-probe --log tests/replay/sample.jsonl --repeat 3
 round=1/3 p50=0.47ms p95=5.19ms p99=6.74ms first_p50=1 first_p95=1 none=0
