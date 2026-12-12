@@ -1,5 +1,10 @@
 # 任务：编辑距离 1 的已学 pattern 召回——把 39 条 target_missing 捞回候选（b82）
 
+> **本单已作废，不要入队。** 接续单是 `.cc/task-b85.md`（同一目标、同一前置条件，门槛更严）。
+> 原第 2 轮（`edc54d0`，PR #520）判回原因：nearby 目标无条件并进 `learned`，holdout 逐行
+> `better=0 / worse=19`、前 3 名绝对条数 33 → 24、`avg_rank` 0.538 → 0.603；且把审计路径新接了一路钩子，
+> `located=71` 属改口径（#496 明写 `tools/replay.cpp` 只许只读）。下面的门槛是旧版，已被 b85 取代。
+
 closes: no
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 六节不要增减。
