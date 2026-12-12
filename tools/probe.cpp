@@ -1,6 +1,7 @@
 // huixin-probe：命令行验收工具。
-//   --keys <串>   打印该串的候选
-//   --cases <tsv> 批量跑 repair / baseline 用例
+//   --keys <串>            打印该串的候选
+//   --cases <tsv>          批量跑 repair / baseline 用例
+//   --dict-lookup <词,...> 只读查词库成员，一个词一行
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 
 #include "../src/correction.h"
@@ -182,8 +183,91 @@ int runCases(huixin::PinyinCore &core, const std::string &path) {
     return failed == 0 ? kExitOk : kExitFail;
 }
 
+/// 一个词按 UTF-8 算几个字。非法字节也各算一个，不在这里纠错。
+std::size_t utf8Length(std::string_view text) {
+    std::size_t count = 0;
+    for (const char ch : text) {
+        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// 首字的字节数，取词库首字桶的键用。
+std::size_t firstUnitBytes(std::string_view text) {
+    if (text.empty()) {
+        return 0;
+    }
+    const auto lead = static_cast<unsigned char>(text.front());
+    if ((lead & 0x80) == 0) {
+        return 1;
+    }
+    if ((lead & 0xE0) == 0xC0) {
+        return 2;
+    }
+    if ((lead & 0xF0) == 0xE0) {
+        return 3;
+    }
+    return 4;
+}
+
+/// 按逗号拆词表，空项跳过。
+std::vector<std::string> splitCommas(const std::string &line) {
+    std::vector<std::string> words;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto comma = line.find(',', start);
+        const std::string word = line.substr(
+            start, comma == std::string::npos ? std::string::npos
+                                              : comma - start);
+        if (!word.empty()) {
+            words.push_back(word);
+        }
+        if (comma == std::string::npos) {
+            return words;
+        }
+        start = comma + 1;
+    }
+}
+
+int runDictLookup(huixin::PinyinCore &core, const std::string &list) {
+    const auto &chars = core.charPinyin();
+    const auto &index = core.wordIndex();
+    for (const auto &word : splitCommas(list)) {
+        // 只读查询：单字查读音表，多字查首字桶。
+        const bool single = utf8Length(word) == 1;
+        std::vector<std::string> pinyin;
+        if (single) {
+            if (const auto it = chars.find(word); it != chars.end()) {
+                pinyin = it->second;
+            }
+        } else if (const auto it =
+                       index.find(word.substr(0, firstUnitBytes(word)));
+                   it != index.end()) {
+            for (const auto &form : it->second) {
+                if (form.text == word) {
+                    pinyin.push_back(form.pinyin);
+                }
+            }
+        }
+        std::string joined;
+        for (std::size_t i = 0; i < pinyin.size(); ++i) {
+            if (i != 0) {
+                joined.push_back(',');
+            }
+            joined += pinyin[i];
+        }
+        std::cout << "word=" << word << "\tsingle=" << (single ? 1 : 0)
+                  << "\tforms=" << pinyin.size() << "\tpinyin=" << joined
+                  << '\n';
+    }
+    return kExitOk;
+}
+
 void usage() {
-    std::cerr << "用法: huixin-probe --keys <串> | --cases <tsv>\n";
+    std::cerr << "用法: huixin-probe --keys <串> | --cases <tsv>"
+                 " | --dict-lookup <词>[,<词>...]\n";
 }
 
 } // namespace
@@ -196,7 +280,7 @@ int main(int argc, char **argv) {
         return kExitFail;
     }
     const std::string mode = argv[1];
-    if (mode != "--keys" && mode != "--cases") {
+    if (mode != "--keys" && mode != "--cases" && mode != "--dict-lookup") {
         usage();
         return kExitFail;
     }
@@ -210,5 +294,11 @@ int main(int argc, char **argv) {
     core.setupCorrection();
 
     const std::string arg = argv[2];
-    return mode == "--keys" ? runKeys(core, arg) : runCases(core, arg);
+    if (mode == "--keys") {
+        return runKeys(core, arg);
+    }
+    if (mode == "--cases") {
+        return runCases(core, arg);
+    }
+    return runDictLookup(core, arg);
 }
