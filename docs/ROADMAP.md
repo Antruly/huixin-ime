@@ -2,6 +2,13 @@
 
 版本号规则：第二位 = 阶段，第三位 = 每次打包递增。第二位与 tag 由人工拍板。
 
+## 依赖与网络约束（全阶段适用）
+
+- 默认零网络：核心与插件不链接任何网络库，也没有网络调用路径。
+- 需要单实例/进程间通信时，只用 AF_UNIX 本地套接字（Qt 侧 `QLocalSocket`），不经网络栈。
+- 将来若要联网（如局域网学习数据同步），统一用 libuvcpp / libuv；禁止 curl、httplib、Qt Network 等其它网络栈，服务端同样用 C++ + libuvcpp。
+- 网络层要在 Windows / macOS / Android 上可编译，走 `platform::` 抽象，core 里不许直连 socket API。
+
 ## M11 · 0.3.x 稳定性收口
 
 | 单 | 内容 | 验收 |
