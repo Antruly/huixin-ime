@@ -232,3 +232,35 @@ $ ./build/huixin-probe --keys ygai → 0  应该
 6. `huixin-perf-probe --repeat 3`：先 `uptime` 确认 1 分钟负载 < 1.0；三次 p99 最大值 **≤ 8.00 ms**，贴每一行。
    负载降不到 1.0 就不要跑、不要贴忙机数字，直接在 §5 写明「无空闲窗口」并按预算停手
    （本机 `qemu-system-x86` 常驻，负载常在 4–9）。
+
+## 第 4 轮打回（判死）：借词直插在 holdout 上净退化（PR #565，分支 `fe9fb64`，已关）
+
+审查侧独立 worktree 全新构建后实跑（`origin/main = d02f2cd`，`VERSION=0.3.1` → 分支 `0.3.2`）。
+
+过的（逐字相同）：
+
+```text
+retype_audit_savable audited=143 savable=64 savable_top3=37
+retype_nearby_gate audited=140 exact_hit=34 decode_full=132 passed=106 blocked_total=34 skipped=3 cond_reject=24 borrowed=140 denominator=143
+retype_unlocated audited=143 located=64 invalid_keys=3 empty_decode=0 target_missing=76 other=0
+（不接 --weights-dir）savable=41 savable_top3=18 / located=41 target_missing=99
+total=34 pass=34 fail=0 ；total=37 pass=37 fail=0 ；check-deb 36/36
+```
+
+不过的：
+
+```text
+holdout: commits=559 top1=0.893 top3=0.936 avg_rank=0.658  awk → 512 25 3
+full   : commits=2834 top1=0.978 top3=0.995 avg_rank=0.134 awk → 2784 48 31
+```
+
+1. 验收 2 三项全不过：`top3 0.936 < 0.950`、`0<rank<=2 = 25 < 33`、`avg_rank 0.658 > 0.538`；
+   逐行 `better=0 / worse=19`。
+2. 验收 3 不过：`avg_rank 0.134 > 0.131`、`rank<=2` 48（main 49）、逐行 `worse=3`。
+3. 验收 4：`yguai→应该 rank=5`（第 6 位）不算「进前 5」；文档 §4 把它记成「4/4 命中」，与 §3.3 矛盾。
+4. 逐行 `better`/`worse` 仍用 `paste`（§3.4 / §3.5），违反流程 §4。
+5. p99 自述 10.08ms > 8.00ms，跑时负载 4.04；审查侧负载 6.44，同无空闲窗口。
+
+判死结论：条件 (a)（目标在邻近串自己的前 3）分不清「邻近串的强候选」与「本串的错候选」，
+`pai→排`、`bs→不是`、`zhi→只` 被 7–8 条邻近借词整体后推，是这条路的口径问题，不是叠门能修。
+**不再跑第五轮**；`#496` 保持打开，「编辑距离 1 借词」是否放弃由人决定。队列不补本单。
