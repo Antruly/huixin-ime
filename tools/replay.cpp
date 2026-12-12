@@ -1824,9 +1824,13 @@ const char *unlocatedReasonName(UnlocatedReason reason) {
 
 /// 解一次 before 串，同时给出目标名次与缺口判因。
 /// 名次口径就是 retypeRank 的名次：-1 表定位不到。
+/// learner 非空时接上与真实会话同一套候选补齐钩子，只查内存、不写盘。
 UnlocatedReason probeRetype(const huixin::PinyinCore &core,
                             const std::string &before,
-                            const std::string &target, long &rank) {
+                            const std::string &target, long &rank,
+                            const huixin::GlobalLearner *learner = nullptr,
+                            huixin::PinyinSession::NearbyGateCounters *gate =
+                                nullptr) {
     rank = -1;
     for (const char c : before) {
         // 敲不出来的串不解码：与 typeKeys 同一口径，撇号只当分隔符。
@@ -1836,8 +1840,25 @@ UnlocatedReason probeRetype(const huixin::PinyinCore &core,
     }
     huixin::PinyinSession session(core.ime(), &core.corrector());
     session.setLearningEnabled(false);
+    // 读音表只给门口径用：判「候选表有没有整串吃完的条目」与
+    // `--retype-unlocated` 同一函数。学习关掉时它不参与排序。
+    session.setCharPinyin(&core.charPinyin());
+    // 与真实会话同一套补齐钩子：精确 pattern 与距离 1 那一路都接。
+    // 前面的门要靠精确钩子判「本串自己有没有学过」，缺了它门恒关。
+    // 两条都只查内存，不写盘。
+    if (learner != nullptr) {
+        session.setGlobalTargets([learner](std::string_view pattern) {
+            return learner->targets(pattern);
+        });
+        session.setGlobalNearbyTargets([learner](std::string_view pattern) {
+            return learner->nearbyTargets(pattern);
+        });
+    }
     const bool typed = typeKeys(session, spellLetters(before));
     const auto &candidates = session.candidates();
+    if (gate != nullptr) {
+        *gate = session.nearbyGate();
+    }
     if (!typed) {
         // 原路径这里直接返回 -1，不解候选；判因只看候选是否为空。
         return candidates.empty() ? UnlocatedReason::EmptyDecode
@@ -1856,9 +1877,10 @@ UnlocatedReason probeRetype(const huixin::PinyinCore &core,
 /// before 串按现有解码路径能给出的目标名次；-1 表定位不到。
 /// 与 runBase 的逐条口径相同：每条单独建会话，学习关掉。
 long retypeRank(const huixin::PinyinCore &core, const std::string &before,
-                const std::string &target) {
+                const std::string &target,
+                const huixin::GlobalLearner *learner = nullptr) {
     long rank = -1;
-    probeRetype(core, before, target, rank);
+    probeRetype(core, before, target, rank, learner);
     return rank;
 }
 
@@ -1910,12 +1932,29 @@ std::size_t retypeCommit(const std::vector<Event> &events,
     return events.size();
 }
 
+/// 审计用的只读权重表：只在给了 --weights-dir 时建，其余情况保持
+/// 原有口径（before 会话不接任何权重钩子，located 仍是 41 那条线）。
+/// enabled=false：不建目录、不起线程、不落盘，reload 只读一次盘。
+std::unique_ptr<huixin::GlobalLearner>
+openAuditLearner(const Options &options) {
+    if (options.weightsDir.empty()) {
+        return nullptr;
+    }
+    huixin::LearnConfig config;
+    config.enabled = false;
+    config.dir = options.weightsDir;
+    auto learner = std::make_unique<huixin::GlobalLearner>(config);
+    learner->reload();
+    return learner;
+}
+
 /// --retype-audit：每条 retype 判一桶；truncated 之外的桶再判 before 能否
 /// 解出该 commit 的目标文本。只读日志，不建学习、不改引擎。
 /// unlocated 非空时，解不出的再判因，明细打进 stdout。
 /// truncated 非空时，truncated 桶按 after 键串补判名次，另发明细与汇总行。
 int runRetypeAudit(const std::vector<Event> &events,
-                   const Options *options = nullptr) {
+                   const Options *options = nullptr,
+                   const huixin::GlobalLearner *learner = nullptr) {
     const bool wantUnlocated = options && options->retypeUnlocated;
     const bool wantTruncated = options && options->retypeTruncated;
     huixin::PinyinCore core;
@@ -1940,6 +1979,7 @@ int runRetypeAudit(const std::vector<Event> &events,
     std::uint64_t truncatedLocated = 0;
     std::uint64_t truncatedTop3 = 0;
     std::uint64_t truncatedUnlocated = 0;
+    huixin::PinyinSession::NearbyGateCounters gate{};
     for (std::size_t index = 0; index < events.size(); ++index) {
         const Event &event = events[index];
         if (event.type != "retype") {
@@ -1959,11 +1999,23 @@ int runRetypeAudit(const std::vector<Event> &events,
 
         long rank = -1;
         UnlocatedReason reason = UnlocatedReason::None;
+        huixin::PinyinSession::NearbyGateCounters probeGate{};
         if (bucket != RetypeBucket::Truncated) {
             if (wantUnlocated) {
-                reason = probeRetype(core, event.before, text, rank);
+                reason = probeRetype(core, event.before, text, rank, learner,
+                                     &probeGate);
             } else if (!text.empty()) {
-                rank = retypeRank(core, event.before, text);
+                probeRetype(core, event.before, text, rank, learner,
+                            &probeGate);
+            }
+            if (learner != nullptr) {
+                // 逐门计数跟着同一批 before 会话走，不看 truncated 桶；
+                // 分母与 retype_audit_savable 的 audited 对齐。
+                gate.audited += probeGate.audited;
+                gate.exactHit += probeGate.exactHit;
+                gate.decodeFull += probeGate.decodeFull;
+                gate.passed += probeGate.passed;
+                gate.blockedTotal += probeGate.blockedTotal;
             }
             if (rank >= 0) {
                 ++savable;
@@ -2037,6 +2089,19 @@ int runRetypeAudit(const std::vector<Event> &events,
                   << " unlocated=" << truncatedUnlocated << '\n';
         if (truncatedTop3 > truncatedLocated ||
             truncatedLocated + truncatedUnlocated != truncated) {
+            return 1;
+        }
+    }
+    if (learner != nullptr) {
+        std::cout << "retype_nearby_gate audited=" << gate.audited
+                  << " exact_hit=" << gate.exactHit
+                  << " decode_full=" << gate.decodeFull
+                  << " passed=" << gate.passed
+                  << " blocked_total=" << gate.blockedTotal << '\n';
+        // 生效的是 exact_hit 那道门；decode_full 是另一道门的反事实计数，
+        // 只用来对照，不参与这里的守恒检查。
+        if (gate.exactHit != gate.blockedTotal ||
+            gate.blockedTotal + gate.passed != gate.audited) {
             return 1;
         }
     }
@@ -2119,6 +2184,9 @@ struct HoldoutWeights {
     std::unordered_set<std::string> known;
     /// keys → 目标，按权重降序；候选补齐用。
     std::unordered_map<std::string, std::vector<std::string>> targets;
+    /// keys → 该 keys 下全部 (text, w)，按 w 降序；距离 1 补齐用。
+    std::unordered_map<std::string, std::vector<std::pair<std::string, double>>>
+        scored;
 };
 
 HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
@@ -2152,7 +2220,19 @@ HoldoutWeights buildHoldoutWeights(const std::vector<Event> &events,
     }
     for (const auto &[key, weight] : built.weights) {
         const auto tab = key.find('\t');
-        built.targets[key.substr(0, tab)].push_back(key.substr(tab + 1));
+        const std::string pattern = key.substr(0, tab);
+        built.targets[pattern].push_back(key.substr(tab + 1));
+        built.scored[pattern].push_back({key.substr(tab + 1), weight});
+    }
+    for (auto &[pattern, list] : built.scored) {
+        std::sort(list.begin(), list.end(),
+                  [](const std::pair<std::string, double> &a,
+                     const std::pair<std::string, double> &b) {
+                      if (a.second != b.second) {
+                          return a.second > b.second;
+                      }
+                      return a.first < b.first;
+                  });
     }
     for (auto &[pattern, list] : built.targets) {
         std::sort(list.begin(), list.end(),
@@ -2327,6 +2407,10 @@ int runSession(const std::vector<Event> &events, const Options &options,
             [&learner](std::string_view pattern) {
                 return learner->targets(pattern);
             });
+        // 距离 1 的已学 pattern：与真实会话同一路，供审计与本轮名次统计。
+        session.setGlobalNearbyTargets([&learner](std::string_view pattern) {
+            return learner->nearbyTargets(pattern);
+        });
         session.setGlobalPromotion(
             [&learner](std::string_view pattern, std::string_view target) {
                 return learner->promotionLevel(std::string(pattern),
@@ -2348,6 +2432,43 @@ int runSession(const std::vector<Event> &events, const Options &options,
                 return std::vector<std::string>();
             }
             return iter->second;
+        });
+        // 距离 1 的已学 pattern：留出段只认学习侧重算的权重，
+        // 与上面的精确补齐同一份数据、同一条判据。
+        session.setGlobalNearbyTargets([&rebuilt](std::string_view pattern) {
+            const std::string wanted(pattern);
+            std::vector<std::pair<std::string, double>> hits;
+            for (const auto &[near, list] : rebuilt.scored) {
+                if (!huixin::GlobalLearner::borrowableNeighbor(near, wanted)) {
+                    continue;
+                }
+                for (const auto &row : list) {
+                    hits.push_back(row);
+                }
+            }
+            std::sort(hits.begin(), hits.end(),
+                      [](const std::pair<std::string, double> &a,
+                         const std::pair<std::string, double> &b) {
+                          if (a.second != b.second) {
+                              return a.second > b.second;
+                          }
+                          if (a.first != b.first) {
+                              return a.first < b.first;
+                          }
+                          return false;
+                      });
+            std::vector<std::string> out;
+            for (const auto &row : hits) {
+                if (out.size() >= 8) {
+                    break;
+                }
+                if (std::find(out.begin(), out.end(), row.first) !=
+                    out.end()) {
+                    continue;
+                }
+                out.push_back(row.first);
+            }
+            return out;
         });
     }
     if (options.hasGlobalWeight) {
@@ -3616,7 +3737,8 @@ int main(int argc, char **argv) {
 
     // --retype-audit 单给时只跑审计；同时给了 --mode 就先审计再照常回放。
     if (options.retypeAudit && !options.modeGiven) {
-        return runRetypeAudit(events, &options);
+        const auto learner = openAuditLearner(options);
+        return runRetypeAudit(events, &options, learner.get());
     }
 
     Report report;

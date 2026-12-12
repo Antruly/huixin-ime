@@ -161,6 +161,17 @@ struct DecodedSentence {
 /// 一个输入框一个拼音缓冲与一份会话排序器。
 class PinyinSession {
 public:
+    /// nearby 前置条件的逐门计数：只在接了 nearby 钩子时累加。
+    /// audited 是候选组装次数（分母），exact_hit / decode_full 是被拦的原因，
+    /// passed 是放行次数；blocked_total = exact_hit + decode_full。
+    struct NearbyGateCounters {
+        std::uint64_t audited = 0;
+        std::uint64_t exactHit = 0;
+        std::uint64_t decodeFull = 0;
+        std::uint64_t passed = 0;
+        std::uint64_t blockedTotal = 0;
+    };
+public:
     /// corrector 可以为空，此时只出原始串的候选。
     /// clock 为空时用 steady_clock；probe 注入虚拟时钟。
     PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
@@ -213,6 +224,14 @@ public:
     void setGlobalTargets(GlobalTargets lookup) {
         globalTargets_ = std::move(lookup);
     }
+    /// 按 pattern 列编辑距离 1 的已学 pattern 的目标；默认空。
+    /// 候选组装时与 setGlobalTargets 的结果合并去重，缺这个钩子就不补。
+    void setGlobalNearbyTargets(GlobalNearbyTargets lookup) {
+        globalNearbyTargets_ = std::move(lookup);
+    }
+    /// nearby 前置条件的累计计数，探针读；不影响候选。
+    const NearbyGateCounters &nearbyGate() const { return nearbyGate_; }
+    void resetNearbyGate() const { nearbyGate_ = NearbyGateCounters{}; }
     /// 上下文 bigram 查询，透传给排序器；默认空。
     void setContextLookup(ContextLookup lookup) {
         ranker_.setContextLookup(std::move(lookup));
@@ -442,6 +461,9 @@ private:
     SessionClock clock_;
     SessionRanker ranker_;
     GlobalTargets globalTargets_;
+    GlobalNearbyTargets globalNearbyTargets_;
+    /// nearby 前置条件的逐门计数；只给探针读，不影响候选。
+    mutable NearbyGateCounters nearbyGate_{};
     ContextPredict contextPredict_;
     std::function<void(std::string_view, std::string_view)> unlearnHook_;
     /// 重打 / 撤回的全局学习钩子；空时不记。

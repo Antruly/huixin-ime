@@ -113,6 +113,28 @@ std::string entryKey(std::string_view pattern, std::string_view target) {
     return key;
 }
 
+/// 两个等长或差一个字符的串，编辑距离是否正好 1。
+/// 长度差超过 1 或完全相等都返回 false。
+bool oneEditApartImpl(std::string_view a, std::string_view b) {
+    if (a.size() > b.size()) {
+        std::swap(a, b);
+    }
+    const std::size_t diff = b.size() - a.size();
+    if (diff > 1) {
+        return false;
+    }
+    std::size_t i = 0;
+    while (i < a.size() && a[i] == b[i]) {
+        ++i;
+    }
+    if (diff == 0) {
+        // 同一位置上一处替换；i 走到头说明两串相等。
+        return i < a.size() && a.substr(i + 1) == b.substr(i + 1);
+    }
+    // 长串多一个字符，跳过它再看后半段是否一致。
+    return a.substr(i) == b.substr(i + 1);
+}
+
 /// 选择信号在表里的 source 标记。读盘时靠它区分强弱。
 constexpr const char *kSelectSource = "select";
 
@@ -135,6 +157,32 @@ double suppressedWeight(double w, std::chrono::system_clock::time_point at,
 
 
 } // namespace
+
+bool GlobalLearner::oneEditApart(std::string_view a, std::string_view b) {
+    return oneEditApartImpl(a, b);
+}
+
+bool GlobalLearner::borrowableNeighbor(std::string_view near,
+                                       std::string_view wanted) {
+    if (near == wanted || !oneEditApartImpl(near, wanted)) {
+        return false;
+    }
+    // 一个是另一个的前缀时不借：用户可能还没打完，或刚多敲了个开头，
+    // 这时借邻近串的目标等于替另一个键补词，会挤掉本串的解码原序。
+    // 多一个 / 少一个字符的中间替换不受影响。
+    if (wanted.size() > near.size()) {
+        if (wanted.compare(0, near.size(), near) == 0 ||
+            wanted.compare(wanted.size() - near.size(), near.size(), near) ==
+                0) {
+            return false;
+        }
+    } else if (near.compare(0, wanted.size(), wanted) == 0 ||
+               near.compare(near.size() - wanted.size(), wanted.size(),
+                            wanted) == 0) {
+        return false;
+    }
+    return true;
+}
 
 bool GlobalLearner::enabledFromEnv() {
     return platform::envFlag("HUIXIN_LEARN");
@@ -1362,6 +1410,54 @@ GlobalLearner::targets(std::string_view pattern) const {
             continue;
         }
         out.push_back(entry->second.target);
+    }
+    return out;
+}
+
+std::vector<std::string>
+GlobalLearner::nearbyTargets(std::string_view pattern,
+                             std::size_t limit) const {
+    std::vector<std::string> out;
+    if (limit == 0) {
+        return out;
+    }
+    const std::string wanted = stripKeySeparators(pattern);
+    std::lock_guard<std::mutex> lock(mutex_);
+    // 先按权重收齐全部命中，再排序去重：同一目标可能挂在多个邻近 pattern 上。
+    std::vector<const Entry *> hits;
+    for (const auto &[near, keys] : byPattern_) {
+        if (!borrowableNeighbor(near, wanted)) {
+            continue;
+        }
+        for (const auto &key : keys) {
+            const auto entry = entries_.find(key);
+            if (entry == entries_.end() || entry->second.w <= 0.0) {
+                continue;
+            }
+            hits.push_back(&entry->second);
+        }
+    }
+    if (hits.empty()) {
+        return out;
+    }
+    std::sort(hits.begin(), hits.end(), [](const Entry *a, const Entry *b) {
+        if (a->w != b->w) {
+            return a->w > b->w;
+        }
+        if (a->target != b->target) {
+            return a->target < b->target;
+        }
+        return a->pattern < b->pattern;
+    });
+    out.reserve(std::min(hits.size(), limit));
+    for (const Entry *entry : hits) {
+        if (out.size() >= limit) {
+            break;
+        }
+        if (std::find(out.begin(), out.end(), entry->target) != out.end()) {
+            continue;
+        }
+        out.push_back(entry->target);
     }
     return out;
 }
