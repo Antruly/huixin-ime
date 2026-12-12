@@ -279,6 +279,10 @@ constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
 
+/// 编辑距离 1 的已学 pattern 一次最多借几条目标。这一路只在原串
+/// 一条已学目标都没有时启用；借多了会把解码原序整段往后推。
+constexpr std::size_t kMaxNearbyLearned = 2;
+
 /// 学习词形要前置的最低权重。低于它只进尾部补档，不占第 1 条。
 /// 按来源档分开给：选择信号的权重是 0.004 一档累加的，导入是 1.0 一档。
 /// 用同一个门槛，用户当场选过的词永远够不着前置，只有迁移数据能占第 1。
@@ -1913,18 +1917,38 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 权重表里学过、这一轮 libime 没给出的目标，补进候选头部。
         // 来源只认当前生效的权重表；没有钩子或表里没有就什么都不加。
+        // 编辑距离 1 的那一路只在「本串一条已学目标都没有」时才查：
+        // 本串自己学过东西说明用户敲的就是这个串，再借邻近 pattern 的
+        // 目标等于替另一个键补词，会把原序挤乱。两路共用 seen 去重。
         // 落位在首条之后：学过不等于默认，第 1 条留给解码原序；
         // 累计够次数的目标由全局提位再往前挪。
-        if (globalTargets_ && !keys_.empty()) {
+        if ((globalTargets_ || globalNearbyTargets_) && !keys_.empty()) {
             std::vector<Candidate> learned;
             std::vector<std::size_t> learnedOrigin;
-            for (const auto &target : globalTargets_(keys_)) {
-                if (target.empty() || !seen.insert(target).second) {
-                    continue;
+            const auto gather = [this, &learned, &learnedOrigin, &seen](
+                                    const std::vector<std::string> &targets) {
+                for (const auto &target : targets) {
+                    if (target.empty() || !seen.insert(target).second) {
+                        continue;
+                    }
+                    learned.push_back(
+                        Candidate{target, false, false, "", keys_, {}});
+                    learnedOrigin.push_back(kCorrectionItem);
                 }
-                learned.push_back(
-                    Candidate{target, false, false, "", keys_, {}});
-                learnedOrigin.push_back(kCorrectionItem);
+            };
+            std::vector<std::string> exact;
+            if (globalTargets_) {
+                exact = globalTargets_(keys_);
+                gather(exact);
+            }
+            if (globalNearbyTargets_ && exact.empty()) {
+                // 借来的目标只取前 kMaxNearbyLearned 条：邻近 pattern 多的
+                // 短串一次能带进十条，会把原序整个往后推。
+                auto nearby = globalNearbyTargets_(keys_);
+                if (nearby.size() > kMaxNearbyLearned) {
+                    nearby.resize(kMaxNearbyLearned);
+                }
+                gather(nearby);
             }
             if (!learned.empty()) {
                 const std::size_t at = learnedInsertPosition(cache_.size());

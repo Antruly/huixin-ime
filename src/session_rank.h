@@ -137,6 +137,11 @@ using GlobalSuppress =
 using GlobalTargets =
     std::function<std::vector<std::string>(std::string_view pattern)>;
 
+/// 按 pattern 列「与它编辑距离 1 的已学 pattern」学到的目标，按权重从大到小；
+/// 只读内存。输入串本身（距离 0）不在结果里。
+using GlobalNearbyTargets =
+    std::function<std::vector<std::string>(std::string_view pattern)>;
+
 /// 一个后词与它在表里的累计次数。
 struct NextWord {
     std::string word;
