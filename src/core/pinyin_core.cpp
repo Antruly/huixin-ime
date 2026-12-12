@@ -276,6 +276,10 @@ constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
 
+/// 编辑距离 1 的已学 pattern 一次最多借几条目标。这一路只在原串
+/// 一条已学目标都没有时启用；借多了会把解码原序整段往后推。
+constexpr std::size_t kMaxNearbyLearned = 8;
+
 /// 学习词形要前置的最低权重。低于它只进尾部补档，不占第 1 条。
 /// 按来源档分开给：选择信号的权重是 0.004 一档累加的，导入是 1.0 一档。
 /// 用同一个门槛，用户当场选过的词永远够不着前置，只有迁移数据能占第 1。
@@ -1603,6 +1607,43 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     }
 }
 
+bool PinyinSession::ranksWithin(const std::string &pattern,
+                                const std::string &target,
+                                std::size_t rank) const {
+    if (target.empty() || rank == 0) {
+        return false;
+    }
+    // 只读解码缓存：同一个邻近键串在一组候选里至多解一次，与
+    // decodeInto 共用条目。判据只看 libime 自己排出的前 rank 条，
+    // 不含会心重排，也不往当前候选表里塞任何东西。
+    DecodeCache &entry = decodeCacheEntry(pattern);
+    if (!entry.hasDecoded) {
+        // 邻近 pattern 是权重表里的键串，按原样灌进 libime。
+        // 与 decodeInto 一样：解不出就不解，不退回切分或模糊。
+        if (scratch_) {
+            scratch_->clear();
+            if (scratch_->type(pattern)) {
+                const auto &results = scratch_->candidates();
+                entry.decoded.reserve(results.size());
+                for (std::size_t i = 0; i < results.size(); ++i) {
+                    entry.decoded.push_back(
+                        {results[i].toString(), results[i].score(),
+                         std::max<std::size_t>(1, results[i].size()),
+                         hasCorrection(results[i]), results[i].size() > 1});
+                }
+            }
+        }
+        entry.hasDecoded = true;
+    }
+    const std::size_t limit = std::min(entry.decoded.size(), rank);
+    for (std::size_t i = 0; i < limit; ++i) {
+        if (entry.decoded[i].text == target) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void PinyinSession::decodeFuzzy(const std::string &variant,
                                 std::unordered_set<std::string> &textSeen,
                                 std::unordered_set<std::string> &keySeen,
@@ -1893,18 +1934,82 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 权重表里学过、这一轮 libime 没给出的目标，补进候选头部。
         // 来源只认当前生效的权重表；没有钩子或表里没有就什么都不加。
+        // 编辑距离 1 的那一路只有一道门：本串在权重表里一条精确目标都没有。
+        // 本串自己学过东西，说明用户敲的就是这个串，邻近 pattern 的目标是
+        // 替另一个键补词，会让位给解码原序。另一道「候选表里有没有整串吃完
+        // 的条目」只计数（decode_full），不参与放行，避免又叠成恒关。
         // 落位在首条之后：学过不等于默认，第 1 条留给解码原序；
         // 累计够次数的目标由全局提位再往前挪。
-        if (globalTargets_ && !keys_.empty()) {
+        if (globalNearbyTargets_ && keys_.empty()) {
+            // 键串为空，这一段没跑到：计数记账，分母才对得上
+            // 审计的 before 会话数。
+            ++nearbyGate_.skipped;
+        }
+        if ((globalTargets_ || globalNearbyTargets_) && !keys_.empty()) {
             std::vector<Candidate> learned;
             std::vector<std::size_t> learnedOrigin;
-            for (const auto &target : globalTargets_(keys_)) {
-                if (target.empty() || !seen.insert(target).second) {
-                    continue;
+            const auto gather = [this, &learned, &learnedOrigin, &seen](
+                                    const std::vector<std::string> &targets) {
+                for (const auto &target : targets) {
+                    if (target.empty() || !seen.insert(target).second) {
+                        continue;
+                    }
+                    learned.push_back(
+                        Candidate{target, false, false, "", keys_, {}});
+                    learnedOrigin.push_back(kCorrectionItem);
                 }
-                learned.push_back(
-                    Candidate{target, false, false, "", keys_, {}});
-                learnedOrigin.push_back(kCorrectionItem);
+            };
+            std::vector<std::string> exact;
+            if (globalTargets_) {
+                exact = globalTargets_(keys_);
+                gather(exact);
+            }
+            if (globalNearbyTargets_) {
+                ++nearbyGate_.audited;
+                // 反事实计数：候选表里有没有整串吃完的合法候选。
+                // 判据与上下文补词同一函数；读音表没接时记为有。
+                bool decodeFull = charPinyin_ == nullptr;
+                if (!decodeFull) {
+                    for (std::size_t i = 0; i < cache_.size(); ++i) {
+                        if (consumesKeysImpl(cache_[i].text, decodeKeys,
+                                             *charPinyin_)) {
+                            decodeFull = true;
+                            break;
+                        }
+                    }
+                }
+                if (decodeFull) {
+                    ++nearbyGate_.decodeFull;
+                }
+                if (!exact.empty()) {
+                    ++nearbyGate_.exactHit;
+                    ++nearbyGate_.blockedTotal;
+                } else {
+                    ++nearbyGate_.passed;
+                    // 借词不再走「能否由本串按键拼出」那一步，直接接在
+                    // 候选头部：候选表里与当前键串差一个键的目标正是纠错
+                    // 候选的语义（`tub` 的解码原序没有「图片」，`tup` 才有）。
+                    // 插入前只留一道可验证的条件 (a)：目标必须在它自己那条
+                    // 邻近键串解出的前 3 条里。`tup→图片`、`ygai→应该` 都成立；
+                    // 只在前 3 之外的目标（`me` 借来的「么」）挡掉。
+                    std::vector<std::string> taken;
+                    for (const auto &row : globalNearbyTargets_(keys_)) {
+                        if (taken.size() >= kMaxNearbyLearned) {
+                            break;
+                        }
+                        if (!ranksWithin(row.pattern, row.target, 3)) {
+                            ++nearbyGate_.condReject;
+                            continue;
+                        }
+                        if (std::find(taken.begin(), taken.end(),
+                                      row.target) != taken.end()) {
+                            continue;
+                        }
+                        taken.push_back(row.target);
+                    }
+                    nearbyGate_.borrowed += taken.size();
+                    gather(taken);
+                }
             }
             if (!learned.empty()) {
                 const std::size_t at = learnedInsertPosition(cache_.size());

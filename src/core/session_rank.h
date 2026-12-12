@@ -137,6 +137,19 @@ using GlobalSuppress =
 using GlobalTargets =
     std::function<std::vector<std::string>(std::string_view pattern)>;
 
+/// 编辑距离 1 的邻近 pattern 借出的一条目标：
+/// pattern 是权重表里那条邻近键串（已去分隔符），target 是它学到的文本。
+/// 候选组装要按 pattern 自己的键串再解一次，判目标配不配借。
+struct NearbyTarget {
+    std::string pattern;
+    std::string target;
+};
+
+/// 按 pattern 列「与它编辑距离 1 的已学 pattern」学到的目标，按权重从大到小；
+/// 只读内存。输入串本身（距离 0）不在结果里。
+using GlobalNearbyTargets =
+    std::function<std::vector<NearbyTarget>(std::string_view pattern)>;
+
 /// 一个后词与它在表里的累计次数。
 struct NextWord {
     std::string word;
