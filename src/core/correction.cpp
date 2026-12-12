@@ -120,6 +120,43 @@ void loadTypoFile(const std::string &path,
     }
 }
 
+/// 用户学习权重表里出现过的键。表就在用户敲错表同一目录下；
+/// 读不动不算错。键已有学习记录时目标本来由学习通道给出，
+/// 缩写路径不再重复补，免得扰动已学到的名次。
+void loadLearnedKeys(const std::string &userTyposPath,
+                     std::unordered_set<std::string> &keys) {
+    if (userTyposPath.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path weights =
+        std::filesystem::path(userTyposPath).parent_path() / "weights.tsv";
+    if (!std::filesystem::is_regular_file(weights, ec) || ec) {
+        return;
+    }
+    std::ifstream input(weights);
+    if (!input) {
+        return;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto first = line.find('\t');
+        if (first == std::string::npos || first == 0) {
+            continue;
+        }
+        const std::string pattern = line.substr(0, first);
+        if (isLetters(pattern)) {
+            keys.insert(pattern);
+        }
+    }
+}
+
 /// 一个音节与按键片段之间允许的最大编辑距离。漏元音、多打字母、
 /// 敲错一位（含邻键）各算一次编辑。
 constexpr int kMaxSyllableCost = 2;
@@ -133,6 +170,203 @@ constexpr std::size_t kMaxSegmentStates = 64;
 /// 音节分隔符，与 pinyin_core.h 的 kKeySeparator 同一字符。
 /// 这里单独写一份：pinyin_core.h 反过来包含本头文件，不能反向引用。
 constexpr char kSegmentSeparator = '\'';
+
+/// 全首字母路径：每个键各自当一个音节的缩写，音节可以只写首字母，
+/// 也可以写全（`wrzs → wu'r'z'shou`）。这条路径不参与 DP 的 64 条截断。
+constexpr std::size_t kMaxAbbrevPaths = 3;
+/// 每个位置最多试几个完整音节。再多只是噪声。
+constexpr std::size_t kAbbrevBranch = 4;
+/// 缩写路径最多几个音节。简拼补档只收 2–4 个汉字的词形，同界：
+/// 五个键全当缩写（`wrzsx`）多出来的只是尾巴噪声，不改已有解码。
+constexpr std::size_t kMaxAbbrevSyllables = 4;
+/// 递归节点上限，防止长串上的组合爆炸。
+constexpr std::size_t kMaxAbbrevNodes = 512;
+/// 缩写路径只给 4–6 键的串生成。更长的串每个键都当缩写只剩噪声
+/// （`zzzqqq` 一类），更短的串 DP 本来就试得到。与简拼补档的键窗口同界。
+constexpr std::size_t kMinAbbrevKeys = 4;
+constexpr std::size_t kMaxAbbrevKeys = 6;
+
+/// 高频音节顺序，只用于缩写路径每个位置取前几个。
+/// 没列到的字母按字典序；表里没有的音节跳过。
+const char *abbrevPreference(char first) {
+    switch (first) {
+    case 's':
+        return "shi shou shuo si suo shan shen shao shang sheng shu shui sha";
+    case 'w':
+        return "wu wo wei wa wan wang wen wai";
+    case 'r':
+        return "ren ri re ran rang rao ru rong rou";
+    case 'z':
+        return "zhi zai zhe zi zuo zui zen zou zu";
+    case 'y':
+        return "yi you yao yu yong yue yuan yin yang ying";
+    case 'j':
+        return "jiu jian jin jie jia ji ju jing jue";
+    case 'd':
+        return "de dao dui da dong di duo dai dang deng";
+    case 'g':
+        return "ge guo gai gan gang gao gei gen geng gong";
+    case 'l':
+        return "le li lai lao liang lin ling lu luo lun";
+    case 't':
+        return "ta tian tong ti tou tuan tang te teng";
+    case 'c':
+        return "chi cai cong ci cuo ceng can cao ce";
+    case 'b':
+        return "bu bei bai ban bao ben bing bian bie";
+    case 'n':
+        return "ni nian nin nong na nai nan nei neng";
+    case 'm':
+        return "mei men ma mai man mang mao mi ming mo mou";
+    case 'h':
+        return "hui hao he hai han hang heng hong hou hua";
+    case 'x':
+        return "xi xiao xin xing xia xian xiang xu xue";
+    case 'q':
+        return "qi qian qing qiu qu quan que qin qiang";
+    case 'f':
+        return "fa fan fang fei fen feng fu fo fou";
+    case 'k':
+        return "ke kai kan kang kao ken keng kong kou ku";
+    case 'p':
+        return "pi pian pin ping po pu pai pan pang pao";
+    case 'a':
+        return "a ai an ang ao";
+    case 'e':
+        return "e en er ei ou";
+    case 'o':
+        return "ou o";
+    default:
+        return nullptr;
+    }
+}
+
+/// 每个键当首字母时可选的完整音节：按高频顺序取前几个，不足按字典序补齐。
+std::vector<std::string> abbrevChoices(
+    char first,
+    const std::unordered_map<char, std::vector<std::string>> &byFirst) {
+    std::vector<std::string> choices;
+    const auto group = byFirst.find(first);
+    if (group == byFirst.end()) {
+        return choices;
+    }
+    std::unordered_set<std::string> seen;
+    if (const char *pref = abbrevPreference(first)) {
+        std::string_view rest(pref);
+        while (!rest.empty() && choices.size() < kAbbrevBranch) {
+            const auto end = rest.find(' ');
+            const std::size_t len =
+                end == std::string_view::npos ? rest.size() : end;
+            const std::string syllable(rest.substr(0, len));
+            rest.remove_prefix(std::min(rest.size(), len + 1));
+            if (syllable.empty() || !seen.insert(syllable).second) {
+                continue;
+            }
+            if (std::binary_search(group->second.begin(), group->second.end(),
+                                   syllable)) {
+                choices.push_back(syllable);
+            }
+        }
+    }
+    for (const auto &syllable : group->second) {
+        if (choices.size() >= kAbbrevBranch) {
+            break;
+        }
+        if (!seen.insert(syllable).second) {
+            continue;
+        }
+        choices.push_back(syllable);
+    }
+    return choices;
+}
+
+/// 全首字母路径单独生成，不经过 DP 的状态截断。
+/// 键序逐位推进：连续几个键正好拼成一个音节时整段对上（`wurzs` 的 `wu`）；
+/// 否则单个键当一个音节的首字母，首尾优先写全音节（`wu`、`shou`），
+/// 中间优先只写首字母（`r`、`z`）。首尾先写全是缩写最常见的形状。
+void appendAbbrevPaths(
+    std::string_view input,
+    const std::unordered_map<char, std::vector<std::string>> &byFirst,
+    std::vector<std::string> &paths) {
+    std::string path;
+    std::unordered_set<std::string> seen;
+    std::size_t nodes = 0;
+    std::size_t parts = 0;
+    const std::size_t n = input.size();
+    const auto pushPart = [&path](std::string_view part) {
+        if (!path.empty()) {
+            path.push_back(kSegmentSeparator);
+        }
+        path.append(part);
+    };
+    const auto visit = [&](const auto &self, std::size_t pos) -> void {
+        if (paths.size() >= kMaxAbbrevPaths || nodes >= kMaxAbbrevNodes ||
+            parts > kMaxAbbrevSyllables) {
+            return;
+        }
+        ++nodes;
+        if (pos == n) {
+            if (!path.empty() && seen.insert(path).second) {
+                paths.push_back(path);
+            }
+            return;
+        }
+        const std::size_t saved = path.size();
+        const auto recurse = [&](std::string_view part, std::size_t len) {
+            pushPart(part);
+            ++parts;
+            self(self, pos + len);
+            --parts;
+            path.resize(saved);
+        };
+        // 1. 整段对上：连续键正好拼成一个音节，长的先试。
+        const std::size_t maxLen = std::min<std::size_t>(6, n - pos);
+        std::size_t exact = 0;
+        for (std::size_t len = maxLen; len >= 2 && exact < kAbbrevBranch;
+             --len) {
+            const std::string syllable(input.substr(pos, len));
+            if (!syllables().contains(syllable)) {
+                continue;
+            }
+            recurse(syllable, len);
+            ++exact;
+            if (paths.size() >= kMaxAbbrevPaths || nodes >= kMaxAbbrevNodes) {
+                return;
+            }
+        }
+        // 2. 单键当一个音节：完整音节与裸首字母两种写法。
+        const auto group = byFirst.find(input[pos]);
+        if (group == byFirst.end()) {
+            return;
+        }
+        const bool edge = pos == 0 || pos + 1 == n;
+        const std::string bare(1, input[pos]);
+        if (!edge) {
+            recurse(bare, 1);
+            if (paths.size() >= kMaxAbbrevPaths || nodes >= kMaxAbbrevNodes) {
+                return;
+            }
+        }
+        const auto choices = abbrevChoices(input[pos], byFirst);
+        std::size_t taken = 0;
+        for (const auto &syllable : choices) {
+            if (taken >= kAbbrevBranch) {
+                break;
+            }
+            ++taken;
+            recurse(syllable, 1);
+            if (paths.size() >= kMaxAbbrevPaths || nodes >= kMaxAbbrevNodes) {
+                return;
+            }
+        }
+        if (edge) {
+            recurse(bare, 1);
+        }
+    };
+    visit(visit, 0);
+}
+
+
 
 /// 两个字符串的编辑距离，超过 kMaxSyllableCost 时返回 -1。
 /// 长度差先挡一道，省掉大部分无用计算。
@@ -203,9 +437,11 @@ Corrector::~Corrector() = default;
 void Corrector::load(const std::string &systemPath,
                      const std::string &userPath) {
     typos_.clear();
+    learnedKeys_.clear();
     loadTypoFile(systemPath, typos_);
     // 用户表在后，同键覆盖系统表。
     loadTypoFile(userPath, typos_);
+    loadLearnedKeys(userPath, learnedKeys_);
 }
 
 void Corrector::setNeighborMap(
@@ -472,11 +708,31 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
                                return a.path == b.path;
                            }),
                last.end());
+    std::vector<std::string> abbrevPaths;
+    if (!last.empty() && input.size() >= kMinAbbrevKeys &&
+        input.size() <= kMaxAbbrevKeys &&
+        !learnedKeys_.contains(input)) {
+        appendAbbrevPaths(input, byFirst, abbrevPaths);
+    }
+    // DP 结果一条不动、顺序不变，按原名额截断。
     for (const auto &state : last) {
         if (out.size() >= limit) {
             break;
         }
         out.push_back({state.path, CorrectionRule::Segment});
+    }
+    // 缩写路径接在 DP 结果之后：不占 DP 名额，不参与它的排序与截断。
+    for (const auto &path : abbrevPaths) {
+        bool duplicate = false;
+        for (const auto &existing : out) {
+            if (existing.keys == path) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            out.push_back({path, CorrectionRule::Segment});
+        }
     }
     return out;
 }
