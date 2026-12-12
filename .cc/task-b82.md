@@ -49,8 +49,9 @@ b79（`docs/verification/b79.md`，PR #506 已合）把 99 条 `target_missing` 
   rebuilt_weights=1049
   commits=559 top1=0.882 top3=0.943 mrr=0.917 avg_rank=0.701 miss=2
   ```
-- `VERSION` 在 `origin/main` 是 `0.2.50`。本单改 `src/`，**必须一并升到 `0.2.51`**，
-  否则 `version-bump` 红（只查 `src/`、`data/`、图标 PNG、`CMakeLists.txt`）。
+- `VERSION` 基数**开工时现读**（`cat VERSION`，本单落笔时是 `0.2.50`，但 b78 / b81 先合就会更高）。
+  本单改 `src/`，**必须把它第三位 +1**（例：`0.2.50` → `0.2.51`；已是 `0.2.51` 就写 `0.2.52`），
+  否则 `version-bump` 红（只查 `src/`、`data/`、图标 PNG、`CMakeLists.txt`）。第二位不许动。
 - 39 条的判据（我在 `build/m9-weights/learning/weights.tsv` 上逐条算过）：
   `lev(before, pattern)==1 && pattern 的 target == text`，39 条全部落在 `user_only` 桶内，
   `before` 一条都不等于 `pattern`（所以不会与现有精确命中重复）。
@@ -84,7 +85,7 @@ b79（`docs/verification/b79.md`，PR #506 已合）把 99 条 `target_missing` 
    （同一个 `seen` 去重、同一个 `learnedInsertPosition()` 落位、同一次 `cache_`/`originIndex_` 插入），
    保持「第 1 条永远留给解码原序」。
    **只加这一路**：不改解码顺序、不改 `Corrector`、不改 `kMaxTotalCandidates` 与模糊音上限、不改 `keyEvent` 路径（那里不许任何新增开销）。
-4. `VERSION` → `0.2.51`。
+4. `VERSION` 第三位 +1（按开工时 `cat VERSION` 的实际值，不写死）。
 5. `docs/verification/b82.md`，五节：`1 口径` / `2 改动点与不变量` / `3 原始输出` / `4 39 条逐条结果` / `5 结论`。
    - §3 至少包含：审计三行（含退出码）；`--mode full` 的 `commits/avg_rank` 行与 `awk` 数出的
      `rank0 / <=2 / <0`；`--holdout 0.2` 的 `rebuilt_weights` 与 `commits` 行；
@@ -122,7 +123,7 @@ b79（`docs/verification/b79.md`，PR #506 已合）把 99 条 `target_missing` 
 ## 交付物
 
 - `src/global_learner.{h,cpp}`、`src/pinyin_core.{h,cpp}`、`src/huixin.cpp`、`src/session_rank.h` 的最小改动（按 §要做）。
-- `VERSION` = `0.2.51`。
+- `VERSION` 第三位 +1（按开工时 `cat VERSION` 的实际值，例：`0.2.51` → `0.2.52`）。
 - `docs/verification/b82.md`（`## 3. 原始输出` 会被摘进 PR 正文）。
 - **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
