@@ -1146,6 +1146,14 @@ std::vector<RankedIndex> SessionRanker::rank(
 
     const double denominator =
         items.size() > 1 ? static_cast<double>(items.size() - 1) : 1.0;
+    // 补词落位对应的基础分：学习表认识的目标若被解码器排到了这个位置
+    // 之后，基础分按落位计，不按实际序号计。同一条目标由 libime 给出
+    // 还是由补词插入，名次起点一致，不因解码器排序得更深而吃亏。
+    // 只垫到落位为止，不顶第 1 条；撤销与刚撤回的候选不垫。
+    const std::size_t learnedPos =
+        std::min(learnedInsertPosition(items.size()), items.size() - 1);
+    const double learnedBase =
+        (denominator - static_cast<double>(learnedPos)) / denominator;
     for (std::size_t i = 0; i < items.size(); ++i) {
         RankedIndex ranked;
         ranked.baseIndex = i;
@@ -1172,6 +1180,14 @@ std::vector<RankedIndex> SessionRanker::rank(
         ranked.global = globals[i];
         ranked.context = contexts[i];
         ranked.suppress = suppresses[i];
+        // 学习表有这条目标、本轮没撤销也没刚撤回：基础分往补词落位靠，
+        // 靠多少按学习权重线性折算，权重弱的只垫一点。
+        // 判据是学习表，不是键串或词形，任何串走同一条。
+        if (ranked.global > 0.0 && ranked.suppress <= 0.0 &&
+            ranked.penalty <= 0.0 && ranked.base < learnedBase) {
+            ranked.base += (learnedBase - ranked.base) *
+                           std::min(1.0, ranked.global);
+        }
         ranked.retop = i == retopIndex;
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
