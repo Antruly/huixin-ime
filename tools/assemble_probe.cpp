@@ -182,10 +182,13 @@ void runAssemble(huixin::PinyinCore &core,
                false);
         return;
     }
-    // 选第 3 条「我知道」，剩下 l；再选第 1 条「了」。
+    // 选「我知道」，剩下 l；再选第 1 条「了」。
     std::string firstText;
     bool firstComplete = true;
-    if (!session->select(2, firstText, &firstComplete) ||
+    const long first = rankOf(*session, "我知道");
+    if (first < 0 ||
+        !session->select(static_cast<std::size_t>(first), firstText,
+                         &firstComplete) ||
         firstComplete || firstText != "我知道") {
         report("assemble: keys=wzdl parts=2 result=我知道了 learned=0 "
                "replay_first=(空)",
