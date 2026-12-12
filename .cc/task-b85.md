@@ -73,6 +73,43 @@ retype bucket=redo before=fanda  after=fangda  of=62  keys=fangda  text=放大 r
 holdout `top3=0.950` `<=2=33` `avg_rank=0.538`；full `rank0=2784` `avg_rank=0.131`；cases 34/34、
 session 37/37；`VERSION` 只动第三位；`tools/replay.cpp` 只加只读接线。
 
+## 上一轮打回（第 3 轮分支 `c4625bd`，PR #561，已关）
+
+审查侧独立 worktree 全新构建后实跑（`origin/main = f2191b6`，`VERSION=0.3.1`）。分母修正已过，剩下这几条没做完：
+
+```text
+retype_audit_savable audited=143 savable=50 savable_top3=26
+retype_nearby_gate audited=140 exact_hit=34 decode_full=132 passed=106 blocked_total=34 skipped=3 denominator=143
+retype_unlocated audited=143 located=50 invalid_keys=3 empty_decode=0 target_missing=90 other=0
+$ ./build/huixin-replay --report-diff main-hold.tsv hold.tsv  → rows=588  moved=0 moved_out_of_top3=0
+$ ./build/huixin-replay --report-diff main-full.tsv full.tsv  → rows=2941 moved=0 moved_out_of_top3=0
+$ ./build/huixin-probe --keys tup  → 0  图片
+$ ./build/huixin-probe --keys ygai → 0  应该
+```
+
+1. `located=50 < 55`；`savable` / `located` 与前一轮逐字相同——本轮只动了 gate 分母与文档。
+2. `tub→图片`、`yguai→应该` 仍 `rank=-1`（任务单要求至少进前 5）。两个目标在 `--keys` 侧都是第 0 条
+   （`tup`→图片、`ygai`→应该），说明目标本身可解，卡在落位：`fits()`（`src/core/pinyin_core.cpp` 约 1960 行）
+   要求目标键串能由当前按键拼出，而 `tub` / `yguai` 与 `tup` / `ygai` 差一个键，全被挡在插入之前。
+3. 会话路径 `moved=0`：审计路径救回的 9 条在 holdout / full 上一次都没生效，按本单原文不算交付。
+4. §3.4 用 `paste` 手工计数，违反 `docs/DEVELOPMENT-PROCESS.md` §4；名次位移一律用 `--report-diff`。
+
+下一轮（最后一轮）只做一件事：**借词不再走 `fits()` 落位，直接接在候选头部。**
+
+- `nearbyTargets()` 的结果过了现有门控之后，**不再**交给 `fits()` / decode 落位，直接走 `gather()` 进候选头部，
+  仍用同一个 `seen` 去重、仍受 `kMaxNearbyLearned` 上限。候选表里出现与当前键串差一个键的目标是纠错候选的
+  正常语义，不算违规。
+- 插入前加一道可验证的条件，二选一，并在 §2 写清选哪个、为什么不会把上一版退化的 19 条再放进来：
+  a) 用目标 pattern 自己的键串解一次，目标在该候选表前 3 才插入；
+  b) 目标键串与当前键串编辑距离恰为 1，且该 pattern 在权重表里 `count ≥ 2`。
+- 验收：`located ≥ 55`；点名 4 条 `tub→图片`、`yguai→应该`、`henping→横屏`、`fanda→放大` 至少进前 5；
+  **holdout `better ≥ 1` 且 `worse = 0`**；full 同口径；两份 `--report-diff` 都要贴 `moved=` 行。
+- 若注入后 holdout `worse > 0` 压不下去：停手，把逐条 `worse` 行、每道条件放行了谁、以及「nearby 通道与本
+  holdout 口径冲突」的结论写进 §5 交判死。不要再叠门，不要跑第四轮。
+- 预算：墙钟 45 分钟，构建 ≤3 次；第 15 分钟前 `--report-diff` 的 `moved=` 行必须落盘。
+- 范围与 `## 不许` 不变（不动 `Corrector`、`data/typos.tsv`、`tests/` 期望值、翻页键、候选键位）。
+- `VERSION` 第三位 +1，开工现读 `cat VERSION`。
+
 ## 已核实事实
 
 下面每条都是我在 `origin/main = 8e3e1a4`（`VERSION=0.2.53`）与本轮分支 `edc54d0` 上、
@@ -186,7 +223,8 @@ session 37/37；`VERSION` 只动第三位；`tools/replay.cpp` 只加只读接�
 1. `--retype-audit --retype-unlocated --weights-dir /home/zwy/dev/huixin-ime/build/m9-weights`：
    `located ≥ 55`（main 41、上轮 71）、`savable_top3 ≥ 25`（main 18、上轮 43）。
 2. `--mode full --holdout 0.2`：`top3` **≥ 0.950**、`0 < rank <= 2` 的条数 **≥ 33**、`avg_rank ≤ 0.538`，
-   逐行 `worse = 0`（这三项是对上轮打回的正面回应）。
+   逐行 `worse = 0` **且 `better ≥ 1`**（`better=0` 说明这条通道在会话路径上没生效，按未交付算；
+   `--report-diff` 的 `moved=` 行必须贴）。
 3. `--mode full --weights-dir ...`：`rank0 ≥ 2784`、`avg_rank ≤ 0.131`，逐行 `worse = 0`。
 4. 39 条里仍 **≥6 条**从 `rank=-1` 变成 `rank≥0` 且 **≥1 条进前三**；点名 4 条
    `tub→图片`、`yguai→应该`、`henping→横屏`、`fangda→放大` 的名次要逐条贴（回退也不许超出前 5）。
