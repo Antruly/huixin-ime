@@ -1,5 +1,6 @@
 // huixin-probe：命令行验收工具。
 //   --keys <串>            打印该串的候选
+//   --segments <串>        打印容错切分的前 limit 条切法
 //   --cases <tsv>          批量跑 repair / baseline 用例
 //   --dict-lookup <词,...> 只读查词库成员，一个词一行
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
@@ -10,6 +11,7 @@
 #include <fcitx-utils/log.h>
 
 #include <cstddef>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -107,6 +109,29 @@ int runKeys(huixin::PinyinCore &core, const std::string &keys) {
         return kExitFail;
     }
     printCandidates(session->candidates());
+    return kExitOk;
+}
+
+int runSegments(huixin::PinyinCore &core, const std::string &arg) {
+    // 串[:limit]，不写 limit 时按引擎主路径的 8 条。
+    std::string keys = arg;
+    std::size_t limit = 8;
+    const auto colon = arg.rfind(':');
+    if (colon != std::string::npos) {
+        keys = arg.substr(0, colon);
+        try {
+            limit = static_cast<std::size_t>(std::stoul(arg.substr(colon + 1)));
+        } catch (const std::exception &) {
+            std::cerr << "切法数不是数字: " << arg.substr(colon + 1) << '\n';
+            return kExitFail;
+        }
+    }
+    const auto variants = core.corrector().segments(keys, limit);
+    for (std::size_t i = 0; i < variants.size(); ++i) {
+        std::cout << i << '\t' << variants[i].keys
+                  << "\trule=" << huixin::ruleName(variants[i].rule) << '\n';
+    }
+    std::cout << "count=" << variants.size() << '\n';
     return kExitOk;
 }
 
@@ -266,8 +291,8 @@ int runDictLookup(huixin::PinyinCore &core, const std::string &list) {
 }
 
 void usage() {
-    std::cerr << "用法: huixin-probe --keys <串> | --cases <tsv>"
-                 " | --dict-lookup <词>[,<词>...]\n";
+    std::cerr << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
+                 " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n";
 }
 
 } // namespace
@@ -280,7 +305,8 @@ int main(int argc, char **argv) {
         return kExitFail;
     }
     const std::string mode = argv[1];
-    if (mode != "--keys" && mode != "--cases" && mode != "--dict-lookup") {
+    if (mode != "--keys" && mode != "--segments" && mode != "--cases" &&
+        mode != "--dict-lookup") {
         usage();
         return kExitFail;
     }
@@ -296,6 +322,9 @@ int main(int argc, char **argv) {
     const std::string arg = argv[2];
     if (mode == "--keys") {
         return runKeys(core, arg);
+    }
+    if (mode == "--segments") {
+        return runSegments(core, arg);
     }
     if (mode == "--cases") {
         return runCases(core, arg);
