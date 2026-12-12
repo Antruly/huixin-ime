@@ -1656,20 +1656,36 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         };
         double correctionTop = 0.0;
         bool hasCorrectionTop = false;
+        // 修正串候选按名次轮转落位，不按串分块。
+        // 分块时第二个修正串的头一条要排在首串五条之后，目标明明排在
+        // 第二串第 1 条，名次却被压到第 6。轮转让各串的同名次并列，
+        // 串内次序原样保留；不挑串、不看字，任何串走同一条。
+        std::vector<std::vector<Candidate>> variantCands;
+        variantCands.reserve(variants_.size());
         for (const auto &variant : variants_) {
-            const std::size_t before = cache_.size();
+            std::vector<Candidate> decoded;
             double topScore = 0.0;
-            decodeInto(variant.keys, true, ruleName(variant.rule), cache_,
-                       &topScore);
-            if (cache_.size() > before) {
-                if (!hasCorrectionTop || topScore > correctionTop) {
-                    correctionTop = topScore;
-                    hasCorrectionTop = true;
+            decodeInto(variant.keys, true, ruleName(variant.rule), decoded,
+                       &topScore, true, nullptr, kPerVariantCandidates);
+            if (decoded.empty()) {
+                continue;
+            }
+            if (!hasCorrectionTop || topScore > correctionTop) {
+                correctionTop = topScore;
+                hasCorrectionTop = true;
+            }
+            variantCands.push_back(std::move(decoded));
+        }
+        for (std::size_t rank = 0; rank < kPerVariantCandidates; ++rank) {
+            for (auto &decoded : variantCands) {
+                if (rank >= decoded.size()) {
+                    continue;
                 }
-                for (std::size_t i = before; i < cache_.size(); ++i) {
-                    originIndex_.push_back(kCorrectionItem);
-                    seen.insert(cache_[i].text);
+                if (!seen.insert(decoded[rank].text).second) {
+                    continue;
                 }
+                cache_.push_back(std::move(decoded[rank]));
+                originIndex_.push_back(kCorrectionItem);
             }
         }
 
