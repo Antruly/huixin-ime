@@ -9,6 +9,27 @@
 前 3 名绝对条数 33 → 24，`avg_rank` 0.538 → 0.603。已按判据打回（PR 已关，分支保留）。
 本单只做一件事：给这条通道加**前置条件**，让它在「本来解不出来」的串上生效，在「本来就排对了」的串上让位。
 
+## 上一轮实测（第 1 轮分支 `2076d81`，PR #535，已打回）
+
+第 1 轮把两道门（「本串一条已学目标都没有」+「候选表里没有整串吃完的候选」）与「最多借 2 条」一起实现了，
+代码读下来没错，但三道门叠起来等于恒关，审计路径上一次都没放行：
+
+```text
+$ ./build/huixin-replay --retype-audit --retype-unlocated --weights-dir build/m9-weights
+retype_audit_savable audited=143 savable=41 savable_top3=18
+retype_unlocated audited=143 located=41 invalid_keys=3 empty_decode=0 target_missing=99 other=0
+```
+
+`located` 与 main 逐字相同（41），点名 4 条全 `rank=-1`；唯一放开的那次把 holdout 的 `meii`
+与 full 的 `shiu` 往外推（`worse=1`、`better=0`），`top3` 0.950 → 0.948、`<=2` 33 → 32、
+`avg_rank` 0.538 → 0.544、full `avg_rank` 0.131 → 0.132。
+
+原因：39 条里绝大多数「有精确 pattern、但目标文本不在候选表」的串，第 1 道门的
+`globalTargets_(keys_)` 非空，直接被拦；剩下没精确目标的那些，第 2 道门在没接读音表时按
+libime 句子的结束位置判「整串吃完」，也拦掉。两道门各拦一半，交集是空集。
+
+**本轮先量再改，不许再叠一道「看着稳」的门了事。**
+
 ## 已核实事实
 
 下面每条都是我在 `origin/main = 8e3e1a4`（`VERSION=0.2.53`）与本轮分支 `edc54d0` 上、
@@ -51,21 +72,29 @@
     `--weights-dir` 只被解析、不使用（实测仍是 `located=41`）。要量这条通道，必须把 `edc54d0` 里那段
     只读接线一并带回（`openAuditLearner()`、`probeRetype(..., learner)`、`runSession()` 里的
     `setGlobalNearbyTargets`），**默认（不给 `--weights-dir`）的输出与数字必须逐字不变**。
-- `VERSION` 基数开工时现读（`cat VERSION`，本单落笔时 `0.2.53`）。本单改 `src/`，**第三位 +1**。
+- `VERSION` 基数开工时现读（`cat VERSION`，`main` 在 0.3.0 发布后为 `0.3.0`，本单落 `0.3.1`）。
+  **不要**沿用上一轮的 `0.2.54`——那是 0.3.0 发布前算的，会和 `main` 撞车。本单改 `src/`，**第三位 +1**。
 
 ## 要做
 
 1. **取回实现**：`git show edc54d0:src/global_learner.cpp` 等逐文件取改动（不要 `git switch`、不要整支 merge，
    该分支基线落后 main 一个 docs 提交，会显示假删除）。只在取回的代码上加条件，不要重写。
    同一支里把 `tools/replay.cpp` 的只读接线也带回（范围见交付物），这是本轮唯一允许的 `tools/` 改动。
-2. **加前置条件（只此一处）**：只有「本串本来就解不出来」时才用 nearby 通道进候选：
-   - 判据用「当前候选表里没有任何整串吃完的合法候选」——即解码还没给出可接受结果（`--retype-unlocated`
-     判 `rank=-1` 的那一类）；
-   - 或者等价写法：本串的**精确 pattern 在权重表里没有条目**、且插入后不顶掉 main 上 `rank ≤3` 的事件；
-   - 二选一，实现里写清是哪一种，并在文档 §2 说明为什么不会影响「本来就排对」的串。
+2. **先加计量，再加条件**：
+   - 在 `--retype-audit` 的汇总里加一行 `retype_nearby_gate`，逐门计数：
+     `exact_hit=<n>`（本串有精确 pattern 目标而被拦）、`decode_full=<n>`（当前候选表已有整串吃完的候选）、
+     `passed=<n>`、`blocked_total=<n>`。39 条要能对上 `located=41` 的分母，不许各门自己一套分母。
+   - 然后按计数选门，只留**能放行 ≥6 条**的那一道：
+     a) 「本串的精确 pattern 在权重表里没有条目」（任务原给的第二种写法），或
+     b) 「当前候选表里没有任何整串吃完的合法候选」，但判据必须与 `--retype-unlocated` 判 `rank=-1`
+        的那条同源（同一函数、同一口径），不许像上一轮那样另写一套「句子结束位置」的近似；
+   - 两种都试过就贴两种的 `passed` / `blocked_total` 计数，选放行多的那个；只留一道门，
+     不许再把两道门叠在一起求交集（上一轮 `located` 原地不动的直接原因）。
+   - 实现里写清用的是哪一种，并在文档 §2 说明为什么不会影响「本来就排对」的串。
 3. **顺序不变**：第 1 条仍留解码原序；nearby 目标接在已有 `learned` 之后，仍走同一个 `seen` 去重与落位函数。
 4. `VERSION` 第三位 +1（按开工 `cat VERSION` 实际值）。
 5. `docs/verification/b85.md`，五节：`1 口径` / `2 改动点与不变量` / `3 原始输出` / `4 冷热与位移对照` / `5 结论`。
+   §3 必须先贴 `retype_nearby_gate` 的逐门计数，再贴 §验收 的数字。
 
 ## 不许
 
@@ -73,6 +102,8 @@
 - 只许新增那几处只读接线；不改审计 / 回放的既有输出字段与默认数字、不改门槛、不剔分母、不放宽 `--holdout` 分割点。
 - 不在 `keyEvent` 里加 IO / 网络 / 大分配；查询只在候选组装阶段跑。
 - 不许只贴「调参选出来的那一档」；不许拿「分母稀释」解释 `worse`。
+- 不许带与任务无关的文件：上一轮把落后的 `docs/verification/v0.2.53.md` 一起提交了，本轮只许动交付物列出的路径。
+- 分支必须基于当时的 `origin/main`（`0.3.0` 之后），不许把别的任务分支一起带进来。
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
 - 文档、注释、提交信息里不出现代理 / IDE 工具名。
 
@@ -85,6 +116,7 @@
   不给 `--weights-dir` 时输出与 main 逐字一致（`located=41`、`savable_top3=18`、退出码 0）。
 - `VERSION` 第三位 +1。
 - `docs/verification/b85.md`，`## 3. 原始输出` 至少包含（原始行，不许改写）：
+  - `retype_nearby_gate` 逐门计数（`exact_hit` / `decode_full` / `passed` / `blocked_total`）；
   - 审计三行（不接权重，应与 main 的 `41 / 18` 逐字一致）+ 接 `--weights-dir` 的三行（含退出码）；
   - `--mode full --holdout 0.2` 的 `rebuilt_weights` 与 `commits` 行 + `awk` 数出的 `rank0 / <=2 / <0`；
   - `--mode full --weights-dir <主工作区>/build/m9-weights` 的 `commits` / `avg_rank` 行 + `awk` 数出的三档；
@@ -99,7 +131,8 @@
 墙钟 45 分钟，构建最多 3 次。
 
 **第 10 分钟前先建 `docs/verification/b85.md` 骨架并抓 holdout/full 基线**，再动 `src/`；
-第 25 分钟前取回 `edc54d0` 的实现并加完条件、`./scripts/build.sh` 通过；
+**第 20 分钟前 `retype_nearby_gate` 四种计数必须落盘**（先量后改，量不出来就不要动候选逻辑）；
+第 30 分钟前选定唯一一道门、`./scripts/build.sh` 通过、`located` 至少 47；
 第 40 分钟前四个门槛数字落盘。到第 40 分钟门槛还差，就把实测值与差值写进 §5 交判死文档。
 
 ## 验收（逐条给数字，缺一条就是没做完）
