@@ -1015,7 +1015,191 @@ decodeWide(const libime::PinyinIME &ime, const std::string &keys,
     return out;
 }
 
+/// 混输判定里英文片段的最小长度。规则 1 写死 ≥2。
+constexpr std::size_t kMinEnglishFragment = 2;
+
+/// 混输切分里拼音片段的最小长度。单个音节的首字母（`he`、`lv`）切出来
+/// 只剩一个单字，整串更像敲错或英文，不切。
+constexpr std::size_t kMinPinyinFragment = 3;
+
+/// 切分位置上英文片段的最小长度。两字母的头（`vi`、`he`）太短，
+/// 既可能是一门拼音的开头，又拼不出意思；整串判定仍按规则 1 的 2 字母。
+constexpr std::size_t kMinSplitEnglish = 3;
+
+/// 混输判定的最长串。再长基本是整句拼音，逐位试前缀没有意义。
+constexpr std::size_t kMaxMixedKeys = 24;
+
+/// 整串英文的最长串。`hello` 7 键，再长基本是整句拼音或缩写，
+/// 整串原样上屏会把简拼（`zgdm`、`sjtu`）整个抢走。
+constexpr std::size_t kMaxEnglishKeys = 7;
+
+/// 一段片段是否全 ASCII 字母。大小写都算：判定前先折小写。
+bool isAsciiWord(std::string_view piece) {
+    if (piece.empty()) {
+        return false;
+    }
+    for (const char c : piece) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// 片段能否按现有音节表切成合法拼音。判定一律走这条，
+/// 不另立一套切分口径。
+bool splitsAsPinyin(std::string_view piece) {
+    return Corrector::isValidPinyin(piece);
+}
+
+/// 最长的合法拼音前缀字节数；一个音节都切不出时返回 0。
+/// 逐长度试，最长优先，与 mixedSplit 的「最长前缀」同一口径。
+std::size_t longestPinyinPrefix(std::string_view piece) {
+    const std::size_t limit = std::min<std::size_t>(piece.size(), 16);
+    for (std::size_t len = limit; len >= 1; --len) {
+        if (splitsAsPinyin(piece.substr(0, len))) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+/// 最长的合法拼音后缀字节数（至少 2 个音节位）；切不出时返回 0。
+std::size_t longestPinyinSuffix(std::string_view piece) {
+    const std::size_t limit = std::min<std::size_t>(piece.size(), 16);
+    for (std::size_t len = limit; len >= 2; --len) {
+        if (splitsAsPinyin(piece.substr(piece.size() - len))) {
+            return len;
+        }
+    }
+    return 0;
+}
+
+/// 某个字母能否作为一个拼音音节的开头。简拼串的字母都落在这里。
+bool isPinyinInitialChar(char c) {
+    static const std::unordered_set<char> initials = [] {
+        std::unordered_set<char> out;
+        for (const auto &entry : libime::getPinyinMap()) {
+            const std::string pinyin(entry.pinyin());
+            if (!pinyin.empty() && pinyin.front() >= 'a' &&
+                pinyin.front() <= 'z') {
+                out.insert(pinyin.front());
+            }
+        }
+        return out;
+    }();
+    return initials.contains(c);
+}
+
+/// 某个字母能否当简拼里的一个声母。零声母音节（a / e / o 开头）
+/// 不是声母，`hello` 的 `llo` 因此不算简拼。
+bool isConsonantInitial(char c) {
+    return c != 'a' && c != 'e' && c != 'i' && c != 'o' && c != 'u' &&
+           isPinyinInitialChar(c);
+}
+
+/// 串尾只差一个字母就是合法拼音：`din`（di + n）、`hev`（he + v）。
+/// 这类是没打完的拼音，交给纠错，不判英文。
+bool hasOneLetterPinyinGap(std::string_view piece) {
+    if (piece.size() < 3) {
+        return false;
+    }
+    const std::size_t prefix = longestPinyinPrefix(piece);
+    if (prefix >= 2 && prefix + 1 == piece.size()) {
+        return true;
+    }
+    const std::size_t suffix = longestPinyinSuffix(piece);
+    if (suffix >= 2 && suffix + 1 == piece.size()) {
+        return true;
+    }
+    // 两侧都不够长时，看「去掉最后一个字母」是否整段是拼音：
+    // `din` → `di` 是拼音，只差 n。`vim` → `vi` 不是拼音。
+    return prefix >= 2 && splitsAsPinyin(piece.substr(0, piece.size() - 1));
+}
+
+/// 串尾是否只缺一个字母：`shjian`（sh + jian 之外还差一位）、
+/// `laosh`（lao + sh，缺 i）、`shjie`（sh + jie，缺 i）。
+/// 判据：末尾 1–2 个字母是辅音声母，且去掉它后整串能切成拼音音节。
+/// `npm` 去掉 n 剩 pm、去掉 pm 剩 n，都不是拼音，不进这一档。
+bool hasCodaLetterGaps(std::string_view piece) {
+    for (std::size_t tail = 1; tail <= 2 && tail < piece.size(); ++tail) {
+        const std::string_view rest = piece.substr(0, piece.size() - tail);
+        if (rest.size() < 3 || !splitsAsPinyin(rest)) {
+            continue;
+        }
+        const std::string_view last = piece.substr(piece.size() - tail);
+        if (std::all_of(last.begin(), last.end(),
+                        [](char c) { return isConsonantInitial(c); })) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 简拼形状：整串去掉一段合法拼音（≥2 键）后，剩下的字母全是辅音声母。
+/// `sjtu`（sj + tu）、`shjie`（sh + jie）、`zgdm`（全声母）。
+/// `hello` 的 `llo` 含零声母开头，不算；`npm` 去掉拼音后不足 2 个声母，
+/// 也不算——三键缩写仍判英文。
+bool looksLikeAbbreviation(std::string_view piece) {
+    const auto initialsOnly = [](std::string_view rest, std::size_t minSize) {
+        return rest.size() >= minSize &&
+               std::all_of(rest.begin(), rest.end(), [](char c) {
+                   return isConsonantInitial(c);
+               });
+    };
+    if (initialsOnly(piece, 4)) {
+        return true;
+    }
+    const std::size_t prefix = longestPinyinPrefix(piece);
+    if (prefix >= 2 && initialsOnly(piece.substr(prefix), 2)) {
+        return true;
+    }
+    // 前缀侧切不开时看后缀：`wmde` 的前缀是 0，后缀 de 之后剩 wm。
+    const std::size_t suffix = longestPinyinSuffix(piece);
+    return suffix >= 2 &&
+           initialsOnly(piece.substr(0, piece.size() - suffix), 2);
+}
+
+/// 英文片段：连续 ASCII 字母 ≥2，且该段不构成任何合法拼音音节切分。
+/// 片段里 `v` 不在首位时按拼音输入看待（`v` 是 ü 的输入键，
+/// `nv`、`lv` 是 nü、lü；`dvde`、`hev`、`nihaov` 这类是拼音没打完）：
+/// 这只是不判英文，不反过来把任何串钉成英文。
+bool isEnglishFragment(std::string_view piece) {
+    if (piece.size() < kMinEnglishFragment || !isAsciiWord(piece)) {
+        return false;
+    }
+    const std::string lower = toLowerAscii(piece);
+    if (splitsAsPinyin(lower)) {
+        return false;
+    }
+    return lower.find('v', 1) == std::string::npos;
+}
+
+/// 整串判英文前的最后一道：拼音只差一点、或形似简拼时不抢。
+/// - 以 v 开头、后面整段是合法拼音：`vde`（ü + de），交给纠错；
+/// - 只差一个字母就是拼音：`din`、`hev`；
+/// - 去掉一段拼音后剩全首字母：`sjtu`、`wmde`、`shjian`、`zgdm`。
+bool pinyinWantsKeys(std::string_view lower) {
+    if (lower.size() > 1 && lower.front() == 'v' &&
+        splitsAsPinyin(lower.substr(1))) {
+        return true;
+    }
+    return hasOneLetterPinyinGap(lower) || hasCodaLetterGaps(lower) ||
+           looksLikeAbbreviation(lower);
+}
+
 } // namespace
+
+/// 只折 A–Z，别的字节原样。
+std::string toLowerAscii(std::string_view text) {
+    std::string out(text);
+    for (char &c : out) {
+        if (c >= 'A' && c <= 'Z') {
+            c = static_cast<char>(c - 'A' + 'a');
+        }
+    }
+    return out;
+}
 
 std::string stripKeySeparators(std::string_view keys) {
     std::string out;
@@ -1311,6 +1495,88 @@ bool PinyinSession::empty() const {
     return !context_ || context_->empty();
 }
 
+std::string PinyinSession::decodeFragment(std::string_view piece) const {
+    // 片段短，解到独立上下文，不污染 scratch_ 与解码缓存。
+    if (!ime_ || piece.empty()) {
+        return {};
+    }
+    libime::PinyinContext probe(ime_.get());
+    probe.setMaxSentenceLength(35);
+    if (!probe.type(std::string(piece))) {
+        return {};
+    }
+    const auto &results = probe.candidates();
+    return results.empty() ? std::string() : results.front().toString();
+}
+
+bool PinyinSession::mixedSplit(std::string_view keys, MixedSplit &out) const {
+    // 带分隔符的串不判：撇号是用户显式划的音节边界。
+    if (!ime_ || keys.size() < 2 || keys.size() > kMaxMixedKeys ||
+        keys.find(kKeySeparator) != std::string_view::npos) {
+        return false;
+    }
+    std::string lower(keys);
+    for (char &c : lower) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    // 纯拼音串不进来；调用方已挡过，这里再守一道。
+    if (splitsAsPinyin(lower)) {
+        return false;
+    }
+    // 原样串等长才按同一位置切：英文片段保留用户敲的大小写。
+    const std::string_view raw =
+        rawKeys_.size() == keys.size() ? std::string_view(rawKeys_) : keys;
+    // 1. 最长合法拼音前缀 + 英文后缀，两边都够长。
+    //    最长的头先试，第一个成立的就是最长前缀：`nihaovim` → nihao + vim，
+    //    不会切成 `ni` + `haovim`。
+    if (lower.size() >= kMinPinyinFragment + kMinSplitEnglish) {
+        for (std::size_t end = lower.size() - kMinSplitEnglish;
+             end >= kMinPinyinFragment; --end) {
+            const std::string_view head =
+                std::string_view(lower).substr(0, end);
+            const std::string_view rest = std::string_view(lower).substr(end);
+            if (!splitsAsPinyin(head) || !isEnglishFragment(rest)) {
+                continue;
+            }
+            const std::string text = decodeFragment(head);
+            if (text.empty()) {
+                continue;
+            }
+            out.text = text;
+            out.text.append(raw.substr(end));
+            return true;
+        }
+    }
+    // 2. 英文前缀 + 最长合法拼音后缀：`vimnihao` → vim + 你好。
+    //    后缀至少 3 个字母，英文前缀同样要过片段判定。
+    for (std::size_t start = kMinSplitEnglish;
+         start + kMinPinyinFragment <= lower.size(); ++start) {
+        const std::string_view head = std::string_view(lower).substr(0, start);
+        const std::string_view rest = std::string_view(lower).substr(start);
+        if (!isEnglishFragment(head) || !splitsAsPinyin(rest)) {
+            continue;
+        }
+        const std::string text = decodeFragment(rest);
+        if (text.empty()) {
+            continue;
+        }
+        out.text = std::string(raw.substr(0, start));
+        out.text.append(text);
+        return true;
+    }
+    // 3. 整串英文：整段切不出合法拼音、也不是「拼音只差一点 / 形似简拼」。
+    //    后者（`vde`、`din`、`hev`、`sjtu`、`wmde`、`zgdm`）留给纠错与缩写。
+    //    长度上限 7：再长的整串原样上屏会把整句拼音的候选整个顶掉。
+    if (lower.size() <= kMaxEnglishKeys && isEnglishFragment(lower) &&
+        !pinyinWantsKeys(lower)) {
+        out.text = std::string(raw);
+        return true;
+    }
+    return false;
+}
+
 bool PinyinSession::type(std::string_view text) {
     if (!context_) {
         return false;
@@ -1318,6 +1584,34 @@ bool PinyinSession::type(std::string_view text) {
     // 按键打断分次选词：已有的前缀不再是同一次输入。
     assemblyKeys_.clear();
     assemblyText_.clear();
+    // 纯小写路径不碰 rawKeys_：一个分支都不多，也不多一次分配。
+    bool upper = false;
+    for (const char c : text) {
+        if (c >= 'A' && c <= 'Z') {
+            upper = true;
+            break;
+        }
+    }
+    if (!upper) {
+        return typeLower(text);
+    }
+    // 夹了大写：缓冲只吃小写，原样串另记，供混输输出保留大小写。
+    const std::string lower = toLowerAscii(text);
+    if (!typeLower(lower)) {
+        return false;
+    }
+    if (rawKeys_.empty()) {
+        // 之前全是小写：rawKeys 与 keys 同串，补上前缀。
+        rawKeys_.assign(keys_, 0, keys_.size() - lower.size());
+    } else {
+        // typeLower 刚追了小写，换回用户敲的原样。
+        rawKeys_.resize(rawKeys_.size() - lower.size());
+    }
+    rawKeys_.append(text);
+    return true;
+}
+
+bool PinyinSession::typeLower(std::string_view text) {
     // 双拼：缓冲存原始键，context_ 里是还原过的音节串。
     // 还原不了就按全拼走，旧路径不变。
     if (shuangpin_ != Scheme::None) {
@@ -1353,6 +1647,11 @@ bool PinyinSession::type(std::string_view text) {
         resetUnlearnGuard();
     }
     keys_.append(text);
+    // 已经分叉的串要同步追键：后面还可能有小写。未分叉时不动 rawKeys_，
+    // 纯小写路径不新增一次分配。
+    if (!rawKeys_.empty()) {
+        rawKeys_.append(text);
+    }
     if (learning_) {
         tracker_.noteActivity();
     }
@@ -1381,6 +1680,9 @@ bool PinyinSession::backspace() {
         return false;
     } else if (!keys_.empty()) {
         keys_.pop_back();
+        if (!rawKeys_.empty()) {
+            rawKeys_.pop_back();
+        }
     }
     if (learning_) {
         tracker_.noteBackspace(before, keys_);
@@ -1504,6 +1806,7 @@ void PinyinSession::setFuzzy(const FuzzyOptions &options) {
 
 void PinyinSession::clear() {
     keys_.clear();
+    rawKeys_.clear();
     variants_.clear();
     converted_.clear();
     hasConverted_ = false;
@@ -1748,10 +2051,23 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             seen.clear();
             variants_.clear();
         }
+        // 混输：整串切不出音节、且不是显式敲错表 / 简拼时，先算一次切分。
+        // 纯拼音串在前面已经走完旧路径，这里不多一个分支。
+        // 判定先于纠错：`vim`、`npm` 不许被`Corrector` 改成 `bim`、`nm` 抢走第 1。
+        bool mixedHit = false;
+        MixedSplit mixed;
+        if (!Corrector::isValidPinyin(decodeKeys) &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !(corrector_ != nullptr && corrector_->isExplicitTypo(keys_)) &&
+            !hasSystemAbbrev(abbrevIndex_, keys_) &&
+            mixedSplit(decodeKeys, mixed)) {
+            mixedHit = true;
+        }
         // 无效串且不是缩写：切分与宽松两路先落位，原串的逐字碎片退到后面。
         // 合法串、缩写串（abbrevIndex_ 命中）、带分隔符的串一个字节不变。
+        // 混输命中时也不前置：混合条目独占第 1，纠错与召回照原序接在后面。
         bool frontLoad =
-            corrector_ != nullptr &&
+            !mixedHit && corrector_ != nullptr &&
             !Corrector::isValidPinyin(decodeKeys) &&
             decodeKeys.size() >= kMinSegmentKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
@@ -2025,6 +2341,31 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     break;
                 }
             }
+        }
+        // 混输文本与已有候选同名时只留混合那条：裸串 / 解码碎片不再重复。
+        // 默认配置学习关着，ranked_ 为空，剔除只按 cache_ / originIndex_，
+        // 不依赖得分表长度。
+        if (mixedHit) {
+            std::vector<Candidate> kept;
+            std::vector<std::size_t> keptOrigin;
+            kept.reserve(cache_.size() + 1);
+            keptOrigin.reserve(cache_.size() + 1);
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                if (cache_[i].text == mixed.text) {
+                    continue;
+                }
+                kept.push_back(std::move(cache_[i]));
+                keptOrigin.push_back(originIndex_[i]);
+            }
+            // 混合条目固定第 1 条：纠错 / 模糊通道只排在它后面。
+            // 学习关着时 rerank() 直接返回，顺序就是这里排好的。
+            kept.insert(kept.begin(),
+                        Candidate{mixed.text, false, utf8CharCount(mixed.text) > 1,
+                                  "mixed", keys_, {}});
+            keptOrigin.insert(keptOrigin.begin(), kCorrectionItem);
+            cache_ = std::move(kept);
+            originIndex_ = std::move(keptOrigin);
+            seen.insert(mixed.text);
         }
         base_ = cache_;
         rerank();
@@ -2810,8 +3151,14 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                 converts() ? rawOffsetForConverted(consumed) : consumed;
             if (drop <= keys_.size()) {
                 keys_.erase(0, drop);
+                if (drop <= rawKeys_.size()) {
+                    rawKeys_.erase(0, drop);
+                } else {
+                    rawKeys_.clear();
+                }
             } else {
                 keys_.clear();
+                rawKeys_.clear();
             }
             // 剩下的键按当前方案重新还原，再灌回缓冲。
             if (shuangpin_ != Scheme::None && !refillContext(keys_)) {

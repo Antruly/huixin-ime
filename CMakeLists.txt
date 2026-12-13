@@ -155,6 +155,16 @@ target_compile_definitions(huixin-probe PRIVATE
 
 install(TARGETS huixin-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 中英混输验收：ASCII 串里的拼音片段与英文片段各走各的通道。
+add_executable(huixin-mixed-probe tools/mixed_probe.cpp)
+target_link_libraries(huixin-mixed-probe PRIVATE huixin_core LibIME::Pinyin)
+target_compile_options(huixin-mixed-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-mixed-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-mixed-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 会话学习验收工具：--trace / --cases，虚拟时钟由脚本推进。
 add_executable(huixin-session-probe tools/session_probe.cpp)
 target_link_libraries(huixin-session-probe PRIVATE huixin_core LibIME::Pinyin)
