@@ -301,9 +301,15 @@ constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 
 /// 学习召回每键最多补几个目标：与「学过目标」补齐同一档，只补头部一小段。
 constexpr std::size_t kMaxLearnedNearTargets = 3;
-/// 学习召回落位：接在第 4 条之后。召回是猜测，原串头部与前三名一条不动，
-/// 第 5 名起才让位。
-constexpr std::size_t kLearnedNearInsertPosition = 4;
+/// 学习召回落位：接在第 2 条之后，占第 3 名。召回是猜测，原串头部
+/// 前两条一条不动，第 3 名起才让位。b99 之前这里是 4，导致召回目标
+/// 稳定停在 rank=4（第 5 名），合法全拼与已有目标的串整批进不了前 3。
+constexpr std::size_t kLearnedNearInsertPosition = 2;
+/// 召回目标已经在本串的解码结果里时，召回整批退回第 5 名：
+/// 解码器自己已经给出了这条目标，邻居 pattern 的召回不必再顶位。
+/// 同批其余目标仍接这里。只在得分表与候选同序时判；学习关着时没有
+/// 解码命中信息，走上面的落位。
+constexpr std::size_t kLearnedNearInsertPositionDeep = 4;
 /// 本串自己在权重表里没有目标时，召回就是唯一的学习证据，提前到第 3 条：
 /// 原串前两条仍是解码原序，猜出来的目标只抢第 3 名。表里已有本串目标时
 /// 走上面的落位，不越过解码器已经认出、学习又确认过的那几条。
@@ -2655,9 +2661,25 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 const bool unseen =
                     !corrector_->hasLearnedTargets(decodeKeys) &&
                     !Corrector::isValidPinyin(decodeKeys);
+                // 本串自己在这一轮解码里解出了目标时，解码器的选择比
+                // 邻居 pattern 的召回更可靠：召回整批退回第 5 名。
+                // 召回只在解码器给不出时才补位，不顶掉已有的正解。
+                // 判据只看候选表里有没有目标，不看键串与词形。
+                bool decodedHit = false;
+                if (scoresAligned) {
+                    const std::string &recalled = learnedNear.front().text;
+                    for (std::size_t i = 0; i < cache_.size(); ++i) {
+                        if (cache_[i].text == recalled &&
+                            originIndex_[i] < results.size()) {
+                            decodedHit = true;
+                            break;
+                        }
+                    }
+                }
                 const std::size_t firstPosition =
                     unseen ? kLearnedNearInsertPositionUnseen
-                           : kLearnedNearInsertPosition;
+                    : decodedHit ? kLearnedNearInsertPositionDeep
+                                 : kLearnedNearInsertPosition;
                 const std::size_t firstCount =
                     unseen ? 1 : learnedNear.size();
                 const std::size_t at = std::min<std::size_t>(
@@ -2681,7 +2703,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 const std::size_t rest = learnedNear.size() - firstCount;
                 if (rest > 0) {
                     const std::size_t deep = std::min<std::size_t>(
-                        kLearnedNearInsertPosition, cache_.size());
+                        kLearnedNearInsertPositionDeep, cache_.size());
                     cache_.insert(
                         cache_.begin() + static_cast<std::ptrdiff_t>(deep),
                         learnedNear.begin() +
