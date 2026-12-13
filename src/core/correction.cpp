@@ -1132,10 +1132,10 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
     if (!isSingleKeySlip(input, neighbors)) {
         appendCompletionPaths(input, completionPaths, limit);
     }
+    // 整串只差半个音节的读法交给原串自己的解码：补出来的串都是把整串
+    // 重新编排（`jping` 的 `jiu'ping`），原串往往已经解得出目标，
+    // 补进来只会占解析类前置名额，把目标从前 3 挤后。
     if (!completionPaths.empty()) {
-        for (const auto &path : completionPaths) {
-            out.push_back({path, CorrectionRule::Segment});
-        }
         return out;
     }
     // 缩写路径占名额：DP 只取剩余名额，前缀顺序不动。
