@@ -94,3 +94,33 @@ b94 那条任务单因验收文档全是占位被判废，b96（PR #603）只修
 
 最多 90 轮，构建最多 8 次。第 3 次 Bash 之前先建 `docs/verification/b97.md` 骨架，
 第 10 次工具调用之前必须有 `src/core/` 的可编译改动落地；预算用完没做完就停，把现状写进文档，不硬撑。
+
+## 审查打回（PR #609，71eee50）
+
+代码方向可用，打回只因交付物没交：`docs/verification/b97.md` 的 §3/§4/§5 仍是
+「待补」「改后填」，没有一条原始输出，§4 没有逐条判定——与 PR #608 同一缺陷。
+
+本轮审查在 worktree（`--detach 71eee50`，本机 28 核，loadavg 2.6，对照 `--detach c264683`）实测：
+
+```text
+branch: retype_unlocated audited=143 located=69 invalid_keys=3 empty_decode=0 target_missing=71 other=0
+branch: retype_audit_savable audited=143 savable=69 savable_top3=18
+main  : retype_unlocated audited=143 located=42 invalid_keys=3 empty_decode=0 target_missing=98 other=0
+retype 逐行：rank<=0 13→13、rank<=2 18→18、rank<=4 20→42（locate 42→69）
+--report-diff --col full_rank：rows=588 a_top1=516 b_top1=516 a_top3=548 b_top3=548 moved_out_of_top3=0 moved=3
+  变差两行：keys=yxj text=优先级 a=9 b=12 / keys=duiy text=对应 a=5 b=7
+--mode full --holdout 0.2：avg_rank 0.543→0.514，top1=0.893 top3=0.948 两侧相同
+perf --repeat 3 最差：branch p99=9.69ms、main 同窗口 p99=9.66ms，两侧都超 8.00ms 线
+```
+
+重跑本单时：
+
+1. 代码沿用本轮方向（学习表 pattern 与 keys 编辑距离 ≤1 时召回目标、插在第 5 名），不必另起炉灶；
+   只有把 §3 贴齐、§4 判定写清才算交付。
+2. §3 必须逐条贴原始行：上面两行汇总、`--retype-audit` 汇总、`rank<=4` 前后的逐行计数、
+   `--report-diff` 的 `rows=`/`moved=` 行与两条变差行、full 汇总行、probe 五项汇总、
+   `--keys` 改动前后前 3 条、perf 三轮原始行 + 同窗口 `main` 对照与 `loadavg`、
+   `./scripts/build.sh` 末尾 8 行、`--deb` 产物名与 `check-deb.sh` 汇总、`check-core-purity.sh` 行。
+3. §4 逐条判定：`yxj` 9→12、`duiy` 5→7 两处按 issue「逐行 worse=0」判不达标并写原因，
+   p99 写两侧数字与判定，不许写「未验证」了事。
+4. 27 条新落位逐条列进 §3（`before`/`keys`/`text`/`rank`）。
