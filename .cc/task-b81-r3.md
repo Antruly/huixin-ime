@@ -14,9 +14,12 @@ closes: no
    `entry.sessions >= 2 ? 2 : 1` 改成恒 `2`，没有任何用例或指标能区分它和 main。
 2. `docs/verification/b81.md` 把 main 上本来就全过的 `cold_start` / `cold_start_my` 算成
    「后 3 行」新增证据；`holdout 各项与基线相同 / 无变差项` 与实测相抵。
+   其中 `cold_start_my` 连「全过」都不算证据：夹具预置权重键写的是 `miyao`，查询键是 `my`，
+   这条断言在 main 上恒绿、对 B（重打纠正）不具区分度（#594 实测）。
 3. 「密钥」只降位与实测方向相反（main 第 22 位 → 本分支 `--keys` 第 0 位，接学习器第 2 位）。
 
-本单只做收尾：代码收回那一处，文档按实测重写。
+本单只做收尾：代码收回那一处，文档按实测重写。**B 不在本单判定**，B 由 #594 / `task-b95.md` 处理；
+本单任何一节都不许写「B 在 main 上已成立」。
 
 ## 已核实事实
 
@@ -37,6 +40,9 @@ closes: no
 
   本分支只新增了 `cold_start_slot` 一条；`tools/xrep_probe.cpp` 的 diff 里也只有
   `runColdStartPromoteSlot` 与 `main()` 里那一行是新加的。
+  注意上面 `cold_start_my` 那行不具区分度：`runColdStartRetype` 预置的权重键是 `miyao`
+  （`tools/xrep_probe.cpp` 里 `out << "miyao\t密钥..."`），查询键是 `my`，预置不参与排序，
+  所以它在 main 上恒绿。把它当 B 的证据会直接判废（#594）。
 
 - 会话用例：用 main 的构建跑本分支的 `tests/session/cases.tsv`（含新增「重打置顶-非首条」）
   也是 `total=38 pass=38 fail=0`。
@@ -76,8 +82,9 @@ closes: no
    - §3.1：标题改成「旧 6 行 + 新 1 行」；正文写明 `cold_start` / `cold_start_my` 在 main 上
      就全过（贴上面那 6 行原始输出），新增证据只有 `cold_start_slot`。
    - §3.3 / §4 / §5：删掉「B 的根因是等级 1、重启后到第 2 条」的因果句；
-     改为「B 在 main 上已成立（贴 main 的 `cold_start_my` 与会话 38/38 原始行），
-     本单不改重打相关代码」。新增的「重打置顶-非首条」只作为回归用例保留，不当作 B 的修复证据。
+     改为「B 在本单未判定：`cold_start_my` 预置键写错（`miyao` ≠ `my`），该断言在 main 上恒绿、
+     无区分度；B 转 #594 处理，本单不改重打相关代码」。新增的「重打置顶-非首条」只作为回归用例保留，
+     不当作 B 的修复证据。
    - §3.5 / §4.6 / §5：holdout 如实写 `avg_rank 0.542 → 0.544`，唯一移位 `yw→英文` 第 5→6，
      删掉「各项相同 / 无变差项」。
 3. **`密钥` 口径改成实测**：§3.2 与 §4.5 写「`--keys my` 第 22 → 0 位（接学习器 22 → 2 位），
@@ -104,7 +111,7 @@ closes: no
   - 真机快照的 `--keys yg | head -5`、`--keys my | head -5` 与 `grep 密钥` 行；
   - full / holdout 汇总行（`commits=` / `top1=` / `top3=` / `avg_rank=`）；
   - `./scripts/build.sh` 末尾 8 行、`./scripts/build.sh --deb`、`./scripts/check-deb.sh` 的 `total=` 行。
-- `## 4 结论` 逐条对照：A 的修复、B 在 main 已成立、密钥口径、holdout 那一处移位。
+- `## 4 结论` 逐条对照：A 的修复、B 未判定（`cold_start_my` 无区分度，转 #594）、密钥口径、holdout 那一处移位。
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
