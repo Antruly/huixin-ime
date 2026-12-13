@@ -41,6 +41,15 @@ closes: no
 - 会话用例：用 main 的构建跑本分支的 `tests/session/cases.tsv`（含新增「重打置顶-非首条」）
   也是 `total=38 pass=38 fail=0`。
 
+- `cold_start_my` 在 main 上过、在本分支也过，是因为它的预置权重键写错，不具区分度：
+  `tools/xrep_probe.cpp:473`（并入后行号）写 `miyao\t密钥\t0.9000…select`，而查询键是 `my`，
+  这条预置根本不参与该串排序。把预置键改成 `my`（`my→密钥 0.9`，等价「用户先在 my 上选过密钥」）
+  后，main 0.3.7 与本分支都是 `xrep: cold_start_my my->没有 file=1 my_top=密钥 ok=0`，
+  且夹具跑完的 `learning/weights.tsv` 只有 `yg→一股 sibling` 一行、没有 `my→没有 retype`
+  —— 这条路径上纠正信号没产生（钩子在 `src/core/session_rank.cpp:1770`，
+  写入在 `GlobalLearner::noteCorrection`，`src/core/global_learner.cpp:752`）。
+  详见 issue #594。
+
 - 真机权重快照（`~/.local/share/huixin/learning` 的只读副本，1999 条 / 1198 目标）：
   - `--keys yg`：main 第 21 位「一股」，本分支第 0 位（A 的修复成立）。
   - `--keys my`：main「密钥」第 22 位，本分支第 0 位；接上学习器后 main 第 22 位、本分支第 2 位
@@ -70,13 +79,14 @@ closes: no
    `if (entry.source == "retype" || entry.source == "retract") { return 2; }`
    还原成 `return entry.sessions >= 2 ? 2 : 1;`，注释也回到原来那三行
    （见 `git show 5f5097b:src/core/global_learner.cpp` 的 1063–1069 行）。
-   如果认为等级 2 必须保留，必须补一个 main 上失败（目标停在第 2 条）、本分支通过的夹具，
-   把两侧原始行贴进 §3；给不出就还原。
+   如果认为等级 2 必须保留，必须补一个 main 上失败的夹具（`cold_start_my` 的预置键改成 `my`，
+   见上面「区分度」那条；现夹具的 `miyao` 预置不参与 `my` 排序），把两侧原始行贴进 §3；
+   给不出就还原。
 2. **`docs/verification/b81.md` 三处按实测重写**：
    - §3.1：标题改成「旧 6 行 + 新 1 行」；正文写明 `cold_start` / `cold_start_my` 在 main 上
      就全过（贴上面那 6 行原始输出），新增证据只有 `cold_start_slot`。
    - §3.3 / §4 / §5：删掉「B 的根因是等级 1、重启后到第 2 条」的因果句；
-     改为「B 在 main 上已成立（贴 main 的 `cold_start_my` 与会话 38/38 原始行），
+     改为「既有 `cold_start_my` 夹具不具区分度（见「区分度」那条），B 在本单未判定；
      本单不改重打相关代码」。新增的「重打置顶-非首条」只作为回归用例保留，不当作 B 的修复证据。
    - §3.5 / §4.6 / §5：holdout 如实写 `avg_rank 0.542 → 0.544`，唯一移位 `yw→英文` 第 5→6，
      删掉「各项相同 / 无变差项」。
