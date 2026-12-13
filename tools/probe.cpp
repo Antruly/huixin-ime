@@ -99,10 +99,18 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
     return true;
 }
 
-int runKeys(huixin::PinyinCore &core, const std::string &keys) {
+int runKeys(huixin::PinyinCore &core, const std::string &keys,
+            bool globalLookup) {
     auto session = makeSession(core, true);
     if (!session->available()) {
         return kExitUnavailable;
+    }
+    if (globalLookup) {
+        // 插件在 keyEvent 里无条件挂这个钩子，钩子内部对 learning 关闭
+        // 只返回 0。这里挂一个恒返回 0 的同形钩子，让 hasGlobalLookup()
+        // 与真机一致，复现「钩子挂着但没数据」的会话条件。
+        session->setGlobalLookup(
+            [](std::string_view, std::string_view) { return 0.0; });
     }
     if (!keys.empty() && !session->type(keys)) {
         std::cerr << "无法输入: " << keys << '\n';
@@ -292,7 +300,9 @@ int runDictLookup(huixin::PinyinCore &core, const std::string &list) {
 
 void usage() {
     std::cerr << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
-                 " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n";
+                 " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
+                 "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
+                 "复现插件的会话条件（只对 --keys 生效）\n";
 }
 
 } // namespace
@@ -300,11 +310,21 @@ void usage() {
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
-    if (argc != 3) {
+    std::vector<std::string> args;
+    bool globalLookup = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--global-lookup") {
+            globalLookup = true;
+            continue;
+        }
+        args.push_back(arg);
+    }
+    if (args.size() != 2) {
         usage();
         return kExitFail;
     }
-    const std::string mode = argv[1];
+    const std::string mode = args[0];
     if (mode != "--keys" && mode != "--segments" && mode != "--cases" &&
         mode != "--dict-lookup") {
         usage();
@@ -319,9 +339,13 @@ int main(int argc, char **argv) {
     }
     core.setupCorrection();
 
-    const std::string arg = argv[2];
+    const std::string arg = args[1];
     if (mode == "--keys") {
-        return runKeys(core, arg);
+        return runKeys(core, arg, globalLookup);
+    }
+    if (globalLookup) {
+        std::cerr << "--global-lookup 只对 --keys 生效\n";
+        return kExitFail;
     }
     if (mode == "--segments") {
         return runSegments(core, arg);

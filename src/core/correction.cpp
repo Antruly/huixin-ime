@@ -56,6 +56,22 @@ const std::unordered_set<std::string> &syllables() {
     return set;
 }
 
+/// 每个合法音节的前缀集合：判定「末尾半个音节」用。
+/// 值只看存在与否，不保留来源，闭包首次建好后只读。
+const std::unordered_set<std::string_view> &syllablePrefixes() {
+    static const auto set = [] {
+        std::unordered_set<std::string_view> result;
+        for (const auto &syllable : syllables()) {
+            std::string_view view(syllable);
+            for (std::size_t len = 1; len < view.size(); ++len) {
+                result.insert(view.substr(0, len));
+            }
+        }
+        return result;
+    }();
+    return set;
+}
+
 /// libime 1.1.7 之前的兜底邻键表。内容与 BuiltinPinyinCorrectionProfile::Qwerty
 /// 的 correctionMap() 一致：每个字母列出左右相邻键。
 const std::unordered_map<char, std::string> &builtinNeighbors() {
@@ -524,6 +540,27 @@ bool Corrector::isPinyinSyllable(std::string_view syllable) {
         return false;
     }
     return syllables().contains(std::string(syllable));
+}
+
+bool Corrector::completesTruncatedSyllable(std::string_view keys) {
+    if (keys.size() < 2) {
+        return false;
+    }
+    const auto &prefixes = syllablePrefixes();
+    // 末尾至少留 1 个字母，前面至少剩 2 个字母，否则按首字母串处理。
+    for (std::size_t tail = 1; tail <= 5 && tail < keys.size(); ++tail) {
+        if (keys.size() - tail < 2) {
+            break;
+        }
+        const std::string_view rest = keys.substr(0, keys.size() - tail);
+        if (!splitValid(rest)) {
+            continue;
+        }
+        if (prefixes.contains(keys.substr(keys.size() - tail))) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool Corrector::shouldRepair(std::string_view keys) const {
