@@ -72,3 +72,64 @@ closes: no
 - `docs/verification/b99.md`：§3 贴改动前后 `retype_audit_savable` 两行、16 条逐行名次前后、4 个串的 md5、
   session 与 `--report-diff` 原始行、p99 三轮；§4 结论表；§5 位移代价。
 - `VERSION` 第三位 +1。PR 正文 `Refs #496`（不带关闭关键字）。
+
+## 审查打回（2026-12-14 01:30，PR #618 / f8e0569）
+
+两条缺项，任一条都足以判废。
+
+### 1. 验收文档与 PR 正文零原始输出
+
+`docs/verification/b99.md` 的 §2–§5 全是「（待填）」，只有 §1 抄了本单的基线两行；
+PR 正文「§3 原始输出」下同样是「（待填）」。与 b97（#611）判废原因相同：没有实测就不算交付。
+
+### 2. 硬不变量未过
+
+审查侧同机两个 worktree（基线 `5727f53`/`VERSION` 0.3.12 与分支 `f8e0569`/0.3.13）各自 `./scripts/build.sh` 后实跑：
+
+```text
+main:   retype_audit_savable audited=143 savable=59 savable_top3=22
+branch: retype_audit_savable audited=143 savable=59 savable_top3=35
+```
+
+- `savable_top3` 22→35（过 ≥28），`savable` 59 不减，main 上 `rank<=2` 的 22 条无一条掉出前 3，13 条 `4 -> 2`。
+- 合法全拼 `shi`/`yig`/`zhongguo`/`nihao` 的 `--keys` md5 四个逐字节相同；`session --cases` 38/38；其余 25 组探针全过。
+- **`--report-diff --col full_rank`（`--mode full`）不达标**：
+
+```text
+rows=2941
+a_top1=2181 a_top3=2569 a_miss=51
+b_top1=2181 b_top3=2566 b_miss=51
+moved_out_of_top3=9
+moved=15
+```
+
+  掉出前 3 的 9 行：`shijian→事件 a=2 b=5`、`yishi→仪式 a=2 b=5`、`huidong→会动 a=2 b=4`、
+  `liang→量 a=2 b=4`、`jiang→讲 a=2 b=4`、`shishi→实时 a=2 b=3`（两行）、`gaidao→改到 a=2 b=3`、
+  `lianda→连打 a=2 b=3`。`--mode full` 汇总行 `avg_rank` 同时从 `0.884` 升到 `0.886`。
+- **holdout（`--mode full --holdout 0.2`）同样不达标**：
+
+```text
+rows=588
+a_top1=516 a_top3=548 a_miss=2
+b_top1=516 b_top3=547 b_miss=2
+moved_out_of_top3=2
+moved=3
+keys=shijian text=时间 a=2 b=5
+keys=zuiyoi text=最优 a=4 b=2
+keys=jiang text=讲 a=2 b=4
+```
+
+`kLearnedNearInsertPosition` 从 4 改成 2 是「整批提前」：只要该串有召回目标，就把解码器第 3 名
+挤到第 4–5 名。命中目标的同时打掉别的行，正是 §硬不变量 要挡的事——本单要求
+`moved_out_of_top3=0`、`a_top3/b_top3` 不减、`avg_rank` 不升高，这三项一项都没满足。
+
+### 下一轮只许这样改
+
+1. 插入位不许固定。先算目标当前 `rank`，只有「提升后没有任何 `rank<=2` 的候选被挤到 `>=3`」
+   时才提前；被挤出的候选是合法全拼的原串解码时，放弃这次提前、保持原位。
+   允许换位（目标上前、原候选后退一格），不允许净位移出前 3。
+2. 顺序固定：先跑 full 与 holdout 两份 `--report-diff`，`moved_out_of_top3=0`、`a_top3/b_top3`
+   不减、`avg_rank` 不升之后，再看 `--retype-audit` 的 `savable_top3`。先打门禁再看收益，
+   反了就会像这一轮：35 分但整体变差。
+3. `docs/verification/b99.md` §2–§5 不许留空：§2 归因、§3 原始输出（含两份 `--report-diff`
+   的头几行与掉出行、p99 三轮与同窗口 main 对照）、§4 结论表、§5 位移代价。
