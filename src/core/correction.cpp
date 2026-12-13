@@ -628,6 +628,29 @@ bool Corrector::hasLearnedTargets(std::string_view keys) const {
     return iter != learnedTargets_.end() && !iter->second.empty();
 }
 
+std::vector<std::string>
+Corrector::learnedTargetsFor(std::string_view keys) const {
+    std::vector<std::string> out;
+    if (keys.empty() || !isLetters(keys)) {
+        return out;
+    }
+    const auto iter = learnedTargets_.find(std::string(keys));
+    if (iter == learnedTargets_.end()) {
+        return out;
+    }
+    for (const auto &entry : iter->second) {
+        const std::string &target = entry.second;
+        if (target.empty()) {
+            continue;
+        }
+        if (std::find(out.begin(), out.end(), target) != out.end()) {
+            continue;
+        }
+        out.push_back(target);
+    }
+    return out;
+}
+
 const char *ruleName(CorrectionRule rule) {
     switch (rule) {
     case CorrectionRule::Typo:

@@ -319,6 +319,13 @@ constexpr std::size_t kLearnedNearInsertPosition = 4;
 /// 原串前两条仍是解码原序，猜出来的目标只抢第 3 名。表里已有本串目标时
 /// 走上面的落位，不越过解码器已经认出、学习又确认过的那几条。
 constexpr std::size_t kLearnedNearInsertPositionUnseen = 2;
+/// 学习目标已在候选表里、却排在第四名之后的提位落点：进第 3 名。
+/// 只挪这一条，原第 3、4 条各退一位，前两名不动。
+constexpr std::size_t kLearnedGoalPosition = 2;
+/// 只提「紧跟在第 3 名之后」的目标：当前名次 3–4（第 4、5 名）。
+/// 更深的目标是解码器本来就不要的，提上来会打掉别的候选，
+/// 不在这个通路的范围内。
+constexpr std::size_t kLearnedGoalMaxSource = 4;
 
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
@@ -2995,6 +3002,83 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                             learnedNearScores.begin() +
                                 static_cast<std::ptrdiff_t>(firstCount),
                             learnedNearScores.end());
+                    }
+                }
+            }
+        }
+        // 学习目标提位：与当前串只差一位的学习 pattern 学到过目标，
+        // 而解码器把这条目标排在第四、五名时，把这一条挪进第 3 名。
+        // 只挪一条、只往前挪：第 1、2 条仍是解码原序，被让位的往后各退一位。
+        // 判据只有「权重表里这条目标在学习召回里」，不看键串与词形。
+        // 只认邻近 pattern 的召回：本串自己学过的目标由解码器与学习
+        // 排序负责，不在这一条通路里改它的名次。
+        if (corrector_ && !decodeKeys.empty() &&
+            keys_.find(kKeySeparator) == std::string::npos) {
+            const std::vector<std::string> goals =
+                corrector_->learnedTargetsNear(decodeKeys,
+                                               kMaxLearnedNearTargets);
+            if (!goals.empty()) {
+                // 目标不在候选表里时 source 保持 cache_.size()，下面的
+                // 越界判断必须显式排除这一格，不能只比大小。
+                std::size_t source = cache_.size();
+                for (std::size_t i = 0; i < cache_.size(); ++i) {
+                    if (std::find(goals.begin(), goals.end(),
+                                  cache_[i].text) != goals.end()) {
+                        source = i;
+                        break;
+                    }
+                }
+                // 进前 3 会把第 3 名起、目标原位之前的候选各退一位。
+                // 这一段里只要有本串自己的学习目标就不提：那是解码器与
+                // 学习共同给的正解，不能为一条邻近猜测把它送出前 3。
+                bool shield = false;
+                if (source < cache_.size()) {
+                    const std::vector<std::string> own =
+                        corrector_->learnedTargetsFor(decodeKeys);
+                    for (std::size_t i = kLearnedGoalPosition;
+                         i < source && i < cache_.size(); ++i) {
+                        if (std::find(own.begin(), own.end(),
+                                      cache_[i].text) != own.end()) {
+                            shield = true;
+                            break;
+                        }
+                    }
+                }
+                if (!shield && source < cache_.size() &&
+                    source > kLearnedGoalPosition &&
+                    source <= kLearnedGoalMaxSource) {
+                    const std::size_t at = std::min<std::size_t>(
+                        kLearnedGoalPosition, cache_.size());
+                    // 得分表与候选同序时一起挪，保住「同序同长」的约定；
+                    // 学习关着时 ranked_ 为空，只挪候选。
+                    const bool scoresAligned =
+                        ranked_.size() == cache_.size();
+                    Candidate moved = std::move(cache_[source]);
+                    std::size_t movedOrigin = originIndex_[source];
+                    RankedIndex movedScore;
+                    if (scoresAligned) {
+                        movedScore = ranked_[source];
+                    }
+                    cache_.erase(
+                        cache_.begin() + static_cast<std::ptrdiff_t>(source));
+                    originIndex_.erase(
+                        originIndex_.begin() +
+                        static_cast<std::ptrdiff_t>(source));
+                    if (scoresAligned) {
+                        ranked_.erase(
+                            ranked_.begin() +
+                            static_cast<std::ptrdiff_t>(source));
+                    }
+                    cache_.insert(
+                        cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                        std::move(moved));
+                    originIndex_.insert(
+                        originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                        movedOrigin);
+                    if (scoresAligned) {
+                        ranked_.insert(
+                            ranked_.begin() + static_cast<std::ptrdiff_t>(at),
+                            movedScore);
                     }
                 }
             }
