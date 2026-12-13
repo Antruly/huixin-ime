@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace huixin {
@@ -75,6 +76,8 @@ private:
 
     std::unordered_map<std::string, std::string> typos_;
     std::unordered_map<char, std::string> neighbors_;
+    /// 学习权重表里出现过的键：这些键已由学习通道给目标，缩写路径让位。
+    std::unordered_set<std::string> learnedKeys_;
 };
 
 /// 安装路径优先，开发树兜底；都没有返回空串。
