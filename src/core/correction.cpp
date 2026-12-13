@@ -173,6 +173,77 @@ void loadLearnedKeys(const std::string &userTyposPath,
     }
 }
 
+/// 学习接召回：把权重表的 pattern 与目标一起读进内存。
+/// 列：pattern、目标、权重……；pattern 必须是纯字母，目标不能为空。
+/// 同一 pattern 的多条按权重降序，同权按目标排，结果稳定。
+void loadLearnedTargets(
+    const std::string &userTyposPath,
+    std::unordered_map<std::string,
+                       std::vector<std::pair<double, std::string>>> &targets) {
+    if (userTyposPath.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path weights =
+        std::filesystem::path(userTyposPath).parent_path() / "weights.tsv";
+    if (!std::filesystem::is_regular_file(weights, ec) || ec) {
+        return;
+    }
+    std::ifstream input(weights);
+    if (!input) {
+        return;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto first = line.find('\t');
+        if (first == std::string::npos || first == 0) {
+            continue;
+        }
+        const std::string pattern = line.substr(0, first);
+        if (!isLetters(pattern)) {
+            continue;
+        }
+        const auto second = line.find('\t', first + 1);
+        if (second == std::string::npos || second == first + 1) {
+            continue;
+        }
+        const std::string target = line.substr(first + 1, second - first - 1);
+        if (target.empty()) {
+            continue;
+        }
+        double weight = 0.0;
+        const auto third = line.find('\t', second + 1);
+        const std::string span =
+            line.substr(second + 1,
+                        third == std::string::npos ? std::string::npos
+                                                   : third - second - 1);
+        try {
+            weight = std::stod(span);
+        } catch (const std::exception &) {
+            continue;
+        }
+        if (!(weight > 0.0)) {
+            continue;
+        }
+        targets[pattern].emplace_back(weight, target);
+    }
+    for (auto &[pattern, entries] : targets) {
+        std::sort(entries.begin(), entries.end(),
+                  [](const auto &a, const auto &b) {
+                      if (a.first != b.first) {
+                          return a.first > b.first;
+                      }
+                      return a.second < b.second;
+                  });
+    }
+}
+
 /// 一个音节与按键片段之间允许的最大编辑距离。漏元音、多打字母、
 /// 敲错一位（含邻键）各算一次编辑。
 constexpr int kMaxSyllableCost = 2;
@@ -455,7 +526,102 @@ int alignCost(std::string_view syllable, std::string_view text,
     return cost <= kMaxSyllableCost ? cost : -1;
 }
 
+/// 学习召回只收这条权重以上的目标：低于它的多是几次零星选择攒出来的，
+/// 拿来补候选会把真正的解码结果挤下去。
+constexpr double kMinLearnedNearWeight = 0.5;
+
+/// 学习召回只认三个字母以上的 pattern。单字母、双字母的 pattern 多是
+/// 导入时带进来的缩写，任何串都在它们的一位邻域里，只会制造噪声。
+constexpr std::size_t kMinLearnedNearPattern = 3;
+
 } // namespace
+
+std::vector<std::string>
+Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
+    std::vector<std::string> out;
+    if (limit == 0 || !isLetters(keys) ||
+        keys.size() < kMinLearnedNearPattern ||
+        keys.size() > 16) {
+        return out;
+    }
+    const std::string input(keys);
+    struct Hit {
+        double weight = 0.0;
+        const std::string *target = nullptr;
+    };
+    std::vector<Hit> hits;
+    // 每个相邻串只查一次：不同编辑可能落到同一个串。
+    std::unordered_set<std::string> probed;
+    const auto probe = [&](std::string candidate) {
+        if (candidate.size() < kMinLearnedNearPattern ||
+            candidate.size() > 16 || !isLetters(candidate) ||
+            !probed.insert(candidate).second) {
+            return;
+        }
+        const auto iter = learnedTargets_.find(candidate);
+        if (iter == learnedTargets_.end()) {
+            return;
+        }
+        for (const auto &[weight, target] : iter->second) {
+            if (weight < kMinLearnedNearWeight || target.empty()) {
+                continue;
+            }
+            hits.push_back(Hit{weight, &target});
+        }
+    };
+    const std::size_t n = input.size();
+    // 多打一位：逐位删掉。
+    for (std::size_t i = 0; i < n; ++i) {
+        std::string candidate = input;
+        candidate.erase(i, 1);
+        probe(std::move(candidate));
+    }
+    // 敲错一位：逐位换字母。
+    for (std::size_t i = 0; i < n; ++i) {
+        std::string candidate = input;
+        for (char c = 'a'; c <= 'z'; ++c) {
+            if (c == input[i]) {
+                continue;
+            }
+            candidate[i] = c;
+            probe(candidate);
+        }
+    }
+    // 漏打一位：逐位插字母。
+    for (std::size_t i = 0; i <= n; ++i) {
+        for (char c = 'a'; c <= 'z'; ++c) {
+            std::string candidate = input;
+            candidate.insert(candidate.begin() + static_cast<long>(i), c);
+            probe(std::move(candidate));
+        }
+    }
+    // 相邻两位换位。
+    for (std::size_t i = 0; i + 1 < n; ++i) {
+        if (input[i] == input[i + 1]) {
+            continue;
+        }
+        std::string candidate = input;
+        std::swap(candidate[i], candidate[i + 1]);
+        probe(std::move(candidate));
+    }
+    std::stable_sort(hits.begin(), hits.end(),
+                     [](const Hit &a, const Hit &b) {
+                         if (a.weight != b.weight) {
+                             return a.weight > b.weight;
+                         }
+                         return *a.target < *b.target;
+                     });
+    for (const auto &hit : hits) {
+        if (out.size() >= limit) {
+            break;
+        }
+        if (std::find(out.begin(), out.end(), *hit.target) != out.end()) {
+            continue;
+        }
+        out.push_back(*hit.target);
+    }
+    return out;
+}
 
 const char *ruleName(CorrectionRule rule) {
     switch (rule) {
@@ -484,10 +650,12 @@ void Corrector::load(const std::string &systemPath,
                      const std::string &userPath) {
     typos_.clear();
     learnedKeys_.clear();
+    learnedTargets_.clear();
     loadTypoFile(systemPath, typos_);
     // 用户表在后，同键覆盖系统表。
     loadTypoFile(userPath, typos_);
     loadLearnedKeys(userPath, learnedKeys_);
+    loadLearnedTargets(userPath, learnedTargets_);
 }
 
 void Corrector::setNeighborMap(
