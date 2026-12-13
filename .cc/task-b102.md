@@ -70,7 +70,7 @@
   - 关闭开关时的对照输出（同一批输入逐字节相同）；
   - `awk -F'\t' 'NF!=2' data/t2s.tsv | wc -l` 与 `cut -f1 data/t2s.tsv | sort | uniq -d | wc -l` 都是 0，
     并给出 `wc -l data/t2s.tsv` 的行数；
-  - 20 个既有探针的 `total=` 行（与上面 main 基线逐项相同；session 用 `--cases tests/session/cases.tsv`）；
+  - 21 个既有探针的 `total=` 行（上面 15 个功能探针 + 6 个上屏/会话探针逐项相同；session 用 `--cases tests/session/cases.tsv`）；
   - `./scripts/check-core-purity.sh; echo exit=$?` 与 `./scripts/build.sh` 末尾 8 行。
 - `## 4. 结论` 逐条核对验收点；`## 5. 口径与限制` 写清「单字级、一简对多繁取首选、不做词组消歧」。
 
