@@ -526,6 +526,138 @@ int alignCost(std::string_view syllable, std::string_view text,
     return cost <= kMaxSyllableCost ? cost : -1;
 }
 
+/// 末尾/开头片段补全：1–2 键的片段是若干完整音节的开头时，按音节先验
+/// 补成整音节。只补一半，另一半必须能切成合法音节，否则仍是整串重排，
+/// 不在这里收。写错的串里最常见的形状就是漏了半个音节
+/// （`tiez` → `tie'zhi`、`jping` → `jian'ping`）。
+constexpr std::size_t kMaxCompletionFragments = 2;
+/// 一个片段最多补几个音节，按先验顺序取。
+constexpr std::size_t kMaxCompletionChoices = 4;
+
+/// 片段能补成的完整音节，按音节先验排序，短的、常用的在前。
+/// 片段本身就是一个音节时不算补全。
+std::vector<std::string> completionChoices(std::string_view fragment,
+                                           std::size_t limit) {
+    std::vector<std::string> out;
+    if (fragment.empty() || fragment.size() > kMaxCompletionFragments) {
+        return out;
+    }
+    const auto &groups = syllablesByFirst();
+    const auto iter = groups.find(fragment.front());
+    if (iter == groups.end()) {
+        return out;
+    }
+    std::unordered_set<std::string> seen;
+    const auto take = [&](std::string_view syllable) {
+        if (out.size() >= limit || syllable.size() <= fragment.size() ||
+            syllable.compare(0, fragment.size(), fragment) != 0) {
+            return;
+        }
+        if (seen.insert(std::string(syllable)).second) {
+            out.emplace_back(syllable);
+        }
+    };
+    // 先按高频音节表；表里没有的再按字典序补齐。
+    if (const char *pref = abbrevPreference(fragment.front())) {
+        std::string_view rest(pref);
+        while (!rest.empty() && out.size() < limit) {
+            const auto end = rest.find(' ');
+            const std::size_t len =
+                end == std::string_view::npos ? rest.size() : end;
+            take(rest.substr(0, len));
+            rest.remove_prefix(std::min(rest.size(), len + 1));
+        }
+    }
+    for (const auto &syllable : iter->second) {
+        if (out.size() >= limit) {
+            break;
+        }
+        take(syllable);
+    }
+    return out;
+}
+
+/// 某一位换成邻键后整串就能切开：这是换键手滑（`dadap` 的 p→o），
+/// 不是漏了半个音节。这类串交给逐位对齐，补全不参与。
+bool isSingleKeySlip(std::string_view keys,
+                     const std::unordered_map<char, std::string> &neighbors) {
+    std::string candidate(keys);
+    for (std::size_t pos = 0; pos < candidate.size(); ++pos) {
+        const auto iter = neighbors.find(candidate[pos]);
+        if (iter == neighbors.end()) {
+            continue;
+        }
+        for (const char replacement : iter->second) {
+            const char saved = candidate[pos];
+            candidate[pos] = replacement;
+            const bool valid = Corrector::isValidPinyin(candidate);
+            candidate[pos] = saved;
+            if (valid) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// 补全路径：整串切成「合法部分 + 半个音节」时，把半个音节按先验补全。
+/// 两侧各试 1–2 键：`tie'zhi`（尾）、`jian'ping`（头）、`bei'jing`（头）。
+/// 结果保持先验顺序，调用方放在切分结果的最前面。
+void appendCompletionPaths(std::string_view input,
+                           std::vector<std::string> &paths,
+                           std::size_t limit) {
+    const std::size_t n = input.size();
+    if (limit == 0 || n < 4) {
+        return;
+    }
+    std::string path;
+    path.reserve(n + 6);
+    const auto push = [&](std::string_view head, std::string_view tail) {
+        path.assign(head);
+        if (!path.empty() && !tail.empty()) {
+            path.push_back(kSegmentSeparator);
+        }
+        path.append(tail);
+        if (std::find(paths.begin(), paths.end(), path) == paths.end()) {
+            paths.push_back(path);
+        }
+    };
+    // 片段长的先试：`be` 已经是一个音节的完整开头，比单个 `b` 更确定。
+    // 每个片段各给一份名额，短片段不能把长片段挤掉。
+    for (std::size_t tail = kMaxCompletionFragments; tail >= 1; --tail) {
+        if (tail >= n || n - tail < 2) {
+            continue;
+        }
+        const std::string_view head = input.substr(0, n - tail);
+        if (!Corrector::isValidPinyin(head)) {
+            continue;
+        }
+        for (const auto &syllable : completionChoices(
+                 input.substr(n - tail), kMaxCompletionChoices)) {
+            if (paths.size() >= limit) {
+                return;
+            }
+            push(head, syllable);
+        }
+    }
+    for (std::size_t head = kMaxCompletionFragments; head >= 1; --head) {
+        if (head >= n || n - head < 2) {
+            continue;
+        }
+        const std::string_view rest = input.substr(head);
+        if (!Corrector::isValidPinyin(rest)) {
+            continue;
+        }
+        for (const auto &syllable :
+             completionChoices(input.substr(0, head), kMaxCompletionChoices)) {
+            if (paths.size() >= limit) {
+                return;
+            }
+            push(syllable, rest);
+        }
+    }
+}
+
 /// 学习召回只收这条权重以上的目标：低于它的多是几次零星选择攒出来的，
 /// 拿来补候选会把真正的解码结果挤下去。
 constexpr double kMinLearnedNearWeight = 0.5;
@@ -991,6 +1123,20 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
                                return parts < 4 || !middleBare;
                            }),
             abbrevPaths.end());
+    }
+    // 补全路径排在最前：整串只差一个半音节时，按先验补全比逐位对齐
+    // 更贴原意（`tiez` 的 `tie'zhi` 之于 `tie'za`）。
+    // 有补全读法时 DP 与缩写切法一律不追加：这类串的其余切法都是把
+    // 整串重新编排，让它们占前置名额只会把补全读法挤出头部。
+    std::vector<std::string> completionPaths;
+    if (!isSingleKeySlip(input, neighbors)) {
+        appendCompletionPaths(input, completionPaths, limit);
+    }
+    if (!completionPaths.empty()) {
+        for (const auto &path : completionPaths) {
+            out.push_back({path, CorrectionRule::Segment});
+        }
+        return out;
     }
     // 缩写路径占名额：DP 只取剩余名额，前缀顺序不动。
     // 头文件承诺「最多 limit 条」，缩写自己也按 limit 截。
