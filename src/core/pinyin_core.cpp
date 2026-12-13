@@ -151,6 +151,12 @@ constexpr double kCodaLeadSingle = 3.5;
 /// 多 2 个（`jiek` 的「接口 jie'kou」）说明首条是被逼着凑出来的，
 /// 换位读法 `jike` 才是本意；只多 1 个的不动，那更像同音的短读法。
 constexpr std::size_t kSwapMinExcess = 2;
+/// 换出来的串严格切分不过、只差末尾半个音节时（`tognc` 换出 `tongc`，
+/// 末尾 c 补成 chang），严格切分按音节边界挡掉，但 libime 读得出整词。
+/// 换位串首条整词分要比原串首条高出这么多才收：原串首条本身是碎片
+/// （分通常很低），换位串读得出整词才会拉开差距；换位噪声（`hello`
+/// 换出的 `helol`）拉不开。
+constexpr double kSwapCompleteAdmit = 4.0;
 /// 每个换位读法取几条候选，最多试几个读法。只补读法，不改原串候选。
 constexpr std::size_t kSwapPerReading = 4;
 constexpr std::size_t kSwapMaxReadings = 2;
@@ -2088,8 +2094,26 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                      ++i) {
                     std::string swapped = decodeKeys;
                     std::swap(swapped[i], swapped[i + 1]);
-                    if (swapped == decodeKeys ||
-                        !Corrector::isValidPinyin(swapped)) {
+                    if (swapped == decodeKeys) {
+                        continue;
+                    }
+                    bool accept = Corrector::isValidPinyin(swapped);
+                    if (!accept &&
+                        Corrector::completesTruncatedSyllable(swapped)) {
+                        // 只差末尾半个音节的换位串：整串交给 libime 解一次，
+                        // 整词分压过原串首条才收。严格切分在这里会把
+                        // `tongc` 这类串误判成非法，解码器却读得出整词。
+                        std::vector<Candidate> probe;
+                        double top = 0.0;
+                        decodeInto(swapped, true,
+                                   ruleName(CorrectionRule::Swap), probe, &top,
+                                   false, nullptr, 1);
+                        accept =
+                            !probe.empty() &&
+                            top > static_cast<double>(results[0].score()) +
+                                      kSwapCompleteAdmit;
+                    }
+                    if (!accept) {
                         continue;
                     }
                     if (std::find(swapReadings.begin(), swapReadings.end(),
@@ -2110,6 +2134,27 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.clear();
             seen.clear();
             variants_.clear();
+        }
+        // 换位补全的规则首条：拼法严格切分不过、只差末尾半个音节，
+        // 但整词分明显压过原串首条（`tognc` → `tongc` → 通常）。这条读法
+        // 不是严格全拼，上面清表按修正串分判、碰不到它，要靠解码器自己的
+        // 整词分裁决。落位只在这里给一次：先记下来，落位段里和普通换位
+        // 读法一样按整句分排序，再补一次「顶到最前」，第 1 条就是它。
+        // 原串首条是碎片（`tognc` 的同音逐字串）时，整词分就是证据。
+        // 严格切分能过的换位串仍走原落位，不抢第 1。
+        std::vector<Candidate> swapTop;
+        if (!swapReadings.empty() && !results.empty() &&
+            !Corrector::isValidPinyin(swapReadings.front())) {
+            const std::string &reading = swapReadings.front();
+            double top = 0.0;
+            decodeInto(reading, true, ruleName(CorrectionRule::Swap), swapTop,
+                       &top, false, nullptr, 1);
+            if (swapTop.empty() ||
+                top <= static_cast<double>(results[0].score()) +
+                           kSwapCompleteAdmit ||
+                !seen.insert(swapTop.front().text).second) {
+                swapTop.clear();
+            }
         }
         // 混输：整串切不出音节、且不是显式敲错表 / 简拼时，先算一次切分。
         // 纯拼音串在前面已经走完旧路径，这里不多一个分支。
@@ -2432,6 +2477,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 ++placed;
             }
         }
+        // 换位补全的首条顶到第 1：只在上面已经判定「整词分压过原串首条」
+        // 时才有 swapTop，候选只此一条。原串首条与其它候选各让一位，
+        // 后面混输落位会把原串回声接走（让位）或补回第 1（不让位）。
+        if (!swapTop.empty()) {
+            cache_.insert(cache_.begin(), std::move(swapTop.front()));
+            originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+        }
         // 简拼学习词形前置：该键下够格、且候选表里还没有的学习目标，
         // 补进解码段最前。落位在 rerank() 之前：重打置顶、撤销抑制与
         // 上下文都在排序器里统一调序，这里不硬钉第 1 条。
@@ -2487,10 +2539,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     yieldFirst =
                         results[frontOrigin].score() > kMixedHoldScore;
                 } else if (cache_.front().rule ==
-                               ruleName(CorrectionRule::Swap) &&
-                           Corrector::isValidPinyin(cache_.front().source)) {
-                    // 换位补读换到合法全拼（`jeiduan` → 阶段）。
-                    yieldFirst = !wholeEnglish;
+                           ruleName(CorrectionRule::Swap)) {
+                    // 换位补读换到整词（`jeiduan` → 阶段）。末尾补全的
+                    // 换位串（`tognc` → 通常）严格切分不过：源串不是合法
+                    // 全拼，说明它是靠整词分补出来的读法，用户要的不是
+                    // 原样英文回声，照样让位。整串英文（`issue` → sisue）
+                    // 源串是合法全拼，仍按整串英文处理，混合留第 1。
+                    const bool completed =
+                        !Corrector::isValidPinyin(cache_.front().source);
+                    yieldFirst = !wholeEnglish || completed;
                 } else if (cache_.front().rule ==
                            ruleName(CorrectionRule::Segment)) {
                     // 容错切分给出的整句（`zhidign` → 制定）。

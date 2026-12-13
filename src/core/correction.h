@@ -65,6 +65,10 @@ public:
     /// 整个串能切成若干合法音节。
     static bool isValidPinyin(std::string_view keys);
 
+    /// 整串只差末尾半个音节：前面能切成合法音节，末尾 1–5 个字母
+    /// 是某个音节的开头（`tongc` → `tong` + `c`→`chang`）。换位补全用。
+    static bool completesTruncatedSyllable(std::string_view keys);
+
     /// 单个小写音节是否在 libime 的音节表里。模糊音切分用。
     static bool isPinyinSyllable(std::string_view syllable);
 
