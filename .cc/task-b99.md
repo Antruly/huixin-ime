@@ -133,3 +133,24 @@ keys=jiang text=讲 a=2 b=4
    反了就会像这一轮：35 分但整体变差。
 3. `docs/verification/b99.md` §2–§5 不许留空：§2 归因、§3 原始输出（含两份 `--report-diff`
    的头几行与掉出行、p99 三轮与同窗口 main 对照）、§4 结论表、§5 位移代价。
+
+## 第三轮（2026-12-14 02:20，PR #621 / d455aa6 判废后）
+
+上一轮实测工具调用谱：`Bash 124`、`Read 12`、`Write 1`（唯一一次 Write 就是文档骨架），
+`src/` 零字节——整窗都在读源码与跑探针，没落任何改动。判据、归因方向都不缺，缺的是动手。
+
+**这一轮不要再从零定位。** 第一轮交付在 `f8e0569`（分支 `task/task-b99-1214003251`），
+它已经把 `kLearnedNearInsertPosition` 4→2、并加了 `decodedHit` 退回第 5 名的分支，
+实测 `savable_top3` 22→35（超标）、`savable` 59 不减、session 38/38，
+只差 full `moved_out_of_top3=9`、holdout `=2`、`avg_rank` 0.884→0.886 这一项。
+
+做法固定为三步：
+
+1. `git show f8e0569:src/core/pinyin_core.cpp > /tmp/b99.cpp` 对照自己的分支，
+   把那 32 行改动（两个落位常量 + `decodedHit` 块 + `rest` 那处）取回来，别重写。
+2. 只解决位移：按上一节「下一轮只许这样改」第 1 条，插入前先算 `rank`，有 `rank<=2` 的候选
+   会被挤到 `>=3` 就放弃这次提前。改完先跑两份 `--report-diff`，`moved_out_of_top3=0`
+   且 `a_top3/b_top3` 不减、`avg_rank` 不升，再回头量 `--retype-audit`。
+3. 硬节奏：`Bash` 累计到 20 次时若 `git status` 里 `src/core/` 还没有改动，停止分析，
+   直接把已跑的原始输出写进 `docs/verification/b99.md` §2–§5 并按「未达标」交卷。
+   不许再用 `/tmp` python 解析日志、不许 `grep` 词典二进制。
