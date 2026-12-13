@@ -339,6 +339,40 @@ int main() {
         }
     }
 
+    // 8b. 学习权重表里出现过的键：缩写路径让位。同一份数据根，只多一条
+    // `wrzs` 的学习记录，`segments()` 里就不该再出 `wu'r'z'shou`。
+    {
+        const std::filesystem::path learned = work / "learned-key";
+        std::error_code ec;
+        std::filesystem::create_directories(learned / "huixin" / "learning",
+                                            ec);
+        std::ofstream out(learned / "huixin" / "learning" / "weights.tsv");
+        out << "wrzs\t无人值守\t1.0000\t1\t1\t2026-12-10T11:00:00\t"
+               "2026-12-10T11:00:00\timport\t0\n";
+        const bool wrote = !ec && static_cast<bool>(out);
+        out.close();
+
+        // 纠错器从 XDG 数据根读权重，换根再建（探针自己的临时目录）。
+        ::setenv("XDG_DATA_HOME", learned.c_str(), 1);
+        huixin::PinyinCore learnedCore;
+        learnedCore.setupCorrection();
+        ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1);
+
+        const auto variants = learnedCore.corrector().segments("wrzs", 8);
+        bool hasAbbrev = false;
+        for (const auto &variant : variants) {
+            if (variant.keys == "wu'r'z'shou" ||
+                variant.keys == "wu'r'zhi'shou") {
+                hasAbbrev = true;
+                break;
+            }
+        }
+        report("split: learned_key skips_abbrev keys=wrzs count=" +
+                   std::to_string(variants.size()),
+               wrote && learnedCore.available() && !variants.empty() &&
+                   !hasAbbrev);
+    }
+
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;
     std::printf("total=%d pass=%d fail=%d\n", gTotal, passed, gFailures);
