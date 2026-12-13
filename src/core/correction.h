@@ -54,6 +54,10 @@ public:
     std::vector<std::string> learnedTargetsNear(std::string_view keys,
                                                 std::size_t limit) const;
 
+    /// 这个 pattern 自己在权重表里有没有目标。没有时学习召回是唯一的
+    /// 学习证据；有时目标已经在表里，召回只是猜测，不该越过它。
+    bool hasLearnedTargets(std::string_view keys) const;
+
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
     /// 最多 limit 条。合法串返回空。

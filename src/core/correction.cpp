@@ -623,6 +623,11 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
     return out;
 }
 
+bool Corrector::hasLearnedTargets(std::string_view keys) const {
+    const auto iter = learnedTargets_.find(std::string(keys));
+    return iter != learnedTargets_.end() && !iter->second.empty();
+}
+
 const char *ruleName(CorrectionRule rule) {
     switch (rule) {
     case CorrectionRule::Typo:
