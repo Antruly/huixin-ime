@@ -66,6 +66,12 @@ int main() {
         {"pure", "nihao", "你好"},
         {"pure", "zhongguo", "中国"},
         {"pure", "ji'an", "吉安"},
+        // 敲错串与半拼音串不让混输抢首条：整串解码/纠错给出的中文占第 1。
+        {"yield", "fabyu", "发表于"},
+        {"yield", "fangjlai", "放进来"},
+        {"yield", "yzbcha", "一字不差"},
+        {"yield", "jeiduan", "阶段"},
+        {"yield", "zuiyoi", "最易哦"},
     };
     for (const auto &test : cases) {
         // 用例全是 ASCII 串，缓冲对非 ASCII 抛异常是既有约定，这里不接。

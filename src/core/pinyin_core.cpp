@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -1052,6 +1053,11 @@ constexpr std::size_t kMaxMixedKeys = 24;
 /// 整串原样上屏会把简拼（`zgdm`、`sjtu`）整个抢走。
 constexpr std::size_t kMaxEnglishKeys = 7;
 
+/// 混输让位的句子分门槛。原串首条解码分高于它（负得少），说明这一条
+/// 是整串拼出来的句子（`fabyu` → 发表于）；低于它的是硬凑的碎片
+/// （`hello` → 和来咯），混合条目仍占第 1。
+constexpr double kMixedHoldScore = -17.0;
+
 /// 一段片段是否全 ASCII 字母。大小写都算：判定前先折小写。
 bool isAsciiWord(std::string_view piece) {
     if (piece.empty()) {
@@ -1999,11 +2005,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         std::unordered_set<std::string> seen;
         // 解析类召回解出同一条文本时，把它标成纠错候选，与尾部召回一致。
+        // 混输条目本身就是直出文本，不补纠错标记，规则也不改。
         const auto markCorrection = [this](const std::string &text,
                                            const std::string &rule) {
             for (auto &existing : cache_) {
                 if (existing.text != text) {
                     continue;
+                }
+                if (existing.rule == "mixed") {
+                    break;
                 }
                 existing.correction = true;
                 existing.rule = rule;
@@ -2126,9 +2136,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         // 无效串且不是缩写：切分与宽松两路先落位，原串的逐字碎片退到后面。
         // 合法串、缩写串（abbrevIndex_ 命中）、带分隔符的串一个字节不变。
-        // 混输命中时也不前置：混合条目独占第 1，纠错与召回照原序接在后面。
+        // 混输命中不参与这条判定：让位与否只由 mixedHit 自己的落位决定，
+        // 这里回到本来的条件。
         bool frontLoad =
-            !mixedHit && corrector_ != nullptr &&
+            corrector_ != nullptr &&
             !Corrector::isValidPinyin(decodeKeys) &&
             decodeKeys.size() >= kMinSegmentKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
@@ -2462,6 +2473,32 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 默认配置学习关着，ranked_ 为空，剔除只按 cache_ / originIndex_，
         // 不依赖得分表长度。
         if (mixedHit) {
+            // 混输让位：首条已是中文、且来自整串解码 / 换位补读 / 容错切分时，
+            // 混合条目不占第 1，接在整表末尾。整串解码分太低的是硬凑的
+            // 碎片（`hello` → 和来咯），纠错邻键（`vim` 的「避免」）也不是
+            // 整串结果，这两类不让位，混合照旧第 1。
+            bool yieldFirst = false;
+            // 整串英文（`issue`、`antruly`）：整串就是用户要的英文，
+            // 换位补读凑出的中文不让位，混合条目照旧第 1。
+            const bool wholeEnglish =
+                mixed.text.size() == keys_.size() && isAsciiWord(mixed.text);
+            if (!cache_.empty() && !isAsciiWord(cache_.front().text)) {
+                const std::size_t frontOrigin = originIndex_.front();
+                if (frontOrigin < results.size()) {
+                    // 整串解码给出的中文条目：句子分够高才算本意。
+                    yieldFirst =
+                        results[frontOrigin].score() > kMixedHoldScore;
+                } else if (cache_.front().rule ==
+                               ruleName(CorrectionRule::Swap) &&
+                           Corrector::isValidPinyin(cache_.front().source)) {
+                    // 换位补读换到合法全拼（`jeiduan` → 阶段）。
+                    yieldFirst = !wholeEnglish;
+                } else if (cache_.front().rule ==
+                           ruleName(CorrectionRule::Segment)) {
+                    // 容错切分给出的整句（`zhidign` → 制定）。
+                    yieldFirst = !wholeEnglish;
+                }
+            }
             std::vector<Candidate> kept;
             std::vector<std::size_t> keptOrigin;
             kept.reserve(cache_.size() + 1);
@@ -2473,12 +2510,19 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 kept.push_back(std::move(cache_[i]));
                 keptOrigin.push_back(originIndex_[i]);
             }
-            // 混合条目固定第 1 条：纠错 / 模糊通道只排在它后面。
+            // 混合条目默认第 1 条：纠错 / 模糊通道只排在它后面。
+            // 让位时接在整表末尾：不改任何已有中文候选的名次；
+            // rule 仍是 mixed，选中直接上屏。
             // 学习关着时 rerank() 直接返回，顺序就是这里排好的。
-            kept.insert(kept.begin(),
-                        Candidate{mixed.text, false, utf8CharCount(mixed.text) > 1,
-                                  "mixed", keys_, {}});
-            keptOrigin.insert(keptOrigin.begin(), kCorrectionItem);
+            Candidate entry{mixed.text, false, utf8CharCount(mixed.text) > 1,
+                            "mixed", keys_, {}};
+            if (yieldFirst) {
+                kept.push_back(std::move(entry));
+                keptOrigin.push_back(kCorrectionItem);
+            } else {
+                kept.insert(kept.begin(), std::move(entry));
+                keptOrigin.insert(keptOrigin.begin(), kCorrectionItem);
+            }
             cache_ = std::move(kept);
             originIndex_ = std::move(keptOrigin);
             seen.insert(mixed.text);
