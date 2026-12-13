@@ -432,6 +432,9 @@ install(FILES data/t2s.tsv
 # 会心主题：fcitx5 从 share/fcitx5/themes/<名字>/theme.conf 读。
 # 候选窗仍由 fcitx5 画，这里只给配色、边距和圆角背景图。
 install(DIRECTORY data/themes/huixin
+                  data/themes/huixin-ink
+                  data/themes/huixin-ivory
+                  data/themes/huixin-contrast
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/themes
         FILES_MATCHING PATTERN "*.conf" PATTERN "*.svg" PATTERN "*.png")
 
