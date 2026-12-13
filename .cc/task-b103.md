@@ -173,3 +173,63 @@ git rev-parse --short origin/main   # 记录进文档
 
 其余约束不变：七节文档、21 组探针 `total=`、`--report-diff` full 与 `--holdout 0.2` 各一组、
 逐串对照至少 3 条、不执行 `git commit`/`git push`/`gh pr create`。
+
+## 第 4 轮说明（判定：第 3 轮打回，PR #642 已关）
+
+PR #642（commit `980f9ff`，基于 `origin/main = 951b207`，单 commit，`VERSION` 0.3.17 → 0.3.18）
+判废，按严重度：
+
+1. **交付物没交**：`docs/verification/b103.md` 从 254 行删到 48 行，`### 3.1`–`### 3.5` 与
+   `## 4. 结论` 全部是「（待填）」；PR 正文「验证」节同样全空。21 组探针、`--report` /
+   `--report-diff`、`build.sh` / `--deb` 一行输出都没有。审查侧在 `/tmp` worktree（detach `980f9ff`）
+   自跑：`build.sh` exit 0、`huixin-ime_0.3.18_amd64.deb` 生成、`scripts/check-deb.sh` 36/36、
+   `session --cases tests/session/cases.tsv` 38/38 —— 构建不是问题，缺的是证据。
+2. **退化**：同机、同冻结权重（`XDG_DATA_HOME=~/.hermes/cache/scratch/w-b103`、
+   `--weights-dir build/m9-weights`、权重表 `sha256` `d33dd5e5…4137`），两侧同窗口各跑
+   `--mode full --report`：
+
+   ```text
+   full:    a_top1=2792 a_top3=2843 a_miss=31 / b_top1=2791 b_top3=2842 b_miss=32
+            moved_out_of_top3=1  moved=5
+            keys=duoguimk text=多轨模块 a=1 b=24
+            keys=quge     text=去个     a=21 b=-1
+   holdout: a_top1=516 a_top3=549 a_miss=2 / b_top1=516 b_top3=553 b_miss=2
+            moved_out_of_top3=0  moved=7
+   ```
+
+   `moved_out_of_top3` 必须为 0，这一条直接不过。
+3. **未达标**：`savable_top3` 同次测得 main `35` → 分支 `38`，相对提升 **+3**，门槛 +6。
+   提交标题写「相对 main +6」，与实测不符。8 条目标串（`--keys`，空 `XDG_DATA_HOME`，两侧同权重）：
+
+   ```text
+   before  text  main  branch
+   tiez    贴纸  1     1
+   jping   简评  4     1
+   shru    输入  5     2
+   ydao    引导  5     1
+   gdong   滚动  6     3
+   jianc   检测  6     6
+   bejing  背景  30    30
+   shanc   上传  absent absent
+   ```
+
+   5 条进前 3（`jping`/`shru`/`ydao`/`gdong`/`tiez`），已过第 2 轮说明里「5 条至少 3 条」那一项；
+   `jianc`/`bejing`/`shanc` 没动，总量差 3 条。
+
+### 这版改法可用，第 4 轮从它出发
+
+`980f9ff` 的实质是：`segments()` 在 `completionPaths` 非空时早退，且**不再把补全路径 push 进 `out`**
+（3 行）——整串交回原生解码。实测 `--segments tiez:6` 变成 `count=0`（main 是 4 条：
+`tie'zhi`/`tie'zai`/`tie'zhe`/`tie'zi`），纠错通道对这类串不再产生变体，目标名次反而普遍前移。
+代价就是上面那两处退化（`duoguimk` 1→24、`quge` 21→-1）。
+
+第 4 轮要求：
+
+1. 从 `980f9ff` 的这 3 行出发，不要推回「把补全路径塞进 out」那套。先修 `duoguimk`、`quge`
+   两处退化，让 full 的 `moved_out_of_top3` 回到 0、`a_miss` 不涨。
+2. 再补 `jianc`、`bejing` 至少一条进前 3（`bejing` 进前 10 即算这一条达标）；`shanc` 仍排除。
+3. `savable_top3` 相对**同次测得的** main 基线 ≥ +6；`savable` 不降；21 组探针总数不变。
+   第 3 轮说明里记的 `savable_top3=19` 在本机已复现不出来（同权重 sha256、同日志），
+   一律按「同次两侧同时测」判，不许引用旧数。
+4. `## 3. 原始输出` 五节全填，逐项贴原始行；PR 正文「验证」节不许出现「（待填）」。
+   交卷前自查 `grep -c '（待填）' docs/verification/b103.md` 必须为 0。
