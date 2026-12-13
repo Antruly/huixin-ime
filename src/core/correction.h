@@ -5,6 +5,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace huixin {
@@ -47,6 +48,12 @@ public:
     /// 原串是合法拼音且未命中敲错表时返回空。
     std::vector<CorrectionVariant> variants(std::string_view keys) const;
 
+    /// 学习召回：与 keys 编辑距离不超过 1 的学习 pattern 学到的目标，
+    /// 按学习权重降序、按目标去重，最多 limit 条。
+    /// 只查内存；pattern 本身不必是合法拼音，用户学过的串就是证据。
+    std::vector<std::string> learnedTargetsNear(std::string_view keys,
+                                                std::size_t limit) const;
+
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
     /// 最多 limit 条。合法串返回空。
@@ -82,6 +89,10 @@ private:
     std::unordered_map<char, std::string> neighbors_;
     /// 学习权重表里出现过的键：这些键已由学习通道给目标，缩写路径让位。
     std::unordered_set<std::string> learnedKeys_;
+    /// 学习权重表：pattern → [(权重, 目标)]，按权重降序。只读。
+    std::unordered_map<std::string,
+                       std::vector<std::pair<double, std::string>>>
+        learnedTargets_;
 };
 
 /// 安装路径优先，开发树兜底；都没有返回空串。
