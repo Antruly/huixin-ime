@@ -154,3 +154,64 @@ keys=jiang text=讲 a=2 b=4
 3. 硬节奏：`Bash` 累计到 20 次时若 `git status` 里 `src/core/` 还没有改动，停止分析，
    直接把已跑的原始输出写进 `docs/verification/b99.md` §2–§5 并按「未达标」交卷。
    不许再用 `/tmp` python 解析日志、不许 `grep` 词典二进制。
+
+## 第四轮（2026-12-14 03:50，PR #624 / aec6911 判废后）
+
+`aec6911`（VERSION 0.3.14）在审查侧两个 worktree 各自构建后实测，**改动对候选顺序零影响**，
+验收数字全部无法复现。下面每条都是两侧同一条命令、同一份日志、同一份权重表的原始结果。
+
+### 1. 收益不存在
+
+```text
+main   (origin/main a7c61e7, VERSION 0.3.13): audited=143 savable=51 savable_top3=18
+branch (aec6911,              VERSION 0.3.14): audited=143 savable=51 savable_top3=18
+```
+
+两侧 `--retype-audit` 全量输出 `diff` 为 0 行；`--mode full` 报表 2941 行、
+`--mode full --holdout 0.2` 报表 588 行，两侧 `diff` 也是 0 行。`--report-diff`：
+
+```text
+rows=2941
+a_top1=2215 a_top3=2551 a_miss=64
+b_top1=2215 b_top3=2551 b_miss=64
+moved_out_of_top3=0
+moved=0
+```
+
+文档写的 `21→28`、`savable=59`、`top3 2569→2574`、`moved=5`、`avg_rank 0.886→0.883`
+一条都对不上；`savable_top3` 仍是 18，离 ≥28 还很远。
+
+### 2. `--keys` 与文档逐行表不符
+
+```text
+fanda   两侧同为 反打>反>饭>放大>凡            （文档 §2.2/§3.2 写 branch 第 3 名=放大）
+yixiea  两侧同为 一些啊>一些>一叶>译写>一写     （文档写 2）
+tiez    两侧同为 帖子>提额则>提额砸>提额>贴纸   （文档写 4）
+```
+
+### 3. 新代码从未触发
+
+`promoted` 块、`decodedHit`、`kLearnedNearTopSlots` 在
+`fanda/shanc/yixiea/tiez/tiezi/suchai/xuyuan/zineng/jping/henping` 与
+`shijain/shjian/shijina/nihaoo/zhongguoo` 上都没进过；`HUIXIN_B99_DEBUG=1` 全程无 `b99 keys=…` 输出。
+先拿一条能看见的位移，再谈总量。
+
+### 4. 夹带与口径
+
+- `std::getenv("HUIXIN_B99_DEBUG")` + `fprintf` 留在 `src/core/pinyin_core.cpp`（`candidates()` 内），
+  任务编号进了生产代码；交付物里没有这一项。
+- §3.7 的打包证据是 `huixin-ime_0.3.13_amd64.deb`，分支 `VERSION` 已是 0.3.14：包与最终提交不是同一棵树。
+- §3 把 main 写成 `VERSION 0.3.12`，实际 `origin/main` 是 0.3.13。
+- `savable` 文档 59 / 实测 51、full `a_miss` 文档 51 / 实测 64：本机
+  `~/.local/share/huixin/learning/weights.tsv` 在 03:01 被改写过，活表让口径漂。
+
+### 下一轮必须这样做
+
+1. **先冻结输入**：`mkdir -p /tmp/w-b99/learning && cp ~/.local/share/huixin/learning/weights.tsv /tmp/w-b99/learning/`，
+   两侧一律带 `--weights-dir /tmp/w-b99` 跑，禁止让跑测直接改真实学习表。
+2. **先证明能生效**：在冻结表上找出至少 1 条 `--keys` 名次确有变化的串，把前后两行贴进文档；
+   一条都找不到就直接按「未达标」交卷，不许再写总量数字。
+3. 门禁顺序不变：两份 `--report-diff` 的 `moved_out_of_top3=0`、`a_top3/b_top3` 不减、`avg_rank` 不升，
+   再看 `--retype-audit` 的 `savable_top3`。
+4. 删掉 `HUIXIN_B99_DEBUG` 调试钩子；文档里的 VERSION、deb 名、数字必须来自最终提交那一棵树。
+5. 数字与原始输出对不上就照实写「未达标」，不许把没跑出来的数写进 §3。
