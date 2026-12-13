@@ -209,3 +209,21 @@ perf --repeat 1 三轮交替（loadavg 4.10）：
 2. `located ≥46`、`rank<=4` 至少一条保留；`--report-diff` 逐行 worse=0（`yxj`、`duiy`
    这两行必须不再变差）。
 3. §3–§5 按判据表贴实测原始输出后开 PR；文档没填完不算交付（这是第四次因同一处打回）。
+
+## 更正（#613 已交付本单）
+
+上面那节打回针对的是候选分支 `71eee50`。`#613`（`b4f4f8d`，`task/task-b97-r4`）在本轮之后合并，
+召回门加上了「输入串与 pattern 都要求 ≥5 个字母」，正好挡住上面两处用例。合并后在
+worktree（`--detach 7f3147e`）复核：
+
+```text
+session --cases tests/session/cases.tsv: total=38 pass=38 fail=0
+retype_unlocated audited=143 located=59 invalid_keys=3 empty_decode=0 target_missing=81 other=0
+retype_audit_savable audited=143 savable=59 savable_top3=18
+--keys shi 前 8：是/时/使/事/市/十/诗/饰（与改前相同）
+--keys yig 前 8：一个/一根/一共/一句/一改/乙肝/一股/一贯（与改前相同）
+```
+
+因此那两处 FAIL 只属于 `71eee50`，已随 #613 解决；b97 不再重新入队，队列只留 `task-b98.md`
+（`savable_top3 18→≥21`）。#613 已知未达项：full `avg_rank` 0.131→0.132（`gogntogn 5→6`、
+`dygwei 49→50` 各降一位），已写进 `docs/verification/b97.md` §4/§5。
