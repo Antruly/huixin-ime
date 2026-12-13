@@ -304,6 +304,10 @@ constexpr std::size_t kMaxLearnedNearTargets = 3;
 /// 学习召回落位：接在第 4 条之后。召回是猜测，原串头部与前三名一条不动，
 /// 第 5 名起才让位。
 constexpr std::size_t kLearnedNearInsertPosition = 4;
+/// 本串自己在权重表里没有目标时，召回就是唯一的学习证据，提前到第 3 条：
+/// 原串前两条仍是解码原序，猜出来的目标只抢第 3 名。表里已有本串目标时
+/// 走上面的落位，不越过解码器已经认出、学习又确认过的那几条。
+constexpr std::size_t kLearnedNearInsertPositionUnseen = 2;
 
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
@@ -2613,8 +2617,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         base_ = cache_;
         rerank();
         // 学习召回：当前串解不出、但学习表里与它只差一位（多打、漏打、
-        // 敲错、相邻换位）的 pattern 学到过目标时，把这些目标补在第 5 名，
-        // 与重排后的列表同序落位。只查内存，不动前 4 条与已有候选的名次。
+        // 敲错、相邻换位）的 pattern 学到过目标时，把这些目标补进头部。
+        // 本串自己在表里有目标、或是合法全拼时整批落第 5 名，前 4 条不动；
+        // 本串既没学过目标、又不是合法全拼时，召回是唯一的学习证据，
+        // 权重最高的一条提前到第 3 名，第 1、2 条仍是解码原序。
         if (corrector_ && !decodeKeys.empty() &&
             keys_.find(kKeySeparator) == std::string::npos) {
             std::vector<Candidate> learnedNear;
@@ -2642,18 +2648,58 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
                 // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
                 const bool scoresAligned = ranked_.size() == cache_.size();
-                const std::size_t at =
-                    std::min<std::size_t>(kLearnedNearInsertPosition,
-                                          cache_.size());
+                // 本串在权重表里没有目标、且不是合法全拼时，召回里权重最高的
+                // 那一条是唯一的学习证据，提前到第 3 名；同批其余目标仍是猜测，
+                // 接在第 5 名。表里已有本串目标或是合法全拼时整批都接第 5 名，
+                // 不越过解码器认出的头部。
+                const bool unseen =
+                    !corrector_->hasLearnedTargets(decodeKeys) &&
+                    !Corrector::isValidPinyin(decodeKeys);
+                const std::size_t firstPosition =
+                    unseen ? kLearnedNearInsertPositionUnseen
+                           : kLearnedNearInsertPosition;
+                const std::size_t firstCount =
+                    unseen ? 1 : learnedNear.size();
+                const std::size_t at = std::min<std::size_t>(
+                    firstPosition, cache_.size());
                 cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
-                              learnedNear.begin(), learnedNear.end());
+                              learnedNear.begin(),
+                              learnedNear.begin() +
+                                  static_cast<std::ptrdiff_t>(firstCount));
                 originIndex_.insert(
                     originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
-                    learnedNearOrigin.begin(), learnedNearOrigin.end());
+                    learnedNearOrigin.begin(),
+                    learnedNearOrigin.begin() +
+                        static_cast<std::ptrdiff_t>(firstCount));
                 if (scoresAligned) {
                     ranked_.insert(
                         ranked_.begin() + static_cast<std::ptrdiff_t>(at),
-                        learnedNearScores.begin(), learnedNearScores.end());
+                        learnedNearScores.begin(),
+                        learnedNearScores.begin() +
+                            static_cast<std::ptrdiff_t>(firstCount));
+                }
+                const std::size_t rest = learnedNear.size() - firstCount;
+                if (rest > 0) {
+                    const std::size_t deep = std::min<std::size_t>(
+                        kLearnedNearInsertPosition, cache_.size());
+                    cache_.insert(
+                        cache_.begin() + static_cast<std::ptrdiff_t>(deep),
+                        learnedNear.begin() +
+                            static_cast<std::ptrdiff_t>(firstCount),
+                        learnedNear.end());
+                    originIndex_.insert(
+                        originIndex_.begin() + static_cast<std::ptrdiff_t>(deep),
+                        learnedNearOrigin.begin() +
+                            static_cast<std::ptrdiff_t>(firstCount),
+                        learnedNearOrigin.end());
+                    if (scoresAligned) {
+                        ranked_.insert(
+                            ranked_.begin() +
+                                static_cast<std::ptrdiff_t>(deep),
+                            learnedNearScores.begin() +
+                                static_cast<std::ptrdiff_t>(firstCount),
+                            learnedNearScores.end());
+                    }
                 }
             }
         }
