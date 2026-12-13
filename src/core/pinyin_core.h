@@ -85,6 +85,10 @@ inline constexpr char kKeySeparator = '\'';
 /// 只给权重表的读写与检索用；切分、缓冲、退格仍保留用户敲的原样。
 std::string stripKeySeparators(std::string_view keys);
 
+/// 只把 A–Z 折成小写，别的字节原样。宿主把大写键当英文直通，
+/// 会话层不碰大小写；留这个接口给探针与将来的宿主改动。
+std::string toLowerAscii(std::string_view text);
+
 /// 词能否按当前按键串打出来：逐字查读音，每个音节至少吃一键、键正好分完。
 /// 与候选组装、上下文补词同一口径。给备用集的上下文词做兼容判定。
 bool textConsumesKeys(std::string_view text, std::string_view keys,
@@ -174,6 +178,8 @@ public:
     bool empty() const;
 
     bool type(std::string_view text);
+    /// 宿主已把大写字母当英文直通，这里只收小写给探针与批处理。
+    bool typeLower(std::string_view text);
     bool backspace();
     void clear();
 
@@ -355,6 +361,15 @@ public:
     bool showFullPinyin() const { return showFullPinyin_; }
 
 private:
+    /// 混输切分结果：已拼好的上屏文本。
+    struct MixedSplit {
+        std::string text;
+    };
+    /// 混输判定：整串切不出音节时，按「拼音片段 / 英文片段」切开。
+    /// 纯拼音串调用前已被挡掉，这里只处理非法串。
+    bool mixedSplit(std::string_view keys, MixedSplit &out) const;
+    /// 一段拼音片段解出的首条文本；解不出来返回空。
+    std::string decodeFragment(std::string_view piece) const;
     /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
     /// requireSyllables=false 时放行切不出音节的串，简拼补充候选要它。
     /// scores 非空时逐条回传 libime 句子分，与 out 追加的部分一一对应。
@@ -433,6 +448,9 @@ private:
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;
     std::string keys_;
+    /// 用户敲的原样串：只在大写字母进来时与 keys_ 不同。
+    /// 混输英文片段与整串英文都按它保留大小写。
+    std::string rawKeys_;
     /// 分次选词时的原始整串与已拼出的文本；输入 / 退格 / 清空即作废。
     std::string assemblyKeys_;
     std::string assemblyText_;
