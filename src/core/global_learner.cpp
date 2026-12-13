@@ -1063,13 +1063,10 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
     }
     // 只有跨会话攒下来的选择才提位。迁移数据走原有打分，
     // 免得一次导入就把候选序整个翻掉。
-    // 重打 / 撤回是用户当场纠正：同一串再打就该回到最前。
-    // 纠正在 noteCorrection 里当场按强信号入表，一次就够置顶：
-    // 重启后同一个串第一条必须还是纠正后的目标。回放复核过：
-    // 放回放里按置顶处理不改变 full / holdout 的任何一项（重打目标
-    // 本来就在候选前列，置顶只是维持既有名次）。
+    // 重打 / 撤回是用户当场纠正：同一串再打就该回到前面。
+    // 纠正在 noteCorrection 里当场按强信号入表，一次就够进前 2。
     if (entry.source == "retype" || entry.source == "retract") {
-        return 2;
+        return entry.sessions >= 2 ? 2 : 1;
     }
     // 全拼转记到简拼的授权：一次就够进前 2，不置顶。
     if (entry.source == "sibling") {
