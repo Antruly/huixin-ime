@@ -532,7 +532,7 @@ constexpr double kMinLearnedNearWeight = 0.5;
 
 /// 学习召回只认三个字母以上的 pattern。单字母、双字母的 pattern 多是
 /// 导入时带进来的缩写，任何串都在它们的一位邻域里，只会制造噪声。
-constexpr std::size_t kMinLearnedNearPattern = 3;
+constexpr std::size_t kMinLearnedNearPattern = 5;
 
 } // namespace
 
