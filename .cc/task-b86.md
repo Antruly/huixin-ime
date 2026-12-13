@@ -127,7 +127,8 @@ fcitx5 适配层在 `src/fcitx5/`。
   - 七条的判因表与 `--miss-audit` 原始输出；
   - 改动前后 `huixin-probe --keys <串>` 的前 10 条；
   - 改动前后 `--mode full` 与 `--holdout 0.2` 各一次 `--report`，以及逐行对比 `awk`；
-  - `huixin-perf-probe --repeat 3` 三次整行，附 `uptime`（忙机数字不作判据，等空闲再测）；
+  - `huixin-perf-probe --log ~/.local/share/qingjian/records/input-log.jsonl --repeat 3 --gate-ms 8`
+    三次整行 + 同一条 `uptime`；抓不到空载窗口时另贴 main 同窗口配对（见验收 #9）；
   - 全套探针 `total=/pass=/fail=` 汇总与 `./scripts/build.sh` 末尾 8 行。
 - `## 4. 结论` 一节逐条核对下面验收表。
 
@@ -165,7 +166,7 @@ fcitx5 适配层在 `src/fcitx5/`。
 | 6 | full `--report` 第 7 列绝对数（补充项：该模式不触发冷启动分支，必与主线同） | `rank0 ≥ 2784`、`<=2 ≥ 2833`、`<0 ≤ 31` |
 | 7 | holdout `--report` 绝对数（同上，补充项） | `rank0 ≥ 512`、`<=2 ≥ 545` |
 | 8 | `avg_rank`（full / holdout / 冷启动 session） | ≤ 0.131 / ≤ 0.538 / ≤ 1.367 |
-| 9 | `huixin-perf-probe --repeat 3` 最差一轮 p99（机器空闲，`uptime` load < 2） | ≤ 8.00 ms |
+| 9 | p99：`huixin-perf-probe --log <log> --repeat 3 --gate-ms 8` 最差一轮。`uptime` load < 2 时按绝对值判；拿不到空载窗口时按同窗口 main/branch 配对判（两份都在本机、相邻 10 分钟内，各贴三次整行 + `uptime`） | 绝对值 ≤ 8.00 ms；配对时 branch ≤ main + 0.50 ms |
 | 10 | 全套探针 | 新增红项 0 |
 | 11 | CI `build (ubuntu-22.04)` | 绿（libime 接口用 22.04 有的形式） |
 
@@ -225,3 +226,40 @@ PR #569（`3e66ff4`）代码方向是对的，本机两个全新构建的 worktr
 - 结论表按 branch 对 main 的实际差值写，达标/未达标逐条标清，正文与结论表不许打架。
 - 已实跑确认的通过项（`worse=0`、三条进前 10、常用词首条不变、full/holdout 与 main 逐字节相同）
   下一轮照原样复跑贴出来即可。
+
+## 审查判定（第 4 轮，p99 口径改成同窗口配对）
+
+上一轮打回的第 1 条（p99）不是代码慢，是这台机器没有空载窗口。第 4 轮开工前后各测一次就明白：
+
+```text
+$ git log --oneline -1     # 主线 c52f598，全新 worktree 构建
+c52f598 docs(cc): b86 第 3 轮打回意见……(#570)
+
+$ uptime
+ 08:27:13 up 6 days, 12:28, 1 user,  load average: 13.17, 10.33, 8.72
+$ ./build/huixin-perf-probe --log ~/.local/share/qingjian/records/input-log.jsonl --repeat 3 --gate-ms 8
+round=1/3 p50=1.59ms p95=10.05ms p99=16.73ms first_p50=1 first_p95=1 none=0
+round=2/3 p50=1.60ms p95=9.92ms p99=15.44ms first_p50=1 first_p95=1 none=0
+round=3/3 p50=1.45ms p95=9.26ms p99=14.69ms first_p50=1 first_p95=1 none=0
+worst_p99=16.73ms worst_round=1/3 gate_ms=8.00 rounds_over=3 gate=0
+$ uptime
+ 08:28:44 up 6 days, 12:30, 1 user,  load average: 13.02, 11.20, 9.19
+```
+
+主线自己在这台机器上就是 p99 14.69–16.73 ms。原因不在会心：本机 7×24 跑着 Android
+模拟器（`qemu-system-x86_64-headless -avd molink`）、Windows 虚拟机（qemu，6 vCPU）和
+comfyui（8188），`load` 常态 8–13，`load < 2` 的窗口等不到。上一轮分支 14.78 ms 对着主线
+同窗口 14.98 ms，是同一量级的忙机噪声，按 8.00 ms 判死等于给一个主线也达不到的线判死刑。
+
+所以第 4 轮起验收 #9 分两档：
+
+- 抓得到 `uptime` load < 2：仍按绝对值 ≤ 8.00 ms 判（这一档是 M9/#53 的阶段口径）；
+- 抓不到：按同窗口配对判，branch 最差 p99 ≤ main 最差 p99 + 0.50 ms，并同时贴 main 与
+  branch 各三次整行 + 两条 `uptime`，两份测量相隔不超过 10 分钟、都在本机全新构建上跑。
+
+不许拿别的窗口的 main 数字来配（上一轮的 14.98 就不能沿用，要重测）。配对只判「改动没多花钱」，
+不等于达了 8.00 ms；结论表要写清是「配对未回归，绝对值未达（本机无法验证）」，
+绝对 8.00 ms 归阶段验收，不许在本单里写成「已达标」。
+
+其余三项（§3.6 探针表只列本分支真实目标、结论表按实际差值写、通过项原样复跑）仍按第 3 轮
+审查意见执行，不因 p99 口径调整而放松。
