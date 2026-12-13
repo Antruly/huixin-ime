@@ -53,6 +53,11 @@ FCITX_CONFIGURATION(
         kCoreDefaults.DualTrack.value(), {}, {},
         fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
                                  "出学习排序与原始顺序两条轨，默认 false。")};
+    ToolTipBool Traditional{
+        this, "Traditional", "繁体输出",
+        kCoreDefaults.Traditional.value(), {}, {},
+        fcitx::ToolTipAnnotation("繁体输出，取值 true/false；打开后上屏的汉字"
+                                 "按单字简转繁，一简对多繁取常用形，默认 false。")};
     ToolTipInt RetopSeconds{
         this, "RetopSeconds", "重打置顶时长",
         kCoreDefaults.RetopSeconds.value(),

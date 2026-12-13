@@ -44,7 +44,8 @@ const std::vector<std::string> &configKeys() {
     static const std::vector<std::string> keys = {
         "PageSize",      "DualTrack",        "RetopSeconds",
         "Learning",      "EventLog",         "ClearLearning",
-        "Shuangpin",     "ShowFullPinyin",   "Punctuation",
+        "Shuangpin",     "ShowFullPinyin",   "Traditional",
+        "Punctuation",
         "SmartPunctuation",
         "Assoc",         "FuzzyZhiChiShi",   "FuzzyNL",
         "FuzzyNasal",    "Migration",        "SmartSet",
@@ -103,6 +104,7 @@ bool isBoolKey(std::string_view canonical) {
     return canonical == "DualTrack" || canonical == "Learning" ||
            canonical == "EventLog" || canonical == "ClearLearning" ||
            canonical == "ShowFullPinyin" || canonical == "Punctuation" ||
+           canonical == "Traditional" ||
            canonical == "SmartPunctuation" ||
            canonical == "Assoc" || canonical == "FuzzyZhiChiShi" ||
            canonical == "FuzzyNL" || canonical == "FuzzyNasal" ||
@@ -157,6 +159,8 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
         value = config.ClearLearning.value();
     } else if (name == "ShowFullPinyin") {
         value = config.ShowFullPinyin.value();
+    } else if (name == "Traditional") {
+        value = config.Traditional.value();
     } else if (name == "Punctuation") {
         value = config.Punctuation.value();
     } else if (name == "SmartPunctuation") {

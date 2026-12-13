@@ -5,6 +5,7 @@
 #include "core/money.h"
 #include "core/platform.h"
 #include "core/punctuation.h"
+#include "core/traditional.h"
 #include "key_convert.h"
 
 #include <fcitx/addonfactory.h>
@@ -396,6 +397,14 @@ bool Engine::logging() const {
     return envLogging_ || config_.EventLog.value();
 }
 
+std::string Engine::commitText(std::string_view text) const {
+    // 关着时一个字节都不动；开着才查表。
+    if (!config_.Traditional.value()) {
+        return std::string(text);
+    }
+    return toTraditional(text);
+}
+
 void Engine::applyConfig() {
     // 页大小与双轨在 keyEvent 里落到会话，下一键生效。
     if (learning()) {
@@ -589,7 +598,8 @@ void Engine::commitMoney(fcitx::InputContext *inputContext, State *state) {
         return;
     }
     const std::string text = state->moneyText;
-    inputContext->commitString(text);
+    // 金额大写只换汉字写法，键序列与金额格式不动。
+    inputContext->commitString(commitText(text));
     appendContextTail(state, text);
     if (loggable(inputContext)) {
         state->session()->tracker().noteContext(text);
@@ -649,7 +659,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         return;
     }
     if (!text.empty()) {
-        inputContext->commitString(text);
+        inputContext->commitString(commitText(text));
         appendContextTail(state, text);
     }
     if (!complete) {
@@ -716,7 +726,7 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     const std::string ctx = state->assocCtx;
     const bool logging = eventLog_.enabled() && loggable(inputContext);
     if (!word.empty()) {
-        inputContext->commitString(word);
+        inputContext->commitString(commitText(word));
         appendContextTail(state, word);
         if (loggable(inputContext)) {
             state->session()->tracker().noteContext(word);
@@ -794,7 +804,7 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
 
     // 主候选没有这条：整段上屏。缓冲随之清空，日志 origin 记 smart。
     session->clear();
-    inputContext->commitString(text);
+    inputContext->commitString(commitText(text));
     appendContextTail(state, text);
     if (loggable(inputContext)) {
         // 备用集里选中就是一次选择：条数按「备用集位置 + 1」记，
@@ -1582,7 +1592,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             context.preferFullWidth = level != RestoreLevel::None;
             auto hit = punctuationForKey(toCoreKey(key), false, context);
             if (hit) {
-                inputContext->commitString(hit->text);
+                inputContext->commitString(commitText(hit->text));
                 // 上屏的标点一律进尾巴：客户端确实多了这个字符，退格时
                 // 按一个字符弹掉，下一键才判得准。
                 appendContextTail(state, hit->text);
@@ -1737,7 +1747,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         const std::string raw = session->keys();
         const std::string text = stripKeySeparators(raw);
         const std::string pinyin = session->preedit();
-        inputContext->commitString(text);
+        inputContext->commitString(commitText(text));
         appendContextTail(state, text);
         if (loggable(inputContext)) {
             state->session()->tracker().noteContext(text);

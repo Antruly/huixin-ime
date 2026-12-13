@@ -150,6 +150,10 @@ public:
 private:
     void updateUI(fcitx::InputContext *inputContext);
 
+    /// 唯一的汉字上屏出口。关闭繁体时原字节透传；
+    /// 打开时按单字简转繁。ASCII、数字、标点、emoji 不变。
+    std::string commitText(std::string_view text) const;
+
     /// 收掉金额通道：缓冲里的数字原样交给应用，候选窗收起。
     void flushMoneyRaw(fcitx::InputContext *inputContext, State *state);
 
