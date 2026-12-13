@@ -259,9 +259,11 @@ public:
         cacheValid_ = false;
     }
     /// 重打 / 撤回交给全局学习。会话里判定为纠错的每次上屏调用一次；
+    /// 参数是串、上屏文本与被否掉的旧上屏文本（退格重打时为空）。
     /// 钩子只写内存，落盘走学习器自己的节流。空钩子什么都不记。
-    void setCorrectionHook(
-        std::function<void(std::string_view, std::string_view)> hook) {
+    void setCorrectionHook(std::function<void(
+                               std::string_view, std::string_view,
+                               std::string_view)> hook) {
         correctionHook_ = std::move(hook);
         tracker_.setCorrectionHook(correctionHook_);
     }
@@ -466,7 +468,8 @@ private:
     ContextPredict contextPredict_;
     std::function<void(std::string_view, std::string_view)> unlearnHook_;
     /// 重打 / 撤回的全局学习钩子；空时不记。
-    std::function<void(std::string_view, std::string_view)> correctionHook_;
+    std::function<void(std::string_view, std::string_view, std::string_view)>
+        correctionHook_;
     const PinyinOfChar *charPinyin_ = nullptr;
     const WordIndex *wordIndex_ = nullptr;
     const AbbrevIndex *abbrevIndex_ = nullptr;

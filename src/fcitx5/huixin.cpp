@@ -1252,13 +1252,16 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         learner_->unlearn(std::string(pattern), std::string(target));
     });
     // 当场纠正：重打 / 撤回改选按强信号入表，重开应用后仍生效。
+    // 撤回改选带被否掉的旧词：给它记一条抑制，只降位不删除。
     // 与撤销一样只写内存，落盘走节流。
     session->setCorrectionHook([this](std::string_view pattern,
-                                      std::string_view target) {
+                                      std::string_view target,
+                                      std::string_view rejected) {
         if (!learner_ || !learner_->enabled()) {
             return;
         }
-        learner_->noteCorrection(std::string(pattern), std::string(target));
+        learner_->noteCorrection(std::string(pattern), std::string(target),
+                                 std::string(rejected));
     });
 
     const auto &key = keyEvent.key();

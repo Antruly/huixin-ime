@@ -10,8 +10,9 @@
 //       不串到没有学过的键。
 //   xrep: cold_start pick=yigu->一股 file=<n> yg_rank=<n> ok=<0|1>
 //       写盘后新建 PinyinCore（新进程同一条路），yg 前三里有「一股」。
-//   xrep: cold_start_my my->没有 file=<n> my_top=<词> ok=<0|1>
-//       重打纠正落盘后，新实例的 my 第一条是「没有」。
+//   xrep: cold_start_my my->没有 file=<n> same=<0|1> retype_row=<0|1> my_top=<词> ok=<0|1>
+//       退格删掉「密钥」再重打选「没有」后，同会话与新实例的 my 首条都是
+//       「没有」，「密钥」仍在候选里、权重表里有 `my→没有 retype`。
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用 / 夹具目录写不进去。
 // 用法：huixin-xrep-probe [--dir <夹具根目录>]
@@ -106,11 +107,13 @@ void wireLearner(huixin::PinyinSession &session,
                                    std::string(target));
     });
     session.setCorrectionHook([&learner](std::string_view pattern,
-                                         std::string_view target) {
+                                         std::string_view target,
+                                         std::string_view rejected) {
         if (!learner.enabled()) {
             return;
         }
-        learner.noteCorrection(std::string(pattern), std::string(target));
+        learner.noteCorrection(std::string(pattern), std::string(target),
+                               std::string(rejected));
     });
 }
 
@@ -456,10 +459,10 @@ void runColdStartPromoteSlot(const std::filesystem::path &root) {
            ok);
 }
 
-/// 冷启动 B：my → 上屏密钥 → 退格重打选「没有」→ 权重落盘 →
-/// 新实例第一条是「没有」，且「密钥」还在候选里，只是降位。
-/// 这条走的是会话的真实纠正判定：deleteCommitted 之后 3 秒内重打同串，
-/// noteCommit 里的重打门把它定性为纠正，钩子写全局。
+/// 冷启动 B：my → 上屏密钥 → 退格删掉 → 重打 my 选「没有」→ 同会话再打 →
+/// 权重落盘 → 新实例第一条是「没有」，且「密钥」还在候选里，只是降位。
+/// 这条走的是会话的真实纠正判定：deleteCommitted 之后 5 秒内重打同串改选，
+/// noteCommit 的撤回门把它定性为纠正；钩子写一条 retype 正向、一条旧词抑制。
 /// 预置一条权重远高于「没有」的 `my→密钥`：不预置的话，干净词库里
 /// 「没有」本来就排第 1，用例分不出纠正到底有没有生效。
 void runColdStartRetype(const std::filesystem::path &root) {
@@ -470,7 +473,7 @@ void runColdStartRetype(const std::filesystem::path &root) {
     std::filesystem::create_directories(root / "learning", ec);
     {
         std::ofstream out(root / "learning" / "weights.tsv");
-        out << "miyao\t密钥\t0.9000\t6\t6\ta\tb\tselect\t6\n";
+        out << "my\t密钥\t0.9000\t6\t6\ta\tb\tselect\t6\n";
     }
     auto learner = makeLearner(root, false);
     if (!learner->enabled()) {
@@ -478,6 +481,9 @@ void runColdStartRetype(const std::filesystem::path &root) {
         return;
     }
     bool committed = false;
+    bool sameOk = false;
+    std::size_t retracts = 0;
+    std::size_t retypes = 0;
     {
         huixin::PinyinCore core(root.string());
         core.setupCorrection();
@@ -505,13 +511,36 @@ void runColdStartRetype(const std::filesystem::path &root) {
         }
         committed = true;
         feedSelections(*session, *learner);
+        retracts = session->tracker().retractSignals();
+        retypes = session->tracker().retypeSignals();
+        // 不重启，同一会话再打一次 my：纠正必须当场生效。
+        session->clear();
+        std::string sameTop;
+        if (session->available() && session->type("my") &&
+            !session->candidates().empty()) {
+            sameTop = session->candidates().front().text;
+        }
+        sameOk = sameTop == "没有";
         session->clear();
     }
     learner->flush();
+    bool retypeRow = false;
+    {
+        std::ifstream in(learner->path());
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.rfind("my\t没有\t", 0) == 0 &&
+                line.find("\tretype\t") != std::string::npos) {
+                retypeRow = true;
+                std::printf("weights_my: %s\n", line.c_str());
+            }
+        }
+    }
     const bool fileOk = std::filesystem::is_regular_file(learner->path());
     huixin::PinyinCore fresh(root.string());
     fresh.setupCorrection();
     std::string top;
+    long keptRank = -1;
     bool kept = false;
     if (fresh.available()) {
         // 新实例要接上从盘上重读的学习器：引擎每次启动都会接，
@@ -524,11 +553,16 @@ void runColdStartRetype(const std::filesystem::path &root) {
             if (!candidates.empty()) {
                 top = candidates.front().text;
             }
-            kept = rankOf(*session, "密钥") >= 0;
+            keptRank = rankOf(*session, "密钥");
+            kept = keptRank >= 0;
         }
     }
-    const bool ok = committed && fileOk && top == "没有" && kept;
+    const bool ok = committed && fileOk && top == "没有" && kept && sameOk &&
+                    retypeRow && retracts + retypes > 0;
     report("xrep: cold_start_my my->没有 file=" + std::to_string(fileOk) +
+               " same=" + (sameOk ? "1" : "0") +
+               " retype_row=" + (retypeRow ? "1" : "0") +
+               " miyao_rank=" + std::to_string(keptRank) +
                " my_top=" + (top.empty() ? std::string("(空)") : top),
            ok);
 }

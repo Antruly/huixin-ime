@@ -150,7 +150,10 @@ public:
     void noteAssembly(const std::string &pattern, const std::string &target);
     /// 用户当场纠正（退格重打 / 撤回改选）的目标。按强信号记，
     /// 立即入表并请求落盘：一次纠正重开应用后也要还在，不等会话结算。
-    void noteCorrection(const std::string &pattern, const std::string &target);
+    /// rejected 非空且不同于 target 时，给旧目标记一条抑制（source=suppress）：
+    /// 撤回改选明确否掉了它，只降位、不删除，下次同串它仍在候选里。
+    void noteCorrection(const std::string &pattern, const std::string &target,
+                        const std::string &rejected = {});
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
