@@ -128,3 +128,48 @@ $ ./build/huixin-probe --segments shanc:200 | grep "shang'chuan"
    `bejing → 背景`（30 → 前 10 即算这一条达标，不必强求前 3）。文档逐条贴改前/改后 `rank=`。
 5. 节奏：第 3 次 Bash 之前先把第 4 条那张逐串表填上「改前」两列；第 10 分钟前必须看到至少 1 条新串动；
    第 25 分钟前没到 ≥37 就转判死文档交卷，把「卡在哪一条、为什么」写清，别再换新想法。
+
+## 第 3 轮说明（判定：第 2 轮打回，PR #639 已关）
+
+第 2 轮（commit `1c481dd`）判废，按严重度：
+
+1. `src/core/` 里留了 7 处开关与 `fprintf`：`correction.cpp` 的 `HX_SLIPTRACE`/`HX_NO_SEG`/`HX_NOSLIP`，
+   `pinyin_core.cpp` 的 `HX_TRACE`×3 与 `HX_NO_SEG`。`origin/main` 上同类为 0 处。交卷前自查
+   `git diff origin/main -- src/ | grep -nE 'getenv|fprintf'` 必须为空；留有输出即判废。
+2. 改了 `src/core/pinyin_core.cpp`（`decodesTarget()` 里插 `HX_NO_SEG` 分支）。本单只许改
+   `src/core/correction.cpp`。
+3. `VERSION` 没动（分支 `0.3.15`，main `0.3.16`）。开工先 `cat VERSION`，第三位 +1。
+4. `docs/verification/b103.md` 有 10 处「（待填）」就交卷，PR 正文照抄。文档里没有实测两行视为未交卷。
+5. 分支基于 `9124fa1`（#637 合并前），与 main 冲突，CI 一条没跑。
+
+第 3 轮从 `origin/main` 起分支，不要从 `9124fa1` 起：
+
+```bash
+git fetch origin main
+git rev-parse --short origin/main   # 记录进文档
+```
+
+### 基线已漂，先重测再谈阈值
+
+任务单正文写的 `savable=61 savable_top3=34` 在本机同一冻结命令下复现不出来（权重表 `sha256`
+`d33dd5e5…4137` 前后一致）。实测（冻结 `XDG_DATA_HOME`、`--weights-dir build/m9-weights`、同一 `input-log.jsonl`）：
+
+```text
+9124fa1（第 1 轮前）  audited=143 savable=51 savable_top3=18
+57db904（origin/main） audited=143 savable=50 savable_top3=19
+1c481dd（第 2 轮）    audited=143 savable=50 savable_top3=23
+```
+
+开工第一件事按同一口径重测并贴进 `docs/verification/b103.md` 的 3.1，连同 `git rev-parse origin/main`
+与权重表 `sha256` 一起记。达标线改用相对量：**`savable_top3` 相对同次测得的 `origin/main` 基线提升 ≥6 条**，
+并且 `savable` 不降、既有探针总数不变、`--report-diff` 的 `moved_out_of_top3` 为 0。原「≥40」是 34+6 的写法，
+基线漂了以后按相对量判，别再去凑绝对值。
+
+### 保留可用的部分
+
+- 第 1 轮的 `appendCompletionPaths()` + `isSingleKeySlip()` 已在 main（`57db904`），直接从它继续。
+- 第 2 轮的 `completionChoices()`（按音节先验补 1–2 键片段）思路可留，但只留 `correction.cpp` 里不带开关的实现；
+  实测它把 `savable_top3` 从 19 抬到 23，方向可用，覆盖不够。
+
+其余约束不变：七节文档、21 组探针 `total=`、`--report-diff` full 与 `--holdout 0.2` 各一组、
+逐串对照至少 3 条、不执行 `git commit`/`git push`/`gh pr create`。
