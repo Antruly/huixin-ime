@@ -148,3 +148,34 @@ $ ./build/huixin-probe --keys vvv
 4. 纯拼音按键路径不再新增每键堆分配，或附 perf 数字。
 5. 已复核通过一节全部重跑并贴原始输出。
 
+## 审查意见（第 2 次打回，2026-12-13）
+
+上一轮 PR #575（分支 `task/task-b91-1213085252`，末次提交 `a8fdfcd`）判打回，PR 已关、分支保留。
+方向不改：第 1 次打回的三条已经修好并复核过，本轮只补一处编译错误。
+
+### 打回项：`pinyin_core.cpp` 用了 `libime::getPinyinMap()` 却没 include `pinyindata.h`
+
+CI 两套构建同时失败：
+
+```text
+build (ubuntu-22.04)  2026-12-13T01:40:08Z src/core/pinyin_core.cpp:1082:42: error: ‘getPinyinMap’ is not a member of ‘libime’
+build (ubuntu-24.04)  2026-12-13T01:40:06Z src/core/pinyin_core.cpp:1082:42: error: ‘getPinyinMap’ is not a member of ‘libime’
+```
+
+`isPinyinInitialChar()` 里 `for (const auto &entry : libime::getPinyinMap())` 的声明在
+`<libime/pinyin/pinyindata.h>`。该文件现在 include 了 `pinyinencoder.h`、`pinyinime.h`，
+本机这两条头把声明间接带了进来，所以本地全绿；CI 的 libime 不带这条传递包含。
+
+`origin/main` 同一个 API 在 `src/core/correction.cpp:5`、`src/core/session_rank.cpp:5` 都是先显式
+`#include <libime/pinyin/pinyindata.h>` 再用，照抄这一行即可。
+
+### 本轮判定线（第 2 次打回）
+
+1. `src/core/pinyin_core.cpp` 顶部显式 `#include <libime/pinyin/pinyindata.h>`；
+   本地验证必须 `rm -rf build/` 全量重编（增量构建看不出这类缺 include）；
+   `docs/verification/b91.md` §3 写明「22.04 / 24.04 编译以 CI 为准，本地通过不算证据」。
+2. 首次打回的三条继续贴原始输出：默认 `Learning=false` 下 `--keys vim`/`vvv`/`hello` 各只一条混输候选；
+   六个含 v 串首条回基线（`旅行`/`女性`/`你好`/`和`/`的`/`的vde`）；纯拼音按键路径零新增堆分配。
+3. 基线取 `origin/main`（当前 `0.3.1`），`VERSION` 开工现读 +1，只动第三位。
+4. 「已复核通过」一节的重跑项（build/deb 36/36、core-purity、mixed 9/9、session 37/37、correction 34/34、
+   replay full 逐项相同）照原样贴输出，不许回退。
