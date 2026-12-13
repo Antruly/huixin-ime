@@ -162,3 +162,68 @@ build.sh 退出 0；--deb 出 huixin-ime_0.3.11_amd64.deb，check-deb.sh total=3
    用栈上小缓冲或按 (pattern首字母,长度) 建索引，避免每键几十次堆分配。
 4. §4 逐条判定里要写 p99 两侧数字与 `loadavg`，以及 `keyEvent` 路径的分配理由；
    「真机待人工」不能替代上面的自动项。
+
+## 审查打回（复核 `71eee50`，608/609/611 之后第四次）
+
+本轮审查在 worktree（基线 `--detach fbdb4b8`，代码取
+`git diff origin/main 71eee50 -- src/core VERSION docs/verification/b97.md`，
+本机 28 核，loadavg 4.10，io full avg10=18.97%）实测：
+
+```text
+branch: retype_unlocated audited=143 located=69 invalid_keys=3 empty_decode=0 target_missing=71 other=0
+branch: retype_audit_savable audited=143 savable=69 savable_top3=18
+main  : retype_unlocated audited=143 located=42 invalid_keys=3 empty_decode=0 target_missing=98 other=0
+main  : retype_audit_savable audited=143 savable=42 savable_top3=18
+mixed: total=14 pass=14 fail=0   key: total=22 pass=22 fail=0
+split: total=13 pass=13 fail=0   xrep: total=7 pass=7 fail=0
+session --cases tests/session/cases.tsv: total=38 pass=36 fail=2（main 同命令 38/38）
+  FAIL baseline-shi  expect-list got=是,时,使,事,书,只,同时,市,十,诗,…
+  FAIL 重打置顶-不跨串 expect-list got=一个,一根,一共,一句,一份,一次,一改,乙肝,…
+```
+
+判因：`src/core/pinyin_core.cpp` 的召回门只有
+`corrector_ && !decodeKeys.empty() && keys_ 无分隔符`，对 `shi` 这种合法全拼、
+`yig` 这种能解出候选的串也会在 `kLearnedNearInsertPosition = 4` 插入学习目标，
+既有条目从第 5 名起整体后移。`./build/huixin-probe --keys shi` 第 4–6 条因此变成
+`书/只/同时`（main 是 `市/十/诗`），`--keys yig` 第 4–5 条多出 `一份/一次`（main 是
+`一改/乙肝`）。这是「探针条数不减」的直接失败，不是文档问题。
+
+其余实测（供重跑对照）：
+
+```text
+--report-diff --col full_rank：rows=588 a_top1=516 b_top1=516 a_top3=548 b_top3=548
+  moved_out_of_top3=0 moved=3
+  keys=zuiyoi text=最优 a=32 b=4（向好）
+  keys=yxj text=优先级 a=9 b=12（变差）
+  keys=duiy text=对应 a=5 b=7（变差）
+--mode full --holdout 0.2：avg_rank 0.543→0.514，miss_parse=1
+perf --repeat 1 三轮交替（loadavg 4.10）：
+  branch p99=9.95 / 10.29 / 12.26 ms    main p99=9.97 / 10.28 / 10.40 ms
+```
+
+重跑要求：
+
+1. 召回不得改变合法全拼与既有用例的候选表：`./build/huixin-session-probe --cases
+   tests/session/cases.tsv` 必须 38/38，`--keys shi`、`--keys yig` 的前 8 条与
+   `origin/main` 逐条相同（把这两条命令的输出贴进 §3）。
+2. `located ≥46`、`rank<=4` 至少一条保留；`--report-diff` 逐行 worse=0（`yxj`、`duiy`
+   这两行必须不再变差）。
+3. §3–§5 按判据表贴实测原始输出后开 PR；文档没填完不算交付（这是第四次因同一处打回）。
+
+## 更正（#613 已交付本单）
+
+上面那节打回针对的是候选分支 `71eee50`。`#613`（`b4f4f8d`，`task/task-b97-r4`）在本轮之后合并，
+召回门加上了「输入串与 pattern 都要求 ≥5 个字母」，正好挡住上面两处用例。合并后在
+worktree（`--detach 7f3147e`）复核：
+
+```text
+session --cases tests/session/cases.tsv: total=38 pass=38 fail=0
+retype_unlocated audited=143 located=59 invalid_keys=3 empty_decode=0 target_missing=81 other=0
+retype_audit_savable audited=143 savable=59 savable_top3=18
+--keys shi 前 8：是/时/使/事/市/十/诗/饰（与改前相同）
+--keys yig 前 8：一个/一根/一共/一句/一改/乙肝/一股/一贯（与改前相同）
+```
+
+因此那两处 FAIL 只属于 `71eee50`，已随 #613 解决；b97 不再重新入队，队列只留 `task-b98.md`
+（`savable_top3 18→≥21`）。#613 已知未达项：full `avg_rank` 0.131→0.132（`gogntogn 5→6`、
+`dygwei 49→50` 各降一位），已写进 `docs/verification/b97.md` §4/§5。
