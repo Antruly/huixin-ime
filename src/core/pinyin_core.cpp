@@ -312,9 +312,18 @@ constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 
 /// 学习召回每键最多补几个目标：与「学过目标」补齐同一档，只补头部一小段。
 constexpr std::size_t kMaxLearnedNearTargets = 3;
-/// 学习召回落位：接在第 4 条之后。召回是猜测，原串头部与前三名一条不动，
-/// 第 5 名起才让位。
-constexpr std::size_t kLearnedNearInsertPosition = 4;
+/// 前 3 名的边界（0、1、2）。召回提前只在这个边界以内让位。
+constexpr std::size_t kLearnedNearTopSlots = 3;
+/// 学习召回落位：接在第 2 条之后，只提前权重最高的那一条到第 3 名，
+/// 同批其余目标接第 5 名。召回是猜测，原串前两条一条不动。
+/// b99 之前整批都接第 5 名，合法全拼与已有目标的串整批停在 rank=4。
+/// 只提前一条：被顶下去的候选最多退一位，不整段后移。
+constexpr std::size_t kLearnedNearInsertPosition = 2;
+/// 召回目标已经在本串的解码结果里时，召回整批退回第 5 名：
+/// 解码器自己已经给出了这条目标，邻居 pattern 的召回不必再顶位。
+/// 同批其余目标仍接这里。只在得分表与候选同序时判；学习关着时没有
+/// 解码命中信息，走上面的落位。
+constexpr std::size_t kLearnedNearInsertPositionDeep = 4;
 /// 本串自己在权重表里没有目标时，召回就是唯一的学习证据，提前到第 3 条：
 /// 原串前两条仍是解码原序，猜出来的目标只抢第 3 名。表里已有本串目标时
 /// 走上面的落位，不越过解码器已经认出、学习又确认过的那几条。
@@ -2914,7 +2923,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         // 学习召回：当前串解不出、但学习表里与它只差一位（多打、漏打、
         // 敲错、相邻换位）的 pattern 学到过目标时，把这些目标补进头部。
-        // 本串自己在表里有目标、或是合法全拼时整批落第 5 名，前 4 条不动；
+        // 本串自己在表里有目标、或是合法全拼时，权重最高的一条提前到第 3 名，
+        // 其余接第 5 名；前两条不动。解码器已经把目标解出来时整批退第 5 名。
         // 本串既没学过目标、又不是合法全拼时，召回是唯一的学习证据，
         // 权重最高的一条提前到第 3 名，第 1、2 条仍是解码原序。
         if (corrector_ && !decodeKeys.empty() &&
@@ -2944,18 +2954,84 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
                 // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
                 const bool scoresAligned = ranked_.size() == cache_.size();
+                // 回捞已经把学习目标插进第 4 名时（rule=insert、correction），
+                // 它就是这一串最强的学习证据，只是停在名次 3 之外。
+                // 单键回捞落第 3 名；这里把它提到第 3 名，原第 3 条退一位。
+                // 判据只看候选自身的来源与名次，不看键串与词形。
+                std::size_t promoted = cache_.size();
+                for (std::size_t i = kLearnedNearTopSlots - 1;
+                     i < cache_.size(); ++i) {
+                    const Candidate &candidate = cache_[i];
+                    if (candidate.correction && !candidate.fuzzy &&
+                        candidate.rule == ruleName(CorrectionRule::Insert) &&
+                        originIndex_[i] == kCorrectionItem) {
+                        promoted = i;
+                        break;
+                    }
+                }
+                if (promoted != cache_.size()) {
+                    Candidate moved = std::move(cache_[promoted]);
+                    cache_.erase(cache_.begin() +
+                                 static_cast<std::ptrdiff_t>(promoted));
+                    originIndex_.erase(originIndex_.begin() +
+                                       static_cast<std::ptrdiff_t>(promoted));
+                    if (scoresAligned) {
+                        ranked_.erase(ranked_.begin() +
+                                      static_cast<std::ptrdiff_t>(promoted));
+                    }
+                    const std::size_t at = std::min<std::size_t>(
+                        kLearnedNearTopSlots - 1, cache_.size());
+                    cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                                  std::move(moved));
+                    originIndex_.insert(
+                        originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                        kCorrectionItem);
+                    if (scoresAligned) {
+                        RankedIndex score;
+                        score.baseIndex = kCorrectionItem;
+                        ranked_.insert(
+                            ranked_.begin() + static_cast<std::ptrdiff_t>(at),
+                            score);
+                    }
+                }
                 // 本串在权重表里没有目标、且不是合法全拼时，召回里权重最高的
                 // 那一条是唯一的学习证据，提前到第 3 名；同批其余目标仍是猜测，
-                // 接在第 5 名。表里已有本串目标或是合法全拼时整批都接第 5 名，
-                // 不越过解码器认出的头部。
+                // 接在第 5 名。表里已有本串目标或是合法全拼时只提前一条，
+                // 其余接第 5 名，不越过解码器认出的头部。
                 const bool unseen =
                     !corrector_->hasLearnedTargets(decodeKeys) &&
                     !Corrector::isValidPinyin(decodeKeys);
-                const std::size_t firstPosition =
+                // 本串自己在这一轮解码里解出了目标时，解码器的选择比
+                // 邻居 pattern 的召回更可靠：召回整批退回第 5 名。
+                // 召回只在解码器给不出时才补位，不顶掉已有的正解。
+                // 判据只看候选表里有没有目标，不看键串与词形。
+                bool decodedHit = false;
+                if (scoresAligned) {
+                    const std::string &recalled = learnedNear.front().text;
+                    for (std::size_t i = 0; i < cache_.size(); ++i) {
+                        if (cache_[i].text == recalled &&
+                            originIndex_[i] < results.size()) {
+                            decodedHit = true;
+                            break;
+                        }
+                    }
+                }
+                const std::size_t firstPositionRaw =
                     unseen ? kLearnedNearInsertPositionUnseen
-                           : kLearnedNearInsertPosition;
-                const std::size_t firstCount =
-                    unseen ? 1 : learnedNear.size();
+                    : decodedHit ? kLearnedNearInsertPositionDeep
+                                 : kLearnedNearInsertPosition;
+                std::size_t firstPosition = firstPositionRaw;
+                std::size_t firstCount =
+                    unseen ? 1 : (decodedHit ? learnedNear.size() : 1);
+                if (!unseen && !decodedHit &&
+                    firstPosition == kLearnedNearTopSlots - 1 &&
+                    firstPosition < cache_.size() &&
+                    originIndex_[firstPosition] < results.size() &&
+                    sentenceEnd(results[originIndex_[firstPosition]]) ==
+                        decodeKeys.size()) {
+                    firstPosition = kLearnedNearInsertPositionDeep;
+                    firstCount = learnedNear.size();
+                }
                 const std::size_t at = std::min<std::size_t>(
                     firstPosition, cache_.size());
                 cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
@@ -2977,7 +3053,16 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 const std::size_t rest = learnedNear.size() - firstCount;
                 if (rest > 0) {
                     const std::size_t deep = std::min<std::size_t>(
-                        kLearnedNearInsertPosition, cache_.size());
+                        kLearnedNearInsertPositionDeep, cache_.size());
+                    if (std::getenv("HUIXIN_B99_DEBUG") != nullptr) {
+                        std::fprintf(
+                            stderr,
+                            "b99 keys=%s near=%zu first=%zu count=%zu rest=%zu deep=%zu c3=%s c4=%s\n",
+                            decodeKeys.c_str(), learnedNear.size(),
+                            firstPosition, firstCount, rest, deep,
+                            cache_.size() > 3 ? cache_[3].text.c_str() : "",
+                            cache_.size() > 4 ? cache_[4].text.c_str() : "");
+                    }
                     cache_.insert(
                         cache_.begin() + static_cast<std::ptrdiff_t>(deep),
                         learnedNear.begin() +
