@@ -354,3 +354,14 @@ type	my
 expect-top1	没有
 expect-contains	密钥
 expect-marks	●,
+
+case	重打置顶-非首条
+type	zg
+select-text	资格
+idle	500
+backspace	1
+type	zg
+select-text	主管
+idle	500
+type	zg
+expect-top1	主管

@@ -1432,39 +1432,28 @@ void PinyinCore::loadLearnedAbbrev() {
         entry.keys = learnedKeysFor(group.patterns, split.split);
         entries.push_back(std::move(entry));
     }
-    // 每个键下按「来源置信档 → 权重 → 文本升序」取第一个打 promote；
-    // 同一份权重表每次构造得到的表一致。
-    std::unordered_map<std::string, std::size_t> bestByKey;
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        for (const auto &key : entries[i].keys) {
-            const auto iter = bestByKey.find(key);
-            if (iter == bestByKey.end()) {
-                bestByKey.emplace(key, i);
-                continue;
-            }
-            const Entry &best = entries[iter->second];
-            const Entry &current = entries[i];
-            if (current.rank > best.rank ||
-                (current.rank == best.rank &&
-                 (current.w > best.w ||
-                  (current.w == best.w && current.target < best.target)))) {
-                iter->second = i;
-            }
-        }
-    }
+    // 前置资格按来源档给权重门槛，逐条打在词形上；真正落位时再跳过
+    // 候选表里本来就有的词（见 candidates()）。不在装载期挑「唯一的
+    // 那条」：候选表里已有的词插入会被去重跳过，名额白扔，跨表示授过
+    // 权的低频词反而进不来。
+    std::unordered_set<std::string> learnedKeySet;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const Entry &entry = entries[i];
         for (const auto &key : entry.keys) {
             // 前置的最低权重按来源档分：选择信号量级只有 0.01 上下，
             // 导入是 1.0，用同一个门槛等于只给导入开前置。
-            const bool promote = bestByKey[key] == i &&
-                                 entry.w >= promoteMinWeight(entry.rank);
+            // 每个键可以有多条「够格前置」的词形：落位时按
+            // (来源档, 权重) 取第一条候选表里还没有的。表里已有的
+            // 那条已经看得见，不该再白占唯一的插入名额。
+            const bool promote = entry.w >= promoteMinWeight(entry.rank);
             abbrevIndex_[key].push_back(AbbrevForm{
-                entry.target, static_cast<float>(entry.w), true, promote});
+                entry.target, static_cast<float>(entry.w), true, promote,
+                entry.rank});
             ++learnedStats_.forms;
+            learnedKeySet.insert(key);
         }
     }
-    learnedStats_.keys = bestByKey.size();
+    learnedStats_.keys = learnedKeySet.size();
     // 并入后整键重排：学习词形按权重排在同键系统词形之前，文本去重。
     for (auto &[key, forms] : abbrevIndex_) {
         (void)key;
@@ -2443,9 +2432,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 ++placed;
             }
         }
-        // 简拼学习词形前置：该键下来源档最高的学习目标，候选表原本
-        // 没有它就补进解码段最前。落位在 rerank() 之前：重打置顶、
-        // 撤销抑制与上下文都在排序器里统一调序，这里不硬钉第 1 条。
+        // 简拼学习词形前置：该键下够格、且候选表里还没有的学习目标，
+        // 补进解码段最前。落位在 rerank() 之前：重打置顶、撤销抑制与
+        // 上下文都在排序器里统一调序，这里不硬钉第 1 条。
         // 键窗口与尾部补档同一口径。
         if (abbrevIndex_ != nullptr &&
             keys_.size() >= kMinAbbrevKeys &&
@@ -2454,18 +2443,27 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             !Corrector::isValidPinyin(keys_)) {
             const auto forms = abbrevIndex_->find(keys_);
             if (forms != abbrevIndex_->end()) {
+                // 前置落位：按 (来源档, 权重) 取第一条候选表里没有的。
+                // 表里已有的词看得见（重打置顶 / 抑制 / 上下文已在排序器
+                // 里给它排了位），不占插入名额；否则一条已解码的高权重词
+                // 会把跨表示授过权的低频词一直挡住。
+                const AbbrevForm *pick = nullptr;
                 for (const auto &form : forms->second) {
-                    if (!form.learned || !form.promote) {
+                    if (!form.learned || !form.promote ||
+                        seen.contains(form.text)) {
                         continue;
                     }
-                    if (!seen.insert(form.text).second) {
-                        break;
+                    if (pick == nullptr || form.rank > pick->rank ||
+                        (form.rank == pick->rank && form.prob > pick->prob)) {
+                        pick = &form;
                     }
+                }
+                if (pick != nullptr) {
                     cache_.insert(cache_.begin(),
-                                  Candidate{form.text, false, false, "",
+                                  Candidate{pick->text, false, false, "",
                                             keys_, {}});
                     originIndex_.insert(originIndex_.begin(), kCorrectionItem);
-                    break;
+                    seen.insert(pick->text);
                 }
             }
         }
