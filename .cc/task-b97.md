@@ -124,3 +124,41 @@ perf --repeat 3 最差：branch p99=9.69ms、main 同窗口 p99=9.66ms，两侧�
 3. §4 逐条判定：`yxj` 9→12、`duiy` 5→7 两处按 issue「逐行 worse=0」判不达标并写原因，
    p99 写两侧数字与判定，不许写「未验证」了事。
 4. 27 条新落位逐条列进 §3（`before`/`keys`/`text`/`rank`）。
+
+## 审查打回（PR #611，a93c0a2）
+
+同一处缺陷第三次：`docs/verification/b97.md` 的 §3/§4/§5 仍是「（待补。）」，
+PR 正文也是「（待补。）」，零条原始输出、零条逐条判定，交付物没交。
+p99 也没过：本分支最差 13.08ms / 14.81ms（两次），同窗口 `origin/main` 9.84 / 10.64 / 10.43ms，
+判定线 8.00ms 两侧都超，但本单判据是「不比改动前高」，实测高 25%–40%；
+`p50` 0.92–0.99ms → 0.97–1.38ms。成本在 `candidates()` 里按 26×n 逐位删/换/插生成候选串，
+每串一次堆分配，而 `candidates()` 在 `keyEvent` 路径上被调用。
+
+本轮审查在 worktree（`--detach a93c0a2`，本机 28 核，loadavg 1.5–3.3，对照 `--detach 2da37fe`）实测：
+
+```text
+branch: retype_unlocated audited=143 located=59 invalid_keys=3 empty_decode=0 target_missing=81 other=0
+branch: retype_audit_savable audited=143 savable=59 savable_top3=18
+main  : retype_unlocated audited=143 located=42 invalid_keys=3 empty_decode=0 target_missing=98 other=0
+retype 逐行：rank<=4 20→22；新落位 21 条，其中 3 条 rank<=4（mail 0、hufi 4、gognzhognhao 4）
+--report-diff --col full_rank：rows=588 a_top1=516 b_top1=516 a_top3=548 b_top3=548 moved_out_of_top3=0 moved=1
+  keys=zuiyoi text=最优 a=32 b=12（向好）
+--mode full --holdout 0.2：avg_rank 0.543→0.507，top1=0.893 top3=0.948 两侧相同
+probe：key 22/22、split 13/13、xrep 7/7、mixed 14/14、session scenario 3/3
+perf --repeat 3 最差一轮 p99：branch 13.08 / 14.81ms，main 同窗口 9.84 / 10.64 / 10.43ms
+build.sh 退出 0；--deb 出 huixin-ime_0.3.11_amd64.deb，check-deb.sh total=36 pass=36 fail=0
+```
+
+重跑本单时：
+
+1. **先填文档再谈代码**。§3 必须逐条贴原始行，§4 必须逐条判定；文档没填完不许开 PR，
+   这是第三次因为同一处被打回。
+2. `located 42→59` 过了 ≥46 的线，但比上一版 `71eee50`（`located 42→69`）弱 10 条。
+   重跑先取 `71eee50` 的召回路径对照，把它能落位的 10 条找回来；
+   本 PR 的三处收紧要逐条说明为什么必要：`learnedTargetsExact` 命中即整段不补、
+   只顶替位置 ≥4 的 `rule=Segment` 碎片、`kMinLearnedNearWeight = 0.5`。
+3. p99 必须低于同窗口 `main`。现在的实现每键生成 26×n 个候选串，改法：
+   只在解码结果为空/不足时才探邻域、把探针限制到删一位与换位两类、
+   用栈上小缓冲或按 (pattern首字母,长度) 建索引，避免每键几十次堆分配。
+4. §4 逐条判定里要写 p99 两侧数字与 `loadavg`，以及 `keyEvent` 路径的分配理由；
+   「真机待人工」不能替代上面的自动项。
