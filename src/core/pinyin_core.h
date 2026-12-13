@@ -48,8 +48,11 @@ struct AbbrevForm {
     float prob = 0.0f;
     /// 来自学习数据。系统词库这一档为 false。
     bool learned = false;
-    /// 该键下学习权重最高且 ≥ 0.5：候选表原本没有它时前置到第 1 条。
+    /// 该键下权重够前置门槛：候选表原本没有它时前置到第 1 条。
     bool promote = false;
+    /// 来源置信档（见 loadLearnedAbbrev 的 sourceRank）。前置落位时
+    /// 先比档、再比权重。系统词形恒为 0。
+    int rank = 0;
 };
 
 /// 学习权重表的读盘结果，只给启动日志与探针看。按键路径不碰。

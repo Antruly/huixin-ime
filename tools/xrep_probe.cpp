@@ -27,6 +27,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -160,10 +161,13 @@ void feedSelections(huixin::PinyinSession &session,
 }
 
 std::unique_ptr<huixin::GlobalLearner>
-makeLearner(const std::filesystem::path &dir) {
+makeLearner(const std::filesystem::path &dir, bool reset = true) {
+    if (reset) {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir, ec);
+    std::filesystem::create_directories(dir / "learning", ec);
     huixin::LearnConfig config;
     config.enabled = true;
     config.dir = dir.string();
@@ -400,12 +404,75 @@ void runColdStartFullToAbbrev(const std::filesystem::path &root) {
            ok);
 }
 
+/// 冷启动 A′：同键下已有一条权重更高的学习目标，它本身就在系统词形里
+/// （`yg→一个`）时，全拼选「一股」仍要落盘并被新实例前置。这条专门盯
+/// 「前置名额被候选表里已有的词白占、跨表示授过权的低频词进不来」这个
+/// 卡点：只保留一个名额、且优先给 `yg→一个` 的写法在这里必然失败。
+void runColdStartPromoteSlot(const std::filesystem::path &root) {
+    std::error_code ec;
+    std::filesystem::create_directories(root / "learning", ec);
+    {
+        std::ofstream out(root / "learning" / "weights.tsv");
+        // 一个来自当场纠正（档 3、权重高），但它本来就在 yg 的系统词形里。
+        out << "yg\t一个\t0.3095\t7\t4\ta\tb\tretype\t6\n";
+    }
+    auto learner = makeLearner(root, false);
+    if (!learner->enabled()) {
+        report("xrep: cold_start_slot pick=yigu->一股 file=0 yg_rank=-1",
+               false);
+        return;
+    }
+    {
+        huixin::PinyinCore core(root.string());
+        core.setupCorrection();
+        if (!core.available()) {
+            report("xrep: cold_start_slot pick=yigu->一股 file=0 yg_rank=-1",
+                   false);
+            return;
+        }
+        auto session = makeSession(core);
+        wireLearner(*session, *learner);
+        if (!pick(*session, "yigu", "一股")) {
+            report("xrep: cold_start_slot pick=yigu->一股 file=0 yg_rank=-1",
+                   false);
+            return;
+        }
+        feedSelections(*session, *learner);
+    }
+    learner->flush();
+    const bool fileOk = std::filesystem::is_regular_file(learner->path());
+    huixin::PinyinCore fresh(root.string());
+    fresh.setupCorrection();
+    long rank = -1;
+    if (fresh.available()) {
+        auto session = makeSession(fresh);
+        if (session->available() && session->type("yg")) {
+            rank = rankOf(*session, "一股");
+        }
+    }
+    const bool ok = fileOk && rank >= 0 && rank < 3;
+    report("xrep: cold_start_slot pick=yigu->一股 file=" +
+               std::to_string(fileOk) + " yg_rank=" + std::to_string(rank),
+           ok);
+}
+
 /// 冷启动 B：my → 上屏密钥 → 退格重打选「没有」→ 权重落盘 →
 /// 新实例第一条是「没有」，且「密钥」还在候选里，只是降位。
 /// 这条走的是会话的真实纠正判定：deleteCommitted 之后 3 秒内重打同串，
 /// noteCommit 里的重打门把它定性为纠正，钩子写全局。
+/// 预置一条权重远高于「没有」的 `my→密钥`：不预置的话，干净词库里
+/// 「没有」本来就排第 1，用例分不出纠正到底有没有生效。
 void runColdStartRetype(const std::filesystem::path &root) {
-    auto learner = makeLearner(root);
+    // 先预置一条高权重 `my→密钥`：干净词库里「没有」本来就排第 1，
+    // 不预置的话纠正前后第一条都一样，用例分不出纠正到底有没有生效。
+    // 预置后「密钥」在新实例里排第 1；纠正成功，「没有」必须把它顶下去。
+    std::error_code ec;
+    std::filesystem::create_directories(root / "learning", ec);
+    {
+        std::ofstream out(root / "learning" / "weights.tsv");
+        out << "miyao\t密钥\t0.9000\t6\t6\ta\tb\tselect\t6\n";
+    }
+    auto learner = makeLearner(root, false);
     if (!learner->enabled()) {
         report("xrep: cold_start_my my->没有 file=0 my_top=(空)", false);
         return;
@@ -447,7 +514,11 @@ void runColdStartRetype(const std::filesystem::path &root) {
     std::string top;
     bool kept = false;
     if (fresh.available()) {
+        // 新实例要接上从盘上重读的学习器：引擎每次启动都会接，
+        // 不接就没有全局加成与提位，测不出「重启后仍生效」。
+        auto cold = makeLearner(root, false);
         auto session = makeSession(fresh);
+        wireLearner(*session, *cold);
         if (session->available() && session->type("my")) {
             const auto &candidates = session->candidates();
             if (!candidates.empty()) {
@@ -521,6 +592,7 @@ int main(int argc, char **argv) {
     runFullKeyUnaffected(core, root / "demote", fullBefore);
     runNoCrossKeys(core, root / "demote", zgBefore, suppressed);
     runColdStartFullToAbbrev(root / "cold-full");
+    runColdStartPromoteSlot(root / "cold-slot");
     runColdStartRetype(root / "cold-my");
 
     std::filesystem::remove_all(root, ec);
