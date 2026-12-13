@@ -12,11 +12,13 @@
 
 以下都在 `origin/main = dfad975`（`VERSION` = 0.3.14）的独立 worktree 里核过，`./scripts/build.sh` 通过。
 
-- `src/core/config.h:39-57`：`struct CoreConfig` 现有 16 项（`PageSize` … `FuzzyNasal`），**没有** `Traditional`。
+- `src/core/config.h:36-54`：`struct CoreConfig` 现有 17 项（`PageSize` … `FuzzyNasal`，
+  `grep -c 'ConfigValue<' src/core/config.h` = 17，含 `SmartSet` / `SmartSetSeconds`），**没有** `Traditional`。
   写法是 `ConfigValue<bool> Xxx{default};`，宿主与探针共用这一份。
 - `src/fcitx5/config.h:45` 起是 `FCITX_CONFIGURATION(HuixinConfig, …)`，布尔项用 `ToolTipBool`，
-  照 `DualTrack`（`:54-60`）那条抄即可；`FCITX_CONFIG_ENUM_NAME` 只给枚举用，本单不需要。
-- `tools/config_keys.cpp:45-48` 是键名表，`:103-105` 判断哪些键是布尔，`:148` 起从 `CoreConfig` 取值；
+  照 `DualTrack`（`:51-58`）那条抄即可，`:58` 之后是 `RetopSeconds`（`ToolTipInt`），别抄错类型；
+  `FCITX_CONFIG_ENUM_NAME` 只给枚举用，本单不需要。
+- `tools/config_keys.cpp:44-51` 是键名表，`:102-108` 判断哪些键是布尔，`:148` 起从 `CoreConfig` 取值；
   `tools/settings.cpp:129` 起是 `set` 分支。三处都要加 `Traditional`。
 - 上屏调用点共 7 处：`src/fcitx5/huixin.cpp:592, 606, 652, 719, 797, 1585, 1740`
   （`grep -n "commitString(" src/fcitx5/huixin.cpp`）。本单要求全部改走一个包装函数。
@@ -25,6 +27,9 @@
   `punct 75/75`、`paging 8/8`、`assemble 6/6`、`fuzzy 17/17`、`emoji 9/9`、`phrase 10/10`、
   `actions 31/31`、`assoc 14/14`、`shuangpin 92/92`、`key 22/22`、`money 21/21`、`mixed 14/14`、
   `context 4/4`、`jianpin 11/11`、`xrep 7/7`（`total=… pass=… fail=0`）。
+- 走宿主上屏路径的探针另有一组，同样要冻结（本单改的就是这条路径）：
+  `session --cases tests/session/cases.tsv` 38/38、`money-key 18/18`、`smartset 13/13`、
+  `retop 7/7`、`unlearn 12/12`、`undo 16/16`。
 
 ## 要做
 
@@ -37,7 +42,8 @@
    - 表里查不到的字逐字节原样输出——非汉字（ASCII、数字、标点、emoji）一个字节都不许改；
    - 幂等：繁体字输入后结果不变。
 3. **表**：新增 `data/t2s.tsv`，一行 `简<TAB>繁`，只收单字，无表头、无空行、无重复键，
-   简繁同形字不要收。覆盖到常用字（≥1500 行），一简对多繁取最常用那一形，写进文档口径。
+   简繁同形字不要收。按 GB2312 一、二级汉字逐字判定，覆盖简体侧**全部可转单字**，不设常用字子集；
+   一简对多繁取最常用那一形，行数与口径写进验收文档。
 4. **宿主接线**：`src/fcitx5/config.h` 加 `ToolTipBool Traditional{...}`（跑在 `DualTrack` 后面）；
    `src/fcitx5/huixin.cpp` 加一个私有包装（例如 `std::string commitText(std::string_view) const`），
    **7 处 `commitString(` 全部换成它**；关闭时原字节透传，开启时走 `toTraditional()`。
@@ -62,8 +68,9 @@
 - `docs/verification/b102.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节）：
   - `./build/huixin-t2s-probe` 的整段输出（`total=12 pass=12 fail=0`）；
   - 关闭开关时的对照输出（同一批输入逐字节相同）；
-  - `awk -F'\t' 'NF!=2' data/t2s.tsv | wc -l` 与 `cut -f1 data/t2s.tsv | sort | uniq -d | wc -l` 都是 0；
-  - 15 个既有探针的 `total=` 行（与上面 main 基线逐项相同）；
+  - `awk -F'\t' 'NF!=2' data/t2s.tsv | wc -l` 与 `cut -f1 data/t2s.tsv | sort | uniq -d | wc -l` 都是 0，
+    并给出 `wc -l data/t2s.tsv` 的行数；
+  - 20 个既有探针的 `total=` 行（与上面 main 基线逐项相同；session 用 `--cases tests/session/cases.tsv`）；
   - `./scripts/check-core-purity.sh; echo exit=$?` 与 `./scripts/build.sh` 末尾 8 行。
 - `## 4. 结论` 逐条核对验收点；`## 5. 口径与限制` 写清「单字级、一简对多繁取首选、不做词组消歧」。
 
@@ -76,4 +83,4 @@
 **第 3 次 Bash 之前先建 `docs/verification/b102.md` 骨架**（节标题 + 口径写满），**第 8 次 Bash 之前必须改过 `src/`**。
 交付自检只认 `docs/verification/` 本轮有改动：文档缺失整轮判废，代码连同分支一起丢。
 数字边跑边填，收尾必须是真实输出；没跑出来的不许写进去。
-生成 `data/t2s.tsv` 不要写仓库外的一次性脚本跑满整窗，先落 300 行把探针跑绿，再补到常用字覆盖。
+生成 `data/t2s.tsv` 不要写仓库外的一次性脚本跑满整窗，先落 300 行把探针跑绿，再补到全部可转单字。
