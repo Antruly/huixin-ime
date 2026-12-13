@@ -43,6 +43,7 @@ struct CoreConfig {
     ConfigValue<bool> ClearLearning{false};
     ConfigValue<ShuangpinScheme> Shuangpin{ShuangpinScheme::none};
     ConfigValue<bool> ShowFullPinyin{false};
+    ConfigValue<bool> Traditional{false};
     ConfigValue<bool> Punctuation{true};
     ConfigValue<bool> SmartPunctuation{true};
     ConfigValue<bool> Assoc{false};

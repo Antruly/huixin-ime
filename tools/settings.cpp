@@ -138,6 +138,8 @@ bool applyBool(huixin::HuixinConfig &config, const std::string &key,
         config.ClearLearning.setValue(value);
     } else if (key == "ShowFullPinyin") {
         config.ShowFullPinyin.setValue(value);
+    } else if (key == "Traditional") {
+        config.Traditional.setValue(value);
     } else if (key == "Punctuation") {
         config.Punctuation.setValue(value);
     } else if (key == "SmartPunctuation") {

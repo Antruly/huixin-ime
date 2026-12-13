@@ -161,6 +161,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeInt(raw, "SmartSetSeconds", kSmartSetSecondsMin,
                 kSmartSetSecondsMax);
     sanitizeBool(raw, "DualTrack");
+    sanitizeBool(raw, "Traditional");
     sanitizeBool(raw, "Learning");
     sanitizeBool(raw, "Migration");
     sanitizeBool(raw, "EventLog");

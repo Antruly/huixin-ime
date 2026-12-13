@@ -67,6 +67,8 @@ add_library(huixin_core STATIC
   src/core/smartset.cpp
   src/core/smartset.h
   src/core/system_data.h
+  src/core/traditional.cpp
+  src/core/traditional.h
 )
 # 头文件用 "core/xxx.h" 引用，工具与宿主都从 src/ 找。
 target_include_directories(huixin_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -372,6 +374,13 @@ target_compile_options(huixin-selection-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-selection-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 简繁探针：读 data/t2s.tsv，断言单字转换、原样透传与幂等。
+add_executable(huixin-t2s-probe tools/t2s_probe.cpp)
+target_link_libraries(huixin-t2s-probe PRIVATE huixin_core)
+target_compile_options(huixin-t2s-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-t2s-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 翻页到头与标点还原探针：起真实 Engine，从 keyEvent 验证吞键与两档还原。
 add_executable(huixin-key-probe tools/key_probe.cpp)
 # 集成探针要起真实 Engine：链插件本体，宿主头文件随 huixin_host 传递。
@@ -416,6 +425,8 @@ install(FILES data/huixin.conf
 install(FILES data/typos.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 install(FILES data/emoji.tsv data/symbols.tsv
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
+install(FILES data/t2s.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
 # 会心主题：fcitx5 从 share/fcitx5/themes/<名字>/theme.conf 读。
