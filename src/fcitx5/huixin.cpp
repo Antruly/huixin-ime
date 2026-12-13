@@ -2,6 +2,7 @@
 
 #include "panel_notify.h"
 
+#include "core/money.h"
 #include "core/platform.h"
 #include "core/punctuation.h"
 #include "key_convert.h"
@@ -67,6 +68,12 @@ constexpr auto kLearnIdle = std::chrono::minutes(5);
 
 /// 一次上屏后最多链式联想两跳。
 constexpr std::size_t kAssocMaxHops = 2;
+
+/// 数字金额通道的缓冲上限，与 core 的 moneyUpper 口径一致。
+constexpr std::size_t kMoneyMaxKeys = 20;
+
+/// 金额候选的可见标记。
+constexpr std::string_view kMoneyBadge = "额";
 
 /// 会话内词对最多留这么多条，长会话不无限涨。
 constexpr std::size_t kAssocHistoryMax = 256;
@@ -193,10 +200,11 @@ public:
     HuixinCandidateWord(Engine *engine, State *state, std::size_t index,
                         fcitx::Text text, bool correction,
                         const std::string &badge, std::size_t pageSize,
-                        bool assoc = false, bool smart = false)
+                        bool assoc = false, bool smart = false,
+                        bool money = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
-          assoc_(assoc), smart_(smart) {
+          assoc_(assoc), smart_(smart), money_(money) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
         // 前 9 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
         // `1. ` 不一致，但和带标记的候选同一套样式；数字键到 9，
@@ -212,6 +220,10 @@ public:
     }
 
     void select(fcitx::InputContext *inputContext) const override {
+        if (money_) {
+            engine_->commitMoney(inputContext, state_);
+            return;
+        }
         if (assoc_) {
             engine_->commitAssoc(inputContext, state_, index_);
             return;
@@ -233,6 +245,7 @@ private:
     bool correction_;
     bool assoc_;
     bool smart_;
+    bool money_;
 };
 
 } // namespace
@@ -530,6 +543,10 @@ void Engine::reset(const fcitx::InputMethodEntry &,
         state->session()->tracker().discardSelections();
     }
     state->learnSeen = false;
+    // 金额通道随失焦收起：数字不再补交，免得把半截金额塞进别的输入框。
+    state->moneyKeys.clear();
+    state->moneyText.clear();
+    state->moneyActive = false;
     state->session()->clear();
     state->session()->resetSession();
     state->resetLogState();
@@ -565,6 +582,34 @@ bool Engine::attachPhrases(State *state, bool allowed) {
     session->setPhrases(&phrases_, generation);
     // 表指针或 generation 变了，setPhrases 刚让候选缓存失效。
     return previous != &phrases_ || previousGeneration != generation;
+}
+
+void Engine::commitMoney(fcitx::InputContext *inputContext, State *state) {
+    if (!state->moneyActive || state->moneyText.empty()) {
+        return;
+    }
+    const std::string text = state->moneyText;
+    inputContext->commitString(text);
+    appendContextTail(state, text);
+    if (loggable(inputContext)) {
+        state->session()->tracker().noteContext(text);
+    }
+    state->moneyKeys.clear();
+    state->moneyText.clear();
+    state->moneyActive = false;
+    updateUI(inputContext);
+}
+
+void Engine::flushMoneyRaw(fcitx::InputContext *inputContext, State *state) {
+    // 数字一直没交给应用，这里一次补上；尾巴按实际落地的字符记。
+    if (!state->moneyKeys.empty()) {
+        inputContext->commitString(state->moneyKeys);
+        appendContextTail(state, state->moneyKeys);
+    }
+    state->moneyKeys.clear();
+    state->moneyText.clear();
+    state->moneyActive = false;
+    updateUI(inputContext);
 }
 
 void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
@@ -906,6 +951,28 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         return;
     }
 
+    // 金额大写：缓冲为空时挂这一条，序号 1，带可见标记。
+    // preedit 显示用户敲的数字，上屏走 commitMoney；串不合规时只有 preedit。
+    if (!state->moneyKeys.empty() && session->empty()) {
+        const fcitx::Text preedit(state->moneyKeys);
+        panel.setPreedit(preedit);
+        panel.setClientPreedit(preedit);
+        if (state->moneyActive && !state->moneyText.empty()) {
+            auto list = std::make_unique<fcitx::CommonCandidateList>();
+            list->setPageSize(1);
+            list->setSelectionKey(selectionKeys());
+            list->append<HuixinCandidateWord>(
+                this, state, 0, fcitx::Text(state->moneyText), false,
+                std::string(kMoneyBadge), 1, false, false, true);
+            list->setGlobalCursorIndex(0);
+            panel.setCandidateList(std::move(list));
+        }
+        inputContext->updatePreedit();
+        inputContext->updateUserInterface(
+            fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
+
     if (!session->empty()) {
         // 备用模式：同一份候选行换成备用集，preedit 末尾贴符号标记。
         // 备用集不拆页，数字键与点击都按这份列表取。
@@ -1077,6 +1144,10 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         state->assocSeq = 0;
         state->assocActive = false;
         state->assocWords.clear();
+        // 金额通道跟着会话走：换应用、空闲超时都从空串重来。
+        state->moneyKeys.clear();
+        state->moneyText.clear();
+        state->moneyActive = false;
         // 面板若还挂着上一会话的联想，立刻收掉。
         updateUI(inputContext);
     }
@@ -1292,6 +1363,72 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     const bool logging = eventLog_.enabled() && loggable(inputContext);
+
+    // ---- 数字金额大写通道 ----
+    // 空缓冲、没联想时数字与 `.` 收进独立缓冲，候选窗只挂一条大写。
+    // 组句进行中整块跳过：数字键仍归选候选 / 直通，行为不变。
+    // 缓冲为空时的 `.` 不进这里，仍归中文标点判定。
+    const bool moneyDigit = digitOf(key) != 0;
+    const bool moneyPeriod =
+        key.check(FcitxKey_period) || key.check(FcitxKey_KP_Decimal);
+    // 带 Ctrl / Alt / Super 的组合键不归这里，应用自己的快捷键照常收得到。
+    const bool moneyPlain =
+        !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super);
+    if (moneyPlain && session->empty() && !state->assocActive &&
+        (state->moneyActive || !state->moneyKeys.empty() || moneyDigit)) {
+        const auto refreshMoney = [state] {
+            const auto upper = moneyUpper(state->moneyKeys);
+            state->moneyText = upper ? *upper : std::string();
+            state->moneyActive = !state->moneyText.empty();
+        };
+        // 候选窗开着时数字键仍是选候选：候选只有一条，1 上屏大写；
+        // 2–9 没有对应候选，按「继续输入」接着收进缓冲。
+        // 1 当数字与当选候选两义：缓冲只有一位、或刚打完小数点时
+        // 这一键仍是数字，否则 `11`、`1.1` 这类串打不出来。
+        const bool selectMoney =
+            state->moneyActive && selectionIndex(key) == 0 &&
+            state->moneyKeys.size() >= 2 && state->moneyKeys.back() != '.';
+        if (selectMoney) {
+            commitMoney(inputContext, state);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (key.check(FcitxKey_BackSpace)) {
+            // 退缓冲尾部；删空即收窗。数字还没交给应用，这一键不吞会多删字。
+            state->moneyKeys.pop_back();
+            state->punctPending = false;
+            if (state->moneyKeys.empty()) {
+                state->moneyActive = false;
+                state->moneyText.clear();
+            } else {
+                refreshMoney();
+            }
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (moneyDigit || moneyPeriod) {
+            // 收满 20 字后这一键不再收，缓冲按原样交给应用后继续往下走。
+            if (state->moneyKeys.size() < kMoneyMaxKeys) {
+                if (moneyDigit) {
+                    state->moneyKeys.push_back(digitOf(key));
+                } else if (state->moneyKeys.find('.') == std::string::npos) {
+                    // `.` 只收一个；第二个吞掉，缓冲保持合规。
+                    state->moneyKeys.push_back('.');
+                }
+                refreshMoney();
+                updateUI(inputContext);
+                keyEvent.filterAndAccept();
+                return;
+            }
+            flushMoneyRaw(inputContext, state);
+        } else {
+            // 其它键：缓冲里的数字按原样交给应用，再让键照常往下走。
+            flushMoneyRaw(inputContext, state);
+        }
+    }
 
     if (key.check(FcitxKey_Escape)) {
         // 联想开着时，Esc 先收起候选，键照原样交给应用。
