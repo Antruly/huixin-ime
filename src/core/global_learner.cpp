@@ -750,7 +750,8 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
 }
 
 void GlobalLearner::noteCorrection(const std::string &pattern,
-                                   const std::string &target) {
+                                   const std::string &target,
+                                   const std::string &rejected) {
     if (!enabled_ || pattern.empty() || target.empty()) {
         return;
     }
@@ -788,6 +789,27 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
     applyPatternCapLocked();
     applyCapLocked();
     rebuildIndexLocked();
+    // 撤回改选明确否掉了刚上屏的旧目标：给它记一条抑制，只降位不删除。
+    // 旧目标的正向权重原样保留，重启后它仍在候选里，只是让位。
+    // 退格重打没有否掉任何已上屏的词（rejected 为空），不写这条。
+    if (!rejected.empty() && rejected != target) {
+        const std::string rejectKey = entryKey(pattern, rejected);
+        pushSnapshotLocked(rejectKey, pattern, rejected);
+        auto &slot = suppress_[rejectKey];
+        if (slot.pattern.empty()) {
+            slot.pattern = stripKeySeparators(pattern);
+            slot.target = rejected;
+            slot.first = now;
+            slot.source = std::string(kSuppressSource);
+            slot.w = kSuppressWeight;
+        } else {
+            slot.w = std::max(slot.w, kSuppressWeight);
+        }
+        slot.last = now;
+        slot.decayedAt = now;
+        slot.nEff = 0;
+        slot.sessions = 0;
+    }
     // 记下这次当场纠正：同一会话结束结算时不再算一遍。
     corrected_.insert(key);
     requestWriteLocked();

@@ -1236,12 +1236,14 @@ std::vector<RankedIndex> SessionRanker::rank(
     }
     // 全局提位：选择权重比强信号小一个量级，单靠打分压不过基础序。
     // 跨会话累计够次数的目标由学习器给等级，这里只挪一次、只挪一条。
-    // 本次会话里被惩罚过的（刚撤回）不提，免得把用户否掉的目标顶回去。
+    // 本次会话里被惩罚过的（刚撤回）不提，免得把用户否掉的目标顶回去；
+    // 全局抑制里的旧目标同理：撤回改选否掉的那个词仍有正向权重，
+    // 但它已被用户明确否掉，不该再占置顶名额，留给纠正后的目标。
     if (globalPromotion_) {
         std::size_t pick = out.size();
         int best = 0;
         for (std::size_t i = 0; i < out.size(); ++i) {
-            if (out[i].penalty > 0.0) {
+            if (out[i].penalty > 0.0 || out[i].suppress > 0.0) {
                 continue;
             }
             const int level = globalPromotion_(
@@ -1651,6 +1653,8 @@ void SessionTracker::noteCommit(const std::string &text,
     // 本次上屏是不是一次当场纠正。重打 / 撤回都算：会话里已置顶，
     // 全局也要落一条强信号，重开应用后这个纠正还在。
     bool corrected = false;
+    // 被这次纠正否掉的旧上屏文本；退格重打没有配对的旧词，留空。
+    std::string rejectedText;
     // 撤回重选：上屏后 5s 内删掉并改选别的词。
     if (retractPending_ && lastCommitValid_ &&
         current - lastCommitAt_ <= kRetractWindow &&
@@ -1665,6 +1669,7 @@ void SessionTracker::noteCommit(const std::string &text,
         ranker_.observe(signal);
         queueStrong(SignalKind::Retract, keys, text);
         ++retractSignals_;
+        rejectedText = lastCommitText_;
         corrected = true;
     }
     retractPending_ = false;
@@ -1767,8 +1772,9 @@ void SessionTracker::noteCommit(const std::string &text,
 
     // 当场纠正要跨进程留下：每次会话判定为重打 / 撤回都写一条强信号。
     // 钩子只写内存，落盘走学习器自己的节流；没接钩子时什么都不做。
+    // 撤回改选带上被否掉的旧词：全局据此给它降位（只降位、不删除）。
     if (corrected && correctionHook_) {
-        correctionHook_(keys, committed);
+        correctionHook_(keys, committed, rejectedText);
     }
 
     lastCommitValid_ = true;
