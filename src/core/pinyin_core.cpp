@@ -132,6 +132,17 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 单键缺失回捞：3–16 键的串，目标读音比按键多一个字母。
+/// 合法全拼按音节形状收；非法串只收末尾差半个音节的（阈值 4 键）。
+/// 首条落第 3 名，其余接列表末尾；有学习目标钩子时整批接末尾。
+constexpr std::size_t kMinMissingKeyKeys = 3;
+constexpr std::size_t kMissingKeyPosition = 3;
+constexpr std::size_t kMaxMissingKeyTargets = 8;
+/// 每个插入串取前几条候选；整串读法不止一条，目标未必是首条。
+constexpr std::size_t kPerMissingKeyCandidate = 5;
+/// 回捞目标的首条句子分必须高过原串首条，才值得插进头部。
+constexpr double kMissingKeyLead = 0.0;
+
 /// 补 g 解码只处理这么长的串，口径与规则修键一致。
 constexpr std::size_t kMaxCodaKeys = 16;
 
@@ -360,6 +371,31 @@ std::vector<std::string_view> utf8Units(std::string_view text) {
         pos += length;
     }
     return out;
+}
+
+/// 整串切成合法音节的最少段数；切不开返回 0。
+/// 单键缺失回捞要求插入一个字母后段数不变，用来挡掉「多出一个音节」。
+std::size_t syllableCount(std::string_view keys) {
+    const std::size_t n = keys.size();
+    const std::size_t none = n + 1;
+    std::vector<std::size_t> best(n + 1, none);
+    best[0] = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (best[i] == none) {
+            continue;
+        }
+        const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+        for (std::size_t len = 1; len <= maxLen; ++len) {
+            if (!Corrector::isPinyinSyllable(keys.substr(i, len))) {
+                continue;
+            }
+            const std::size_t parts = best[i] + 1;
+            if (parts < best[i + len]) {
+                best[i + len] = parts;
+            }
+        }
+    }
+    return best[n] == none ? 0 : best[n];
 }
 
 /// 带引号的拼音串按 ' 分音节。空音节跳过；非字母返回空。
@@ -1936,6 +1972,214 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     }
 }
 
+/// 音节开头的辅音部分。零声母返回空。
+std::string syllableInitial(std::string_view syllable) {
+    std::string out;
+    for (const char c : syllable) {
+        if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' ||
+            c == 'v') {
+            break;
+        }
+        out.push_back(c);
+        if (out.size() == 2) {
+            break;
+        }
+    }
+    return out;
+}
+
+/// to 是不是 from 插入一个字符得到的。
+bool oneCharInserted(std::string_view from, std::string_view to) {
+    if (to.size() != from.size() + 1) {
+        return false;
+    }
+    std::size_t i = 0;
+    std::size_t j = 0;
+    bool skipped = false;
+    while (j < to.size()) {
+        if (i < from.size() && from[i] == to[j]) {
+            ++i;
+            ++j;
+        } else if (!skipped) {
+            skipped = true;
+            ++j;
+        } else {
+            return false;
+        }
+    }
+    return i == from.size() && skipped;
+}
+
+/// 漏键只动一个音节：插入后音节数不变，且只有一个音节变了形状。
+/// 声母也不许换（su → shu 是把声母 s 换成了 sh，不算漏键）。
+bool keepsSyllableShape(const std::string &keys, const std::string &candidate,
+                        std::size_t count) {
+    SyllableSplit before;
+    SyllableSplit after;
+    if (!splitFullPinyin(keys, count, before) ||
+        !splitFullPinyin(candidate, count, after)) {
+        return false;
+    }
+    std::size_t changed = count;
+    for (std::size_t i = 0; i < count; ++i) {
+        if (before.syllables[i] == after.syllables[i]) {
+            continue;
+        }
+        if (changed != count) {
+            return false;
+        }
+        changed = i;
+    }
+    if (changed == count) {
+        return false;
+    }
+    const auto &from = before.syllables[changed];
+    const auto &to = after.syllables[changed];
+    if (syllableInitial(from) != syllableInitial(to)) {
+        return false;
+    }
+    return oneCharInserted(from, to);
+}
+
+std::vector<DecodedSentence>
+PinyinSession::missingKeyTargets(const std::string &keys,
+                                 double topScore) const {
+    std::vector<DecodedSentence> out;
+    if (!scratch_ || keys.size() < kMinMissingKeyKeys ||
+        keys.size() > kMaxRepairableKeys) {
+        return out;
+    }
+    // 合法全拼：插入一个字母后音节数不变，且只动一个音节的韵母。
+    // 非法串只认「末尾差半个音节」：在最长合法前缀之后补成整音节。
+    const bool fullValid = Corrector::isValidPinyin(keys);
+    std::size_t syllables = 0;
+    std::size_t startPos = 0;
+    std::size_t prefixSyllables = 0;
+    if (fullValid) {
+        syllables = syllableCount(keys);
+        if (syllables < 2) {
+            return out;
+        }
+    } else {
+        // 三键以内多半是简拼（yig、yge），补一个字母会读出别的词，
+        // 门槛与容错切分同一口径。
+        if (keys.size() < kMinSegmentKeys ||
+            !Corrector::completesTruncatedSyllable(keys)) {
+            return out;
+        }
+        // 最长合法前缀之后才是缺键的那一段，插入只许落在这里。
+        for (std::size_t p = keys.size(); p-- > 0;) {
+            if (p >= 2 && Corrector::isValidPinyin(keys.substr(0, p))) {
+                startPos = p;
+                break;
+            }
+        }
+        prefixSyllables = syllableCount(keys.substr(0, startPos));
+    }
+    {
+        const DecodeCache &entry = decodeCacheEntry(stripKeySeparators(keys));
+        if (entry.hasMissing) {
+            return entry.missing;
+        }
+    }
+    struct MissingGroup {
+        std::vector<DecodedSentence> hits;
+        double top = 0.0;
+    };
+    std::vector<MissingGroup> groups;
+    std::unordered_set<std::string> tried;
+    for (std::size_t pos = startPos; pos <= keys.size(); ++pos) {
+        for (char c = 'a'; c <= 'z'; ++c) {
+            std::string candidate = keys;
+            candidate.insert(candidate.begin() + static_cast<long>(pos), c);
+            if (!tried.insert(candidate).second ||
+                !Corrector::isValidPinyin(candidate)) {
+                continue;
+            }
+            if (fullValid &&
+                !keepsSyllableShape(keys, candidate, syllables)) {
+                continue;
+            }
+            // 末尾半音节补全后必须多出一个完整音节；只把一个音节补长
+            // （yig → ying）是缩写串的读法，不在这里收。
+            if (!fullValid &&
+                syllableCount(candidate) <= prefixSyllables) {
+                continue;
+            }
+            // 整串图解码贵。先按音节切开查一次词库：这个词库里没有整词，
+            // 解码也只会给逐字碎片，不必解。
+            SyllableSplit split;
+            const std::size_t count =
+                fullValid ? syllables : prefixSyllables + 1;
+            if (!splitFullPinyin(candidate, count, split)) {
+                continue;
+            }
+            if (const auto *dict = ime_ ? ime_->dict() : nullptr) {
+                const auto encoded =
+                    libime::PinyinEncoder::encodeFullPinyin(split.pinyin);
+                bool hasWord = false;
+                dict->matchWords(
+                    encoded.data(), encoded.size(),
+                    [&hasWord](std::string_view, std::string_view, float) {
+                        hasWord = true;
+                        return false;
+                    });
+                if (!hasWord) {
+                    continue;
+                }
+            }
+            // 整串读法收前几条，保持解码器自己的顺序；第一名的分数
+            // 决定这个插入串值不值得收，后面各条只跟着进来。
+            std::vector<Candidate> decoded;
+            std::vector<float> scores;
+            decodeInto(candidate, true, ruleName(CorrectionRule::Insert),
+                       decoded, nullptr, true, &scores, kPerMissingKeyCandidate);
+            if (decoded.empty() || scores.empty() ||
+                static_cast<double>(scores.front()) <=
+                    topScore + kMissingKeyLead) {
+                continue;
+            }
+            MissingGroup group;
+            group.top = scores.front();
+            for (std::size_t i = 0;
+                 i < decoded.size() && i < scores.size(); ++i) {
+                if (decoded[i].text.empty()) {
+                    continue;
+                }
+                group.hits.push_back({std::move(decoded[i].text), scores[i],
+                                      syllableCount(candidate), true, false});
+            }
+            if (!group.hits.empty()) {
+                groups.push_back(std::move(group));
+            }
+        }
+    }
+    // 插入串之间按首条分排序；串内保持解码器顺序，不按分重排。
+    std::stable_sort(groups.begin(), groups.end(),
+                     [](const MissingGroup &a, const MissingGroup &b) {
+                         return a.top > b.top;
+                     });
+    std::unordered_set<std::string> textSeen;
+    for (auto &group : groups) {
+        for (auto &hit : group.hits) {
+            if (out.size() >= kMaxMissingKeyTargets) {
+                break;
+            }
+            if (!textSeen.insert(hit.text).second) {
+                continue;
+            }
+            out.push_back(std::move(hit));
+        }
+        if (out.size() >= kMaxMissingKeyTargets) {
+            break;
+        }
+    }
+    DecodeCache &stored = decodeCacheEntry(stripKeySeparators(keys));
+    stored.missing = out;
+    stored.hasMissing = true;
+    return out;
+}
+
 void PinyinSession::decodeFuzzy(const std::string &variant,
                                 std::unordered_set<std::string> &textSeen,
                                 std::unordered_set<std::string> &keySeen,
@@ -1992,6 +2236,8 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         phraseCount_ = 0;
         recall_.clear();
         recallScore_.clear();
+        // 单键缺失回捞里不进第 3 名的目标，整表排完接最末尾。
+        std::vector<Candidate> missingTail;
         // 这里往下到 rerank() 之前都按新缓冲重建，见 cacheValid_ 的置位。
 
         // 双拼时原始键要还原成音节串再交给 libime；未配置双拼时
@@ -2616,6 +2862,56 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         base_ = cache_;
         rerank();
+        // 单键缺失回捞：漏掉一个键时，目标读音恰好比按键多一个字母
+        // （su'ca → su'cai、qun'ju → quan'ju）。逐位插一个字母再解，
+        // 只收整句分高过原串首条的目标；同一个串只找一次。
+        // 首条落第 3 名，其余接列表末尾，合法切分自己的头部一条不动。
+        if (corrector_ != nullptr && decodeKeys == keys_ &&
+            decodeKeys.size() >= kMinMissingKeyKeys &&
+            decodeKeys.size() <= kMaxRepairableKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !hasSystemAbbrev(abbrevIndex_, keys_) && !results.empty()) {
+            const auto missing =
+                missingKeyTargets(decodeKeys, results[0].score());
+            if (!missing.empty()) {
+                const bool scoresAligned = ranked_.size() == cache_.size();
+                // 已经有学习数据通道（全局目标钩子）时，整批只接末尾，
+                // 一条既有名次都不动；冷启动与探针的会话没有这个钩子，
+                // 首条进第 3 名，用户第一眼能看见。
+                const std::size_t frontCount =
+                    globalTargets_ ? 0 : 1;
+                std::vector<Candidate> fresh;
+                for (const auto &hit : missing) {
+                    if (hit.text.empty() || !seen.insert(hit.text).second) {
+                        continue;
+                    }
+                    fresh.push_back(
+                        Candidate{hit.text, true, utf8CharCount(hit.text) > 1,
+                                  ruleName(CorrectionRule::Insert), keys_, {}});
+                }
+                if (frontCount > 0 && !fresh.empty()) {
+                    // 首条插在第 3 名；第 1、2 条不动。
+                    const std::size_t at = std::min<std::size_t>(
+                        kMissingKeyPosition, cache_.size());
+                    cache_.insert(
+                        cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                        std::move(fresh.front()));
+                    originIndex_.insert(
+                        originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                        kCorrectionItem);
+                    if (scoresAligned) {
+                        RankedIndex score;
+                        score.baseIndex = kCorrectionItem;
+                        ranked_.insert(
+                            ranked_.begin() + static_cast<std::ptrdiff_t>(at),
+                            score);
+                    }
+                }
+                for (std::size_t i = frontCount; i < fresh.size(); ++i) {
+                    missingTail.push_back(std::move(fresh[i]));
+                }
+            }
+        }
         // 学习召回：当前串解不出、但学习表里与它只差一位（多打、漏打、
         // 敲错、相邻换位）的 pattern 学到过目标时，把这些目标补进头部。
         // 本串自己在表里有目标、或是合法全拼时整批落第 5 名，前 4 条不动；
@@ -2834,6 +3130,20 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     ++added;
                 }
             }
+        }
+        // 漏键回捞的其余目标整表排完再接：只加长度，不改任何既有名次。
+        if (!missingTail.empty()) {
+            const bool scoresAligned = ranked_.size() == cache_.size();
+            for (auto &candidate : missingTail) {
+                cache_.push_back(std::move(candidate));
+                originIndex_.push_back(kCorrectionItem);
+                if (scoresAligned) {
+                    RankedIndex score;
+                    score.baseIndex = kCorrectionItem;
+                    ranked_.push_back(score);
+                }
+            }
+            missingTail.clear();
         }
     }
     return cache_;
