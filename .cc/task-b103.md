@@ -83,3 +83,48 @@ closes: no
 
 **第 3 次 Bash 之前先建 `docs/verification/b103.md` 骨架**，**第 8 次 Bash 之前必须改过 `src/`**。
 第 20 分钟前必须贴出「至少 1 条串的名次变了」的前后两行；贴不出就转成判死文档交卷，别再试新想法。
+
+## 第 2 轮说明（判定：第 1 轮未达标，PR #637 已关）
+
+第 1 轮（commit `315045f`，分支 `task/task-b103-1214051304`）的交付**不丢**：实现落在
+`src/core/correction.cpp` 的 `appendCompletionPaths()` + `isSingleKeySlip()`（146 行），
+构建/21 组探针/`--report-diff` 全过（`moved=0`、`moved_out_of_top3=0`、full 与 holdout 无退化），
+验收文档也齐。判废只因为**覆盖面太窄**：
+
+- `savable_top3` 34 → **35**，目标 ≥40，差 5 条；
+- 本单目标类 8 条逐串对照里只有 `tiez → 贴纸` 动了（4 → 1），其余 7 条名次一字不变。
+
+### 审查侧实测的根因（在 `315045f` 上编出来的 `build/huixin-probe`，`XDG_DATA_HOME` 指向空目录）
+
+补全**路径确实生成了**，但它没有把目标词抬进前 3——瓶颈在候选排序，不在切分：
+
+```text
+$ ./build/huixin-probe --segments bejing:200 | grep "bei'jing"
+0   bei'jing      ← 补全路径已经是第 0 条，而 --keys bejing 的「背景」仍排 30
+$ ./build/huixin-probe --segments jianc:200 | grep "jian'ce"
+5   jian'ce       ← 「检测」候选第 6
+$ ./build/huixin-probe --segments jping:60
+0 jiu'ping / 1 jian'ping / 2 jin'ping / 3 jie'ping   (count=4)   ← 「简评」候选第 4
+$ ./build/huixin-probe --segments shru:60
+0 shi'ru / 1 shou'ru / 2 shuo'ru / 3 shan'ru        (count=4)   ← shu'ru 根本不在
+$ ./build/huixin-probe --segments shanc:200 | grep "shang'chuan"
+(absent)                                                        ← 上传要 shang+chuan，两键缺在首音节
+```
+
+`--keys <before>` 实测名次（同一棵树）：`tiez 1`、`jping 4`、`shru 5`、`ydao 5`、`gdong 6`、
+`jianc 6`、`bejing 30`、`shanc` 不在候选表。
+
+### 第 2 轮怎么做（只补覆盖，不重写）
+
+1. **从 `315045f` 出发**：`git show 315045f:src/core/correction.cpp`（或
+   `git checkout 315045f -- src/core/correction.cpp`）取回那 146 行，别从零再写一遍。
+2. 让补全路径**参与候选排序**而不是只进切分表：目标词的整串解码分/语言模型分要能压过同键的
+   「整串近似重排」读法（`jiu'ping`、`shi'ru` 这类），否则路径排第 0 也没用。
+   只许改 `src/core/correction.cpp`，**不许**顺手动 `pinyin_core.cpp` 的拼接顺序或名额常量。
+3. 明确规定不做的：`shanc → 上传` 这类「一个音节缺两键、另一音节完整」的串**排除**（实测补全表里没有
+   `shang'chuan`，属另一类）；换位类、首键缺失类照旧不动。
+4. 验收写死：`savable_top3` **≥40**，并且下列 5 条逐串目标至少 **3 条**进前 3：
+   `jping → 简评`、`shru → 输入`、`ydao → 引导`、`gdong → 滚动`、`jianc → 检测`；
+   `bejing → 背景`（30 → 前 10 即算这一条达标，不必强求前 3）。文档逐条贴改前/改后 `rank=`。
+5. 节奏：第 3 次 Bash 之前先把第 4 条那张逐串表填上「改前」两列；第 10 分钟前必须看到至少 1 条新串动；
+   第 25 分钟前没到 ≥37 就转判死文档交卷，把「卡在哪一条、为什么」写清，别再换新想法。
