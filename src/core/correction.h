@@ -58,6 +58,10 @@ public:
     /// 学习证据；有时目标已经在表里，召回只是猜测，不该越过它。
     bool hasLearnedTargets(std::string_view keys) const;
 
+    /// 这个 pattern 自己在权重表里学到的目标文本，按权重降序、按文本去重。
+    /// 只读内存；pattern 不必是合法拼音。
+    std::vector<std::string> learnedTargetsFor(std::string_view keys) const;
+
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
     /// 最多 limit 条。合法串返回空。
