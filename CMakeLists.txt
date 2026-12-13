@@ -51,6 +51,8 @@ add_library(huixin_core STATIC
   src/core/global_learner.cpp
   src/core/global_learner.h
   src/core/key.h
+  src/core/money.cpp
+  src/core/money.h
   src/core/phrase_table.cpp
   src/core/phrase_table.h
   src/core/pinyin_core.cpp
@@ -164,6 +166,20 @@ target_compile_definitions(huixin-mixed-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-mixed-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 数字金额大写探针：逐行断言换算口径与边界，纯标准库。
+add_executable(huixin-money-probe tools/money_probe.cpp)
+target_link_libraries(huixin-money-probe PRIVATE huixin_core)
+target_compile_options(huixin-money-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-money-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 金额通道按键行为：起真实 Engine，验失败不进、退格、Esc 与组句不抢数字。
+add_executable(huixin-money-key-probe tools/money_key_probe.cpp)
+target_link_libraries(huixin-money-key-probe PRIVATE huixin huixin_host)
+target_compile_options(huixin-money-key-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-money-key-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 会话学习验收工具：--trace / --cases，虚拟时钟由脚本推进。
 add_executable(huixin-session-probe tools/session_probe.cpp)

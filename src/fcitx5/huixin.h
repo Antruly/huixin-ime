@@ -94,6 +94,14 @@ public:
     /// 10 s 超时的定时器，备用模式时挂着，退回时放开。
     std::unique_ptr<fcitx::EventSourceTime> smartTimer;
 
+    // ---- 数字金额大写通道 ----
+    /// 空缓冲时收下的数字与小数点，最长 20 字符。
+    std::string moneyKeys;
+    /// 候选窗里挂的是金额大写那一条；数字键归选候选。
+    bool moneyActive = false;
+    /// 本通道的候选文本；上屏时直接取它，不走拼音会话。
+    std::string moneyText;
+
     // ---- 全局学习用的会话边界 ----
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;
@@ -127,6 +135,9 @@ public:
     void commitCandidate(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
 
+    /// 金额大写候选被选中：上屏大写文本，清空数字缓冲。
+    void commitMoney(fcitx::InputContext *inputContext, State *state);
+
     /// 点选联想候选：追加到刚才上屏的文本后面，继续链式联想。
     void commitAssoc(fcitx::InputContext *inputContext, State *state,
                      std::size_t index);
@@ -138,6 +149,9 @@ public:
 
 private:
     void updateUI(fcitx::InputContext *inputContext);
+
+    /// 收掉金额通道：缓冲里的数字原样交给应用，候选窗收起。
+    void flushMoneyRaw(fcitx::InputContext *inputContext, State *state);
 
     /// 备用集的只读数据源。按键路径只查内存，空钩子表示来源关闭。
     void configureSmart(State *state, bool allowed);
