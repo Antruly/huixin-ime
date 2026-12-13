@@ -410,6 +410,11 @@ private:
     /// 上下文预测：简拼串按上文补出候选，只认声母对得上的词。
     void injectContext(const std::string &decodeKeys,
                        std::unordered_set<std::string> &seen) const;
+    /// 单键缺失回捞：合法全拼或末尾差半音节的串，逐位插一个字母再解。
+    /// 只收整句分高过 topScore 的插入串，串内按解码器顺序取前几条。
+    /// 同一个串只找一次，结果进会话解码缓存。
+    std::vector<DecodedSentence> missingKeyTargets(const std::string &keys,
+                                                   double topScore) const;
     /// 解析类召回：严格切分不过的串，按音节补成合法串再解一遍。
     /// 一般接在列表末尾；collect=true 时只收进 recall_，由调用方按句子分
     /// 与原串候选并在一起落位。
@@ -428,9 +433,13 @@ private:
         std::vector<DecodedSentence> wide;
         /// 当前 wide 是按多深的 n-best 解的；换深度要重解。
         std::size_t wideNBest = 0;
+        /// 单键缺失回捞的目标：插入串按首条句子分降序，串内保持解码器顺序。
+        /// 只留首条分高过原串首条的串。
+        std::vector<DecodedSentence> missing;
         bool hasDecoded = false;
         bool hasSegments = false;
         bool hasWide = false;
+        bool hasMissing = false;
     };
     /// 缓存容量。超了整体清空，不做逐条淘汰。
     static constexpr std::size_t kDecodeCacheCap = 32;
