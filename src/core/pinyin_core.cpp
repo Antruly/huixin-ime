@@ -299,6 +299,16 @@ constexpr std::size_t kMaxAbbrevKeys = 6;
 /// 前置每键最多 1 条，名额由 AbbrevForm::promote 显式标记，单独算。
 constexpr std::size_t kMaxLearnedAbbrevSupplements = 8;
 
+/// 学习召回每键最多补几个目标：与「学过目标」补齐同一档，只补头部一小段。
+constexpr std::size_t kMaxLearnedNearTargets = 3;
+/// 学习召回落位：接在第 4 条之后。召回是猜测，原串头部与前三名一条不动，
+/// 第 5 名起才让位。
+constexpr std::size_t kLearnedNearInsertPosition = 4;
+/// 学习召回的键串下限：与容错切分同一档（kMinSegmentKeys）。
+/// 三键以内的串本身歧义太大——`yig` 这种一字一音的缩写读法已成表，
+/// 再按一位邻域补学习目标只会把原有整表挤乱。
+constexpr std::size_t kMinLearnedNearKeys = kMinSegmentKeys;
+
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
 
@@ -2606,6 +2616,86 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         }
         base_ = cache_;
         rerank();
+        // 学习召回：当前串解不出、但学习表里与它只差一位（多打、漏打、
+        // 敲错、相邻换位）的 pattern 学到过目标时，把这些目标补在第 5 名，
+        // 与重排后的列表同序落位。只查内存，不动前 4 条与已有候选的名次。
+        // 键太短（少于 kMinSegmentKeys）或简拼表已给出整表时不补：这两类
+        // 串的读法本来就宽，再按一位邻域补目标只会挤乱已有候选。
+        // 原串自己在权重表里的目标已经出现在解码表里时也不补：学习通道
+        // 已经把它带来，邻域再补只会把已有候选挤下去。
+        if (corrector_ && decodeKeys.size() >= kMinLearnedNearKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !hasSystemAbbrev(abbrevIndex_, keys_)) {
+            const auto exact = corrector_->learnedTargetsExact(keys_);
+            const bool exactServed =
+                std::any_of(exact.begin(), exact.end(),
+                            [this](const std::string &target) {
+                                return std::any_of(
+                                    cache_.begin(), cache_.end(),
+                                    [&target](const Candidate &existing) {
+                                        return existing.text == target;
+                                    });
+                            });
+            if (!exactServed) {
+                std::vector<Candidate> learnedNear;
+                std::vector<std::size_t> learnedNearOrigin;
+                std::vector<RankedIndex> learnedNearScores;
+                for (const auto &target :
+                     corrector_->learnedTargetsNear(decodeKeys,
+                                                    kMaxLearnedNearTargets)) {
+                    if (target.empty() ||
+                        std::any_of(cache_.begin(), cache_.end(),
+                                    [&target](const Candidate &existing) {
+                                        return existing.text == target;
+                                    })) {
+                        continue;
+                    }
+                    learnedNear.push_back(
+                        Candidate{target, false, false, "", keys_, {}});
+                    learnedNearOrigin.push_back(kCorrectionItem);
+                    // 占位分与简拼补档同一写法：不参与打分，只保持同序同长。
+                    RankedIndex score;
+                    score.baseIndex = kCorrectionItem;
+                    learnedNearScores.push_back(score);
+                }
+                if (!learnedNear.empty()) {
+                    // 学习关着时 rerank() 没跑，ranked_ 是空表；这时只补候选，
+                    // 不补得分占位，保持「ranked_ 要么为空、要么与列表同序同长」。
+                    const bool scoresAligned = ranked_.size() == cache_.size();
+                    // 换名额：只顶掉第 5 名起、来自容错切分的碎片。学过的目标
+                    // 原本就可能藏在这些碎片后面；真的词条一条不动，列表长度
+                    // 也不变——插入会让后段整体后移一位，目标之外的行也会变差。
+                    // 与换位补读同一写法。
+                    std::size_t placed = 0;
+                    for (std::size_t at = kLearnedNearInsertPosition;
+                         at < cache_.size() && placed < learnedNear.size();
+                         ++at) {
+                        if (cache_[at].rule !=
+                            ruleName(CorrectionRule::Segment)) {
+                            continue;
+                        }
+                        // 换上去的文本进 seen，后面追加的切分 / 简拼补档
+                        // 按它去重，不会再补一条同名的。
+                        seen.insert(learnedNear[placed].text);
+                        cache_[at] = std::move(learnedNear[placed]);
+                        originIndex_[at] = learnedNearOrigin[placed];
+                        if (scoresAligned) {
+                            ranked_[at] = learnedNearScores[placed];
+                        }
+                        ++placed;
+                    }
+                    // 碎片不够时接在末尾，不进前段名次。
+                    for (; placed < learnedNear.size(); ++placed) {
+                        seen.insert(learnedNear[placed].text);
+                        cache_.push_back(std::move(learnedNear[placed]));
+                        originIndex_.push_back(learnedNearOrigin[placed]);
+                        if (scoresAligned) {
+                            ranked_.push_back(learnedNearScores[placed]);
+                        }
+                    }
+                }
+            }
+        }
         cacheValid_ = true;
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。
