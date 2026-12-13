@@ -21,7 +21,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
+
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -2697,6 +2697,14 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 frontOrigin.push_back(kCorrectionItem);
             }
         }
+        if (std::getenv("HX_TRACE") != nullptr) {
+            std::fprintf(stderr, "FRONT %s n=%zu originBegin=%zu\n",
+                         decodeKeys.c_str(), front.size(), originBegin);
+            for (const auto &c : front) {
+                std::fprintf(stderr, "  front- %s rule=%s\n", c.text.c_str(),
+                             c.rule.c_str());
+            }
+        }
         if (!front.empty()) {
             // 原串首条占第 1，召回条目排第 2 名起：碎片原样解码的首条
             // 常常就是逐字拼出来的那串，先让召回占住第 2、3 名。
@@ -3083,6 +3091,14 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
+        if (std::getenv("HX_TRACE") != nullptr) {
+            std::fprintf(stderr, "FINAL %s\n", decodeKeys.c_str());
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                std::fprintf(stderr, "  %zu %s rule=%s origin=%zu\n", i,
+                             cache_[i].text.c_str(), cache_[i].rule.c_str(),
+                             originIndex_[i]);
+            }
+        }
         cacheValid_ = true;
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。
@@ -3304,6 +3320,20 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
                      [](const std::vector<Hit> &a, const std::vector<Hit> &b) {
                          return a.front().score > b.front().score;
                      });
+    if (std::getenv("HX_TRACE") != nullptr) {
+        std::fprintf(stderr, "TRACE seg %s variants=%zu cache=%zu\n",
+                     decodeKeys.c_str(), perVariant.size(), cache_.size());
+        for (const auto &hits : perVariant) {
+            std::fprintf(stderr, "  top=%.4f first=%s\n",
+                         hits.empty() ? 0.0 : hits.front().score,
+                         hits.empty() ? "" : hits.front().candidate.text.c_str());
+            for (const auto &h : hits) {
+                std::fprintf(stderr, "    - %s (%.4f) src=%s\n",
+                             h.candidate.text.c_str(), h.score,
+                             h.candidate.source.c_str());
+            }
+        }
+    }
     const std::size_t limit =
         collect ? kMaxRecallCandidates : kMaxSegmentCandidates;
     std::vector<Candidate> kept;
@@ -3810,7 +3840,8 @@ bool PinyinSession::decodesTarget(std::string_view target) const {
         }
     }
     // 容错切分补出来的串与候选列表同一口径。
-    if (corrector_ && !Corrector::isValidPinyin(keys_)) {
+    if (corrector_ && !Corrector::isValidPinyin(keys_) &&
+        std::getenv("HX_NO_SEG") == nullptr) {
         for (const auto &variant : corrector_->segments(keys_, kMaxSegmentVariants)) {
             if (decodeHas(variant.keys)) {
                 return true;
