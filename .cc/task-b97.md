@@ -1,0 +1,96 @@
+# 任务：纠正召回缺口 located 42 → ≥46（b97，Refs #496）
+
+closes: no
+
+约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节与 `.cc/TEMPLATE.md`。
+
+## 背景
+
+#496 自 b77 起一直停在 `target_missing` 这一桶：串能解出候选表，只是目标文本不在表里。
+b79 §2 已把这 99 条归因分完桶，95 条落在 `user_only`——目标在学习权重表里，但敲错的串解不出来。
+b94 那条任务单因验收文档全是占位被判废，b96（PR #603）只修了换位末尾补全的门。
+本单只挑**一个**通用成因改一处召回，把 `located` 从 42 推到 ≥46，并按 issue 判据留全部原始输出。
+
+## 已核实事实
+
+以下在 `origin/main` = `339dd3a`、`VERSION` = `0.3.9`、本机 28 核、loadavg 1.5–2.2 上实测，
+`./build/` 为本轮构建产物。
+
+- 现状汇总（`./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl`）：
+  ```text
+  retype_audit total=189 truncated=46 extended=8 typo=17 redo=118
+  retype_audit_savable audited=143 savable=42 savable_top3=18
+  retype_unlocated audited=143 located=42 invalid_keys=3 empty_decode=0 target_missing=98 other=0
+  ```
+- `docs/verification/b79.md` §2 桶计数：`user_only=95`、`dict_present=0`、`outside=4`，相加 99；
+  99 条 `before` 串本身一条都解不出目标，差的是「敲错的串 → 学过的串」这一段召回。
+- 红基线（`./build/huixin-probe --keys <before>` 前三条，照抄，跑过再贴）：
+  ```text
+  --keys yguai : 0 妖怪 rule=-  1 与该 rule=swap  2 雨盖 rule=swap      # 应该 不在表内
+  --keys ygai  : 0 应该 rule=-                                        # 目标在 keys 下名次 0
+  --keys tub   : 0 图表 rule=-  1 图标 rule=-    2 突变 rule=-        # 图片 不在表内
+  --keys hufi  : 0 hufi rule=mixed  1 会 rule=segment  2 胡斐 rule=segment   # 回复 不在表内
+  --keys shanc : 0 擅长 rule=-  1 傻妞擦 rule=segment  2 傻女 rule=segment    # 上传 不在表内
+  --keys ranm  : 0 燃煤 rule=-  1 冉闵 rule=-    2 髯毛 rule=-        # 让 不在表内
+  ```
+  `ranm` 的 `before` 是 b79 第 95 行那一条；**别拿 `rang` 当红基线**——`--keys rang` 首条就是 `让 rule=- correction=false`。
+- 现有纠正通道实测：`--keys vim` 首条 `vim rule=mixed`，其后是 `rule=neighbor`（`bim`/`cim`/…），
+  没有 `rule=delete`；`--keys github` 首条 `github rule=mixed`，第 2 条 `个ithub rule=-`。
+  规则名见 `src/core/correction.cpp` 的 `ruleName()`（typo/swap/delete/insert/neighbor/segment），
+  但 delete/insert 在上面这些串上都没触发——先查清为什么，不要另写一套。
+- perf 基线（`./build/huixin-perf-probe --log ~/.local/share/qingjian/records/input-log.jsonl --repeat 3`）：
+  ```text
+  round=1/3 p50=0.87ms p95=5.87ms p99=9.35ms
+  round=2/3 p50=0.97ms p95=6.82ms p99=11.14ms
+  round=3/3 p50=0.89ms p95=6.06ms p99=9.76ms
+  keys=11014 samples=11014 worst_p99=11.14ms worst_round=2/3 gate_ms=8.00 rounds_over=3 gate=0
+  ```
+  即 `origin/main` 自己就超线。判定线不放宽，但要知道基线在这台机上。
+
+## 要做
+
+1. 先建 `docs/verification/b97.md` 骨架（含 §3 原始输出空节），把上面三行汇总与红基线**照抄实测输出**贴进 §1/§2。
+2. 从 98 条里挑**一个**通用成因落地，只改 `src/core/` 的通用判定，不许按具体键串/汉字/词加特判；
+   候选方向（按实测选一个）：
+   - 多打一位 / 相邻换位后末尾半个音节这类读法在 `user_only` 上没被受理；
+   - 目标在 `keys` 的候选表里有权重、而 `before` 解不出时，纠正候选没被召回。
+3. 改完重跑同一条命令，`located ≥46`，新落位条目里 ≥1 条 `rank<=4`。
+
+## 不许
+
+- 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
+- 不改 `tools/replay.cpp` 里 `--retype-audit` / `--retype-unlocated` 的口径与输出格式；
+  不改 `tests/` 既有期望、`.github/`、`build/m9-weights/`；不动 UI 与学习链路持久化格式。
+- 不按 `after` 反查日志凑名次；不用仓库外一次性脚本、不用 `/tmp` python 分析日志；
+  判因只用 `./build/huixin-probe`、`./build/huixin-replay`。
+- 不顺手改别的模块；文档、注释、提交信息里不出现任何代理/IDE 工具名。
+
+## 判据（绝对条数）
+
+| 判据 | 门槛 |
+| --- | --- |
+| `located` | 42 → ≥46（`--retype-unlocated` 汇总行；issue 口径是 `located ≥ located0 + 4`） |
+| 新落位条目进前 5 | ≥1 条（`rank<=4`） |
+| full `full_rank==0` | 不比改动前少（两份 `--report` 用 `--report-diff` 逐行比） |
+| holdout `a_top1/b_top1` | 不比改动前少，`moved_out_of_top3=0` |
+| 探针 | session 38/38、key 22/22、split 13/13、xrep 7/7、mixed 14/14 条数不减 |
+| `avg_rank` | 不比改动前高 |
+| `p99` | `--repeat 3` 最差一轮 ≤ 8.00 ms：贴三轮原始行 + 同窗口 `origin/main` 对照行。达不到就照实写「不达标」并给两侧数字与 `loadavg`，判定线不放宽，也不许写「未验证」了事 |
+| VERSION | 开工时现读 `cat VERSION`，第三位 +1（不要抄本单写的数） |
+| 构建 | `./scripts/build.sh` 退出 0；`./scripts/build.sh --deb` 出包并通过 `scripts/check-deb.sh` |
+
+## 交付物
+
+- `docs/verification/b97.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节）：
+  改动前后两行 `retype_unlocated` 汇总、`--retype-audit` 汇总、两条 `--report` 的 `--report-diff` 逐行、
+  五项探针汇总、`--keys` 改动前后前 3 条、perf 三轮原始行 + 同窗口 `main` 对照与 `loadavg`、
+  `./scripts/build.sh` 末尾 8 行、`--deb` 产物名与 `check-deb.sh` 汇总、`check-core-purity.sh` 行；
+- `## 4. 结论` 逐条核对上表，达不到的写达不到；
+- `VERSION` 第三位 +1；PR 正文 `Refs #496`（不带关闭关键字）。
+
+**不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
+
+## 预算
+
+最多 90 轮，构建最多 8 次。第 3 次 Bash 之前先建 `docs/verification/b97.md` 骨架，
+第 10 次工具调用之前必须有 `src/core/` 的可编译改动落地；预算用完没做完就停，把现状写进文档，不硬撑。
