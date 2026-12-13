@@ -146,6 +146,16 @@ constexpr std::size_t kCodaCandidates = 1;
 constexpr double kCodaLead = 2.0;
 constexpr double kCodaLeadSingle = 3.5;
 
+/// 冷启动换位补读：原串首条读音比按键多几个字母才值得试换位。
+/// 多 2 个（`jiek` 的「接口 jie'kou」）说明首条是被逼着凑出来的，
+/// 换位读法 `jike` 才是本意；只多 1 个的不动，那更像同音的短读法。
+constexpr std::size_t kSwapMinExcess = 2;
+/// 每个换位读法取几条候选，最多试几个读法。只补读法，不改原串候选。
+constexpr std::size_t kSwapPerReading = 4;
+constexpr std::size_t kSwapMaxReadings = 2;
+/// 换位补读最多顶掉几条碎片候选。
+constexpr std::size_t kSwapMaxPlaced = 4;
+
 /// 串尾漏 g 的补全：`n` 后接辅音（`g` 除外）只能是 `ng`，所以每个这样的
 /// `n` 后面补一个 `g`；串末的 `n` 同样按漏 `g` 补（前一位已经是 `g` 的不补）。
 /// 这不是纠错，是漏键补全。
@@ -176,12 +186,11 @@ bool hasCodaGap(std::string_view keys) {
     return false;
 }
 
-/// 原串首条是否把按键用完还差一截：候选的完整读音比用户敲的字母多，
-/// 说明这一条是被逼着凑出来的（`din` 的「地暖 di'nuan」只敲了 din）。
-/// 这种情形补出来的 g 才是漏键；原串读音与按键等长的（`zhenshu`、
-/// `bin`）不算漏，只看分数是否明显领先。
-bool topPartiallyConsumes(const libime::SentenceResult &result,
-                          std::string_view keys) {
+/// 首条候选的完整读音比用户敲的字母多几个。多出来的部分是解码器
+/// 为了凑出整句硬补的，差值越大越不可信。`din` 的「地暖 di'nuan」多 3 个，
+/// 合法串 `haiy` 的「还有 hai'you」多 3 个。
+std::size_t topSpellExcess(const libime::SentenceResult &result,
+                           std::string_view keys) {
     std::size_t typed = 0;
     for (const char c : keys) {
         if (c >= 'a' && c <= 'z') {
@@ -203,7 +212,16 @@ bool topPartiallyConsumes(const libime::SentenceResult &result,
             }
         }
     }
-    return spelled > typed;
+    return spelled > typed ? spelled - typed : 0;
+}
+
+/// 原串首条是否把按键用完还差一截：候选的完整读音比用户敲的字母多，
+/// 说明这一条是被逼着凑出来的（`din` 的「地暖 di'nuan」只敲了 din）。
+/// 这种情形补出来的 g 才是漏键；原串读音与按键等长的（`zhenshu`、
+/// `bin`）不算漏，只看分数是否明显领先。
+bool topPartiallyConsumes(const libime::SentenceResult &result,
+                          std::string_view keys) {
+    return topSpellExcess(result, keys) > 0;
 }
 
 /// 在原串的每个该补的 n 后插入 g。调用前先用 hasCodaGap 确认。
@@ -2040,6 +2058,48 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 原始串候选接在后面，按文本去重。
         const auto &results = context_->candidates();
+        // 冷启动换位补读：整个键串只差相邻两位的顺序（jiek→jike、
+        // jdie→jide、laingji→liangji），换位后正好整串切得成音节。
+        // 只认两种触发：原串不是合法全拼、且首条读音比按键多两个字母以上
+        // （接口 jie'kou 之于 jiek）；或合法全拼但首条带着裸鼻音音节
+        // （laingji 被切成 lai+ng+ji）。原串首条仍是第 1 条。
+        std::vector<std::string> swapReadings;
+        if (!ranker_.hasGlobalLookup() && !results.empty() &&
+            decodeKeys.size() >= kMinSegmentKeys &&
+            decodeKeys.size() <= kMaxRepairableKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !hasSystemAbbrev(abbrevIndex_, keys_)) {
+            bool swapWorth = false;
+            if (!Corrector::isValidPinyin(decodeKeys)) {
+                swapWorth =
+                    topSpellExcess(results[0], decodeKeys) >= kSwapMinExcess;
+            } else {
+                for (const auto &syllable :
+                     splitPinyin(context_->candidateFullPinyin(0))) {
+                    if (syllable == "ng") {
+                        swapWorth = true;
+                        break;
+                    }
+                }
+            }
+            if (swapWorth) {
+                for (std::size_t i = 0;
+                     i + 1 < decodeKeys.size() &&
+                     swapReadings.size() < kSwapMaxReadings;
+                     ++i) {
+                    std::string swapped = decodeKeys;
+                    std::swap(swapped[i], swapped[i + 1]);
+                    if (swapped == decodeKeys ||
+                        !Corrector::isValidPinyin(swapped)) {
+                        continue;
+                    }
+                    if (std::find(swapReadings.begin(), swapReadings.end(),
+                                  swapped) == swapReadings.end()) {
+                        swapReadings.push_back(std::move(swapped));
+                    }
+                }
+            }
+        }
         // 规则修正只是猜测。原串自己的解码离修正结果不远时，按简拼处理，
         // 不拿修正候选把它挤下去；敲错表命中的显式修复不受此限。
         const bool explicitTypo =
@@ -2316,6 +2376,61 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             originIndex_.insert(
                 originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
                 frontOrigin.begin(), frontOrigin.end());
+        }
+        // 换位补读落位：换位读法的候选只顶掉原串里的解码碎片。
+        if (!swapReadings.empty()) {
+            // 换位读法按自己的首条整句分排序：分高的读法先占名额。
+            // 同一个键串常常能互换出好几条，越像整句的越可能是本意。
+            struct SwapBlock {
+                std::vector<Candidate> candidates;
+                double top = 0.0;
+            };
+            std::vector<SwapBlock> blocks;
+            blocks.reserve(swapReadings.size());
+            for (const auto &reading : swapReadings) {
+                SwapBlock block;
+                decodeInto(reading, true, ruleName(CorrectionRule::Swap),
+                           block.candidates, &block.top, true, nullptr,
+                           kSwapPerReading);
+                blocks.push_back(std::move(block));
+            }
+            std::stable_sort(blocks.begin(), blocks.end(),
+                             [](const SwapBlock &a, const SwapBlock &b) {
+                                 return a.top > b.top;
+                             });
+            std::vector<Candidate> fresh;
+            for (auto &block : blocks) {
+                for (auto &candidate : block.candidates) {
+                    // 换位串是合法全拼，解出的读法能正常吃完它；空文本
+                    // 与重复的跳过。
+                    if (candidate.text.empty() ||
+                        !seen.insert(candidate.text).second) {
+                        continue;
+                    }
+                    fresh.push_back(std::move(candidate));
+                }
+            }
+            // 换名额：只顶掉原串第 2 条起的解码碎片，列表长度不变，
+            // 已有候选的名次也不变。碎片指：
+            //   1. 容错切分造出来的串（jiek 的「饥饿可」）；
+            //   2. 合法串首条带裸鼻音音节时的逐字碎片（laingji 的「来」）。
+            // 原串首条与真正的词条一条不动。
+            const bool ngTop = Corrector::isValidPinyin(decodeKeys);
+            std::size_t placed = 0;
+            for (std::size_t at = cache_.empty() ? 0 : 1;
+                 at < cache_.size() && placed < fresh.size() &&
+                 placed < kSwapMaxPlaced;
+                 ++at) {
+                const bool fragment =
+                    ngTop ||
+                    cache_[at].rule == ruleName(CorrectionRule::Segment);
+                if (!fragment) {
+                    continue;
+                }
+                cache_[at] = std::move(fresh[placed]);
+                originIndex_[at] = kCorrectionItem;
+                ++placed;
+            }
         }
         // 简拼学习词形前置：该键下来源档最高的学习目标，候选表原本
         // 没有它就补进解码段最前。落位在 rerank() 之前：重打置顶、
