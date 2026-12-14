@@ -21,7 +21,7 @@ b105-r2（PR #654，`70cb4a2`）已把 `savable_top3` 从 38 抬到 40。issue 6
 
 ## 已核实事实
 
-审查侧在 `origin/main = 0977d0e`（`VERSION` 0.3.20）用冻结数据根实测
+审查侧在 `origin/main = 0977d0e`（`VERSION` 0.3.19）用冻结数据根实测
 （`weights.tsv` sha256 `82dd9e9b…a899`，`input-log.jsonl` sha256 `a4850070…3104`，
 `XDG_DATA_HOME` 与 `--weights-dir` 均指该拷贝）：
 
@@ -29,6 +29,11 @@ b105-r2（PR #654，`70cb4a2`）已把 `savable_top3` 从 38 抬到 40。issue 6
 retype_audit total=189 truncated=46 extended=8 typo=17 redo=118
 retype_audit_savable audited=143 savable=61 savable_top3=40
 ```
+
+以上是写单时（`0977d0e`）的数字。开工时若 `origin/main` 已经前进
+（比如 b106-r2 先合入），**改前基线换成任务分支起点那次提交**，按同一冻结口径先重量一遍，
+两侧 sha 与两段原始输出都写进 §3.1；门槛里的 `savable=61`、`audited=143`、四桶计数
+以你实测的改前值为准，与上面不同就先把差异写进 §4，再改代码。
 
 两条插入类的 `--keys`（同一冻结数据根，名次 0 起算）：
 
@@ -48,7 +53,7 @@ zhenyi    0 真意  1 真义  2 珍惜  3 珍异  4 争议  correction=true  rul
 2. 只改一处入口，让「音节内少一个字母」的插入候选落到 `rank <= 2`。
    不许按串特判：代码里不出现 `henxiang`、`zhenyi` 字面量，不加串表。
 3. 每改一处就复跑这两条 `--keys`，把原始输出贴进 §3.2，再决定下一步；不许一次改五处再量。
-4. 冻结口径跑改前（`0977d0e` 的构建）与改后的 `--retype-audit`，两段原始输出进 §3.1；
+4. 冻结口径跑改前（任务分支起点的构建）与改后的 `--retype-audit`，两段原始输出进 §3.1；
    full 与 `--holdout 0.2` 的 `--report-diff` 计数进 §3.3；21 组既有探针逐项进 §3.4；
    `./scripts/build.sh` 与 `./scripts/build.sh --deb` 末尾进 §3.5。
 
@@ -57,10 +62,10 @@ zhenyi    0 真意  1 真义  2 珍惜  3 珍异  4 争议  correction=true  rul
 - `savable_top3 >= 42`；`savable = 61`、`audited = 143` 不减，四桶
   （`truncated=46`、`extended=8`、`typo=17`、`redo=118`）不变；
 - `henxiang`、`zhenyi` 都进前 3（`rank <= 2`）；
-- full 与 holdout 两侧 `moved_out_of_top3=0`；`duoguimk`、`quge` 名次与 `0977d0e` 相同；
+- full 与 holdout 两侧 `moved_out_of_top3=0`；`duoguimk`、`quge` 名次与改前基线相同；
 - 已变好的一条都不许退：`ydao` 1、`jping` 1、`shru` 2、`shanc` 2、`yixiea` 2、
   `gdong` 4、`lduang` 4、`xxibidui` 4、`shji` 16；
-- 21 组既有探针 `total/pass` 与 `0977d0e` 逐项相同；
+- 21 组既有探针 `total/pass` 与改前基线逐项相同；
 - `VERSION` 开工先 `cat VERSION` 现读，只动第三位。
 
 不达标就照实写进 §4 说明卡在哪条，不许改阈值、不许换数据根、不许只挑好看的子集。
