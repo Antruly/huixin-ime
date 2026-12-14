@@ -12,15 +12,25 @@ b109 只做第一阶段（2 条进前 3，≥51），本单是第二阶段：把
 
 ## 已核实事实
 
-本轮在 `origin/main = b08e8f4`（`VERSION` 0.3.25）的干净 worktree 上实测，命令原样可跑：
+本轮在 `origin/main = b08e8f4`（`VERSION` 0.3.25）上实测，命令原样可跑。冻结根开工时重建，
+`sha256` 对不上就不是同一份数据，别拿它当基线（`R` 别放在会被清理的会话缓存目录）：
 
 ```bash
-R=~/.hermes/cache/scratch/hx-frozen-647          # huixin/learning/{weights,ngram}.tsv
+R=/tmp/hx-frozen-b110
+mkdir -p $R/huixin/learning
+cp ~/dev/huixin-ime/build/m9-weights/learning/{weights,ngram}.tsv $R/huixin/learning/
+sha256sum $R/huixin/learning/*.tsv
+# 4029eeb513c371914273380db5308009462502530927e3740f23f51cee3321c6  ngram.tsv
+# 98eeffd172214aa510e62878f1507d6b3746b3881e18c76f410f7f7101ceaa88  weights.tsv
+
 XDG_DATA_HOME=$R ./build/huixin-replay --log ~/.local/share/qingjian/records/input-log.jsonl \
     --retype-audit --weights-dir $R
 # 尾两行实测（2026-12-14 17:12）：retype_audit total=189 truncated=46 extended=8 typo=17 redo=118
 #                                retype_audit_savable audited=143 savable=65 savable_top3=49
 ```
+
+不设 `XDG_DATA_HOME` 就是读 `~/.local/share/huixin` 的现网学习数据，名次会变（`gdong` 下 `滚动`
+会跑到第 3），那种结果不能当基线。
 
 七条目标现状（同一命令的 `retype` 行，`rank` 是行尾最后一列）：
 
@@ -34,26 +44,36 @@ retype	bucket=extended	before=jianc	after=jiance	of=328	keys=jiance	text=检测	
 retype	bucket=redo	before=kaifjiad	after=kaifa	of=865	keys=kaifa	text=开发	rank=8
 ```
 
-`huixin-probe --keys` 的原始前七条（`rule=` 是来源通道，与审计的 `rank` 口径不同，
-**别拿 probe 名次去对审计 rank**）：
+`huixin-probe --keys` 的原始前六条（`XDG_DATA_HOME=$R`，不挂全局钩子；`rule=` 是来源通道，
+与审计的 `rank` 口径不同，**别拿 probe 名次去对审计 rank**，但本块里 `滚动`/`优先级`/`智能` 的
+位次与审计 `rank=5` 是对得上的）：
 
 ```text
 -- gdong
 0	广东	correction=false	rule=-	source=gdong
 1	股东	correction=false	rule=-	source=gdong
-2	滚动	correction=false	rule=-	source=gdong
-3	主动	correction=false	rule=-	source=gdong
+2	主动	correction=false	rule=-	source=gdong
+3	感动	correction=false	rule=-	source=gdong
+4	自动	correction=false	rule=-	source=gdong
+5	滚动	correction=false	rule=-	source=gdong
 -- yxji
 0	游戏机	correction=true	rule=-	source=yxji
 1	业绩	correction=true	rule=segment	source=yxji
 2	袭击	correction=true	rule=segment	source=yxji
+3	续集	correction=true	rule=segment	source=yxji
 4	也相继	correction=true	rule=-	source=yxji
 5	优先级	correction=true	rule=-	source=yxji
 -- zieng
 0	自鞥	correction=false	rule=-	source=zieng
 1	自	correction=false	rule=-	source=zieng
 2	整	correction=false	rule=-	source=zieng
+3	字	correction=false	rule=-	source=zieng
+4	子	correction=false	rule=-	source=zieng
+5	智能	correction=false	rule=-	source=zieng
 ```
+
+会话里全局权重钩子恒挂，挂上 `--global-lookup` 又是另一套名次：`gdong` 第 5 位会多出字面 `gdong`，
+`滚动` 退到第 6。落位改动要在两种条件下都进前 3，只在无钩子条件下成立不算（g107 就栽在这）。
 
 - 补全入口在 `src/core/pinyin_core.cpp` 的 `completesTruncatedSyllable` 两档门
   （b08e8f4 上在 `2092-2093`，以开工 `grep -n` 现查为准）：
@@ -75,7 +95,8 @@ retype	bucket=redo	before=kaifjiad	after=kaifa	of=865	keys=kaifa	text=开发	ran
    用 `huixin-probe --keys` 的原始输出，不许只写结论；b109 已判清的部分可引用它的
    `docs/verification/b109.md`，别重跑定位。
 2. 只挑**一类**与具体键串无关的改动（例如「首音节缺韵尾但余下按键正好拼成合法音节时也补一个字母」），
-   让开工时仍未进前 3 的那几条里至少 2 条进前 3（审计 `rank ≤2`），
+   让开工时仍未进前 3 的那几条里至少 2 条进前 3（审计 `rank ≤2`，且 `--keys` 在默认与
+   `--global-lookup` 两种条件下都要在前 3），
    交付要求 `savable_top3 ≥ max(53, 开工实测 + 2)`。不许写 `if (keys == "gdong")` 一类分支。
 3. 硬约束逐条自测并写进文档：`savable` 65 不减；开工时 `rank ≤3` 的条目逐行不掉出
    （贴当轮条数）；`--mode full` 与 `--holdout 0.2` 的 `--report-diff` 都是
@@ -94,7 +115,8 @@ retype	bucket=redo	before=kaifjiad	after=kaifa	of=865	keys=kaifa	text=开发	ran
 - `src/` 里那一处改动（+ `VERSION` 第三位 +1，开工 `cat VERSION` 现读）。
 - `docs/verification/b110.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节）：
   - 改前/改后各一次 `--retype-audit` 的尾两行 + 七条 `retype` 行；
-  - 改后 `--keys` 前六条（两条被推进前 3 的串 + `duoguimk`/`quge` 对照）；
+  - 改后 `--keys` 前六条（两条被推进前 3 的串 + `duoguimk`/`quge` 对照）；推进的那两条要
+    默认与 `--global-lookup` 两套输出都贴；
   - `--mode full` 与 `--holdout 0.2` 的 `--report-diff` 末行；
   - 29 组探针的 `total/pass` 逐项（与 main 对照）；
   - `./scripts/build.sh` 末尾 8 行、`./scripts/build.sh --deb` 的产物名。
