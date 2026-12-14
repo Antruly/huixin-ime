@@ -2350,10 +2350,11 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 只认两种触发：原串不是合法全拼、且首条读音比按键多两个字母以上
         // （接口 jie'kou 之于 jiek）；或合法全拼但首条带着裸鼻音音节
         // （laingji 被切成 lai+ng+ji）。原串首条仍是第 1 条。
-        // 这一段只在没挂全局权重钩子时跑（b93 的冷启动门）。末尾补全的
-        // 读法另起一段，挂在钩子的会话里也跑，见下。
+        // 插件与回放总是挂着全局权重钩子（学习器没开时回调返回 0，
+        // 但 `hasGlobalLookup()` 仍为真），所以这段不能按钩子开关。
+        // 末尾补全的读法另起一段，见下。
         std::vector<std::string> swapReadings;
-        if (!ranker_.hasGlobalLookup() && !results.empty() &&
+        if (!results.empty() &&
             decodeKeys.size() >= kMinSegmentKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
