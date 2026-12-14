@@ -2764,21 +2764,36 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             //   1. 容错切分造出来的串（jiek 的「饥饿可」）；
             //   2. 合法串首条带裸鼻音音节时的逐字碎片（laingji 的「来」）。
             // 原串首条与真正的词条一条不动。
+            // 没有 1、2 两种槽位时（切分被首部缺键门挡空，表里只剩逐字
+            // 碎片），退一步顶掉单字碎片，但只在换位读法的整句分高过原串
+            // 首条时：换位读法是本意时它本来就该读得更顺，换位只是噪声时
+            // 读法分反而更低。多字词条仍不动，换位候选只占单字格。
             const bool ngTop = Corrector::isValidPinyin(decodeKeys);
+            const bool swapReadsBetter =
+                !blocks.empty() && !results.empty() &&
+                blocks.front().top > static_cast<double>(results[0].score());
             std::size_t placed = 0;
-            for (std::size_t at = cache_.empty() ? 0 : 1;
-                 at < cache_.size() && placed < fresh.size() &&
-                 placed < kSwapMaxPlaced;
-                 ++at) {
-                const bool fragment =
-                    ngTop ||
-                    cache_[at].rule == ruleName(CorrectionRule::Segment);
-                if (!fragment) {
-                    continue;
+            const auto place = [&](bool allowSingleChar) {
+                for (std::size_t at = cache_.empty() ? 0 : 1;
+                     at < cache_.size() && placed < fresh.size() &&
+                     placed < kSwapMaxPlaced;
+                     ++at) {
+                    const bool fragment =
+                        ngTop ||
+                        cache_[at].rule == ruleName(CorrectionRule::Segment) ||
+                        (allowSingleChar &&
+                         utf8CharCount(cache_[at].text) == 1);
+                    if (!fragment) {
+                        continue;
+                    }
+                    cache_[at] = std::move(fresh[placed]);
+                    originIndex_[at] = kCorrectionItem;
+                    ++placed;
                 }
-                cache_[at] = std::move(fresh[placed]);
-                originIndex_[at] = kCorrectionItem;
-                ++placed;
+            };
+            place(false);
+            if (placed == 0 && swapReadsBetter) {
+                place(true);
             }
         }
         // 换位补全的首条顶到第 1：只在上面已经判定「整词分压过原串首条」
