@@ -58,6 +58,8 @@ add_library(huixin_core STATIC
   src/core/pinyin_core.cpp
   src/core/pinyin_core.h
   src/core/platform.h
+  src/core/prof_dict.cpp
+  src/core/prof_dict.h
   src/core/punctuation.cpp
   src/core/punctuation.h
   src/core/session_rank.cpp
@@ -383,6 +385,13 @@ target_compile_options(huixin-selection-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-selection-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 专业词库探针：读 data/prof-*.tsv，断言解析、开关隔离、候选落位与名额。
+add_executable(huixin-profdict-probe tools/profdict_probe.cpp)
+target_link_libraries(huixin-profdict-probe PRIVATE huixin_core LibIME::Pinyin)
+target_compile_options(huixin-profdict-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-profdict-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 简繁探针：读 data/t2s.tsv，断言单字转换、原样透传与幂等。
 add_executable(huixin-t2s-probe tools/t2s_probe.cpp)
 target_link_libraries(huixin-t2s-probe PRIVATE huixin_core)
@@ -436,6 +445,8 @@ install(FILES data/typos.tsv
 install(FILES data/emoji.tsv data/symbols.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 install(FILES data/t2s.tsv
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
+install(FILES data/prof-code.tsv data/prof-med.tsv data/prof-law.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 
 # 会心主题：fcitx5 从 share/fcitx5/themes/<名字>/theme.conf 读。

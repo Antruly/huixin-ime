@@ -3387,6 +3387,29 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 whole.push_back(std::move(candidate));
             }
         }
+        // 专业词库包排在用户词库之后、短语之前：同一串命中时用户手写的词
+        // 仍优先。三个开关全关时 match() 直接返回空，这一层一条都不插。
+        if (profdict_ && !keys_.empty() && profmask_.any()) {
+            const auto words = profdict_->match(keys_, profmask_);
+            for (const auto &word : words) {
+                if (whole.size() >= kMaxPhraseCandidates) {
+                    break;
+                }
+                if (word.empty() ||
+                    std::find_if(whole.begin(), whole.end(),
+                                 [&word](const Candidate &candidate) {
+                                     return candidate.text == word;
+                                 }) != whole.end()) {
+                    continue;
+                }
+                Candidate candidate;
+                candidate.text = word;
+                candidate.source = keys_;
+                candidate.badge = "专";
+                candidate.phrase = true;
+                whole.push_back(std::move(candidate));
+            }
+        }
         if (phrases_ && !keys_.empty()) {
             const auto texts = phrases_->match(keys_);
             for (const auto &text : texts) {

@@ -1,0 +1,52 @@
+# 医学专业词库。一行 `词<TAB>拼音`；拼音按字分段、小写、单空格。
+# 词条数与格式由 huixin-profdict-probe 校验。
+布洛芬	bu luo fen
+阿司匹林	a si pi lin
+青霉素	qing mei su
+头孢	tou bao
+抗生素	kang sheng su
+疫苗	yi miao
+抗体	kang ti
+抗原	kang yuan
+免疫	mian yi
+白细胞	bai xi bao
+红细胞	hong xi bao
+血小板	xue xiao ban
+血红蛋白	xue hong dan bai
+心电图	xin dian tu
+核磁共振	he ci gong zhen
+超声波	chao sheng bo
+麻醉	ma zui
+输液	shu ye
+静脉	jing mai
+动脉	dong mai
+毛细血管	mao xi xue guan
+糖尿病	tang niao bing
+高血压	gao xue ya
+冠心病	guan xin bing
+心肌梗死	xin ji geng si
+脑卒中	nao cu zhong
+肺炎	fei yan
+支气管	zhi qi guan
+哮喘	xiao chuan
+胃溃疡	wei kui yang
+肝硬化	gan ying hua
+肾衰竭	shen shuai jie
+透析	tou xi
+移植	yi zhi
+化疗	hua liao
+放疗	fang liao
+靶向	ba xiang
+病理	bing li
+活检	huo jian
+处方	chu fang
+剂量	ji liang
+胶囊	jiao nang
+注射液	zhu she ye
+静脉注射	jing mai zhu she
+手术	shou shu
+缝合	feng he
+伤口	shang kou
+炎症	yan zheng
+病毒	bing du
+细菌	xi jun

@@ -1,0 +1,52 @@
+# 编程专业词库。一行 `词<TAB>拼音`；拼音按字分段、小写、单空格。
+# 词条数与格式由 huixin-profdict-probe 校验。
+闭包	bi bao
+递归	di gui
+迭代	die dai
+重载	chong zai
+多态	duo tai
+继承	ji cheng
+封装	feng zhuang
+接口	jie kou
+指针	zhi zhen
+引用	yin yong
+数组	shu zu
+链表	lian biao
+队列	dui lie
+堆栈	dui zhan
+哈希	ha xi
+散列	san lie
+二叉树	er cha shu
+遍历	bian li
+模板	mo ban
+泛型	fan xing
+容器	rong qi
+断言	duan yan
+调试	tiao shi
+编译	bian yi
+链接	lian jie
+算法	suan fa
+布尔	bu er
+线程	xian cheng
+进程	jin cheng
+死锁	si suo
+并发	bing fa
+异步	yi bu
+回调	hui diao
+参数	can shu
+变量	bian liang
+常量	chang liang
+编译器	bian yi qi
+解释器	jie shi qi
+迭代器	die dai qi
+字符串	zi fu chuan
+运行时	yun xing shi
+字节码	zi jie ma
+虚拟机	xu ni ji
+构造函数	gou zao han shu
+析构函数	xi gou han shu
+作用域	zuo yong yu
+命名空间	ming ming kong jian
+数据结构	shu ju jie gou
+垃圾回收	la ji hui shou
+内存泄漏	nei cun xie lou

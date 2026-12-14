@@ -169,6 +169,9 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "FuzzyZhiChiShi");
     sanitizeBool(raw, "FuzzyNL");
     sanitizeBool(raw, "FuzzyNasal");
+    sanitizeBool(raw, "ProfCode");
+    sanitizeBool(raw, "ProfMed");
+    sanitizeBool(raw, "ProfLaw");
     sanitizeBool(raw, "Punctuation");
     sanitizeBool(raw, "SmartPunctuation");
     sanitizeBool(raw, "Assoc");

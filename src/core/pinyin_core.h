@@ -5,6 +5,7 @@
 #include "emoji_table.h"
 #include "fuzzy.h"
 #include "phrase_table.h"
+#include "prof_dict.h"
 #include "session_rank.h"
 #include "shuangpin.h"
 #include "user_dict.h"
@@ -147,6 +148,10 @@ public:
     /// 文件不存在时为空表，enabled() 为 false。
     const UserDict &userDict() const { return userdict_; }
 
+    /// 专业词库包，构造时读一次三张 prof-*.tsv。
+    /// 表缺失时对应包为空，开关打开也不出词。
+    const ProfDict &profDict() const { return profdict_; }
+
 private:
     /// 数据根目录；空表示按环境变量现取。
     std::string dataRoot_;
@@ -159,6 +164,7 @@ private:
     LearnedAbbrevStats learnedStats_;
     EmojiTable emoji_;
     UserDict userdict_;
+    ProfDict profdict_;
 };
 
 /// 一次解码的一条结果：文本、句子分、音节数。
@@ -342,6 +348,18 @@ public:
     }
     const UserDict *userDict() const { return userdict_; }
 
+    /// 专业词库；空指针表示三包都关。开关 mask 全关时一条都不插。
+    void setProfDict(const ProfDict *table, const ProfMask &mask) {
+        if (profdict_ == table && profmask_ == mask) {
+            return;
+        }
+        profdict_ = table;
+        profmask_ = mask;
+        cacheValid_ = false;
+    }
+    const ProfDict *profDict() const { return profdict_; }
+    const ProfMask &profMask() const { return profmask_; }
+
     /// 表情/符号表；空指针表示功能关闭。
     /// 与短语同层，排在拼音候选之前；短语又排在表情之前。
     /// 只在按键串以 `v` 开头时查一次，不参与 session_rank 的加权与学习。
@@ -503,6 +521,8 @@ private:
     const PhraseTable *phrases_ = nullptr;
     std::uint64_t phraseGeneration_ = 0;
     const UserDict *userdict_ = nullptr;
+    const ProfDict *profdict_ = nullptr;
+    ProfMask profmask_;
     const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
     bool dualTrack_ = false;

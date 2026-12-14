@@ -139,7 +139,22 @@ FCITX_CONFIGURATION(
         this, "FuzzyNasal", "模糊音前后鼻音",
         kCoreDefaults.FuzzyNasal.value(), {}, {},
         fcitx::ToolTipAnnotation("打开后 en/eng、in/ing、an/ang 互通，模糊"
-                                 "出来的候选排在精确候选之后。默认关。")};);
+                                 "出来的候选排在精确候选之后。默认关。")};
+    ToolTipBool ProfCode{
+        this, "ProfCode", "专业词库包（编程）",
+        kCoreDefaults.ProfCode.value(), {}, {},
+        fcitx::ToolTipAnnotation("专业词库包，默认 false；打开后整串拼音命中"
+                                 "编程词条时在候选前部给出，标记「专」。")};
+    ToolTipBool ProfMed{
+        this, "ProfMed", "专业词库包（医学）",
+        kCoreDefaults.ProfMed.value(), {}, {},
+        fcitx::ToolTipAnnotation("专业词库包，默认 false；打开后整串拼音命中"
+                                 "医学词条时在候选前部给出，标记「专」。")};
+    ToolTipBool ProfLaw{
+        this, "ProfLaw", "专业词库包（法律）",
+        kCoreDefaults.ProfLaw.value(), {}, {},
+        fcitx::ToolTipAnnotation("专业词库包，默认 false；打开后整串拼音命中"
+                                 "法律词条时在候选前部给出，标记「专」。")};);
 
 /// 三个开关合成会话要的那一组。
 inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {
