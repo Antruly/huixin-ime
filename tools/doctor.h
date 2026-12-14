@@ -333,8 +333,11 @@ inline void checkConfig(std::vector<Row> &rows) {
                         "（拿不到配置目录）"});
         return;
     }
-    const std::filesystem::path path =
-        std::filesystem::path(configRoot) / "fcitx5" / "conf" / "huixin.conf";
+    // fcitx5 的 addon 配置在 <XDG_CONFIG_HOME>/fcitx5/conf/<addon>.conf，
+    // 而 configDir() 给的是 <XDG_CONFIG_HOME>/huixin，得往上一级再拼。
+    const std::filesystem::path path = std::filesystem::path(configRoot)
+                                           .parent_path() / "fcitx5" / "conf" /
+                                       "huixin.conf";
     Row row{label, Status::Ok, "huixin.conf", {}};
     describeFile(path, row.value, row.status);
     rows.push_back(std::move(row));
