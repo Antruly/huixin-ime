@@ -56,4 +56,17 @@ if [ -z "$docs_touched" ]; then
   fail=1
 fi
 
+# 5) 文档落地不等于证据落地。留着「（待填）」的骨架和缺文件一样贵：PR #744 就是
+#    docs 有了、四节全是占位，审查侧只能整轮判退。放在这里挡，别让骨架进 PR。
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  [ -f "$f" ] || continue
+  n=$(grep -c '待填' "$f" || true)
+  if [ "$n" -gt 0 ]; then
+    echo "验收文档还是骨架：$f 里有 $n 处「待填」，原始输出没贴。" >&2
+    fail=1
+  fi
+done <<<"$docs_touched"
+
+
 exit "$fail"
