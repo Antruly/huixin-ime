@@ -3102,6 +3102,95 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
+        // 解码器自己给出的学习词提位：整句串切不开音节时，原串解码的
+        // 第 4–6 名若是「整句读音在权重表里就学了这条词」的候选
+        // （`gundong → 滚动`、`liangduan → 两段`、`xiangxi → 详细`），
+        // 挪进第 3 名。判据是候选自己的整句读音与权重表，不看键串与词形；
+        // 只挪一条、只往前挪，前两名与解码原序第一条都不动。
+        // 不走这条的三类：合法全拼（解码顺序本身可信）、系统缩写串
+        // （`zheng`、`shru` 一类由简拼表负责）、单字（同音首字挨着，
+        // 挪一条只是换一个同音字）。挂了权重通道的会话照走：插件的钩子
+        // 是无条件挂的，挡住了等于这条通路在真机上不存在。越过谁要按
+        // 排序器的权重判，见循环里的判断。
+        if (corrector_ && !decodeKeys.empty() &&
+            decodeKeys.size() >= kMinSegmentKeys &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            !Corrector::isValidPinyin(decodeKeys) &&
+            !hasSystemAbbrev(abbrevIndex_, keys_) &&
+            cache_.size() > kLearnedGoalPosition) {
+            std::size_t source = cache_.size();
+            // 挂钩子的会话里，列表还会多一条按键原串候选，目标常被挤到
+            // 第 6 名（0 起算 5）。只在这种会话里多看一格；不挂钩子的
+            // 通路一个字节不变。
+            const std::size_t maxSource =
+                ranker_.hasGlobalLookup() ? kLearnedGoalMaxSource + 1
+                                          : kLearnedGoalMaxSource;
+            for (std::size_t i = kLearnedGoalPosition + 1;
+                 i <= maxSource && i < cache_.size(); ++i) {
+                const std::size_t origin = originIndex_[i];
+                if (origin >= results.size() || cache_[i].fuzzy ||
+                    utf8CharCount(cache_[i].text) < 2) {
+                    continue;
+                }
+                // 候选的整句读音：撇号只断音节，查表用归一后的串。
+                const std::string pattern = stripKeySeparators(
+                    context_->candidateFullPinyin(origin));
+                if (pattern.empty()) {
+                    continue;
+                }
+                const std::vector<std::string> own =
+                    corrector_->learnedTargetsFor(pattern);
+                if (std::find(own.begin(), own.end(), cache_[i].text) ==
+                    own.end()) {
+                    continue;
+                }
+                source = i;
+                break;
+            }
+            // 目标要越过的那一段里，只要有一条的全局权重比目标高，
+            // 就留在原位：提位不能压过排序器按权重排好的候选。
+            bool outranked = false;
+            if (source < cache_.size() && ranker_.hasGlobalLookup() &&
+                ranked_.size() == cache_.size()) {
+                for (std::size_t i = kLearnedGoalPosition; i < source; ++i) {
+                    if (ranked_[i].global > ranked_[source].global) {
+                        outranked = true;
+                        break;
+                    }
+                }
+            }
+            if (source < cache_.size() && !outranked) {
+                const std::size_t at = std::min<std::size_t>(
+                    kLearnedGoalPosition, cache_.size());
+                const bool scoresAligned = ranked_.size() == cache_.size();
+                Candidate moved = std::move(cache_[source]);
+                std::size_t movedOrigin = originIndex_[source];
+                RankedIndex movedScore;
+                if (scoresAligned) {
+                    movedScore = ranked_[source];
+                }
+                cache_.erase(
+                    cache_.begin() + static_cast<std::ptrdiff_t>(source));
+                originIndex_.erase(
+                    originIndex_.begin() +
+                    static_cast<std::ptrdiff_t>(source));
+                if (scoresAligned) {
+                    ranked_.erase(
+                        ranked_.begin() + static_cast<std::ptrdiff_t>(source));
+                }
+                cache_.insert(
+                    cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                    std::move(moved));
+                originIndex_.insert(
+                    originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                    movedOrigin);
+                if (scoresAligned) {
+                    ranked_.insert(
+                        ranked_.begin() + static_cast<std::ptrdiff_t>(at),
+                        movedScore);
+                }
+            }
+        }
         cacheValid_ = true;
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。
