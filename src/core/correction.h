@@ -62,6 +62,12 @@ public:
     /// 只读内存；pattern 不必是合法拼音。
     std::vector<std::string> learnedTargetsFor(std::string_view keys) const;
 
+    /// 这条文本有没有学过、且按键是它某条学过读音的子序列。
+    /// 修正串来源的候选没有 origin，取不到整句读音时用它判少键形状；
+    /// 只看文本与按键，不看键串与词形。
+    bool learnedKeysShortFor(std::string_view text,
+                             std::string_view keys) const;
+
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
     /// 最多 limit 条。
@@ -104,6 +110,9 @@ private:
     std::unordered_map<std::string,
                        std::vector<std::pair<double, std::string>>>
         learnedTargets_;
+    /// 学习权重表反向：目标 → 学过的 pattern。少键形状判据按文本回查用。
+    std::unordered_map<std::string, std::vector<std::string>>
+        learnedPatternsByTarget_;
 };
 
 /// 安装路径优先，开发树兜底；都没有返回空串。

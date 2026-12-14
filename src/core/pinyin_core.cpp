@@ -357,6 +357,15 @@ constexpr std::size_t kLearnedGoalMaxSource = 4;
 /// 少键目标的提位上限：第 6 名（0 起算 5）。只对读音比按键长、
 /// 按键是读音子序列的候选生效，其余串的通路到上一条为止。
 constexpr std::size_t kMissingKeyGoalPosition = 5;
+/// 少键目标的深位扫描上限：第 10 名（0 起算 9）。少键串的目标常被
+/// 解码器压到第 7 名以后（`jianc` 的 `检测`、`lje` 的 `连接`），
+/// 扫到第 6 名够不着。合法全拼不走这一段（`zieng` 的 `智能` 是学习
+/// 召回插进来的，不是原串解码项）。深位一格只认「候选自己的
+/// 整句读音在权重表里学过、且按键是这段读音的子序列」——少打的字母
+/// 插回去能一一对上，同音误读与多打一位的串都过不去。不放宽到
+/// 「按键是任意学过 pattern 的子序列」：那会把同音串一起提上来，
+/// 挤掉解码器已经排在第 3 名的正解（`shanc` 的 `上传`）。
+constexpr std::size_t kMissingKeyGoalDeepPosition = 9;
 
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
@@ -2042,6 +2051,34 @@ bool containsAsSubsequence(std::string_view pattern, std::string_view keys) {
     return i == keys.size();
 }
 
+/// 少键形状判据：这条候选在权重表里学过，且按键是它某条学过读音的
+/// 子序列（少打的字母插回去一一对上）。原串解码项用候选自己的整句
+/// 读音；修正串来源的候选没有 origin，取不到读音，按文本回查权重表。
+/// 只看文本、按键与权重表，不看键串与词形。
+bool shortKeysLearnedAt(const Corrector &corrector,
+                        const std::vector<Candidate> &cache,
+                        std::size_t index, std::string_view decodeKeys,
+                        const std::vector<std::size_t> &originIndex,
+                        const std::vector<libime::SentenceResult> &results,
+                        const libime::PinyinContext &context) {
+    const Candidate &candidate = cache[index];
+    if (candidate.fuzzy || utf8CharCount(candidate.text) < 2) {
+        return false;
+    }
+    const std::size_t origin = originIndex[index];
+    if (origin < results.size()) {
+        const std::string pattern =
+            stripKeySeparators(context.candidateFullPinyin(origin));
+        if (pattern.empty() || !containsAsSubsequence(pattern, decodeKeys)) {
+            return false;
+        }
+        const std::vector<std::string> own =
+            corrector.learnedTargetsFor(pattern);
+        return std::find(own.begin(), own.end(), candidate.text) != own.end();
+    }
+    return corrector.learnedKeysShortFor(candidate.text, decodeKeys);
+}
+
 /// to 是不是 from 插入一个字符得到的。
 bool oneCharInserted(std::string_view from, std::string_view to) {
     if (to.size() != from.size() + 1) {
@@ -3179,11 +3216,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 挪一条只是换一个同音字）。挂了权重通道的会话照走：插件的钩子
         // 是无条件挂的，挡住了等于这条通路在真机上不存在。越过谁要按
         // 排序器的权重判，见循环里的判断。
+        // 三段式少键串（`lje` 的 `连接`）与四键以上同一条通路：深位扫描
+        // 只认形状与权重表，与键数无关；第 4–6 名的浅位扫描仍按原来的
+        // 四键门槛，三键串只走深位，不碰浅位。
         if (corrector_ && !decodeKeys.empty() &&
-            decodeKeys.size() >= kMinSegmentKeys &&
+            decodeKeys.size() >= kMinMissingKeyKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
             !Corrector::isValidPinyin(decodeKeys) &&
-            !hasSystemAbbrev(abbrevIndex_, keys_) &&
             cache_.size() > kLearnedGoalPosition) {
             std::size_t source = cache_.size();
             // 少键串的目标常被先前垫进来的候选挤到第 6 名（0 起算 5）：
@@ -3195,8 +3234,11 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             // 候选一条不挪。学习召回插进来的目标（`zieng` 的 `智能`）不是
             // 原串解码项，本来就不在这一段的扫描范围里。
             const std::size_t maxSource = kLearnedGoalMaxSource + 1;
+            const bool shallowScan =
+                decodeKeys.size() >= kMinSegmentKeys &&
+                !hasSystemAbbrev(abbrevIndex_, keys_);
             for (std::size_t i = kLearnedGoalPosition + 1;
-                 i <= maxSource && i < cache_.size(); ++i) {
+                 shallowScan && i <= maxSource && i < cache_.size(); ++i) {
                 const std::size_t origin = originIndex_[i];
                 if (origin >= results.size() || cache_[i].fuzzy ||
                     utf8CharCount(cache_[i].text) < 2) {
@@ -3221,6 +3263,52 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 source = i;
                 break;
             }
+            // 第 7–10 名（0 起算 6–9）里的少键目标：解码器把目标压得更深
+            // （`jianc` 的 `检测`、`lje` 的 `连接`），上面那一段够不着。
+            // 深位只认「候选自己的整句读音在权重表里学过、且按键是这段
+            // 读音的子序列」：少打的字母插回去一一对上，同音误读与多打
+            // 一位的串都过不去。修正串来源的候选没有 origin，取不到整句
+            // 读音，按文本回查权重表判同一个形状。
+            // 原串候选自己已学过目标的串不跑这一段：那时「哪个候选学过」
+            // 到处都是（`shengc` 的 `上传`），挪谁都是猜，交给解码器。
+            // 越过第 3 名时只比全局权重，见下面的判断。
+            const std::size_t firstOrigin =
+                originIndex_.empty() ? results.size() : originIndex_.front();
+            const std::string learnedHere =
+                firstOrigin < results.size()
+                    ? stripKeySeparators(
+                          context_->candidateFullPinyin(firstOrigin))
+                    : std::string{};
+            const std::vector<std::string> ownHere =
+                learnedHere.empty()
+                    ? std::vector<std::string>{}
+                    : corrector_->learnedTargetsFor(learnedHere);
+            const bool ownUnlearned = ownHere.empty();
+            bool shielded = false;
+            if (source == cache_.size() && ownUnlearned) {
+                for (std::size_t i = kMissingKeyGoalPosition + 1;
+                     i <= kMissingKeyGoalDeepPosition && i < cache_.size();
+                     ++i) {
+                    if (!shortKeysLearnedAt(*corrector_, cache_, i, decodeKeys,
+                                            originIndex_, results,
+                                            *context_)) {
+                        continue;
+                    }
+                    for (std::size_t j = kLearnedGoalPosition; j < i; ++j) {
+                        if (shortKeysLearnedAt(*corrector_, cache_, j,
+                                               decodeKeys, originIndex_,
+                                               results, *context_)) {
+                            shielded = true;
+                            break;
+                        }
+                    }
+                    if (shielded) {
+                        break;
+                    }
+                    source = i;
+                    break;
+                }
+            }
             // 目标要越过的那一段里，只要有一条的全局权重比目标高，
             // 就留在原位：提位不能压过排序器按权重排好的候选。
             bool outranked = false;
@@ -3233,7 +3321,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     }
                 }
             }
-            if (source < cache_.size() && !outranked) {
+            if (source < cache_.size() && !outranked && !shielded) {
                 const std::size_t at = std::min<std::size_t>(
                     kLearnedGoalPosition, cache_.size());
                 const bool scoresAligned = ranked_.size() == cache_.size();
