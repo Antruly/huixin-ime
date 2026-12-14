@@ -271,6 +271,7 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
     session_->setCharPinyin(&core->charPinyin());
     session_->setWordIndex(&core->wordIndex());
     session_->setAbbrevIndex(&core->abbrevIndex());
+    session_->setUserDict(&core->userDict());
     // 空闲计时从构造这一刻起算，首个 `↑` 不必等满 3 s。
     smart.noteAction(std::chrono::steady_clock::now());
 }

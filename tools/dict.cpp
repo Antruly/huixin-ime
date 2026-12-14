@@ -1,0 +1,465 @@
+// huixin-dict：用户词库的命令行入口。
+// add / list / remove / import / export，默认位置 <数据根>/userdict.txt。
+// 退出码：0 成功，1 IO 失败，2 用法错误，4 找不到条目。
+
+#include "core/user_dict.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+constexpr int kExitOk = 0;
+constexpr int kExitFail = 1;
+constexpr int kExitUsage = 2;
+constexpr int kExitNotFound = 4;
+
+/// 导出文件的头行，import 必须原样见到它。
+constexpr const char *kDictHeader = "# huixin-userdict v1";
+
+void usage(std::ostream &out) {
+    out << "用法: huixin-dict <子命令> [参数]\n"
+           "  add <词> <拼音>            追加一条；同词同拼音已存在则不动\n"
+           "  list                       列全部条目，末尾 total=<n> bad=<m>\n"
+           "  remove <词> [拼音]         删条目；不给拼音删该词全部读音\n"
+           "  export <文件>              导出为带版本头行的文本\n"
+           "  import <文件>              从导出文件合并，打印 added=/skipped=\n"
+           "  --path <文件>              覆盖默认位置 <数据根>/userdict.txt\n"
+           "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
+}
+
+std::string_view trim(std::string_view text) {
+    const auto blank = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    std::size_t begin = 0;
+    std::size_t end = text.size();
+    while (begin < end && blank(text[begin])) {
+        ++begin;
+    }
+    while (end > begin && blank(text[end - 1])) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
+struct Document {
+    std::vector<std::string> lines;
+    bool finalNewline = true;
+    bool exists = false;
+};
+
+/// 整份读入；文件不存在不算错，exists 保持 false。
+bool readDocument(const std::string &path, Document &doc, std::string &reason) {
+    doc = Document();
+    std::error_code ec;
+    doc.exists = std::filesystem::exists(path, ec);
+    if (!doc.exists) {
+        return true;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        reason = "打不开用户词库: " + path;
+        return false;
+    }
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    doc.finalNewline = !content.empty() && content.back() == '\n';
+    std::size_t start = 0;
+    while (start <= content.size()) {
+        const std::size_t newline = content.find('\n', start);
+        if (newline == std::string::npos) {
+            if (start < content.size()) {
+                doc.lines.push_back(content.substr(start));
+            }
+            break;
+        }
+        doc.lines.push_back(content.substr(start, newline - start));
+        start = newline + 1;
+        if (start == content.size()) {
+            break;
+        }
+    }
+    return true;
+}
+
+bool writeDocument(const std::string &path, const Document &doc,
+                   std::string &reason) {
+    const std::filesystem::path target(path);
+    std::error_code ec;
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) {
+            reason = "建不了词库目录: " + target.parent_path().string();
+            return false;
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        reason = "写不了用户词库: " + path;
+        return false;
+    }
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        out << doc.lines[i];
+        if (i + 1 < doc.lines.size() || doc.finalNewline) {
+            out << '\n';
+        }
+    }
+    if (!out.good()) {
+        reason = "写用户词库失败: " + path;
+        return false;
+    }
+    return true;
+}
+
+int dictAdd(const std::string &path, const std::string &word,
+            const std::string &pinyin, std::ostream &out,
+            std::ostream &err) {
+    std::string normalizedWord;
+    std::string normalizedPinyin;
+    const std::string line = word + '\t' + pinyin;
+    if (huixin::parseUserDictLine(line, normalizedWord, normalizedPinyin) !=
+        huixin::UserDictLine::Entry) {
+        err << "词或拼音不合法: " << word << '\t' << pinyin << '\n';
+        return kExitFail;
+    }
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    const std::string row = normalizedWord + '\t' + normalizedPinyin;
+    for (const auto &existing : doc.lines) {
+        std::string existingWord;
+        std::string existingPinyin;
+        if (huixin::parseUserDictLine(existing, existingWord,
+                                      existingPinyin) ==
+                huixin::UserDictLine::Entry &&
+            existingWord == normalizedWord &&
+            existingPinyin == normalizedPinyin) {
+            out << "added=0\n";
+            return kExitOk;
+        }
+    }
+    doc.lines.push_back(row);
+    doc.finalNewline = true;
+    if (!writeDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    out << "added=1\n";
+    return kExitOk;
+}
+
+int dictList(const std::string &path, std::ostream &out, std::ostream &err) {
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t total = 0;
+    std::size_t bad = 0;
+    for (const auto &line : doc.lines) {
+        std::string word;
+        std::string pinyin;
+        switch (huixin::parseUserDictLine(line, word, pinyin)) {
+            case huixin::UserDictLine::Entry:
+                out << word << '\t' << pinyin << '\n';
+                ++total;
+                break;
+            case huixin::UserDictLine::Bad:
+                ++bad;
+                break;
+            case huixin::UserDictLine::Skip:
+                break;
+        }
+    }
+    out << "total=" << total << " bad=" << bad << '\n';
+    return kExitOk;
+}
+
+int dictRemove(const std::string &path, const std::string &word,
+               const std::string &pinyin, std::ostream &out,
+               std::ostream &err) {
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    if (!doc.exists) {
+        err << "用户词库不存在: " << path << '\n';
+        return kExitNotFound;
+    }
+    std::size_t removed = 0;
+    auto iter = doc.lines.begin();
+    while (iter != doc.lines.end()) {
+        std::string lineWord;
+        std::string linePinyin;
+        const bool matches =
+            huixin::parseUserDictLine(*iter, lineWord, linePinyin) ==
+                huixin::UserDictLine::Entry &&
+            lineWord == word &&
+            (pinyin.empty() || linePinyin == pinyin);
+        if (matches) {
+            iter = doc.lines.erase(iter);
+            ++removed;
+        } else {
+            ++iter;
+        }
+    }
+    if (removed == 0) {
+        err << "没有匹配的词: " << word
+            << (pinyin.empty() ? "" : "\t" + pinyin) << '\n';
+        return kExitNotFound;
+    }
+    if (!writeDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    out << "removed=" << removed << '\n';
+    return kExitOk;
+}
+
+int dictExport(const std::string &path, const std::string &file,
+               std::ostream &out, std::ostream &err) {
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::vector<std::string> rows;
+    std::unordered_set<std::string> seen;
+    if (doc.exists) {
+        for (const auto &line : doc.lines) {
+            std::string word;
+            std::string pinyin;
+            if (huixin::parseUserDictLine(line, word, pinyin) ==
+                huixin::UserDictLine::Entry) {
+                const std::string row = word + '\t' + pinyin;
+                if (seen.insert(row).second) {
+                    rows.push_back(row);
+                }
+            }
+        }
+    }
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream stream(tmp,
+                             std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!stream) {
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+        stream << kDictHeader << '\n';
+        for (const auto &row : rows) {
+            stream << row << '\n';
+        }
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmp, removeEc);
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        err << "改名失败: " << file << ": " << ec.message() << '\n';
+        return kExitFail;
+    }
+    std::error_code absEc;
+    const auto absolute = std::filesystem::absolute(file, absEc);
+    out << "entries=" << rows.size() << " file="
+        << (absEc ? file : absolute.string()) << '\n';
+    return kExitOk;
+}
+
+int dictImport(const std::string &path, const std::string &file,
+               std::ostream &out, std::ostream &err) {
+    std::error_code existsEc;
+    if (!std::filesystem::exists(file, existsEc)) {
+        err << "文件不存在: " << file << '\n';
+        return kExitFail;
+    }
+    std::ifstream input(file, std::ios::in | std::ios::binary);
+    if (!input) {
+        err << "读不了: " << file << '\n';
+        return kExitFail;
+    }
+    std::string text((std::istreambuf_iterator<char>(input)),
+                     std::istreambuf_iterator<char>());
+    std::string_view body = text;
+    if (body.rfind("\xEF\xBB\xBF", 0) == 0) {
+        body.remove_prefix(3);
+    }
+    const auto newline = body.find('\n');
+    std::string_view header =
+        newline == std::string_view::npos ? body : body.substr(0, newline);
+    if (!header.empty() && header.back() == '\r') {
+        header.remove_suffix(1);
+    }
+    if (header != kDictHeader) {
+        err << "头行不是 " << kDictHeader << ": " << file << '\n';
+        return kExitUsage;
+    }
+    body.remove_prefix(newline == std::string_view::npos ? body.size()
+                                                         : newline + 1);
+
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    // 现有条目集合；原文件里的坏行不算已存在。
+    std::unordered_set<std::string> present;
+    for (const auto &line : doc.lines) {
+        std::string word;
+        std::string pinyin;
+        if (huixin::parseUserDictLine(line, word, pinyin) ==
+            huixin::UserDictLine::Entry) {
+            present.insert(word + '\t' + pinyin);
+        }
+    }
+
+    std::size_t added = 0;
+    std::size_t skipped = 0;
+    std::size_t bad = 0;
+    std::size_t start = 0;
+    while (start <= body.size()) {
+        const auto lineEnd = body.find('\n', start);
+        std::string_view line =
+            lineEnd == std::string_view::npos
+                ? body.substr(start)
+                : body.substr(start, lineEnd - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        const std::string_view trimmed = trim(line);
+        if (trimmed.empty() || trimmed.front() == '#') {
+            if (lineEnd == std::string_view::npos) {
+                break;
+            }
+            start = lineEnd + 1;
+            continue;
+        }
+        std::string word;
+        std::string pinyin;
+        if (huixin::parseUserDictLine(line, word, pinyin) !=
+            huixin::UserDictLine::Entry) {
+            ++bad;
+        } else if (!present.insert(word + '\t' + pinyin).second) {
+            ++skipped;
+        } else {
+            doc.lines.push_back(word + '\t' + pinyin);
+            ++added;
+        }
+        if (lineEnd == std::string_view::npos) {
+            break;
+        }
+        start = lineEnd + 1;
+    }
+    if (added > 0) {
+        doc.finalNewline = true;
+        if (!writeDocument(path, doc, reason)) {
+            err << reason << '\n';
+            return kExitFail;
+        }
+    }
+    out << "added=" << added << " skipped=" << skipped << " bad=" << bad
+        << '\n';
+    return kExitOk;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        usage(std::cerr);
+        return kExitUsage;
+    }
+    const std::string command = argv[1];
+    if (command == "--help" || command == "-h") {
+        usage(std::cout);
+        return kExitOk;
+    }
+    // --path 可出现在任意位置；先摘掉它和它的值。
+    std::string path;
+    std::vector<std::string> args;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--path") {
+            if (i + 1 >= argc) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            path = argv[++i];
+        } else if (arg.rfind("--path=", 0) == 0) {
+            path = arg.substr(7);
+        } else {
+            args.push_back(arg);
+        }
+    }
+    if (path.empty()) {
+        path = huixin::defaultUserDictPath();
+    }
+    if (path.empty()) {
+        std::cerr << "找不到用户数据目录：给 --path\n";
+        return kExitFail;
+    }
+
+    if (command == "list") {
+        if (!args.empty()) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return dictList(path, std::cout, std::cerr);
+    }
+    if (command == "add") {
+        if (args.size() != 2) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return dictAdd(path, args[0], args[1], std::cout, std::cerr);
+    }
+    if (command == "remove") {
+        if (args.size() != 1 && args.size() != 2) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return dictRemove(path, args[0], args.size() == 2 ? args[1] : "",
+                          std::cout, std::cerr);
+    }
+    if (command == "export") {
+        if (args.size() != 1) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return dictExport(path, args[0], std::cout, std::cerr);
+    }
+    if (command == "import") {
+        if (args.size() != 1) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return dictImport(path, args[0], std::cout, std::cerr);
+    }
+    usage(std::cerr);
+    return kExitUsage;
+}

@@ -70,6 +70,7 @@ makeSession(huixin::PinyinCore &core, bool withCorrection) {
     auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), withCorrection ? &core.corrector() : nullptr);
     session->setAbbrevIndex(&core.abbrevIndex());
+    session->setUserDict(&core.userDict());
     return session;
 }
 

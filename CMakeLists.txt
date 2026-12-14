@@ -69,6 +69,8 @@ add_library(huixin_core STATIC
   src/core/system_data.h
   src/core/traditional.cpp
   src/core/traditional.h
+  src/core/user_dict.cpp
+  src/core/user_dict.h
 )
 # 头文件用 "core/xxx.h" 引用，工具与宿主都从 src/ 找。
 target_include_directories(huixin_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -269,6 +271,13 @@ target_compile_definitions(huixin-settings PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 用户词库命令行：add / list / remove / import / export。
+add_executable(huixin-dict tools/dict.cpp)
+target_link_libraries(huixin-dict PRIVATE huixin_core)
+target_compile_options(huixin-dict PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 性能探针：逐键 type + candidates 的耗时分布与首次出候选的键序号。
 add_executable(huixin-perf-probe tools/perf_probe.cpp)
