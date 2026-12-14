@@ -2407,9 +2407,29 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                  ++i) {
                 std::string swapped = decodeKeys;
                 std::swap(swapped[i], swapped[i + 1]);
-                if (swapped == decodeKeys ||
-                    Corrector::isValidPinyin(swapped) ||
-                    !Corrector::completesTruncatedSyllable(swapped)) {
+                if (swapped == decodeKeys) {
+                    continue;
+                }
+                // 换位后整串严格切得开：插件口径下原落位不跑，这一条
+                // 是唯一入口。换位读法要自己拿整句分说话——解出的首条
+                // 必须高过原串首条，否则只是换个写法的噪声（`hello`
+                // 换出的读法分更低）。落位交给落位段的单字碎片通道。
+                if (Corrector::isValidPinyin(swapped)) {
+                    std::vector<Candidate> probe;
+                    double top = 0.0;
+                    decodeInto(swapped, true, ruleName(CorrectionRule::Swap),
+                               probe, &top, false, nullptr, 1);
+                    if (probe.empty() ||
+                        top <= static_cast<double>(results[0].score())) {
+                        continue;
+                    }
+                    if (std::find(swapReadings.begin(), swapReadings.end(),
+                                  swapped) == swapReadings.end()) {
+                        swapReadings.push_back(std::move(swapped));
+                    }
+                    continue;
+                }
+                if (!Corrector::completesTruncatedSyllable(swapped)) {
                     continue;
                 }
                 std::vector<Candidate> probe;
@@ -2766,19 +2786,31 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             // 原串首条与真正的词条一条不动。
             const bool ngTop = Corrector::isValidPinyin(decodeKeys);
             std::size_t placed = 0;
-            for (std::size_t at = cache_.empty() ? 0 : 1;
-                 at < cache_.size() && placed < fresh.size() &&
-                 placed < kSwapMaxPlaced;
-                 ++at) {
-                const bool fragment =
-                    ngTop ||
-                    cache_[at].rule == ruleName(CorrectionRule::Segment);
-                if (!fragment) {
-                    continue;
+            const auto place = [&](bool singleChar) {
+                for (std::size_t at = cache_.empty() ? 0 : 1;
+                     at < cache_.size() && placed < fresh.size() &&
+                     placed < kSwapMaxPlaced;
+                     ++at) {
+                    const bool fragment =
+                        ngTop ||
+                        cache_[at].rule == ruleName(CorrectionRule::Segment) ||
+                        (singleChar && utf8CharCount(cache_[at].text) == 1);
+                    if (!fragment) {
+                        continue;
+                    }
+                    cache_[at] = std::move(fresh[placed]);
+                    originIndex_[at] = kCorrectionItem;
+                    ++placed;
                 }
-                cache_[at] = std::move(fresh[placed]);
-                originIndex_[at] = kCorrectionItem;
-                ++placed;
+            };
+            place(false);
+            // 两种槽位都没有时（切分被首部缺键门挡空），退一步顶掉单字
+            // 碎片，但只在换位读法的整句分高过原串首条时：换位是本意时
+            // 它本来就该读得更顺，换位只是噪声时读法分反而更低。
+            // 多字词条仍不动，换位候选只占单字格。
+            if (placed == 0 && !blocks.empty() && !results.empty() &&
+                blocks.front().top > static_cast<double>(results[0].score())) {
+                place(true);
             }
         }
         // 换位补全的首条顶到第 1：只在上面已经判定「整词分压过原串首条」
