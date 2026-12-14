@@ -1,0 +1,430 @@
+// huixin-doctor 的共用部分：六节检查、参数解析、两种输出。
+// 头文件即实现：工具入口与探针都编进来，探针断言的就是线上那份代码。
+// 判「条数 / 抑制」只走 GlobalLearner 的列表接口，这里不打开、不解析
+// weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
+#pragma once
+
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
+#include "core/platform.h"
+#include "core/system_data.h"
+
+#include <fcitx-utils/log.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <filesystem>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+// huixin-doctor：安装与数据自助诊断，一条只读命令查完。
+// 六个小节：根、学习、词典、引擎、配置、结论。
+// 判「条数 / 抑制」只走 GlobalLearner 的列表接口，本工具不打开、不解析
+// weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
+// 退出码：0 全 ok，2 用法错误，3 有 warn，4 有 fail。
+
+namespace huixin::doctor {
+
+enum class Status { Ok, Warn, Fail };
+
+inline const char *statusName(Status status) {
+    switch (status) {
+        case Status::Ok:
+            return "ok";
+        case Status::Warn:
+            return "warn";
+        case Status::Fail:
+            return "fail";
+    }
+    return "fail";
+}
+
+struct Row {
+    std::string section;
+    Status status = Status::Ok;
+    std::string item;
+    std::string value;
+};
+
+struct Options {
+    /// 数据根；空表示用运行时的数据目录。
+    std::string dir;
+    /// 无表头的制表符输出。
+    bool tsv = false;
+};
+
+enum class ParseStatus { Ok, Help, Error };
+
+inline std::string helpText() {
+    return "用法: huixin-doctor [选项]\n"
+           "  只读检查数据根、学习表、词典、模型、引擎与配置，不改任何文件。\n"
+           "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
+           "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
+           "  -h, --help        打这份帮助\n"
+           "退出码: 0 全 ok，2 用法错误，3 有 warn，4 有 fail\n";
+}
+
+/// 逐项解析。未知选项、缺值都算错误，原因写 error。
+inline ParseStatus parseArgs(const std::vector<std::string> &args,
+                             Options &options, std::string &error) {
+    error.clear();
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "-h" || arg == "--help") {
+            return ParseStatus::Help;
+        }
+        if (arg == "--dir") {
+            if (i + 1 >= args.size()) {
+                error = "--dir 缺值";
+                return ParseStatus::Error;
+            }
+            options.dir = args[++i];
+            if (options.dir.empty()) {
+                error = "--dir 不能为空";
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--dir=", 0) == 0) {
+            options.dir = arg.substr(6);
+            if (options.dir.empty()) {
+                error = "--dir 不能为空";
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--tsv") {
+            options.tsv = true;
+        } else if (!arg.empty() && arg.front() == '-') {
+            error = "不认识的选项: " + arg;
+            return ParseStatus::Error;
+        } else {
+            error = "多余的参数: " + arg;
+            return ParseStatus::Error;
+        }
+    }
+    return ParseStatus::Ok;
+}
+
+namespace detail {
+
+/// 终端显示宽度：ASCII 记 1，三字节 CJK 记 2。只求列对齐。
+inline std::size_t displayWidth(std::string_view text) {
+    std::size_t width = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t length = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        if (i + length > text.size()) {
+            length = 1;
+        }
+        width += length >= 3 ? 2 : 1;
+        i += length;
+    }
+    return width;
+}
+
+inline void padRight(std::ostream &out, const std::string &text,
+                     std::size_t width) {
+    out << text;
+    const std::size_t shown = displayWidth(text);
+    if (shown < width) {
+        out << std::string(width - shown, ' ');
+    }
+}
+
+inline std::string join(const std::vector<std::string> &values,
+                        std::string_view sep) {
+    std::string out;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        if (i > 0) {
+            out += sep;
+        }
+        out += values[i];
+    }
+    return out;
+}
+
+} // namespace detail
+
+/// 文件的一行描述：路径 + 存在性 + 字节数。只看文件系统状态，不打开文件。
+inline void describeFile(const std::filesystem::path &path, std::string &value,
+                         Status &status) {
+    std::error_code ec;
+    const auto fileStatus = std::filesystem::status(path, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            value = path.string() + " 缺失";
+            status = Status::Warn;
+        } else {
+            value = path.string() + " 读不了: " + ec.message();
+            status = Status::Warn;
+        }
+        return;
+    }
+    if (!std::filesystem::exists(fileStatus)) {
+        value = path.string() + " 缺失";
+        status = Status::Warn;
+        return;
+    }
+    if (!std::filesystem::is_regular_file(fileStatus)) {
+        value = path.string() + " 不是普通文件";
+        status = Status::Warn;
+        return;
+    }
+    std::error_code sizeEc;
+    const auto bytes = std::filesystem::file_size(path, sizeEc);
+    if (sizeEc) {
+        value = path.string() + " 存在，字节数读不了: " + sizeEc.message();
+        status = Status::Warn;
+        return;
+    }
+    value = path.string() + " 存在 " + std::to_string(bytes) + " 字节";
+    status = Status::Ok;
+}
+
+/// 首个命中的路径；都缺时返回空。
+inline std::string firstExisting(const std::vector<std::string> &paths) {
+    for (const auto &path : paths) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec) && !ec) {
+            return path;
+        }
+    }
+    return {};
+}
+
+inline void checkRoot(const std::string &root, std::vector<Row> &rows) {
+    const std::string label = "根";
+    rows.push_back({label, Status::Ok, "数据根",
+                    root.empty() ? "（空，拿不到用户目录）" : root});
+    if (root.empty()) {
+        rows.back().status = Status::Fail;
+        rows.push_back({label, Status::Warn, "存在", "否"});
+        rows.push_back({label, Status::Warn, "是目录", "否"});
+        rows.push_back({label, Status::Warn, "可写", "否"});
+        return;
+    }
+    const std::filesystem::path rootPath(root);
+    std::error_code ec;
+    const auto rootStatus = std::filesystem::status(rootPath, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            rows.push_back({label, Status::Warn, "存在", "否"});
+            rows.push_back({label, Status::Warn, "是目录", "否"});
+            rows.push_back({label, Status::Warn, "可写", "否"});
+        } else {
+            rows.push_back({label, Status::Fail, "存在", "读不了: " + ec.message()});
+            rows.push_back({label, Status::Fail, "是目录", "读不了: " + ec.message()});
+            rows.push_back({label, Status::Warn, "可写", "否"});
+        }
+        return;
+    }
+    rows.push_back({label, Status::Ok, "存在", "是"});
+    const bool isDir = std::filesystem::is_directory(rootStatus);
+    rows.push_back({label, isDir ? Status::Ok : Status::Fail, "是目录",
+                    isDir ? "是" : "否"});
+    if (!isDir) {
+        rows.push_back({label, Status::Warn, "可写", "否"});
+        return;
+    }
+    const bool writable = ::access(root.c_str(), W_OK) == 0;
+    rows.push_back({label, writable ? Status::Ok : Status::Warn, "可写",
+                    writable ? "是" : "否"});
+}
+
+inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
+    const std::string label = "学习";
+    const std::filesystem::path learning =
+        std::filesystem::path(root.empty() ? "." : root) / "learning";
+    for (const char *name : {"weights.tsv", "undo.tsv", "ngram.tsv",
+                             "typos.tsv"}) {
+        Row row{label, Status::Ok, name, {}};
+        describeFile(learning / name, row.value, row.status);
+        rows.push_back(std::move(row));
+    }
+
+    // 只在 learning 已经是目录时才构造 GlobalLearner：它的 setEnabled 会
+    // create_directories，没有目录时会替用户建一个，违反只读。
+    std::error_code ec;
+    const bool learningDir =
+        !root.empty() && std::filesystem::is_directory(learning, ec) && !ec;
+    bool opened = false;
+    std::size_t entries = 0;
+    std::size_t suppressions = 0;
+    std::size_t bad = 0;
+    if (learningDir) {
+        LearnConfig config;
+        config.enabled = true;
+        config.dir = root;
+        GlobalLearner learner(config);
+        if (learner.enabled()) {
+            opened = true;
+            entries = learner.listEntries().size();
+            suppressions = learner.listSuppressions().size();
+            bad = learner.badLineCount();
+        }
+    }
+    if (opened) {
+        rows.push_back({label, Status::Ok, "正向条数", std::to_string(entries)});
+        rows.push_back(
+            {label, Status::Ok, "抑制条数", std::to_string(suppressions)});
+        rows.push_back({label, bad == 0 ? Status::Ok : Status::Warn, "坏行",
+                        std::to_string(bad)});
+    } else {
+        rows.push_back({label, Status::Warn, "正向条数",
+                        learningDir ? "0（学习表读不了）" : "0（没有 learning 目录）"});
+        rows.push_back({label, Status::Warn, "抑制条数",
+                        learningDir ? "0（学习表读不了）" : "0（没有 learning 目录）"});
+        rows.push_back({label, Status::Ok, "坏行", "0"});
+    }
+}
+
+inline void checkDictionaries(std::vector<Row> &rows) {
+    const std::string label = "词典";
+    const auto dictPaths = platform::systemDictionaryPaths();
+    for (const auto &path : dictPaths) {
+        std::error_code ec;
+        const bool present = std::filesystem::is_regular_file(path, ec) && !ec;
+        rows.push_back({label, present ? Status::Ok : Status::Warn, "词库 " + path,
+                        present ? "存在" : "缺失"});
+    }
+    const std::string dict = firstExisting(dictPaths);
+    rows.push_back({label, dict.empty() ? Status::Fail : Status::Ok, "首个词库",
+                    dict.empty() ? "一个都没有" : dict});
+
+    const auto modelPaths = platform::systemModelPaths();
+    for (const auto &path : modelPaths) {
+        std::error_code ec;
+        const bool present = std::filesystem::is_regular_file(path, ec) && !ec;
+        rows.push_back({label, present ? Status::Ok : Status::Warn, "模型 " + path,
+                        present ? "存在" : "缺失"});
+    }
+    const std::string model = firstExisting(modelPaths);
+    rows.push_back({label, model.empty() ? Status::Fail : Status::Ok, "首个模型",
+                    model.empty() ? "一个都没有" : model});
+}
+
+inline void checkEngine(const std::string &root, std::vector<Row> &rows) {
+    const std::string label = "引擎";
+    PinyinCore core(root);
+    const bool loaded = core.ime() != nullptr;
+    rows.push_back({label, loaded ? Status::Ok : Status::Fail, "ime",
+                    loaded ? "已加载" : "空（词库或模型缺失）"});
+    const std::size_t wordKeys = core.wordIndex().size();
+    rows.push_back({label, wordKeys > 0 ? Status::Ok : Status::Warn,
+                    "wordIndex 键数", std::to_string(wordKeys)});
+    const std::size_t charForms = core.charPinyin().size();
+    rows.push_back({label, charForms > 0 ? Status::Ok : Status::Warn,
+                    "charPinyin 条目数", std::to_string(charForms)});
+}
+
+inline void checkConfig(std::vector<Row> &rows) {
+    const std::string label = "配置";
+    const std::string configRoot = platform::configDir();
+    if (configRoot.empty()) {
+        rows.push_back({label, Status::Warn, "huixin.conf",
+                        "（拿不到配置目录）"});
+        return;
+    }
+    const std::filesystem::path path =
+        std::filesystem::path(configRoot) / "fcitx5" / "conf" / "huixin.conf";
+    Row row{label, Status::Ok, "huixin.conf", {}};
+    describeFile(path, row.value, row.status);
+    rows.push_back(std::move(row));
+}
+
+/// 按节顺序输出。人类可读模式对齐列并在节之间空一行，--tsv 不补空格。
+inline void writeRows(const std::vector<Row> &rows, bool tsv,
+                      std::ostream &out) {
+    if (tsv) {
+        for (const auto &row : rows) {
+            out << statusName(row.status) << '\t' << row.section << '/'
+                << row.item << '\t' << row.value << '\n';
+        }
+        return;
+    }
+    std::size_t itemWidth = detail::displayWidth("项目");
+    for (const auto &row : rows) {
+        itemWidth = std::max(itemWidth,
+                             detail::displayWidth(row.section + "/" + row.item));
+    }
+    detail::padRight(out, "状态", 6);
+    detail::padRight(out, "项目", itemWidth + 2);
+    out << "值\n";
+    std::string previous;
+    for (const auto &row : rows) {
+        if (!previous.empty() && row.section != previous) {
+            out << '\n';
+        }
+        previous = row.section;
+        detail::padRight(out, statusName(row.status), 6);
+        detail::padRight(out, row.section + "/" + row.item, itemWidth + 2);
+        out << row.value << '\n';
+    }
+}
+
+inline int run(const std::vector<std::string> &args, std::ostream &out,
+               std::ostream &err) {
+    Options options;
+    std::string error;
+    switch (parseArgs(args, options, error)) {
+        case ParseStatus::Help:
+            out << helpText();
+            return 0;
+        case ParseStatus::Error:
+            err << "huixin-doctor: " << error << '\n' << helpText();
+            return 2;
+        case ParseStatus::Ok:
+            break;
+    }
+
+    const std::string root = options.dir.empty() ? platform::dataDir()
+                                                 : options.dir;
+    // 诊断结果要能直接贴给人看，core 的启动日志只留告警。
+    fcitx::Log::setLogRule("default=3");
+    std::vector<Row> rows;
+    checkRoot(root, rows);
+    checkLearning(root, rows);
+    checkDictionaries(rows);
+    checkEngine(root, rows);
+    checkConfig(rows);
+
+    std::size_t okCount = 0;
+    std::size_t warnCount = 0;
+    std::size_t failCount = 0;
+    for (const auto &row : rows) {
+        switch (row.status) {
+            case Status::Ok:
+                ++okCount;
+                break;
+            case Status::Warn:
+                ++warnCount;
+                break;
+            case Status::Fail:
+                ++failCount;
+                break;
+        }
+    }
+    // 结论行不计入自己的统计，否则数字自相矛盾。
+    const Status overall = failCount > 0   ? Status::Fail
+                           : warnCount > 0 ? Status::Warn
+                                           : Status::Ok;
+    rows.push_back({"结论", overall, "总览",
+                    "ok=" + std::to_string(okCount) +
+                        " warn=" + std::to_string(warnCount) +
+                        " fail=" + std::to_string(failCount)});
+    writeRows(rows, options.tsv, out);
+    if (failCount > 0) {
+        return 4;
+    }
+    return warnCount > 0 ? 3 : 0;
+}
+
+} // namespace huixin::doctor
