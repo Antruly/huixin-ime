@@ -1,4 +1,4 @@
-# 任务：复核 #451 的 miss_dict 门槛并出处置结论（b119，Refs #451）
+# 任务：复核 #451 的 miss_dict 门槛并出处置结论（b119，Refs #451，closes: no）
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
@@ -7,7 +7,9 @@
 `#451`（B67 合法串宽解回捞）的验收线是 `miss_dict 9 → ≤4`、`full miss 10 → ≤5`、
 绝对 top1 不减、`avg_rank ≤ 0.106`、holdout `top1 ≥ 0.866 / top3 ≥ 0.935`、`p99 ≤ 8.00 ms`。
 b67 已落地并留档，但 issue 一直没关。审查侧在 `aad9ae8` 上实测功能面已远超门槛，
-本轮只补证据与结论，**不改实现**。
+本轮只补证据与结论，**不改实现**。八条验收线里 `avg_rank ≤ 0.106` 与 `p99 ≤ 8.00 ms`
+两条按现网数据达不到（见下），所以本单**不关闭 issue**（`closes: no`），
+关闭与否交人按实测决定。
 
 ## 已核实事实
 
@@ -52,10 +54,13 @@ retype=35 retract=3
   `full avg10=33.25 avg60=21.62`、`load average: 3.25`；b117 同源码 `main` 实测三次最差 9.34 ms，
   本机 `main` 历史值 9.3–10.6 ms（`docs/verification/b117.md` §3.8）。8.00 ms 线在本机当前负载下
   不成立，必须先贴 `cat /proc/pressure/cpu /proc/pressure/io` 再下结论。
+- `avg_rank`：issue 写「不高于 0.106」，当前实测 `avg_rank=0.132`（`avg_rank_located=0.132`、
+  `commits=2834`）。0.106 是立项时 `commits=2826` 的旧口径，**这条现在不达**。
+  本单只记录实测、不改判据，结论写「未达」。
 
 ## 要做
 
-1. detached worktree（`~/.hermes/cache/scratch/` 下，别用 `/tmp`）里 `./scripts/build.sh`，
+1. detached worktree（建在 `~/.cache/hx-rev-b119/`，别用 `/tmp`——会被清理）里 `./scripts/build.sh`，
    记 `git log --oneline -1`、`cat VERSION`、末尾 8 行与退出码。
 2. `huixin-import` 现生成 `build/m9-weights`，跑 `--mode full --weights-dir build/m9-weights` 与
    `--mode full --holdout 0.2`，两条命令各贴整段输出；两份报表用 `awk -F'\t'` 数第 7 列
@@ -66,9 +71,12 @@ retype=35 retract=3
    每次整行原样贴；**前面附 `cat /proc/pressure/cpu /proc/pressure/io` 与 `uptime`**。
    超 8.00 ms 时不要写「通过」，写明「功能达标、p99 待空闲窗口」，并给出同机 `main` 的背景值来源。
 5. `./scripts/build.sh --deb` + `./scripts/check-deb.sh build/huixin-ime_*.deb`，贴尾行（期望 ≥35/35）。
-6. 写 `docs/verification/b119.md`，`## 4. 结论` 里逐条核对 `#451` 的六条验收线（哪几条达、哪条未达、原因），
-   并给处置建议：功能面全达 + p99 未过 → 写明「不关闭，等空闲窗口复测」；若 p99 三次都 ≤8.00 ms，
-   写明「可关闭」并列出依据行号。
+6. 写 `docs/verification/b119.md`，`## 4. 结论` 里逐条核对 `#451` 的八条验收线（哪几条达、哪条未达、原因）。
+   已知两条达不到：`p99 ≤ 8.00 ms`、`avg_rank ≤ 0.106`（现网 0.132）。结论固定写
+   「功能面达标（`miss_dict` 1、`full miss` 2、绝对 top1 2792 不减）、`p99` 与 `avg_rank` 未达，
+   **不关闭**，交人决定改判据还是等空闲窗口复测」，不许写「可关闭」「已达标」，也不许拿
+   「自动项全过」当结论。`逐行 worse=0` 那条不用重跑 b67 前的基线：记录当前报表
+   `rows=2941 rank0=2792 <=2=2843 <0=31` 即可。实测与上面任何一个数字不同时，以实测为准并在结论里点明差异。
 
 ## 不许
 
