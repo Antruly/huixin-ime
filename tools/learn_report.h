@@ -1,0 +1,370 @@
+// huixin-learn-report 的共用部分：参数、数据文件状态、筛选与两种输出格式。
+// 头文件即实现：工具入口与探针都编进来，格式只有一个来源，探针断言的就是
+// 线上输出。条目一律来自 GlobalLearner 的列表接口，这里不碰权重文件内容。
+#pragma once
+
+#include "core/global_learner.h"
+#include "core/platform.h"
+
+#include <cstdio>
+#include <cstddef>
+#include <cstdlib>
+#include <filesystem>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace huixin::learn_report {
+
+struct Options {
+    /// 数据根；空表示用运行时的数据目录。
+    std::string dir;
+    /// 最多列几条；0 表示不限。
+    std::size_t limit = 20;
+    /// 只留该键串；空表示不过滤。
+    std::string pattern;
+    /// 列抑制表而不是正向表。
+    bool suppressed = false;
+    /// 无表头的制表符输出。
+    bool tsv = false;
+};
+
+enum class ParseStatus { Ok, Help, Error };
+
+/// 列宽：pattern 22、target 16，够放常见拼音串与 4 字词。
+inline constexpr std::size_t kKeysWidth = 22;
+inline constexpr std::size_t kTargetWidth = 16;
+
+namespace detail {
+
+/// pattern 可能带音节分隔符，过滤时按 core 的归一化口径比。
+inline std::string normalizePattern(std::string_view pattern) {
+    std::string out;
+    out.reserve(pattern.size());
+    for (const char ch : pattern) {
+        if (ch != '\'') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+inline bool parseLimit(const std::string &text, std::size_t &value) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    try {
+        std::size_t used = 0;
+        const auto parsed = std::stoull(text, &used);
+        if (used != text.size()) {
+            return false;
+        }
+        value = static_cast<std::size_t>(parsed);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+/// 终端显示宽度：ASCII 记 1，常见 CJK / 全角记 2，组合记号忽略。
+/// 只求列对齐，不追求完整的 East Asian Width 表。
+inline std::size_t displayWidth(std::string_view text) {
+    std::size_t width = 0;
+    for (std::size_t i = 0; i < text.size();) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        std::size_t length = 1;
+        if ((lead & 0x80) == 0) {
+            length = 1;
+        } else if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        if (length == 1 || i + length > text.size()) {
+            width += 1;
+        } else if (length == 2) {
+            width += 1;
+        } else if (length == 3) {
+            // U+1100 起、U+2E80–U+A4CF 的常见区块按双宽算。
+            const unsigned int code =
+                ((lead & 0x0F) << 12) |
+                ((static_cast<unsigned char>(text[i + 1]) & 0x3F) << 6) |
+                (static_cast<unsigned char>(text[i + 2]) & 0x3F);
+            const bool wide = code >= 0x1100 &&
+                              (code <= 0x115F || code == 0x2329 ||
+                               code == 0x232A ||
+                               (code >= 0x2E80 && code <= 0xA4CF) ||
+                               (code >= 0xAC00 && code <= 0xD7A3) ||
+                               (code >= 0xF900 && code <= 0xFAFF) ||
+                               (code >= 0xFE30 && code <= 0xFE4F) ||
+                               (code >= 0xFF00 && code <= 0xFF60) ||
+                               (code >= 0xFFE0 && code <= 0xFFE6));
+            width += wide ? 2 : 1;
+        } else {
+            width += 2;
+        }
+        i += length;
+    }
+    return width;
+}
+
+/// 右对齐定宽列；内容超宽时不截断，原样接上。
+inline void putRight(std::ostream &out, const std::string &text,
+                     std::size_t width) {
+    const std::size_t shown = displayWidth(text);
+    if (shown < width) {
+        out << std::string(width - shown, ' ');
+    }
+    out << text;
+}
+
+inline void putLeft(std::ostream &out, const std::string &text,
+                    std::size_t width) {
+    out << text;
+    const std::size_t shown = displayWidth(text);
+    if (shown < width) {
+        out << std::string(width - shown, ' ');
+    }
+}
+
+/// 权重的文本写法。人类可读表取 3 位；TSV 与盘上一致取 4 位。
+inline std::string formatW(double w, int precision = 3) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.*f", precision, w);
+    return buffer;
+}
+
+} // namespace detail
+
+inline std::string helpText() {
+    return "用法: huixin-learn-report [选项] [键串]\n"
+           "  只读列出学习权重，不改盘、不建目录。\n"
+           "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
+           "  --limit <N>       最多列几条，默认 20，0 表示不限\n"
+           "  --pattern <键串>  只看该键串；也可直接给一个位置参数\n"
+           "  --suppressed      改列抑制条目\n"
+           "  --tsv             制表符输出，列序\n"
+           "                    pattern target w nEff sessions source first last\n"
+           "  -h, --help        打这份帮助\n"
+           "退出码: 0 正常，2 用法错误，3 数据根读不了\n";
+}
+
+/// 逐项解析。多余位置参数、缺值、未知选项都算错误，原因写 error。
+inline ParseStatus parseArgs(const std::vector<std::string> &args,
+                             Options &options, std::string &error) {
+    error.clear();
+    bool sawPattern = false;
+    std::string positional;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        const auto valueOf = [&](std::string_view name) -> std::string {
+            if (i + 1 >= args.size()) {
+                error = std::string(name) + " 缺值";
+                return {};
+            }
+            return args[++i];
+        };
+        if (arg == "-h" || arg == "--help") {
+            return ParseStatus::Help;
+        }
+        if (arg == "--dir") {
+            options.dir = valueOf("--dir");
+            if (error.empty() && options.dir.empty()) {
+                error = "--dir 不能为空";
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--dir=", 0) == 0) {
+            options.dir = arg.substr(6);
+            if (options.dir.empty()) {
+                error = "--dir 不能为空";
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--limit") {
+            const std::string text = valueOf("--limit");
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+            if (!detail::parseLimit(text, options.limit)) {
+                error = "--limit 要一个非负整数: " + text;
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--limit=", 0) == 0) {
+            const std::string text = arg.substr(8);
+            if (!detail::parseLimit(text, options.limit)) {
+                error = "--limit 要一个非负整数: " + text;
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--pattern") {
+            positional = valueOf("--pattern");
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+            sawPattern = true;
+        } else if (arg.rfind("--pattern=", 0) == 0) {
+            positional = arg.substr(10);
+            sawPattern = true;
+        } else if (arg == "--suppressed") {
+            options.suppressed = true;
+        } else if (arg == "--tsv") {
+            options.tsv = true;
+        } else if (!arg.empty() && arg.front() == '-') {
+            error = "不认识的选项: " + arg;
+            return ParseStatus::Error;
+        } else if (sawPattern) {
+            error = "多余的参数: " + arg;
+            return ParseStatus::Error;
+        } else {
+            positional = arg;
+            sawPattern = true;
+        }
+    }
+    options.pattern = positional;
+    return ParseStatus::Ok;
+}
+
+/// 数据根；给了 --dir 就用它，否则取运行时的数据目录。
+inline std::string resolveDataRoot(const Options &options) {
+    if (!options.dir.empty()) {
+        return options.dir;
+    }
+    return platform::dataDir();
+}
+
+/// 权重文件的情况，只看文件系统，不读内容、不建目录。
+struct DataStatus {
+    enum class Kind {
+        /// 文件存在且是普通文件，可以读。
+        Ready,
+        /// 文件不存在；调用方打「没有学习数据」并返回 0。
+        Missing,
+        /// 数据根或权重文件读不了（权限、不是目录等），退出码 3。
+        Unreadable,
+    };
+    Kind kind = Kind::Missing;
+    /// 权重文件路径，报错文案用。
+    std::string path;
+    /// Unreadable 时的原因。
+    std::string reason;
+};
+
+inline DataStatus inspect(const std::string &dataRoot) {
+    DataStatus status;
+    if (dataRoot.empty()) {
+        status.kind = DataStatus::Kind::Unreadable;
+        status.reason = "找不到数据目录，给 --dir";
+        return status;
+    }
+    const std::filesystem::path root(dataRoot);
+    status.path = (root / "learning" / "weights.tsv").string();
+    std::error_code ec;
+    const auto rootStatus = std::filesystem::status(root, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            status.kind = DataStatus::Kind::Missing;
+            return status;
+        }
+        status.kind = DataStatus::Kind::Unreadable;
+        status.reason = "读不了数据根 " + dataRoot + ": " + ec.message();
+        return status;
+    }
+    if (!std::filesystem::is_directory(rootStatus)) {
+        status.kind = DataStatus::Kind::Unreadable;
+        status.reason = "数据根不是目录: " + dataRoot;
+        return status;
+    }
+    const std::filesystem::path weights(status.path);
+    ec.clear();
+    const auto fileStatus = std::filesystem::status(weights, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            status.kind = DataStatus::Kind::Missing;
+            return status;
+        }
+        status.kind = DataStatus::Kind::Unreadable;
+        status.reason = "读不了权重文件 " + status.path + ": " + ec.message();
+        return status;
+    }
+    if (!std::filesystem::is_regular_file(fileStatus)) {
+        status.kind = DataStatus::Kind::Missing;
+        return status;
+    }
+    status.kind = DataStatus::Kind::Ready;
+    return status;
+}
+
+/// 按 pattern 过滤、按 limit 截断，保持入参顺序（core 已按 w 降序）。
+inline std::vector<LearnedRecord> select(const std::vector<LearnedRecord> &records,
+                                         const Options &options) {
+    const std::string wanted = detail::normalizePattern(options.pattern);
+    std::vector<LearnedRecord> out;
+    out.reserve(records.size());
+    for (const auto &record : records) {
+        if (!wanted.empty() && record.pattern != wanted) {
+            continue;
+        }
+        if (options.limit != 0 && out.size() >= options.limit) {
+            break;
+        }
+        out.push_back(record);
+    }
+    return out;
+}
+
+/// 定宽表：w / nEff / sessions 右对齐，其余左对齐。
+/// records 是已筛选过的集合；本函数不再按 limit 截断。
+inline void writeTable(std::ostream &out,
+                       const std::vector<LearnedRecord> &records,
+                       const Options &options) {
+    out << "学习数据: " << resolveDataRoot(options)
+        << " 表=" << (options.suppressed ? "suppressed" : "entries")
+        << " 总数=" << records.size() << '\n';
+    if (records.empty()) {
+        out << "无条目\n";
+        return;
+    }
+    detail::putLeft(out, "pattern", kKeysWidth);
+    detail::putLeft(out, "target", kTargetWidth);
+    detail::putRight(out, "w", 8);
+    detail::putRight(out, "nEff", 7);
+    detail::putRight(out, "sessions", 10);
+    out << "  ";
+    detail::putLeft(out, "source", 10);
+    detail::putLeft(out, "first", 21);
+    out << "last\n";
+    for (const auto &record : records) {
+        detail::putLeft(out, record.pattern, kKeysWidth);
+        detail::putLeft(out, record.target, kTargetWidth);
+        detail::putRight(out, detail::formatW(record.w), 8);
+        detail::putRight(out, std::to_string(record.nEff), 7);
+        detail::putRight(out, std::to_string(record.sessions), 10);
+        out << "  ";
+        detail::putLeft(out, record.source, 10);
+        out << record.first << "  " << record.last << '\n';
+    }
+    out << "total=" << records.size() << '\n';
+}
+
+/// 制表符分隔，8 列：pattern target w nEff sessions source first last。
+/// w 与盘上同口径取 4 位，便于与权重文件逐行对照。
+inline void writeTsv(std::ostream &out,
+                     const std::vector<LearnedRecord> &records) {
+    for (const auto &record : records) {
+        out << record.pattern << '\t' << record.target << '\t'
+            << detail::formatW(record.w, 4) << '\t' << record.nEff << '\t'
+            << record.sessions << '\t' << record.source << '\t'
+            << record.first << '\t' << record.last << '\n';
+    }
+}
+
+} // namespace huixin::learn_report

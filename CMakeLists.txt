@@ -281,6 +281,20 @@ target_compile_options(huixin-dict PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 学习报告：只读列出被提权的词，条目走 GlobalLearner 的列表接口。
+add_executable(huixin-learn-report tools/learn_report.cpp)
+target_link_libraries(huixin-learn-report PRIVATE huixin_core)
+target_compile_options(huixin-learn-report PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-learn-report RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 学习报告探针：夹具在 build/ 下，断言排序、限量、过滤、抑制与 TSV 列序。
+add_executable(huixin-learn-report-probe tools/learn_report_probe.cpp)
+target_link_libraries(huixin-learn-report-probe PRIVATE huixin_core)
+target_compile_options(huixin-learn-report-probe PRIVATE -Wall -Wextra)
+
+install(TARGETS huixin-learn-report-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 性能探针：逐键 type + candidates 的耗时分布与首次出候选的键序号。
 add_executable(huixin-perf-probe tools/perf_probe.cpp)
 target_link_libraries(huixin-perf-probe PRIVATE huixin_core LibIME::Pinyin)
