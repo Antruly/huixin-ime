@@ -600,24 +600,50 @@ bool isSingleKeySlip(std::string_view keys,
     return false;
 }
 
+/// 「缺键」的唯一口径：片段是某个音节的严格前缀，且自身不是完整音节。
+/// 已是完整音节（`ge`）或多出键、不是任何音节开头（`mk`），都不算缺键，
+/// 补全不参与，交回原串自己的 DP/缩写读法。
+bool isMissingSyllableTail(std::string_view fragment) {
+    if (fragment.empty() || Corrector::isValidPinyin(fragment)) {
+        return false;
+    }
+    const auto &groups = syllablesByFirst();
+    const auto iter = groups.find(fragment.front());
+    if (iter == groups.end()) {
+        return false;
+    }
+    for (const auto &syllable : iter->second) {
+        if (syllable.size() > fragment.size() &&
+            syllable.compare(0, fragment.size(), fragment) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// 补全路径：整串切成「合法部分 + 半个音节」时，把半个音节按先验补全。
 /// 两侧各试 1–2 键：`tie'zhi`（尾）、`jian'ping`（头）、`bei'jing`（头）。
 /// 结果保持先验顺序，调用方放在切分结果的最前面。
+/// 首部与尾部分开处理：尾部缺键补出来的是同一个头接上完整尾音节
+/// （`duoguim'ke`），与改动前一样前置；首部缺键补出来的是整串重排
+/// （`jping` 的 `jiu'ping`），只记一笔 `headMissing`，由调用方跳过。
 void appendCompletionPaths(std::string_view input,
                            std::vector<std::string> &paths,
-                           std::size_t limit) {
+                           bool &headMissing, std::size_t limit) {
     const std::size_t n = input.size();
     if (limit == 0 || n < 4) {
         return;
     }
     std::string path;
     path.reserve(n + 6);
-    const auto push = [&](std::string_view head, std::string_view tail) {
+    const auto push = [&path](std::vector<std::string> &paths,
+                              std::string_view head,
+                              std::string_view syllable) {
         path.assign(head);
-        if (!path.empty() && !tail.empty()) {
+        if (!path.empty() && !syllable.empty()) {
             path.push_back(kSegmentSeparator);
         }
-        path.append(tail);
+        path.append(syllable);
         if (std::find(paths.begin(), paths.end(), path) == paths.end()) {
             paths.push_back(path);
         }
@@ -632,12 +658,16 @@ void appendCompletionPaths(std::string_view input,
         if (!Corrector::isValidPinyin(head)) {
             continue;
         }
-        for (const auto &syllable : completionChoices(
-                 input.substr(n - tail), kMaxCompletionChoices)) {
+        const std::string_view fragment = input.substr(n - tail);
+        if (!isMissingSyllableTail(fragment)) {
+            continue;
+        }
+        for (const auto &syllable :
+             completionChoices(fragment, kMaxCompletionChoices)) {
             if (paths.size() >= limit) {
                 return;
             }
-            push(head, syllable);
+            push(paths, head, syllable);
         }
     }
     for (std::size_t head = kMaxCompletionFragments; head >= 1; --head) {
@@ -648,12 +678,9 @@ void appendCompletionPaths(std::string_view input,
         if (!Corrector::isValidPinyin(rest)) {
             continue;
         }
-        for (const auto &syllable :
-             completionChoices(input.substr(0, head), kMaxCompletionChoices)) {
-            if (paths.size() >= limit) {
-                return;
-            }
-            push(syllable, rest);
+        if (isMissingSyllableTail(input.substr(0, head))) {
+            headMissing = true;
+            return;
         }
     }
 }
@@ -1126,16 +1153,22 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
     }
     // 补全路径排在最前：整串只差一个半音节时，按先验补全比逐位对齐
     // 更贴原意（`tiez` 的 `tie'zhi` 之于 `tie'za`）。
-    // 有补全读法时 DP 与缩写切法一律不追加：这类串的其余切法都是把
-    // 整串重新编排，让它们占前置名额只会把补全读法挤出头部。
+    // 尾部补全沿用改动前的写法：前置整串解一次。
     std::vector<std::string> completionPaths;
+    bool headMissing = false;
     if (!isSingleKeySlip(input, neighbors)) {
-        appendCompletionPaths(input, completionPaths, limit);
+        appendCompletionPaths(input, completionPaths, headMissing, limit);
     }
     if (!completionPaths.empty()) {
         for (const auto &path : completionPaths) {
             out.push_back({path, CorrectionRule::Segment});
         }
+        return out;
+    }
+    // 首部缺键的补全读法是整串重排（`jping` 的 `jiu'ping`），原串往往
+    // 已经解得出目标；补进来只会占解析类前置名额，把目标从前 3 挤后。
+    // 这类串不追加 DP 与缩写，交回原串自己的解码。
+    if (headMissing) {
         return out;
     }
     // 缩写路径占名额：DP 只取剩余名额，前缀顺序不动。
