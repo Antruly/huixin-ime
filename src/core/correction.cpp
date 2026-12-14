@@ -244,6 +244,19 @@ void loadLearnedTargets(
     }
 }
 
+/// 学习权重表：目标 → 学过的 pattern。少键形状判据只按文本回查用。
+void loadLearnedPatternsByTarget(
+    const std::unordered_map<
+        std::string, std::vector<std::pair<double, std::string>>> &targets,
+    std::unordered_map<std::string, std::vector<std::string>> &patterns) {
+    for (const auto &[pattern, entries] : targets) {
+        for (const auto &[weight, target] : entries) {
+            (void)weight;
+            patterns[target].push_back(pattern);
+        }
+    }
+}
+
 /// 一个音节与按键片段之间允许的最大编辑距离。漏元音、多打字母、
 /// 敲错一位（含邻键）各算一次编辑。
 constexpr int kMaxSyllableCost = 2;
@@ -730,6 +743,21 @@ constexpr double kMinLearnedNearWeight = 0.5;
 /// 导入时带进来的缩写，任何串都在它们的一位邻域里，只会制造噪声。
 constexpr std::size_t kMinLearnedNearPattern = 5;
 
+/// 按键是不是 pattern 的子序列：少打一个字母后按键正好嵌在读音里。
+/// 与 pinyin_core 的少键形状门同一判据，corrector 不能反向依赖它。
+bool keysFitPattern(std::string_view pattern, std::string_view keys) {
+    if (keys.empty() || keys.size() >= pattern.size()) {
+        return false;
+    }
+    std::size_t i = 0;
+    for (const char c : pattern) {
+        if (i < keys.size() && c == keys[i]) {
+            ++i;
+        }
+    }
+    return i == keys.size();
+}
+
 } // namespace
 
 std::vector<std::string>
@@ -874,6 +902,23 @@ Corrector::learnedTargetsFor(std::string_view keys) const {
     return out;
 }
 
+bool Corrector::learnedKeysShortFor(std::string_view text,
+                                    std::string_view keys) const {
+    if (text.empty() || keys.empty() || !isLetters(keys)) {
+        return false;
+    }
+    const auto iter = learnedPatternsByTarget_.find(std::string(text));
+    if (iter == learnedPatternsByTarget_.end()) {
+        return false;
+    }
+    for (const auto &pattern : iter->second) {
+        if (keysFitPattern(pattern, keys)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char *ruleName(CorrectionRule rule) {
     switch (rule) {
     case CorrectionRule::Typo:
@@ -902,11 +947,13 @@ void Corrector::load(const std::string &systemPath,
     typos_.clear();
     learnedKeys_.clear();
     learnedTargets_.clear();
+    learnedPatternsByTarget_.clear();
     loadTypoFile(systemPath, typos_);
     // 用户表在后，同键覆盖系统表。
     loadTypoFile(userPath, typos_);
     loadLearnedKeys(userPath, learnedKeys_);
     loadLearnedTargets(userPath, learnedTargets_);
+    loadLearnedPatternsByTarget(learnedTargets_, learnedPatternsByTarget_);
 }
 
 void Corrector::setNeighborMap(
