@@ -9,12 +9,16 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 
 namespace huixin {
 
 namespace {
 
-using Table = std::unordered_map<std::uint32_t, std::uint32_t>;
+using Table = std::unordered_map<std::u32string, std::u32string>;
+
+/// 一行最多收 4 个码点的词条。
+constexpr std::size_t kMaxEntryLength = 4;
 
 /// 解码一个 UTF-8 码点。非法序列返回 false，调用方逐字节原样输出。
 bool decodeUtf8(std::string_view text, std::size_t &index,
@@ -75,9 +79,28 @@ void appendUtf8(std::string &out, std::uint32_t codePoint) {
     }
 }
 
-/// 一行里恰好一个制表符、两侧各一个码点，才收。
-bool parseLine(std::string_view line, std::uint32_t &from,
-               std::uint32_t &to) {
+/// 整段解成码点序列。非法字节、空串或超过 kMaxEntryLength 都算失败。
+bool decodeAll(std::string_view text, std::u32string &codePoints) {
+    codePoints.clear();
+    std::size_t index = 0;
+    while (index < text.size()) {
+        std::uint32_t codePoint = 0;
+        std::size_t length = 0;
+        if (!decodeUtf8(text, index, codePoint, length)) {
+            return false;
+        }
+        if (codePoints.size() == kMaxEntryLength) {
+            return false;
+        }
+        codePoints.push_back(static_cast<char32_t>(codePoint));
+        index += length;
+    }
+    return !codePoints.empty();
+}
+
+/// 一行里恰好一个制表符、两侧各 1–4 个码点，才收。
+bool parseLine(std::string_view line, std::u32string &from,
+               std::u32string &to) {
     if (!line.empty() && line.back() == '\r') {
         line.remove_suffix(1);
     }
@@ -86,16 +109,8 @@ bool parseLine(std::string_view line, std::uint32_t &from,
         line.find('\t', tab + 1) != std::string_view::npos) {
         return false;
     }
-    const std::string_view left = line.substr(0, tab);
-    const std::string_view right = line.substr(tab + 1);
-    std::size_t index = 0;
-    std::size_t length = 0;
-    if (!decodeUtf8(left, index, from, length) || length != left.size()) {
-        return false;
-    }
-    index = 0;
-    if (!decodeUtf8(right, index, to, length) || length != right.size() ||
-        from == to) {
+    if (!decodeAll(line.substr(0, tab), from) ||
+        !decodeAll(line.substr(tab + 1), to) || from == to) {
         return false;
     }
     return true;
@@ -127,9 +142,10 @@ Table loadTable(const std::string &path) {
         if (line.empty() || line.front() == '#') {
             continue;
         }
-        std::uint32_t from = 0;        std::uint32_t to = 0;
+        std::u32string from;
+        std::u32string to;
         if (parseLine(line, from, to)) {
-            table.emplace(from, to);
+            table.emplace(std::move(from), std::move(to));
         }
     }
     return table;
@@ -183,21 +199,52 @@ std::string toTraditional(std::string_view text) {
     std::string out;
     out.reserve(text.size());
     std::size_t index = 0;
+    std::u32string key;
     while (index < text.size()) {
-        std::uint32_t codePoint = 0;
-        std::size_t length = 0;
-        if (!decodeUtf8(text, index, codePoint, length)) {
+        // 从当前位置尽量解码 4 个码点，连同各自的字节数一起记下。
+        std::uint32_t codePoints[kMaxEntryLength] = {};
+        std::size_t lengths[kMaxEntryLength] = {};
+        std::size_t count = 0;
+        std::size_t offset = index;
+        while (count < kMaxEntryLength && offset < text.size()) {
+            std::uint32_t codePoint = 0;
+            std::size_t length = 0;
+            if (!decodeUtf8(text, offset, codePoint, length)) {
+                break;
+            }
+            codePoints[count] = codePoint;
+            lengths[count] = length;
+            ++count;
+            offset += length;
+        }
+        if (count == 0) {
             out.push_back(text[index]);
             ++index;
             continue;
         }
-        const auto hit = mapping.find(codePoint);
-        if (hit != mapping.end()) {
-            appendUtf8(out, hit->second);
-        } else {
-            out.append(text.substr(index, length));
+        // 最长优先：4、3、2 码点试词条，最后 1 码点就是单字回退。
+        bool matched = false;
+        for (std::size_t take = count; take >= 1 && !matched; --take) {
+            key.assign(take, U'\0');
+            for (std::size_t i = 0; i < take; ++i) {
+                key[i] = static_cast<char32_t>(codePoints[i]);
+            }
+            const auto hit = mapping.find(key);
+            if (hit == mapping.end()) {
+                continue;
+            }
+            for (const char32_t codePoint : hit->second) {
+                appendUtf8(out, static_cast<std::uint32_t>(codePoint));
+            }
+            for (std::size_t i = 0; i < take; ++i) {
+                index += lengths[i];
+            }
+            matched = true;
         }
-        index += length;
+        if (!matched) {
+            out.append(text.substr(index, lengths[0]));
+            index += lengths[0];
+        }
     }
     return out;
 }
