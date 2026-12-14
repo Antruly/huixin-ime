@@ -6,12 +6,15 @@
 // 退出码：0 全过，1 有用例失败，3 词库或语言模型不可用。
 
 #include "core/correction.h"
+#include "core/global_learner.h"
 #include "core/pinyin_core.h"
 
 #include <fcitx-utils/log.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -107,7 +110,8 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
 }
 
 int runKeys(huixin::PinyinCore &core, const std::string &keys,
-            bool globalLookup, const std::string &prof) {
+            bool globalLookup, const std::string &weightsDir,
+            const std::string &prof) {
     // --prof 只给验收用：把专业词库按名字挂上，缺省三包全关。
     huixin::ProfMask mask;
     for (const char ch : prof) {
@@ -119,11 +123,53 @@ int runKeys(huixin::PinyinCore &core, const std::string &keys,
             mask.law = true;
         }
     }
+    // 真表只读：不建线程、不落盘，和 replay 的 --weights-dir 同一条路径。
+    // 先于 session 构造，钩子引用它时生命周期覆盖整个会话。
+    std::unique_ptr<huixin::GlobalLearner> learner;
+    if (!weightsDir.empty()) {
+        std::error_code ec;
+        const auto table =
+            std::filesystem::path(weightsDir) / "learning" / "weights.tsv";
+        if (!std::filesystem::exists(table, ec) || ec) {
+            std::cerr << "权重表不存在: " << table.string() << '\n';
+            return kExitUnavailable;
+        }
+        huixin::LearnConfig config;
+        config.enabled = false;
+        config.dir = weightsDir;
+        learner = std::make_unique<huixin::GlobalLearner>(config);
+        if (!learner->reload()) {
+            std::cerr << "读不了权重表: " << table.string() << '\n';
+            return kExitUnavailable;
+        }
+    }
     auto session = makeSession(core, true, &core.profDict(), mask);
     if (!session->available()) {
         return kExitUnavailable;
     }
-    if (globalLookup) {
+    if (learner) {
+        // 真机会话还会挂字音表和词形表，这里一并接上。
+        session->setLearningEnabled(true);
+        session->setCharPinyin(&core.charPinyin());
+        session->setWordIndex(&core.wordIndex());
+        session->setGlobalLookup([&learner](std::string_view pattern,
+                                           std::string_view target) {
+            const auto record = learner->find(std::string(pattern),
+                                              std::string(target));
+            if (!record) {
+                return 0.0;
+            }
+            return std::min(1.0, record->w);
+        });
+        session->setGlobalTargets([&learner](std::string_view pattern) {
+            return learner->targets(pattern);
+        });
+        session->setGlobalPromotion(
+            [&learner](std::string_view pattern, std::string_view target) {
+                return learner->promotionLevel(std::string(pattern),
+                                               std::string(target));
+            });
+    } else if (globalLookup) {
         // 插件在 keyEvent 里无条件挂这个钩子，钩子内部对 learning 关闭
         // 只返回 0。这里挂一个恒返回 0 的同形钩子，让 hasGlobalLookup()
         // 与真机一致，复现「钩子挂着但没数据」的会话条件。
@@ -321,6 +367,8 @@ void usage() {
                  " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
                  "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
                  "复现插件的会话条件（只对 --keys 生效）\n"
+                 "  --weights-table <dir>  读 <dir>/learning/weights.tsv 作真权重表，"
+                 "替代 0 钩子（只对 --keys 生效；与 --global-lookup 同给时以本开关为准）\n"
                  "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
                  "可组合（只对 --keys 生效）\n";
 }
@@ -332,11 +380,20 @@ int main(int argc, char **argv) {
     fcitx::Log::setLogRule("default=3");
     std::vector<std::string> args;
     bool globalLookup = false;
+    std::string weightsDir;
     std::string prof;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--global-lookup") {
             globalLookup = true;
+            continue;
+        }
+        if (arg == "--weights-table" && i + 1 < argc) {
+            weightsDir = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--weights-table=", 0) == 0) {
+            weightsDir = arg.substr(16);
             continue;
         }
         if (arg == "--prof" && i + 1 < argc) {
@@ -366,10 +423,14 @@ int main(int argc, char **argv) {
 
     const std::string arg = args[1];
     if (mode == "--keys") {
-        return runKeys(core, arg, globalLookup, prof);
+        return runKeys(core, arg, globalLookup, weightsDir, prof);
     }
     if (!prof.empty()) {
         std::cerr << "--prof 只对 --keys 生效\n";
+        return kExitFail;
+    }
+    if (!weightsDir.empty()) {
+        std::cerr << "--weights-table 只对 --keys 生效\n";
         return kExitFail;
     }
     if (globalLookup) {
