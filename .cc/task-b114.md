@@ -83,3 +83,39 @@ $ ./build/huixin-probe --keys my | head -3
 最多 8 轮，构建最多 2 次。**第 3 次 Bash 之前必须写出 `docs/verification/b114.md` 骨架**，
 第 8 次之前必须跑完三条命令并把原始行填进文档。本单没有 `src/` 改动要读，
 命令跑完就收尾，不许在仓库里翻实现。
+
+## 第 2 轮（判退 PR #693，2026-12-14）
+
+判退原因只有一条：CI `lint` 的 docs 路径脱敏红（job 151632140173）。
+`docs/verification/b114.md` 第 28/29/79/80 行写了家目录点目录绝对路径：
+
+```text
+28:- 默认根学习表：`/home/zwy/.local/share/huixin/learning/weights.tsv`，即用户现网这一份。
+29:- 空根：`/home/zwy/.hermes/cache/scratch/tmp.dVz90jIXUo`（一次 `mktemp -d`，仅本次有效）。
+79:sha_before=82dd9e9b…  /home/zwy/.local/share/huixin/learning/weights.tsv
+80:sha_after=82dd9e9b…  /home/zwy/.local/share/huixin/learning/weights.tsv
+```
+
+lint 只放行 `~/.local/opt/huixin-deps/` 与 `~/.local/share/qingjian/`；b84-r6 也是因把 scratch
+绝对路径写进 docs 被判退。
+
+其余判据审查侧已在 detached 于 `c5910fc` 的 worktree 全部复核成立，不必重做：
+`build_exit=0`、`huixin-ime_0.3.28_amd64.deb` 出包、`check-deb` `total=36 pass=36 fail=0`、
+`xrep-probe` `total=7 pass=7 fail=0`、默认根 `--keys yg` = `0 一股`、空根 `40 一股`、
+`--keys my` = `0 密钥 / 1 没有 / 2 美元`、`weights.tsv` 前后 sha256 均 `82dd9e9b…a899`。
+A、B 两条判定成立。
+
+### 第 2 轮要做
+
+1. 只改上面 4 行：
+   - 28 行路径写 `$HOME/.local/share/huixin/learning/weights.tsv`；
+   - 29 行不写具体临时路径，写 `$(mktemp -d)` 即可；
+   - 79/80 行 sha 值原样保留，路径写 `~/.local/share/huixin/learning/weights.tsv`，
+     并在 §3.5 加一句「输出里的家目录已脱敏，sha 值原样」。
+2. 提交前本地复现 lint，必须无输出：
+
+   ```bash
+   git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs | grep -vE '\.local/opt/huixin-deps/|\.local/share/qingjian/'
+   ```
+
+3. 不得重写 §3 其余输出、§4 结论、§5 关闭结论里的数字；不得改 `src/`、`data/`、`VERSION`。
