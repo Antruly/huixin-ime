@@ -707,8 +707,10 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
     struct Hit {
         double weight = 0.0;
         const std::string *target = nullptr;
+        int edit = 0;
     };
     std::vector<Hit> hits;
+    int editKind = 0;
     // 每个相邻串只查一次：不同编辑可能落到同一个串。
     std::unordered_set<std::string> probed;
     const auto probe = [&](std::string candidate) {
@@ -725,17 +727,25 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
             if (weight < kMinLearnedNearWeight || target.empty()) {
                 continue;
             }
-            hits.push_back(Hit{weight, &target});
+            hits.push_back(Hit{weight, &target, editKind});
         }
     };
     const std::size_t n = input.size();
-    // 多打一位：逐位删掉。
+    // 多打一位：逐位删掉。删末位后仍是合法全拼时不召回：原串解码本身
+    // 已经覆盖这个前缀读法，召回只是把同一个常用解重复一遍，还会挡住
+    // 真正的纠正目标（yixiea 的 一些 之于 一下）。删完变非法串的仍召回，
+    // 那一位是词的一部分，召回是唯一证据（nijixi 的 你继续 之于 nijix）。
+    editKind = 1;
     for (std::size_t i = 0; i < n; ++i) {
         std::string candidate = input;
         candidate.erase(i, 1);
+        if (i + 1 == n && Corrector::isValidPinyin(candidate)) {
+            continue;
+        }
         probe(std::move(candidate));
     }
     // 敲错一位：逐位换字母。
+    editKind = 2;
     for (std::size_t i = 0; i < n; ++i) {
         std::string candidate = input;
         for (char c = 'a'; c <= 'z'; ++c) {
@@ -747,6 +757,7 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
         }
     }
     // 漏打一位：逐位插字母。
+    editKind = 3;
     for (std::size_t i = 0; i <= n; ++i) {
         for (char c = 'a'; c <= 'z'; ++c) {
             std::string candidate = input;
@@ -755,6 +766,7 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
         }
     }
     // 相邻两位换位。
+    editKind = 4;
     for (std::size_t i = 0; i + 1 < n; ++i) {
         if (input[i] == input[i + 1]) {
             continue;
@@ -763,10 +775,25 @@ Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
         std::swap(candidate[i], candidate[i + 1]);
         probe(std::move(candidate));
     }
+    const auto editRank = [](int edit) {
+        switch (edit) {
+        case 3:
+            return 0; // 少打一位最常见，先信插入
+        case 1:
+            return 1; // 多打一位
+        case 4:
+            return 2; // 相邻换位
+        default:
+            return 3; // 换错字母最不可信
+        }
+    };
     std::stable_sort(hits.begin(), hits.end(),
-                     [](const Hit &a, const Hit &b) {
+                     [&editRank](const Hit &a, const Hit &b) {
                          if (a.weight != b.weight) {
                              return a.weight > b.weight;
+                         }
+                         if (editRank(a.edit) != editRank(b.edit)) {
+                             return editRank(a.edit) < editRank(b.edit);
                          }
                          return *a.target < *b.target;
                      });
