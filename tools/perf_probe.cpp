@@ -3,6 +3,7 @@
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
 //   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
+//   --slow-top N    汇总行后输出分桶与最慢 N 条键入前缀，默认 0 不打印
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
@@ -38,12 +39,13 @@ struct Options {
     std::uint64_t repeat = 1;
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
+    std::uint64_t slowTop = 0; // 0 表示不打印分桶与最慢样本。
     bool help = false;
 };
 
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS]\n";
+                 "[--gate-ms MS] [--slow-top N]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -214,6 +216,12 @@ double median(std::vector<double> values) {
     return (values[n / 2 - 1] + values[n / 2]) / 2.0;
 }
 
+/// 一条按键样本：键入到当前键为止的前缀与耗时。只给 --slow-top 用。
+struct SlowSample {
+    std::string prefix;
+    double ms = 0.0;
+};
+
 struct RoundResult {
     std::uint64_t keys = 0;
     std::uint64_t commits = 0;
@@ -223,11 +231,13 @@ struct RoundResult {
     double p99 = 0;
     double firstP50 = 0;
     double firstP95 = 0;
+    std::vector<SlowSample> slowSamples;
 };
 
 /// 跑一轮：每条 commit 新建会话，逐键计时。
+/// collectSlow 只在最后一轮打开，免得每轮都留一份前缀表。
 RoundResult runRound(const std::vector<std::string> &commits,
-                     huixin::PinyinCore &core) {
+                     huixin::PinyinCore &core, bool collectSlow) {
     RoundResult result;
     result.commits = commits.size();
     std::vector<double> samples;
@@ -268,7 +278,11 @@ RoundResult runRound(const std::vector<std::string> &commits,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(end -
                                                                      start)
                     .count();
-            samples.push_back(static_cast<double>(nanos) / 1e6);
+            const double ms = static_cast<double>(nanos) / 1e6;
+            samples.push_back(ms);
+            if (collectSlow) {
+                result.slowSamples.push_back({keys.substr(0, i + 1), ms});
+            }
             ++typed;
         }
         result.keys += typed;
@@ -335,6 +349,15 @@ bool parseArgs(int argc, char **argv, Options &options) {
             if (!parseGateMs(arg.substr(10), options.gateMs)) {
                 return false;
             }
+        } else if (arg == "--slow-top") {
+            std::string text;
+            if (!value(text) || !parseUnsigned(text, options.slowTop)) {
+                return false;
+            }
+        } else if (arg.rfind("--slow-top=", 0) == 0) {
+            if (!parseUnsigned(arg.substr(11), options.slowTop)) {
+                return false;
+            }
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -354,6 +377,49 @@ void printRound(std::uint64_t round, std::uint64_t total,
               << "ms first_p50=" << static_cast<long long>(result.firstP50)
               << " first_p95=" << static_cast<long long>(result.firstP95)
               << " none=" << result.none << '\n';
+}
+
+/// 分桶与最慢样本。只在 --slow-top 打开时输出，默认输出不受影响。
+void printSlow(const std::vector<SlowSample> &samples, std::uint64_t slowTop) {
+    // 桶按键入前缀长度分：1..8 各一桶，9 以上合并。
+    std::vector<std::vector<double>> buckets(9);
+    for (const auto &sample : samples) {
+        const std::size_t len = sample.prefix.size();
+        const std::size_t index = len >= 9 ? 8 : (len == 0 ? 0 : len - 1);
+        buckets[index].push_back(sample.ms);
+    }
+    for (std::size_t i = 0; i < buckets.size(); ++i) {
+        std::vector<double> &values = buckets[i];
+        std::cout << "bucket len=";
+        if (i == buckets.size() - 1) {
+            std::cout << "9+";
+        } else {
+            std::cout << (i + 1);
+        }
+        std::cout << " n=" << values.size() << std::fixed
+                  << std::setprecision(2) << " p50=" << percentile(values, 50)
+                  << " p95=" << percentile(values, 95)
+                  << " p99=" << percentile(values, 99) << " over8=";
+        // percentile() 会排序；排序后不改变计数语义，这里单独数一遍。
+        std::size_t over = 0;
+        for (const double ms : values) {
+            if (ms > 8.0) {
+                ++over;
+            }
+        }
+        std::cout << over << '\n';
+    }
+    std::vector<SlowSample> ordered = samples;
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const SlowSample &a, const SlowSample &b) {
+                         return a.ms > b.ms;
+                     });
+    const std::size_t top = std::min<std::size_t>(
+        ordered.size(), static_cast<std::size_t>(slowTop));
+    for (std::size_t i = 0; i < top; ++i) {
+        std::cout << "slow " << ordered[i].prefix << ' ' << std::fixed
+                  << std::setprecision(2) << ordered[i].ms << "ms\n";
+    }
 }
 
 } // namespace
@@ -390,13 +456,14 @@ int main(int argc, char **argv) {
     std::vector<RoundResult> rounds;
     rounds.reserve(static_cast<std::size_t>(options.repeat));
     for (std::uint64_t r = 1; r <= options.repeat; ++r) {
-        RoundResult result = runRound(commits, core);
+        RoundResult result =
+            runRound(commits, core, options.slowTop > 0 && r == options.repeat);
         if (result.commits == 0 && !commits.empty()) {
             std::cerr << "会话不可用\n";
             return kExitUnavailable;
         }
         printRound(r, options.repeat, result);
-        rounds.push_back(result);
+        rounds.push_back(std::move(result));
     }
 
     std::vector<double> p50s;
@@ -447,5 +514,9 @@ int main(int argc, char **argv) {
               << " gate_ms=" << options.gateMs
               << " rounds_over=" << roundsOver << " gate=" << (passed ? 1 : 0)
               << '\n';
+
+    if (options.slowTop > 0) {
+        printSlow(last.slowSamples, options.slowTop);
+    }
     return passed ? kExitOk : kExitGate;
 }
