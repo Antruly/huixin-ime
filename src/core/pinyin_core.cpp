@@ -151,9 +151,11 @@ constexpr std::size_t kReadingSplitPosition = 3;
 
 /// 单键缺失回捞：3–16 键的串，目标读音比按键多一个字母。
 /// 合法全拼按音节形状收；非法串只收末尾差半个音节的（阈值 4 键）。
-/// 首条落第 3 名，其余接列表末尾；有学习目标钩子时整批接末尾。
+/// 首条落第 2 名：学习召回把邻近 pattern 的目标提到第 3 名，
+/// 回捞目标不会因此被挤回第 4 名。
+/// 其余接列表末尾；有学习目标钩子时整批接末尾。
 constexpr std::size_t kMinMissingKeyKeys = 3;
-constexpr std::size_t kMissingKeyPosition = 3;
+constexpr std::size_t kMissingKeyPosition = 1;
 constexpr std::size_t kMaxMissingKeyTargets = 8;
 /// 每个插入串取前几条候选；整串读法不止一条，目标未必是首条。
 constexpr std::size_t kPerMissingKeyCandidate = 5;
@@ -2889,7 +2891,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 单键缺失回捞：漏掉一个键时，目标读音恰好比按键多一个字母
         // （su'ca → su'cai、qun'ju → quan'ju）。逐位插一个字母再解，
         // 只收整句分高过原串首条的目标；同一个串只找一次。
-        // 首条落第 3 名，其余接列表末尾，合法切分自己的头部一条不动。
+        // 首条落第 2 名，其余接列表末尾，合法切分自己的头部一条不动。
         if (corrector_ != nullptr && decodeKeys == keys_ &&
             decodeKeys.size() >= kMinMissingKeyKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
@@ -2901,7 +2903,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 const bool scoresAligned = ranked_.size() == cache_.size();
                 // 已经有学习数据通道（全局目标钩子）时，整批只接末尾，
                 // 一条既有名次都不动；冷启动与探针的会话没有这个钩子，
-                // 首条进第 3 名，用户第一眼能看见。
+                // 首条进第 2 名，用户第一眼能看见。
                 const std::size_t frontCount =
                     globalTargets_ ? 0 : 1;
                 std::vector<Candidate> fresh;
@@ -2914,7 +2916,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                   ruleName(CorrectionRule::Insert), keys_, {}});
                 }
                 if (frontCount > 0 && !fresh.empty()) {
-                    // 首条插在第 3 名；第 1、2 条不动。
+                    // 首条插在第 2 名；第 1 条不动。
                     const std::size_t at = std::min<std::size_t>(
                         kMissingKeyPosition, cache_.size());
                     cache_.insert(
