@@ -7,6 +7,7 @@
 
 #include "doctor.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -298,6 +299,77 @@ std::vector<std::string> splitLines(const std::string &text) {
     return lines;
 }
 
+struct Counts {
+    int ok = 0;
+    int warn = 0;
+    int fail = 0;
+};
+
+/// 从结论行的值里取回三个计数；取不到时全 0。
+Counts parseCounts(const std::string &text) {
+    Counts counts;
+    const std::string row = findRow(text, "ok=");
+    const auto value = row.rfind('\t');
+    if (value == std::string::npos) {
+        return counts;
+    }
+    std::sscanf(row.c_str() + value + 1, "ok=%d warn=%d fail=%d", &counts.ok,
+                &counts.warn, &counts.fail);
+    return counts;
+}
+
+/// `建议/` 开头的输出行数（两种模式都按制表符切）。
+int countAdviceRows(const std::string &text) {
+    int count = 0;
+    for (const auto &line : splitLines(text)) {
+        const auto fields = splitTabs(line);
+        if (fields.size() >= 2 && fields[1].rfind("建议/", 0) == 0) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// 除「建议」「结论」外的输出行数，用来核对三数之和不含新节。
+int countFactRows(const std::string &text) {
+    int count = 0;
+    for (const auto &line : splitLines(text)) {
+        const auto fields = splitTabs(line);
+        if (fields.size() < 2) {
+            continue;
+        }
+        if (fields[1].rfind("建议/", 0) == 0 ||
+            fields[1].rfind("结论/", 0) == 0) {
+            continue;
+        }
+        ++count;
+    }
+    return count;
+}
+
+/// 按事实行自己的状态列重新数一遍，用来核对结论与逐项判定一致。
+Counts countFactStatuses(const std::string &text) {
+    Counts counts;
+    for (const auto &line : splitLines(text)) {
+        const auto fields = splitTabs(line);
+        if (fields.size() < 2) {
+            continue;
+        }
+        if (fields[1].rfind("建议/", 0) == 0 ||
+            fields[1].rfind("结论/", 0) == 0) {
+            continue;
+        }
+        if (fields[0] == "ok") {
+            ++counts.ok;
+        } else if (fields[0] == "warn") {
+            ++counts.warn;
+        } else if (fields[0] == "fail") {
+            ++counts.fail;
+        }
+    }
+    return counts;
+}
+
 } // namespace
 
 int main() {
@@ -337,6 +409,15 @@ int main() {
         check("空根读后没新建文件", before == after,
               "before={" + describeSnapshot(before) + "} after={" +
                   describeSnapshot(after) + "}");
+
+        const auto tsv = runDoctor({"--dir", empty.string(), "--tsv"});
+        const Counts counts = parseCounts(tsv.out);
+        const int advice = countAdviceRows(tsv.out);
+        check("空根建议行数等于 warn+fail",
+              advice == counts.warn + counts.fail,
+              "advice=" + std::to_string(advice) + " warn=" +
+                  std::to_string(counts.warn) + " fail=" +
+                  std::to_string(counts.fail));
     }
 
     // 2. 3 条正向 + 1 条抑制。
@@ -373,6 +454,19 @@ int main() {
               "row=" + badRow);
         check("坏行不崩", result.exitCode == 0 || result.exitCode == 3,
               "exit=" + std::to_string(result.exitCode));
+
+        const auto tsv = runDoctor({"--dir", bad.string(), "--tsv"});
+        const Counts counts = parseCounts(tsv.out);
+        const int advice = countAdviceRows(tsv.out);
+        check("坏行建议行数等于 warn+fail",
+              advice == counts.warn + counts.fail,
+              "advice=" + std::to_string(advice) + " warn=" +
+                  std::to_string(counts.warn) + " fail=" +
+                  std::to_string(counts.fail));
+        check("坏行建议指出坏行已被跳过",
+              findRow(tsv.out, "建议/学习/坏行").find("跳过") !=
+                  std::string::npos,
+              "row=" + findRow(tsv.out, "建议/学习/坏行"));
     }
 
     // 4. --dir 指向普通文件：数据根不是目录，fail=1，退出码 4。
@@ -387,6 +481,10 @@ int main() {
         check("非目录是目录=否",
               findRow(result.out, "是目录").find("否") != std::string::npos,
               "row=" + findRow(result.out, "是目录"));
+        check("非目录建议给出 mkdir -p",
+              findRow(result.out, "建议/根/是目录").find("mkdir -p") !=
+                  std::string::npos,
+              "row=" + findRow(result.out, "建议/根/是目录"));
     }
 
     // 5. --tsv 每行 3 列，不补空格。
@@ -410,6 +508,101 @@ int main() {
               first.rfind("ok\t", 0) == 0 || first.rfind("warn\t", 0) == 0 ||
                   first.rfind("fail\t", 0) == 0,
               "first=" + first);
+
+        // 建议行不计入计数：三数之和 == 非「建议」「结论」节的行数。
+        const Counts counts = parseCounts(result.out);
+        const int facts = countFactRows(result.out);
+        check("建议行不计入结论计数",
+              counts.ok + counts.warn + counts.fail == facts,
+              "ok=" + std::to_string(counts.ok) + " warn=" +
+                  std::to_string(counts.warn) + " fail=" +
+                  std::to_string(counts.fail) + " facts=" +
+                  std::to_string(facts));
+        // 逐项重数一遍，结论与事实行自己的状态列必须一致。
+        const Counts recounted = countFactStatuses(result.out);
+        check("结论计数与逐项一致",
+              recounted.ok == counts.ok && recounted.warn == counts.warn &&
+                  recounted.fail == counts.fail,
+              "conclusion=" + findRow(result.out, "ok=") + " recounted=ok=" +
+                  std::to_string(recounted.ok) + " warn=" +
+                  std::to_string(recounted.warn) + " fail=" +
+                  std::to_string(recounted.fail));
+    }
+
+    // 5b. 默认根：守恒断言，并与加节前的事实口径逐项比对。
+    {
+        const auto result = runDoctor({"--tsv"});
+        const Counts counts = parseCounts(result.out);
+        const int advice = countAdviceRows(result.out);
+        check("默认根建议行数等于 warn+fail",
+              advice == counts.warn + counts.fail,
+              "advice=" + std::to_string(advice) + " warn=" +
+                  std::to_string(counts.warn) + " fail=" +
+                  std::to_string(counts.fail));
+        const int facts = countFactRows(result.out);
+        check("默认根建议行不计入计数",
+              counts.ok + counts.warn + counts.fail == facts,
+              "sum=" +
+                  std::to_string(counts.ok + counts.warn + counts.fail) +
+                  " facts=" + std::to_string(facts));
+        const Counts recounted = countFactStatuses(result.out);
+        check("默认根结论与逐项一致",
+              recounted.ok == counts.ok && recounted.warn == counts.warn &&
+                  recounted.fail == counts.fail,
+              "conclusion=" + findRow(result.out, "ok=") + " recounted=ok=" +
+                  std::to_string(recounted.ok) + " warn=" +
+                  std::to_string(recounted.warn) + " fail=" +
+                  std::to_string(recounted.fail));
+
+        // 建议节在「配置」之后、「结论」之前，且紧挨结论。
+        const auto lines = splitLines(result.out);
+        std::size_t firstAdvice = lines.size();
+        std::size_t lastAdvice = 0;
+        std::size_t config = lines.size();
+        std::size_t conclusion = lines.size();
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            const auto fields = splitTabs(lines[i]);
+            if (fields.size() < 2) {
+                continue;
+            }
+            if (fields[1].rfind("建议/", 0) == 0) {
+                firstAdvice = std::min(firstAdvice, i);
+                lastAdvice = i;
+            } else if (fields[1].rfind("配置/", 0) == 0) {
+                config = std::min(config, i);
+            } else if (fields[1].rfind("结论/", 0) == 0) {
+                conclusion = i;
+            }
+        }
+        check("建议节在配置之后、结论之前",
+              config < firstAdvice && lastAdvice < conclusion &&
+                  conclusion == lastAdvice + 1,
+              "config=" + std::to_string(config) + " firstAdvice=" +
+                  std::to_string(firstAdvice) + " lastAdvice=" +
+                  std::to_string(lastAdvice) + " conclusion=" +
+                  std::to_string(conclusion));
+    }
+
+    // 5c. 没有任何 warn/fail 时，建议节只出一行「无」。
+    {
+        using huixin::doctor::Row;
+        using huixin::doctor::Status;
+        const std::vector<Row> facts{{"根", Status::Ok, "数据根", "/tmp"},
+                                     {"学习", Status::Ok, "weights.tsv",
+                                      "存在"}};
+        const auto advice =
+            huixin::doctor::detail::buildAdvice(facts, "/tmp");
+        check("全 ok 时建议只有一行「无」",
+              advice.size() == 1 && advice.front().status == Status::Ok &&
+                  advice.front().section == "建议" &&
+                  advice.front().item == "无" &&
+                  advice.front().value == "没有发现需要处理的项",
+              "size=" + std::to_string(advice.size()) +
+                  " first=" + (advice.empty()
+                                   ? std::string("-")
+                                   : advice.front().section + "/" +
+                                         advice.front().item + "\t" +
+                                         advice.front().value));
     }
 
     // 6. 未知参数：stderr 有原因，退出码 2。
