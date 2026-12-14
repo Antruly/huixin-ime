@@ -2109,6 +2109,59 @@ bool oneCharInserted(std::string_view from, std::string_view to) {
     return i == from.size() && skipped;
 }
 
+/// 首键是不是单字母声母。zh/ch/sh 两键起头的不算：那两键合起来才是声母，
+/// 不属于「首段裸声母」。零声母也不在内。
+bool isBareInitialLead(const std::string &keys) {
+    if (keys.empty()) {
+        return false;
+    }
+    if (keys.size() >= 2 && keys[1] == 'h' &&
+        (keys[0] == 'z' || keys[0] == 'c' || keys[0] == 's')) {
+        return false;
+    }
+    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(keys.front()) !=
+           std::string_view::npos;
+}
+
+/// 首段裸声母 + 末段差半个音节的串：`bdin` 的 b 是「绑」的声母，din 缺 g。
+/// 整串按严格切分不合法，前缀也凑不出合法段，`completesTruncatedSyllable`
+/// 只看整串会否掉；去掉首键再看一次才算得出来。
+bool isBareInitialRepair(const std::string &keys) {
+    return !Corrector::isValidPinyin(keys) &&
+           !Corrector::completesTruncatedSyllable(keys) &&
+           isBareInitialLead(keys) &&
+           Corrector::completesTruncatedSyllable(keys.substr(1));
+}
+
+/// 首段裸声母的整词读法：解码器读出的候选正好两个完整音节，第一节以
+/// 那颗声母开头，第二节逐字母等于插入后的末段。
+/// `bding` 读 bang'ding（绑定）、bi'ding（必定）都符合；「地嗯」只有一节，
+/// 逐字碎片对不上第二节，都不符合。
+bool bareInitialSplit(const libime::PinyinContext &context, std::size_t index,
+                      const std::string &candidate, SyllableSplit &out) {
+    if (index >= context.candidates().size()) {
+        return false;
+    }
+    const std::vector<std::string> syllables =
+        splitPinyin(context.candidateFullPinyin(index));
+    if (syllables.size() != 2 || syllables[0].size() < 2) {
+        return false;
+    }
+    if (syllables[0].front() != candidate.front() ||
+        syllables[1] != candidate.substr(1)) {
+        return false;
+    }
+    if (!Corrector::isPinyinSyllable(syllables[0]) ||
+        !Corrector::isPinyinSyllable(syllables[1])) {
+        return false;
+    }
+    out.syllables = syllables;
+    out.pinyin = syllables[0];
+    out.pinyin.push_back(kKeySeparator);
+    out.pinyin += syllables[1];
+    return true;
+}
+
 /// 漏键只动一个音节：插入后音节数不变，且只有一个音节变了形状。
 /// 声母也不许换（su → shu 是把声母 s 换成了 sh，不算漏键）。
 bool keepsSyllableShape(const std::string &keys, const std::string &candidate,
@@ -2154,6 +2207,9 @@ PinyinSession::missingKeyTargets(const std::string &keys,
     std::size_t syllables = 0;
     std::size_t startPos = 0;
     std::size_t prefixSyllables = 0;
+    // 首段裸声母 + 末段差半个音节：`bdin` 的 b 是「绑」的声母，din 缺 g。
+    // 整串按严格切分不合法，前缀也凑不出合法段，只能按缩写读法整词回捞。
+    bool bareInitial = false;
     if (fullValid) {
         syllables = syllableCount(keys);
         if (syllables < 2) {
@@ -2162,19 +2218,48 @@ PinyinSession::missingKeyTargets(const std::string &keys,
     } else {
         // 三键以内多半是简拼（yig、yge），补一个字母会读出别的词，
         // 门槛与容错切分同一口径。
-        if (keys.size() < kMinSegmentKeys ||
-            !Corrector::completesTruncatedSyllable(keys)) {
+        if (keys.size() < kMinSegmentKeys) {
             return out;
         }
-        // 最长合法前缀之后才是缺键的那一段，插入只许落在这里。
-        for (std::size_t p = keys.size(); p-- > 0;) {
-            if (p >= 2 && Corrector::isValidPinyin(keys.substr(0, p))) {
-                startPos = p;
-                break;
-            }
+        // 整串末尾差半个音节：`bdi` + `n`。首段是裸声母时前面切不开，
+        // `completesTruncatedSyllable` 只看整串会否掉；去掉首键再看一次。
+        const bool tailTruncated =
+            Corrector::completesTruncatedSyllable(keys);
+        bareInitial = !tailTruncated && isBareInitialRepair(keys);
+        if (!tailTruncated && !bareInitial) {
+            return out;
         }
-        prefixSyllables = syllableCount(keys.substr(0, startPos));
+        if (bareInitial) {
+            // 只在串尾补一个字母，前缀不参与。
+            startPos = keys.size();
+        } else {
+            // 最长合法前缀之后才是缺键的那一段，插入只许落在这里。
+            for (std::size_t p = keys.size(); p-- > 0;) {
+                if (p >= 2 && Corrector::isValidPinyin(keys.substr(0, p))) {
+                    startPos = p;
+                    break;
+                }
+            }
+            prefixSyllables = syllableCount(keys.substr(0, startPos));
+        }
     }
+    // 整词读法要在词库里查得到整词，查不到就是逐字碎片，不收。
+    const auto *dict = ime_ ? ime_->dict() : nullptr;
+    const auto dictHasWord = [dict](const SyllableSplit &split) {
+        if (dict == nullptr) {
+            return true;
+        }
+        const auto encoded =
+            libime::PinyinEncoder::encodeFullPinyin(split.pinyin);
+        bool hasWord = false;
+        dict->matchWords(
+            encoded.data(), encoded.size(),
+            [&hasWord](std::string_view, std::string_view, float) {
+                hasWord = true;
+                return false;
+            });
+        return hasWord;
+    };
     {
         const DecodeCache &entry = decodeCacheEntry(stripKeySeparators(keys));
         if (entry.hasMissing) {
@@ -2191,8 +2276,54 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         for (char c = 'a'; c <= 'z'; ++c) {
             std::string candidate = keys;
             candidate.insert(candidate.begin() + static_cast<long>(pos), c);
-            if (!tried.insert(candidate).second ||
-                !Corrector::isValidPinyin(candidate)) {
+            if (!tried.insert(candidate).second) {
+                continue;
+            }
+            // 首段裸声母只认串尾补一个字母：补完末段要成整音节，
+            // 前段仍按那颗声母读整词。插在中间补出的是别的读法，不收。
+            // 26 个字母里多数补不成音节，先用音节表挡一道，不白解一遍。
+            if (bareInitial) {
+                if (pos != keys.size() || scratch_ == nullptr ||
+                    !Corrector::isPinyinSyllable(
+                        keys.substr(1) + std::string(1, c))) {
+                    continue;
+                }
+                scratch_->clear();
+                if (!scratch_->type(candidate)) {
+                    continue;
+                }
+                const auto &results = scratch_->candidates();
+                if (results.empty()) {
+                    continue;
+                }
+                MissingGroup group;
+                group.top = static_cast<double>(results.front().score());
+                std::unordered_set<std::string> readingSeen;
+                for (std::size_t i = 0;
+                     i < results.size() &&
+                     group.hits.size() < kPerMissingKeyCandidate;
+                     ++i) {
+                    SyllableSplit reading;
+                    if (!bareInitialSplit(*scratch_, i, candidate, reading) ||
+                        !readingSeen.insert(reading.pinyin).second ||
+                        !dictHasWord(reading)) {
+                        continue;
+                    }
+                    std::string text = results[i].toString();
+                    if (text.empty()) {
+                        continue;
+                    }
+                    group.hits.push_back({std::move(text), results[i].score(),
+                                          reading.syllables.size(), true,
+                                          false});
+                }
+                if (!group.hits.empty() &&
+                    group.top > topScore + kMissingKeyLead) {
+                    groups.push_back(std::move(group));
+                }
+                continue;
+            }
+            if (!Corrector::isValidPinyin(candidate)) {
                 continue;
             }
             if (fullValid &&
@@ -2213,19 +2344,8 @@ PinyinSession::missingKeyTargets(const std::string &keys,
             if (!splitFullPinyin(candidate, count, split)) {
                 continue;
             }
-            if (const auto *dict = ime_ ? ime_->dict() : nullptr) {
-                const auto encoded =
-                    libime::PinyinEncoder::encodeFullPinyin(split.pinyin);
-                bool hasWord = false;
-                dict->matchWords(
-                    encoded.data(), encoded.size(),
-                    [&hasWord](std::string_view, std::string_view, float) {
-                        hasWord = true;
-                        return false;
-                    });
-                if (!hasWord) {
-                    continue;
-                }
+            if (!dictHasWord(split)) {
+                continue;
             }
             // 整串读法收前几条，保持解码器自己的顺序；第一名的分数
             // 决定这个插入串值不值得收，后面各条只跟着进来。
@@ -3016,8 +3136,12 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 // 已经有学习数据通道（全局目标钩子）时，整批只接末尾，
                 // 一条既有名次都不动；冷启动与探针的会话没有这个钩子，
                 // 首条进第 2 名，用户第一眼能看见。
-                const std::size_t frontCount =
-                    globalTargets_ ? 0 : 1;
+                // 首段裸声母的整词回捞例外：一个插入串会给出好几条读法，
+                // 目标未必是解码首条（`bdin` 的首条是「必定」，「绑定」在
+                // 第二条）。整组前 kPerMissingKeyCandidate 条一起放在插入
+                // 位，否则目标会跟着其余各条落到列表末尾。条数仍受同一个
+                // 上限与 kMaxMissingKeyTargets 约束。
+                const bool bareInitial = isBareInitialRepair(decodeKeys);
                 std::vector<Candidate> fresh;
                 for (const auto &hit : missing) {
                     if (hit.text.empty() || !seen.insert(hit.text).second) {
@@ -3027,25 +3151,35 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                         Candidate{hit.text, true, utf8CharCount(hit.text) > 1,
                                   ruleName(CorrectionRule::Insert), keys_, {}});
                 }
-                if (frontCount > 0 && !fresh.empty()) {
+                const std::size_t frontCount =
+                    globalTargets_ ? 0
+                    : bareInitial
+                        ? std::min(kPerMissingKeyCandidate, fresh.size())
+                        : 1;
+                const std::size_t frontTake =
+                    std::min<std::size_t>(frontCount, fresh.size());
+                if (frontTake > 0) {
                     // 首条插在第 2 名；第 1 条不动。
                     const std::size_t at = std::min<std::size_t>(
                         kMissingKeyPosition, cache_.size());
                     cache_.insert(
                         cache_.begin() + static_cast<std::ptrdiff_t>(at),
-                        std::move(fresh.front()));
+                        std::make_move_iterator(fresh.begin()),
+                        std::make_move_iterator(fresh.begin() +
+                                                static_cast<std::ptrdiff_t>(
+                                                    frontTake)));
                     originIndex_.insert(
                         originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
-                        kCorrectionItem);
+                        frontTake, kCorrectionItem);
                     if (scoresAligned) {
                         RankedIndex score;
                         score.baseIndex = kCorrectionItem;
                         ranked_.insert(
                             ranked_.begin() + static_cast<std::ptrdiff_t>(at),
-                            score);
+                            frontTake, score);
                     }
                 }
-                for (std::size_t i = frontCount; i < fresh.size(); ++i) {
+                for (std::size_t i = frontTake; i < fresh.size(); ++i) {
                     missingTail.push_back(std::move(fresh[i]));
                 }
             }
