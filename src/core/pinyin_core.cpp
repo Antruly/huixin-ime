@@ -132,6 +132,23 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 双读串（整串也是合法单音节）的切法解码最多取几条候选。
+/// 这类串的切法不参与学习召回，条目再多也不压原串读音；
+/// 取 10 是为了让词频靠后的整词（`图案` 在 `tu'an` 里第 0 条，
+/// 其余同音词都在它后面）也能进候选表。
+constexpr std::size_t kReadingSplitCandidates = 10;
+/// 双读切法放行的分数门槛：切法首条的句子分不得比整串首条低出这么多。
+/// 句子分是负对数，越大越好。这条门只让解码器自己认为「两种读法差不多」
+/// 的串进来（`tuan` 的 `tu'an` 差 0.18、`xian` 的 `xi'an` 差 0.76），
+/// 硬拆出来的读法通常差 2 分以上（`dian` 的 `di'an` 差 2.57、
+/// `jiao` 的 `ji'ao` 差 2.82），不进候选，免得每个 -ian/-uan 音节都在
+/// 第 4 名多一条噪声。
+constexpr double kReadingSplitLead = 1.0;
+/// 双读串切法的首条插在第 4 名（0 起算 3）：整串读音的第 1 条与前三名
+/// 都不动，报告按前三名判跌出，这一格不越线。`图案`、`西安` 都落在
+/// 这里；其余切法候选接列表末尾。
+constexpr std::size_t kReadingSplitPosition = 3;
+
 /// 单键缺失回捞：3–16 键的串，目标读音比按键多一个字母。
 /// 合法全拼按音节形状收；非法串只收末尾差半个音节的（阈值 4 键）。
 /// 首条落第 3 名，其余接列表末尾；有学习目标钩子时整批接末尾。
@@ -3235,9 +3252,11 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
 void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
                                             bool collect) const {
+    // 整串是合法单音节时也允许进：双读串（`tuan` 的 `tu|an`）只有这一条
+    // 通道给出切法。合法串的切法不参与前置，落位时按普通尾部召回处理。
+    const bool readingSplit = Corrector::isValidPinyin(decodeKeys);
     if (!corrector_ || decodeKeys.size() < kMinSegmentKeys ||
-        decodeKeys.size() > kMaxRepairableKeys ||
-        Corrector::isValidPinyin(decodeKeys)) {
+        decodeKeys.size() > kMaxRepairableKeys) {
         return;
     }
     // 带分隔符的串不切分：切分只认纯字母，缓存键归一后会和原串撞在一起。
@@ -3272,6 +3291,7 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
         segments = entry.segments;
     }
     std::vector<std::vector<Hit>> perVariant;
+    std::vector<double> perVariantTop;
     std::unordered_set<std::string> variantSeen;
     variantSeen.reserve(segments.size());
     for (const auto &variant : segments) {
@@ -3282,8 +3302,13 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
         std::vector<Candidate> decoded;
         std::vector<float> scores;
         // 切出来的串带撇号，音节合法性由切分本身保证，这里不再判定。
-        decodeInto(variant.keys, true, ruleName(variant.rule), decoded, nullptr,
-                   false, &scores, kPerSegmentVariant);
+        // 双读串的切法不补纠错标记：原串读音本身没被改，候选只是多一种
+        // 读法，标成纠错会让它按纠错来源降权，永远排在原串读音之后。
+        const bool correction = !readingSplit;
+        decodeInto(variant.keys, correction, ruleName(variant.rule), decoded,
+                   nullptr, false, &scores,
+                   readingSplit ? kReadingSplitCandidates
+                                : kPerSegmentVariant);
         if (decoded.empty()) {
             continue;
         }
@@ -3298,20 +3323,40 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
                             static_cast<double>(scores[i]) /
                                 static_cast<double>(syllables)});
         }
+        perVariantTop.push_back(static_cast<double>(scores.front()));
         perVariant.push_back(std::move(hits));
     }
-    std::stable_sort(perVariant.begin(), perVariant.end(),
-                     [](const std::vector<Hit> &a, const std::vector<Hit> &b) {
-                         return a.front().score > b.front().score;
-                     });
+    // 双读串的切法只看解码器自己的判断：切法首条分不比整串首条低出
+    // kReadingSplitLead 才收。放行的是「两种读法差不多」的串
+    // （`tuan`、`xian`），硬拆出来的读法差 2 分以上，不进候选。
+    if (readingSplit && !perVariant.empty()) {
+        std::vector<Candidate> whole;
+        double wholeTop = 0.0;
+        decodeInto(decodeKeys, false, "", whole, &wholeTop, true, nullptr, 1);
+        if (perVariantTop.front() < wholeTop - kReadingSplitLead) {
+            perVariant.clear();
+        }
+    }
+    // 双读串只有一条切法，按解码顺序取，不按句子分轮转：整词（`图案`）
+    // 在 `tu'an` 的第 0 条，轮转会让单字碎片把它的名额挤掉。
+    if (!readingSplit) {
+        std::stable_sort(
+            perVariant.begin(), perVariant.end(),
+            [](const std::vector<Hit> &a, const std::vector<Hit> &b) {
+                return a.front().score > b.front().score;
+            });
+    }
     const std::size_t limit =
-        collect ? kMaxRecallCandidates : kMaxSegmentCandidates;
+        readingSplit ? kReadingSplitCandidates
+                     : (collect ? kMaxRecallCandidates : kMaxSegmentCandidates);
     std::vector<Candidate> kept;
     std::vector<double> keptScore;
     kept.reserve(limit);
     keptScore.reserve(limit);
+    const std::size_t perVariantLimit =
+        readingSplit ? kReadingSplitCandidates : kPerSegmentVariant;
     for (std::size_t rank = 0;
-         rank < kPerSegmentVariant && kept.size() < limit; ++rank) {
+         rank < perVariantLimit && kept.size() < limit; ++rank) {
         for (auto &hits : perVariant) {
             if (rank >= hits.size() || kept.size() >= limit) {
                 continue;
@@ -3320,6 +3365,10 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
             if (!present.insert(hit.candidate.text).second) {
                 // 原串已经解出同一条文本。它是切分后重解出的整句，
                 // 补上纠错标记即可；文本去重，不再多插一条重复项。
+                // 双读串的切法不动既有候选，连标记也不补。
+                if (readingSplit) {
+                    continue;
+                }
                 for (auto &existing : cache_) {
                     if (existing.text != hit.candidate.text) {
                         continue;
@@ -3396,6 +3445,41 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
             recall_.push_back(std::move(hit.candidate));
             recallScore_.push_back(hit.score);
             recallRoute_.push_back(2);
+        }
+        return;
+    }
+    // 双读串的切法另起一批：首条插在第 4 名，其余接尾部。
+    // 原串读音的第 1 条与前三名不动，切法读法（`图案`、`西安`）落在
+    // 第 4 名，在候选页内看得见；后接条目不改已有候选的相对顺序。
+    if (readingSplit) {
+        std::size_t front = 0;
+        if (!kept.empty()) {
+            const std::size_t at = std::min<std::size_t>(
+                kReadingSplitPosition, cache_.size());
+            cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                          std::move(kept.front()));
+            originIndex_.insert(
+                originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                kCorrectionItem);
+            if (scoresAligned) {
+                RankedIndex score;
+                score.baseIndex = kCorrectionItem;
+                ranked_.insert(
+                    ranked_.begin() + static_cast<std::ptrdiff_t>(at), score);
+            }
+            front = 1;
+        }
+        cache_.insert(cache_.end(), kept.begin() + static_cast<long>(front),
+                      kept.end());
+        originIndex_.insert(originIndex_.end(), kept.size() - front,
+                            kCorrectionItem);
+        if (scoresAligned) {
+            std::vector<RankedIndex> placeholder(kept.size() - front);
+            for (auto &score : placeholder) {
+                score.baseIndex = kCorrectionItem;
+            }
+            ranked_.insert(ranked_.end(), placeholder.begin(),
+                           placeholder.end());
         }
         return;
     }

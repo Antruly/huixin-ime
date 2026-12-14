@@ -685,6 +685,43 @@ void appendCompletionPaths(std::string_view input,
     }
 }
 
+/// 双读拆分的唯一形状：整串自己是一个音节，同时能拆成「声母段 + 零声母韵母」。
+/// 后段必须有实际韵母（元音打头、至少两键、不是 ng）：`tuan` → `tu|an`、
+/// `xian` → `xi|an`。`ng`、`o`、`e` 这类也在音节表里，不加这道门每个
+/// -iang/-iao 串都会多出 `jia|ng`、`xia|o` 这样的硬拆。前段至少两键，
+/// 单键的 `a|…` 不算这种形状。
+/// 拆读不花编辑，代价 0；仍走 kMaxSegmentCost 这一道上限。
+void appendSplitReadings(std::string_view input,
+                         std::vector<CorrectionVariant> &out,
+                         std::size_t limit) {
+    if (!syllables().contains(std::string(input))) {
+        return;
+    }
+    constexpr std::string_view kVowels = "aeiouv";
+    std::string path;
+    for (std::size_t cut = 2; cut + 2 <= input.size() && out.size() < limit;
+         ++cut) {
+        const std::string_view head = input.substr(0, cut);
+        const std::string_view tail = input.substr(cut);
+        if (tail == "ng" || kVowels.find(tail.front()) == std::string_view::npos ||
+            !syllables().contains(std::string(head)) ||
+            !syllables().contains(std::string(tail))) {
+            continue;
+        }
+        path.assign(head);
+        path.push_back(kSegmentSeparator);
+        path.append(tail);
+        const bool duplicate =
+            std::any_of(out.begin(), out.end(),
+                        [&path](const CorrectionVariant &variant) {
+                            return variant.keys == path;
+                        });
+        if (!duplicate) {
+            out.push_back({path, CorrectionRule::Segment});
+        }
+    }
+}
+
 /// 学习召回只收这条权重以上的目标：低于它的多是几次零星选择攒出来的，
 /// 拿来补候选会把真正的解码结果挤下去。
 constexpr double kMinLearnedNearWeight = 0.5;
@@ -1053,7 +1090,9 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
         return out;
     }
     // 能严格切开的串走原路径，这里只留切不开的。
+    // 整串本身是合法单音节时再看双读：`tuan` 既是 `tuan`，也是 `tu|an`。
     if (splitValid(keys)) {
+        appendSplitReadings(keys, out, limit);
         return out;
     }
     const std::string input(keys);
