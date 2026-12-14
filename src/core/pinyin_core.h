@@ -7,6 +7,7 @@
 #include "phrase_table.h"
 #include "session_rank.h"
 #include "shuangpin.h"
+#include "user_dict.h"
 
 #include <chrono>
 #include <cstddef>
@@ -142,6 +143,10 @@ public:
     /// 表情/符号表，启动时读一次；文件缺失时表为空。
     const EmojiTable *emoji() const { return &emoji_; }
 
+    /// 用户手写词库，构造时读一次 `<数据根>/userdict.txt`。
+    /// 文件不存在时为空表，enabled() 为 false。
+    const UserDict &userDict() const { return userdict_; }
+
 private:
     /// 数据根目录；空表示按环境变量现取。
     std::string dataRoot_;
@@ -153,6 +158,7 @@ private:
     AbbrevIndex abbrevIndex_;
     LearnedAbbrevStats learnedStats_;
     EmojiTable emoji_;
+    UserDict userdict_;
 };
 
 /// 一次解码的一条结果：文本、句子分、音节数。
@@ -325,6 +331,17 @@ public:
     const PhraseTable *phrases() const { return phrases_; }
     std::uint64_t phraseGeneration() const { return phraseGeneration_; }
 
+    /// 用户词库；空指针表示功能关闭。整串拼音命中就直接出词，
+    /// 与短语同一层排在拼音候选之前，不参与 session_rank 加权。
+    void setUserDict(const UserDict *table) {
+        if (userdict_ == table) {
+            return;
+        }
+        userdict_ = table;
+        cacheValid_ = false;
+    }
+    const UserDict *userDict() const { return userdict_; }
+
     /// 表情/符号表；空指针表示功能关闭。
     /// 与短语同层，排在拼音候选之前；短语又排在表情之前。
     /// 只在按键串以 `v` 开头时查一次，不参与 session_rank 的加权与学习。
@@ -485,6 +502,7 @@ private:
     SessionTracker tracker_;
     const PhraseTable *phrases_ = nullptr;
     std::uint64_t phraseGeneration_ = 0;
+    const UserDict *userdict_ = nullptr;
     const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
     bool dualTrack_ = false;

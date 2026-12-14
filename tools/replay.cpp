@@ -1836,6 +1836,7 @@ UnlocatedReason probeRetype(const huixin::PinyinCore &core,
     }
     huixin::PinyinSession session(core.ime(), &core.corrector());
     session.setLearningEnabled(false);
+    session.setUserDict(&core.userDict());
     const bool typed = typeKeys(session, spellLetters(before));
     const auto &candidates = session.candidates();
     if (!typed) {
@@ -2225,6 +2226,7 @@ int runBase(const std::vector<Event> &events, const Options &options,
         // 每条 commit 单独建会话，学习关掉，只看词库的原始顺序。
         huixin::PinyinSession session(core.ime(), &core.corrector());
         session.setLearningEnabled(false);
+        session.setUserDict(&core.userDict());
         if (typeKeys(session, event.keys)) {
             rank = locate(session.candidates(), event.text);
         }
@@ -2313,6 +2315,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
     session.setCharPinyin(&core.charPinyin());
     session.setWordIndex(&core.wordIndex());
     session.setAbbrevIndex(&core.abbrevIndex());
+    session.setUserDict(&core.userDict());
     if (learner) {
         session.setGlobalLookup([&learner](std::string_view pattern,
                                            std::string_view target) {

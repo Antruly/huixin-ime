@@ -1357,8 +1357,16 @@ bool hasSystemAbbrev(const AbbrevIndex *index, std::string_view key) {
     return false;
 }
 
-PinyinCore::PinyinCore(const std::string &dataRoot) : dataRoot_(dataRoot) {
+PinyinCore::PinyinCore(const std::string &dataRoot)
+    : dataRoot_(dataRoot),
+      userdict_(dataRoot.empty() ? defaultUserDictPath()
+                                 : dataRoot + "/userdict.txt") {
     const auto dictPath = firstExisting(platform::systemDictionaryPaths());
+    if (userdict_.size() > 0) {
+        logLine(std::source_location::current(), platform::LogLevel::Info,
+                "用户词库 ", userdict_.size(), " 条，坏行 ",
+                userdict_.badLines());
+    }
     if (dictPath.empty()) {
         logLine(std::source_location::current(), platform::LogLevel::Warn, "找不到拼音词库，拼音输入退化为无候选");
         return;
@@ -3357,6 +3365,28 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 短语与表情/符号在重排之后插：拼音候选之间的相对顺序完全不受影响。
         // 两者同一层，短语在前、表情在后。
         std::vector<Candidate> whole;
+        // 用户词库排在短语之前：同一串命中时用户手写的词优先。
+        if (userdict_ && !keys_.empty()) {
+            const auto words = userdict_->match(keys_);
+            for (const auto &word : words) {
+                if (whole.size() >= kMaxPhraseCandidates) {
+                    break;
+                }
+                if (word.empty() ||
+                    std::find_if(whole.begin(), whole.end(),
+                                 [&word](const Candidate &candidate) {
+                                     return candidate.text == word;
+                                 }) != whole.end()) {
+                    continue;
+                }
+                Candidate candidate;
+                candidate.text = word;
+                candidate.source = keys_;
+                candidate.badge = "词";
+                candidate.phrase = true;
+                whole.push_back(std::move(candidate));
+            }
+        }
         if (phrases_ && !keys_.empty()) {
             const auto texts = phrases_->match(keys_);
             for (const auto &text : texts) {
