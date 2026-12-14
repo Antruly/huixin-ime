@@ -2781,10 +2781,11 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
             // 换名额：只顶掉原串第 2 条起的解码碎片，列表长度不变，
-            // 已有候选的名次也不变。碎片指：
+            // 已有候选的名次也不变。碎片只指两种：
             //   1. 容错切分造出来的串（jiek 的「饥饿可」）；
-            //   2. 合法串首条带裸鼻音音节时的逐字碎片（laingji 的「来」）。
-            // 原串首条与真正的词条一条不动。
+            //   2. 原串自己逐字解码出的单字（laingji 的「来」「赖」）。
+            // 原串解码出的多字词条一条不动，学习补进来的目标也不动：
+            // 换位候选只能占碎片槽，原串已有的词不会因换位补读消失或降位。
             const bool ngTop = Corrector::isValidPinyin(decodeKeys);
             std::size_t placed = 0;
             const auto place = [&](bool singleChar) {
@@ -2792,10 +2793,15 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                      at < cache_.size() && placed < fresh.size() &&
                      placed < kSwapMaxPlaced;
                      ++at) {
+                    // 碎片槽必须是原串解码出来的：`ngTop` 只打开逐字碎片，
+                    // 不能把原串解码出的整词格子一起让出去；学习补入的
+                    // 目标（originIndex_ 为 kCorrectionItem）也不是碎片。
+                    const bool decodedOrigin =
+                        originIndex_[at] < results.size();
                     const bool fragment =
-                        ngTop ||
                         cache_[at].rule == ruleName(CorrectionRule::Segment) ||
-                        (singleChar && utf8CharCount(cache_[at].text) == 1);
+                        (decodedOrigin && (ngTop || singleChar) &&
+                         utf8CharCount(cache_[at].text) == 1);
                     if (!fragment) {
                         continue;
                     }
