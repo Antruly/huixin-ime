@@ -1,7 +1,5 @@
 # 任务：复核 #496 的 located 41 → ≥45 并关闭（b116，Refs #496）
 
-`closes: no`
-
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
 ## 背景
@@ -84,5 +82,6 @@ miss_parse=1 miss_dict=1 miss_truncated=0
 
 ## 预算
 
-最多 60 轮，构建最多 2 次。第 10 分钟前先把 `docs/verification/b116.md` 骨架（节标题 + 口径）建好，
-再开始跑命令；数字边跑边填，收尾必须给真实输出，不许只写「自动项全过」。
+最多 60 轮，构建最多 2 次。第 3 次 Bash 之前先把 `docs/verification/b116.md` 的五节骨架（节标题 + 口径）写出来，
+第 8 次 Bash 之前必须跑完 `--retype-audit --retype-unlocated` 并把汇总行落进 `## 3. 原始输出`；
+数字边跑边填，收尾必须给真实输出，不许只写「自动项全过」。
