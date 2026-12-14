@@ -1,4 +1,4 @@
-// huixin-doctor 的共用部分：六节检查、参数解析、两种输出。
+// huixin-doctor 的共用部分：七节检查、建议、参数解析、两种输出。
 // 头文件即实现：工具入口与探针都编进来，探针断言的就是线上那份代码。
 // 判「条数 / 抑制」只走 GlobalLearner 的列表接口，这里不打开、不解析
 // weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
@@ -22,9 +22,10 @@
 #include <vector>
 
 // huixin-doctor：安装与数据自助诊断，一条只读命令查完。
-// 六个小节：根、学习、词典、引擎、配置、结论。
+// 七个小节：根、学习、词典、引擎、配置、建议、结论。
 // 判「条数 / 抑制」只走 GlobalLearner 的列表接口，本工具不打开、不解析
 // weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
+// 建议节把每条 warn/fail 翻成一句做法，命令只打印、不执行。
 // 退出码：0 全 ok，2 用法错误，3 有 warn，4 有 fail。
 
 namespace huixin::doctor {
@@ -61,7 +62,8 @@ enum class ParseStatus { Ok, Help, Error };
 
 inline std::string helpText() {
     return "用法: huixin-doctor [选项]\n"
-           "  只读检查数据根、学习表、词典、模型、引擎与配置，不改任何文件。\n"
+           "  只读检查数据根、学习表、词典、模型、引擎与配置，并给出下一步建议，\n"
+           "  不改任何文件。\n"
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
            "  -h, --help        打这份帮助\n"
@@ -373,6 +375,149 @@ inline void writeRows(const std::vector<Row> &rows, bool tsv,
     }
 }
 
+namespace detail {
+
+/// 学习表的完整路径，与 checkLearning 的拼法一致。
+inline std::string learningPath(const std::string &root, const char *name) {
+    return (std::filesystem::path(root.empty() ? "." : root) / "learning" /
+            name)
+        .string();
+}
+
+/// 数据根当前是不是一个存在的非目录；建议里据此决定「先挪走」还是直接建。
+inline bool rootIsFile(const std::string &root) {
+    std::error_code ec;
+    return !root.empty() && std::filesystem::exists(root, ec) && !ec &&
+           !std::filesystem::is_directory(root, ec);
+}
+
+/// 把一条 warn/fail 翻成一句可执行的做法。只读；命令只打印，不执行。
+inline std::string adviceFor(const Row &row, const std::string &root) {
+    const std::string learning = learningPath(root, "");
+    if (row.section == "根") {
+        if (row.item == "数据根") {
+            return "拿不到用户目录：在 shell 里设 HOME 或 XDG_DATA_HOME 后重跑，"
+                   "或用 --dir <路径> 指定数据根";
+        }
+        if (row.item == "存在" || row.item == "是目录") {
+            if (rootIsFile(root)) {
+                return "先把这个文件挪走：mv " + root + " " + root +
+                       ".bak，再 mkdir -p " + root +
+                       "；或改用 --dir 指向一个目录";
+            }
+            return "建这个目录：mkdir -p " + root +
+                   "；不想用它就改用 --dir 指向已有目录";
+        }
+        if (row.item == "可写") {
+            if (rootIsFile(root)) {
+                return "根不是目录，可写与否没有意义：按 建议/根/是目录 那条"
+                       "先处理，或改用 --dir 指向一个可写目录";
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(root, ec)) {
+                return "根还不存在，可写与否暂时没意义：按 建议/根/存在 那条"
+                       "建好目录后再跑本工具，权限不对时再 chown";
+            }
+            return "两种可能：目录属主不是当前用户，或所在分区是只读挂载。"
+                   "先看 ls -ld " + root + "；属主不对就 sudo chown $(id -u):$(id -g) " +
+                   root + "，只读挂载则换 --dir 到可写目录";
+        }
+    }
+    if (row.section == "学习" && root.empty()) {
+        return "数据根没拿到（见 建议/根/数据根），先设好 HOME 或 XDG_DATA_HOME，"
+               "或用 --dir 指定数据根，再重跑本工具看这一项";
+    }
+    if (row.section == "学习") {
+        // 根本身不是目录时，学习表的路径全都不可能正常，别让用户去改
+        // <根>/learning 下面不存在的东西；先把根的问题指出来。
+        if (rootIsFile(root)) {
+            return "数据根不是目录（见 建议/根/是目录），先按那条把根处理好，"
+                   "再重跑本工具看这一项";
+        }
+        const bool missing = row.value.find("缺失") != std::string::npos;
+        if (row.item == "weights.tsv" || row.item == "undo.tsv") {
+            if (missing) {
+                return "还没学过词，不是故障：正常打字选几次词后再跑本工具，"
+                       "这两个文件会自己出现";
+            }
+            return "学习表读不了：先备份再处理：mv " + learning + row.item +
+                   " " + learning + row.item +
+                   ".bak；文件不是普通文件时也可直接挪走";
+        }
+        if (row.item == "ngram.tsv" || row.item == "typos.tsv") {
+            return "可选文件，不用管：随包的那份在 /usr/share/huixin；"
+                   "要用自己的版本才复制到 " + learning +
+                   "，不建也能正常输入";
+        }
+        if (row.item == "坏行") {
+            return "坏行已被跳过，不影响使用。备份后手工删掉列数不对的行：cp " +
+                   learning + "weights.tsv " + learning +
+                   "weights.tsv.bak，再编辑去掉坏行；不改也能继续用";
+        }
+        return "学习表没读出来：先正常打字选几次词，学习目录会自己建出来；"
+               "之后仍为 0 再看 " + learning + " 的权限";
+    }
+    if (row.section == "词典") {
+        if (row.item == "首个词库") {
+            return "一个词库都没有：装 libime 拼音数据包后重跑本工具，"
+                   "例如 sudo apt install libime-data";
+        }
+        if (row.item == "首个模型") {
+            return "一个语言模型都没有：装 libime 的语言模型包后重跑本工具，"
+                   "例如 sudo apt install libime-data-language-model";
+        }
+        if (row.item.rfind("词库 ", 0) == 0) {
+            return "这一路径没有词库，不用单独处理：libime 会试下一个路径；"
+                   "全部缺失时才需要 sudo apt install libime-data";
+        }
+        if (row.item.rfind("模型 ", 0) == 0) {
+            return "这一路径没有模型，不用单独处理：libime 会试下一个路径；"
+                   "全部缺失时才需要 sudo apt install libime-data-language-model";
+        }
+        return "词典数据不完整：装 libime 的数据包后重跑本工具";
+    }
+    if (row.section == "引擎") {
+        if (row.item == "ime") {
+            return "引擎没加载，通常是词库或模型缺失：先解决上面词典节的 fail，"
+                   "装 libime 拼音数据包后重跑本工具";
+        }
+        return "这条数据为空，通常也是 libime 数据包缺失：装好后重跑本工具；"
+               "仍有问题看上面词典节的 fail";
+    }
+    if (row.section == "配置") {
+        if (row.value.find("拿不到配置目录") != std::string::npos) {
+            return "拿不到配置目录：在 shell 里设 HOME 或 XDG_CONFIG_HOME 后重跑";
+        }
+        if (row.value.find("缺失") != std::string::npos) {
+            return "还没启用过会心输入法：在 fcitx5 的输入法列表里加上会心并启用，"
+                   "这份配置会自己生成；之后重跑本工具确认";
+        }
+        return "配置文件读不了：看它的权限后重跑；需要重来就备份后删掉，"
+               "在 fcitx5 里重新启用会心输入法会自动生成";
+    }
+    return "按上面这一项的提示处理后再跑一次本工具";
+}
+
+/// 把事实行里的 warn/fail 逐条翻成建议；没有可建议的项时给一行「无」。
+/// 建议的状态沿用原行，item 是原项的「节/项」。
+inline std::vector<Row> buildAdvice(const std::vector<Row> &rows,
+                                    const std::string &root) {
+    std::vector<Row> advice;
+    for (const auto &row : rows) {
+        if (row.status == Status::Ok) {
+            continue;
+        }
+        advice.push_back({"建议", row.status, row.section + "/" + row.item,
+                          adviceFor(row, root)});
+    }
+    if (advice.empty()) {
+        advice.push_back({"建议", Status::Ok, "无", "没有发现需要处理的项"});
+    }
+    return advice;
+}
+
+} // namespace detail
+
 inline int run(const std::vector<std::string> &args, std::ostream &out,
                std::ostream &err) {
     Options options;
@@ -399,6 +544,7 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
     checkEngine(root, rows);
     checkConfig(rows);
 
+    // 建议行与结论行一样不计入统计：先数完事实行，再追加建议节。
     std::size_t okCount = 0;
     std::size_t warnCount = 0;
     std::size_t failCount = 0;
@@ -415,6 +561,8 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
                 break;
         }
     }
+    std::vector<Row> advice = detail::buildAdvice(rows, root);
+    rows.insert(rows.end(), advice.begin(), advice.end());
     // 结论行不计入自己的统计，否则数字自相矛盾。
     const Status overall = failCount > 0   ? Status::Fail
                            : warnCount > 0 ? Status::Warn
