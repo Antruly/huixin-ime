@@ -20,6 +20,9 @@ expect	SmartSet=true
 expect	SmartSetSeconds=3
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
+expect	ProfCode=false
+expect	ProfMed=false
+expect	ProfLaw=false
 missing
 expect	PageSize=5
 expect	RetopSeconds=90
@@ -37,6 +40,23 @@ expect	SmartSet=true
 expect	SmartSetSeconds=3
 expect	Shuangpin=none
 expect	ShowFullPinyin=false
+expect	ProfCode=false
+expect	ProfMed=false
+expect	ProfLaw=false
+
+case	专业词库开关
+set	ProfCode=true
+expect	ProfCode=true
+expect	ProfMed=false
+expect	ProfLaw=false
+set	ProfMed=yes
+expect	ProfMed=true
+set	ProfLaw=maybe
+expect	ProfLaw=false
+reload
+expect	ProfCode=true
+expect	ProfMed=true
+expect	ProfLaw=false
 
 case	中文标点开关
 expect	Punctuation=true

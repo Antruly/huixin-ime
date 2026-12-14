@@ -65,12 +65,18 @@ struct Case {
 };
 
 /// 用例之间不共享缓冲，每条都新建会话；corrector 为空即关闭纠错。
+/// prof：非空时挂专业词库，mask 决定开哪几包；空表示三包全关。
 [[nodiscard]] std::unique_ptr<huixin::PinyinSession>
-makeSession(huixin::PinyinCore &core, bool withCorrection) {
+makeSession(huixin::PinyinCore &core, bool withCorrection,
+            const huixin::ProfDict *prof = nullptr,
+            huixin::ProfMask mask = {}) {
     auto session = std::make_unique<huixin::PinyinSession>(
         core.ime(), withCorrection ? &core.corrector() : nullptr);
     session->setAbbrevIndex(&core.abbrevIndex());
     session->setUserDict(&core.userDict());
+    if (prof != nullptr) {
+        session->setProfDict(prof, mask);
+    }
     return session;
 }
 
@@ -101,8 +107,19 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
 }
 
 int runKeys(huixin::PinyinCore &core, const std::string &keys,
-            bool globalLookup) {
-    auto session = makeSession(core, true);
+            bool globalLookup, const std::string &prof) {
+    // --prof 只给验收用：把专业词库按名字挂上，缺省三包全关。
+    huixin::ProfMask mask;
+    for (const char ch : prof) {
+        if (ch == 'c') {
+            mask.code = true;
+        } else if (ch == 'm') {
+            mask.med = true;
+        } else if (ch == 'l') {
+            mask.law = true;
+        }
+    }
+    auto session = makeSession(core, true, &core.profDict(), mask);
     if (!session->available()) {
         return kExitUnavailable;
     }
@@ -303,7 +320,9 @@ void usage() {
     std::cerr << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
                  " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
                  "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
-                 "复现插件的会话条件（只对 --keys 生效）\n";
+                 "复现插件的会话条件（只对 --keys 生效）\n"
+                 "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
+                 "可组合（只对 --keys 生效）\n";
 }
 
 } // namespace
@@ -313,10 +332,15 @@ int main(int argc, char **argv) {
     fcitx::Log::setLogRule("default=3");
     std::vector<std::string> args;
     bool globalLookup = false;
+    std::string prof;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--global-lookup") {
             globalLookup = true;
+            continue;
+        }
+        if (arg == "--prof" && i + 1 < argc) {
+            prof = argv[++i];
             continue;
         }
         args.push_back(arg);
@@ -342,7 +366,11 @@ int main(int argc, char **argv) {
 
     const std::string arg = args[1];
     if (mode == "--keys") {
-        return runKeys(core, arg, globalLookup);
+        return runKeys(core, arg, globalLookup, prof);
+    }
+    if (!prof.empty()) {
+        std::cerr << "--prof 只对 --keys 生效\n";
+        return kExitFail;
     }
     if (globalLookup) {
         std::cerr << "--global-lookup 只对 --keys 生效\n";

@@ -272,6 +272,7 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
     session_->setWordIndex(&core->wordIndex());
     session_->setAbbrevIndex(&core->abbrevIndex());
     session_->setUserDict(&core->userDict());
+    session_->setProfDict(&core->profDict(), ProfMask{});
     // 空闲计时从构造这一刻起算，首个 `↑` 不必等满 3 s。
     smart.noteAction(std::chrono::steady_clock::now());
 }
@@ -299,6 +300,16 @@ Engine::Engine(fcitx::Instance *instance)
       eventLog_(false) {
     // 敲错表、纠错档在启动时准备一次。
     core_.setupCorrection();
+    for (const auto pack : {ProfPack::code, ProfPack::med, ProfPack::law}) {
+        if (!core_.profDict().enabled(pack)) {
+            continue;
+        }
+        FCITX_INFO() << "huixin: 专业词库 "
+                     << (pack == ProfPack::code
+                             ? "编程"
+                             : (pack == ProfPack::med ? "医学" : "法律"))
+                     << " " << core_.profDict().size(pack) << " 条";
+    }
     instance->inputContextManager().registerProperty("huixinState",
                                                      &factory_);
     // 配置缺文件就用默认值：单轨、学习关、日志关、每页 5。
@@ -1174,6 +1185,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setFuzzy(fuzzyOptionsOf(config_));
     session->setShuangpin(schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());
+    // 三个专业词库开关每键同步：改了设置，下一键就按新值出词。
+    ProfMask profMask;
+    profMask.code = config_.ProfCode.value();
+    profMask.med = config_.ProfMed.value();
+    profMask.law = config_.ProfLaw.value();
+    session->setProfDict(&core_.profDict(), profMask);
     // 密码框什么都不记，学习也关掉。
     const bool canLog = loggable(inputContext);
     session->setLearningEnabled(canLog);

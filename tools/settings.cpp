@@ -152,6 +152,12 @@ bool applyBool(huixin::HuixinConfig &config, const std::string &key,
         config.FuzzyNL.setValue(value);
     } else if (key == "FuzzyNasal") {
         config.FuzzyNasal.setValue(value);
+    } else if (key == "ProfCode") {
+        config.ProfCode.setValue(value);
+    } else if (key == "ProfMed") {
+        config.ProfMed.setValue(value);
+    } else if (key == "ProfLaw") {
+        config.ProfLaw.setValue(value);
     } else {
         return false;
     }
