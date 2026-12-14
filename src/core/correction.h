@@ -64,7 +64,10 @@ public:
 
     /// 容错切分：严格切分不过的串，按音节边界补成带撇号的合法串。
     /// 覆盖漏元音、多打字母、敲错一位三类；按总编辑数从少到多取，
-    /// 最多 limit 条。合法串返回空。
+    /// 最多 limit 条。
+    /// 整串本身是一个合法音节、又能拆成「声母段 + 零声母韵母」时
+    /// （`tuan` → `tu'an`、`xian` → `xi'an`），返回这条拆分读法；
+    /// 其余合法串返回空。
     /// 结果里音节之间用撇号断开，交给 libime 时不会串到相邻音节。
     std::vector<CorrectionVariant> segments(std::string_view keys,
                                             std::size_t limit) const;
