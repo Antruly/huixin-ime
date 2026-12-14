@@ -1,0 +1,439 @@
+// huixin-doctor-probe：诊断工具的离线断言。
+// 夹具只落在 build/ 下：空数据根、3 条正向 + 1 条抑制、坏行三套；
+// 全程在同一进程里调 doctor 的 run()，不起子进程，绝不碰用户目录。
+// 只读断言用 SHA-256 对夹具目录逐文件比对，读前读后必须一致。
+// 输出每行 PASS/FAIL\t<名字>\t<细节>，末行 total=<n> pass=<n> fail=<n>。
+// 退出码：0 全过，1 有失败，3 夹具写不进去。
+
+#include "doctor.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int gTotal = 0;
+int gFailures = 0;
+
+bool check(const std::string &name, bool ok, const std::string &detail) {
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name.c_str(),
+                detail.c_str());
+    return ok;
+}
+
+// ---- SHA-256：只给夹具快照用，避免依赖外部命令 ----
+
+class Sha256 {
+public:
+    Sha256() { reset(); }
+
+    void reset() {
+        state_[0] = 0x6a09e667;
+        state_[1] = 0xbb67ae85;
+        state_[2] = 0x3c6ef372;
+        state_[3] = 0xa54ff53a;
+        state_[4] = 0x510e527f;
+        state_[5] = 0x9b05688c;
+        state_[6] = 0x1f83d9ab;
+        state_[7] = 0x5be0cd19;
+        buffered_ = 0;
+        length_ = 0;
+    }
+
+    void update(const std::string &text) {
+        for (const char ch : text) {
+            buffer_[buffered_++] = static_cast<std::uint8_t>(ch);
+            if (buffered_ == 64) {
+                compress();
+                buffered_ = 0;
+            }
+        }
+        length_ += text.size();
+    }
+
+    std::string hex() {
+        const std::uint64_t bits = length_ * 8;
+        buffer_[buffered_++] = 0x80;
+        if (buffered_ > 56) {
+            while (buffered_ < 64) {
+                buffer_[buffered_++] = 0;
+            }
+            compress();
+            buffered_ = 0;
+        }
+        while (buffered_ < 56) {
+            buffer_[buffered_++] = 0;
+        }
+        for (int i = 7; i >= 0; --i) {
+            buffer_[buffered_++] = static_cast<std::uint8_t>(bits >> (i * 8));
+        }
+        compress();
+        char out[65];
+        for (int i = 0; i < 8; ++i) {
+            std::snprintf(out + i * 8, 9, "%08x", state_[i]);
+        }
+        return out;
+    }
+
+private:
+    static std::uint32_t rotr(std::uint32_t value, int bits) {
+        return (value >> bits) | (value << (32 - bits));
+    }
+
+    void compress() {
+        static const std::uint32_t k[64] = {
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
+            0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+            0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
+            0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+            0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
+            0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+            0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+            0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+            0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+            0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+        std::uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<std::uint32_t>(buffer_[i * 4]) << 24) |
+                   (static_cast<std::uint32_t>(buffer_[i * 4 + 1]) << 16) |
+                   (static_cast<std::uint32_t>(buffer_[i * 4 + 2]) << 8) |
+                   static_cast<std::uint32_t>(buffer_[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const std::uint32_t s0 =
+                rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const std::uint32_t s1 =
+                rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        std::uint32_t a = state_[0];
+        std::uint32_t b = state_[1];
+        std::uint32_t c = state_[2];
+        std::uint32_t d = state_[3];
+        std::uint32_t e = state_[4];
+        std::uint32_t f = state_[5];
+        std::uint32_t g = state_[6];
+        std::uint32_t h = state_[7];
+        for (int i = 0; i < 64; ++i) {
+            const std::uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const std::uint32_t ch = (e & f) ^ (~e & g);
+            const std::uint32_t temp1 = h + s1 + ch + k[i] + w[i];
+            const std::uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const std::uint32_t temp2 = s0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        state_[0] += a;
+        state_[1] += b;
+        state_[2] += c;
+        state_[3] += d;
+        state_[4] += e;
+        state_[5] += f;
+        state_[6] += g;
+        state_[7] += h;
+    }
+
+    std::uint32_t state_[8];
+    std::uint8_t buffer_[64];
+    std::size_t buffered_ = 0;
+    std::uint64_t length_ = 0;
+};
+
+std::string readWholeFile(const std::filesystem::path &path) {
+    std::ifstream input(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(input)),
+                       std::istreambuf_iterator<char>());
+}
+
+/// 夹具目录的完整快照：相对路径 → 内容 SHA-256，按路径排序。
+/// 多一个文件、少一个文件、内容改一个字节，结果都不同。
+std::map<std::string, std::string> snapshot(const std::filesystem::path &root) {
+    std::map<std::string, std::string> out;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) {
+        return out;
+    }
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+        Sha256 hash;
+        hash.update(readWholeFile(entry.path()));
+        out[std::filesystem::relative(entry.path(), root).string()] =
+            hash.hex();
+    }
+    return out;
+}
+
+std::string describeSnapshot(const std::map<std::string, std::string> &files) {
+    std::string out;
+    for (const auto &[path, digest] : files) {
+        out += path + "=" + digest + " ";
+    }
+    if (!out.empty()) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// ---- 夹具 ----
+
+bool createDirectories(const std::filesystem::path &path, std::string &reason) {
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    if (ec) {
+        reason = "建不了夹具目录 " + path.string() + ": " + ec.message();
+        return false;
+    }
+    return true;
+}
+
+/// 3 条正向 + 1 条抑制，另加一行列数不对的坏行。
+bool writeWeights(const std::filesystem::path &root, bool withBadRow,
+                  std::string &reason) {
+    if (!createDirectories(root / "learning", reason)) {
+        return false;
+    }
+    std::ofstream weights(root / "learning" / "weights.tsv",
+                          std::ios::binary | std::ios::trunc);
+    if (!weights) {
+        reason = "写不了夹具 weights.tsv";
+        return false;
+    }
+    weights << "zg\t中国\t0.6200\t6\t4\t2026-12-01T09:00:00\t"
+               "2026-12-10T10:00:00\tselect\t6\n"
+            << "zg\t这个\t0.4100\t3\t2\t2026-12-02T09:00:00\t"
+               "2026-12-09T10:00:00\tsplit\t3\n"
+            << "yg\t因果\t0.2800\t2\t2\t2026-12-03T09:00:00\t"
+               "2026-12-08T10:00:00\tretype\t2\n"
+            << "zg\t这个\t0.3000\t0\t0\t2026-12-11T09:00:00\t"
+               "2026-12-11T09:00:00\tsuppress\t0\n";
+    if (withBadRow) {
+        // 只有三列，解析器按坏行跳过，不进正向表。
+        weights << "bad\trow\t0.1\n";
+    }
+    if (!weights.good()) {
+        reason = "夹具 weights.tsv 写失败";
+        return false;
+    }
+    return true;
+}
+
+struct RunResult {
+    int exitCode = 0;
+    std::string out;
+    std::string err;
+};
+
+RunResult runDoctor(const std::vector<std::string> &args) {
+    RunResult result;
+    std::ostringstream out;
+    std::ostringstream err;
+    result.exitCode = huixin::doctor::run(args, out, err);
+    result.out = out.str();
+    result.err = err.str();
+    return result;
+}
+
+/// 找值列里含 needle 的那一行，返回整行；找不到返回空。
+std::string findRow(const std::string &text, const std::string &needle) {
+    std::istringstream input(text);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.find(needle) != std::string::npos) {
+            return line;
+        }
+    }
+    return {};
+}
+
+std::vector<std::string> splitTabs(const std::string &line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            fields.push_back(line.substr(start));
+            return fields;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+std::vector<std::string> splitLines(const std::string &text) {
+    std::vector<std::string> lines;
+    std::string::size_type start = 0;
+    while (start < text.size()) {
+        const auto newline = text.find('\n', start);
+        if (newline == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, newline - start));
+        start = newline + 1;
+    }
+    return lines;
+}
+
+} // namespace
+
+int main() {
+    const std::filesystem::path base("build");
+    const std::filesystem::path empty = base / "doctor-probe-empty";
+    const std::filesystem::path full = base / "doctor-probe-full";
+    const std::filesystem::path bad = base / "doctor-probe-bad";
+    std::error_code ec;
+    for (const auto &path : {empty, full, bad}) {
+        std::filesystem::remove_all(path, ec);
+    }
+    std::string reason;
+    if (!createDirectories(empty, reason) ||
+        !writeWeights(full, false, reason) ||
+        !writeWeights(bad, true, reason)) {
+        std::fprintf(stderr, "%s\n", reason.c_str());
+        return 3;
+    }
+
+    // 1. 空数据根：四项学习表都缺，没有 fail，退出码 3。
+    {
+        const auto before = snapshot(empty);
+        const auto result = runDoctor({"--dir", empty.string()});
+        const auto after = snapshot(empty);
+        check("空根退出码 3", result.exitCode == 3,
+              "exit=" + std::to_string(result.exitCode));
+        check("空根结论 fail=0",
+              findRow(result.out, "ok=").find("fail=0") != std::string::npos,
+              "conclusion=" + findRow(result.out, "ok="));
+        for (const char *name :
+             {"weights.tsv", "undo.tsv", "ngram.tsv", "typos.tsv"}) {
+            const std::string row = findRow(result.out, name);
+            check(std::string("空根缺 ") + name,
+                  row.find("缺失") != std::string::npos,
+                  "row=" + (row.empty() ? std::string("-") : row));
+        }
+        check("空根读后没新建文件", before == after,
+              "before={" + describeSnapshot(before) + "} after={" +
+                  describeSnapshot(after) + "}");
+    }
+
+    // 2. 3 条正向 + 1 条抑制。
+    {
+        const auto before = snapshot(full);
+        const auto result = runDoctor({"--dir", full.string()});
+        const auto after = snapshot(full);
+        const std::string positive = findRow(result.out, "正向条数");
+        const std::string suppress = findRow(result.out, "抑制条数");
+        check("正向条数 3",
+              positive.find("3") != std::string::npos &&
+                  positive.find("4") == std::string::npos,
+              "row=" + positive);
+        check("抑制条数 1", suppress.find("1") != std::string::npos,
+              "row=" + suppress);
+        check("有学习表时退出码 0 或 3",
+              result.exitCode == 0 || result.exitCode == 3,
+              "exit=" + std::to_string(result.exitCode));
+        check("读后夹具逐字节相同", before == after,
+              "files={" + describeSnapshot(before) + "} after={" +
+                  describeSnapshot(after) + "}");
+    }
+
+    // 3. 坏行：仍报出 3 条正向，不崩，坏行计数 ≥ 1。
+    {
+        const auto result = runDoctor({"--dir", bad.string()});
+        const std::string positive = findRow(result.out, "正向条数");
+        const std::string badRow = findRow(result.out, "坏行");
+        check("坏行仍报正向条数 3",
+              positive.find("3") != std::string::npos &&
+                  positive.find("4") == std::string::npos,
+              "row=" + positive);
+        check("坏行计入坏行数", badRow.find("1") != std::string::npos,
+              "row=" + badRow);
+        check("坏行不崩", result.exitCode == 0 || result.exitCode == 3,
+              "exit=" + std::to_string(result.exitCode));
+    }
+
+    // 4. --dir 指向普通文件：数据根不是目录，fail=1，退出码 4。
+    {
+        const auto result = runDoctor({"--dir", "/etc/passwd"});
+        const std::string conclusion = findRow(result.out, "ok=");
+        check("非目录退出码 4", result.exitCode == 4,
+              "exit=" + std::to_string(result.exitCode));
+        check("非目录结论 fail=1",
+              conclusion.find("fail=1") != std::string::npos,
+              "conclusion=" + conclusion);
+        check("非目录是目录=否",
+              findRow(result.out, "是目录").find("否") != std::string::npos,
+              "row=" + findRow(result.out, "是目录"));
+    }
+
+    // 5. --tsv 每行 3 列，不补空格。
+    {
+        const auto result = runDoctor({"--dir", full.string(), "--tsv"});
+        const auto lines = splitLines(result.out);
+        bool threeColumns = !lines.empty();
+        for (const auto &line : lines) {
+            const auto fields = splitTabs(line);
+            if (fields.size() != 3) {
+                threeColumns = false;
+            }
+            if (line.find("  ") != std::string::npos) {
+                threeColumns = false;
+            }
+        }
+        check("--tsv 每行 3 列", threeColumns,
+              "lines=" + std::to_string(lines.size()));
+        const std::string first = lines.empty() ? std::string("-") : lines.front();
+        check("--tsv 首列是状态",
+              first.rfind("ok\t", 0) == 0 || first.rfind("warn\t", 0) == 0 ||
+                  first.rfind("fail\t", 0) == 0,
+              "first=" + first);
+    }
+
+    // 6. 未知参数：stderr 有原因，退出码 2。
+    {
+        const auto result = runDoctor({"--nope"});
+        check("未知参数退出码 2", result.exitCode == 2,
+              "exit=" + std::to_string(result.exitCode));
+        check("未知参数写 stderr", !result.err.empty(),
+              "err=" + result.err.substr(0, 60));
+    }
+
+    // 7. --help 退出码 0，帮助里有退出码说明。
+    {
+        const auto result = runDoctor({"--help"});
+        check("--help 退出码 0", result.exitCode == 0,
+              "exit=" + std::to_string(result.exitCode));
+        check("--help 有退出码说明",
+              result.out.find("退出码") != std::string::npos, "has=1");
+    }
+
+    for (const auto &path : {empty, full, bad}) {
+        std::filesystem::remove_all(path, ec);
+    }
+    std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
+                gFailures);
+    return gFailures == 0 ? 0 : 1;
+}

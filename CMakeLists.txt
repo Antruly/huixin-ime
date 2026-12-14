@@ -295,6 +295,28 @@ target_compile_options(huixin-learn-report-probe PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin-learn-report-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 自助诊断：只读查数据根、学习表、词典、模型、引擎与配置。
+# 条数走 GlobalLearner 的列表接口，工具自己不解析权重文件。
+add_executable(huixin-doctor tools/doctor.cpp tools/doctor.h)
+target_link_libraries(huixin-doctor PRIVATE huixin_core LibIME::Pinyin)
+target_compile_options(huixin-doctor PRIVATE -Wall -Wextra)
+# 构建树里直接跑时也要能读仓库里的表，与其它工具同口径。
+target_compile_definitions(huixin-doctor PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-doctor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# 诊断探针：夹具只落 build/，读前读后用 SHA-256 逐文件比对。
+add_executable(huixin-doctor-probe tools/doctor_probe.cpp tools/doctor.h)
+target_link_libraries(huixin-doctor-probe PRIVATE huixin_core LibIME::Pinyin)
+target_compile_options(huixin-doctor-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-doctor-probe PRIVATE
+  HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+
+install(TARGETS huixin-doctor-probe RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 性能探针：逐键 type + candidates 的耗时分布与首次出候选的键序号。
 add_executable(huixin-perf-probe tools/perf_probe.cpp)
 target_link_libraries(huixin-perf-probe PRIVATE huixin_core LibIME::Pinyin)
