@@ -149,6 +149,14 @@ constexpr double kReadingSplitLead = 1.0;
 /// 这里；其余切法候选接列表末尾。
 constexpr std::size_t kReadingSplitPosition = 3;
 
+/// 冷启动少键串提位：没有会话证据、全局权重与上下文时，换位读法与双读串
+/// 的重切分读法落在第 3 名（0 起算 2）。榜首与第 2 名不动，目标原先在
+/// 第 4 名以后才挪；两种通道都只换同一串字母的读法，原串解码的其余候选
+/// 相对顺序不变。
+constexpr std::size_t kColdRepairPosition = 2;
+/// 只提两字以上的词：单字同音候选只是同一格换个写法，不是少键串的目标。
+constexpr std::size_t kColdRepairMinChars = 2;
+
 /// 单键缺失回捞：3–16 键的串，目标读音比按键多一个字母。
 /// 合法全拼按音节形状收；非法串只收末尾差半个音节的（阈值 4 键）。
 /// 首条落第 2 名：学习召回把邻近 pattern 的目标提到第 3 名，
@@ -3402,6 +3410,107 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
             missingTail.clear();
+        }
+        // 冷启动少键串提位：没有会话证据、全局权重与上下文时，解码器把
+        // 「同一串字母换一种读法」的目标压在列表后段。两种通道都在这里：
+        // 换位读法（`jdie` 的 `jide`）与双读串的重切分（`tuan` 的 `tu'an`），
+        // 它们的读法字母与按键一一对上，原串榜首却把按键硬拼成一个长读音，
+        // 或只是逐字同音。冷启动没有权重能把这类目标拉回来，榜首与第 2 名
+        // 又常常是解码原序，目标只能停在后面。落位只挪第一条符合条件的候选：
+        // 前两名一条不动，目标进第 3 名，被让位的只是原第 3 名。
+        // 形状判据只看通道与形状，不看键串与词形：
+        //   - 换位读法：rule=swap，构造上就是按键相邻两位对调；
+        //   - 重切分读法：rule=segment，且整串本身切得成一个合法音节
+        //     （`tuan`、`xian`），即同一串字母有两种音节边界。
+        // 两字以上的词才算目标，单字只是同音格换写法。
+        // 没有权重证据的判据：排序器给出的会话 / 全局 / 上下文 / 撤销
+        // 全部为零（`ranked_` 为空时也算）。任一候选有证据就整段不跑，
+        // 不越过学习排好的名次。钩子挂没挂不影响这段：插件每键都挂钩子，
+        // 学习关着时回调恒返回 0，按钩子开关判会把整段变成死代码。
+        const bool coldRank =
+            std::all_of(ranked_.begin(), ranked_.end(),
+                        [](const RankedIndex &row) {
+                            return row.session <= 0.0 && row.global <= 0.0 &&
+                                   row.context <= 0.0 && row.suppress <= 0.0 &&
+                                   !row.retop;
+                        });
+        if (coldRank && corrector_ != nullptr && !decodeKeys.empty() &&
+            keys_.find(kKeySeparator) == std::string::npos &&
+            decodeKeys.size() >= kMinSegmentKeys &&
+            decodeKeys.size() <= kMaxRepairableKeys) {
+            const bool singleReading = syllableCount(decodeKeys) == 1;
+            // 第 3 名这一格只在它是普通解码候选时让位。它已经带了修正
+            // 规则（swap / segment / insert / delete）或学习目标、短语、
+            // 表情、模糊项时，列表头部已经按修正通道排好，这是证据排序，
+            // 不是冷启动的缺口，一条都不挪。
+            bool occupied = false;
+            if (kColdRepairPosition < cache_.size()) {
+                const Candidate &front = cache_[kColdRepairPosition];
+                if (front.phrase || front.emoji || front.fuzzy ||
+                    !front.rule.empty()) {
+                    occupied = true;
+                } else {
+                    const std::size_t origin = originIndex_[kColdRepairPosition];
+                    if (origin < results.size()) {
+                        const std::string pattern = stripKeySeparators(
+                            context_->candidateFullPinyin(origin));
+                        const std::vector<std::string> own =
+                            pattern.empty()
+                                ? std::vector<std::string>{}
+                                : corrector_->learnedTargetsFor(pattern);
+                        occupied = std::find(own.begin(), own.end(),
+                                             front.text) != own.end();
+                    }
+                }
+            }
+            std::size_t source = cache_.size();
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                const Candidate &candidate = cache_[i];
+                if (candidate.phrase || candidate.emoji || candidate.fuzzy ||
+                    utf8CharCount(candidate.text) < kColdRepairMinChars) {
+                    continue;
+                }
+                const bool swapped =
+                    candidate.rule == ruleName(CorrectionRule::Swap);
+                const bool resegmented =
+                    singleReading &&
+                    candidate.rule == ruleName(CorrectionRule::Segment);
+                if (swapped || resegmented) {
+                    source = i;
+                    break;
+                }
+            }
+            if (!occupied && source > kColdRepairPosition &&
+                source < cache_.size()) {
+                const std::size_t at = std::min<std::size_t>(
+                    kColdRepairPosition, cache_.size() - 1);
+                const bool scoresAligned = ranked_.size() == cache_.size();
+                Candidate moved = std::move(cache_[source]);
+                std::size_t movedOrigin = originIndex_[source];
+                RankedIndex movedScore;
+                if (scoresAligned) {
+                    movedScore = ranked_[source];
+                }
+                cache_.erase(
+                    cache_.begin() + static_cast<std::ptrdiff_t>(source));
+                originIndex_.erase(
+                    originIndex_.begin() +
+                    static_cast<std::ptrdiff_t>(source));
+                if (scoresAligned) {
+                    ranked_.erase(
+                        ranked_.begin() + static_cast<std::ptrdiff_t>(source));
+                }
+                cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                              std::move(moved));
+                originIndex_.insert(
+                    originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                    movedOrigin);
+                if (scoresAligned) {
+                    ranked_.insert(
+                        ranked_.begin() + static_cast<std::ptrdiff_t>(at),
+                        movedScore);
+                }
+            }
         }
     }
     return cache_;
