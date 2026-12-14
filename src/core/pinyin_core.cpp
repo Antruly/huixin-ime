@@ -349,6 +349,10 @@ constexpr std::size_t kLearnedGoalMaxSource = 4;
 /// 少键目标的提位上限：第 6 名（0 起算 5）。只对读音比按键长、
 /// 按键是读音子序列的候选生效，其余串的通路到上一条为止。
 constexpr std::size_t kMissingKeyGoalPosition = 5;
+/// 少键形状的扫描深度：第 10 名（0 起算 9）。少打几个字母的串常常
+/// 也把目标挤到更后面（`jianc` 的 `检测` 在第 9 名、`lje` 的 `连接`
+/// 在第 10 名）。只对同一道子序列门开放，学习目标与按键都不看具体串。
+constexpr std::size_t kMissingKeyGoalDeepPosition = 9;
 
 /// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
 constexpr std::size_t kMaxLearnedSyllables = 4;
@@ -3162,7 +3166,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
         }
         // 解码器自己给出的学习词提位：整句串切不开音节时，原串解码的
-        // 第 4–6 名若是「整句读音在权重表里就学了这条词」的候选
+        // 第 4–10 名若是「整句读音在权重表里就学了这条词」的候选
         // （`gundong → 滚动`、`liangduan → 两段`、`xiangxi → 详细`），
         // 挪进第 3 名。判据是候选自己的整句读音与权重表，不看键串与词形；
         // 只挪一条、只往前挪，前两名与解码原序第一条都不动。
@@ -3170,23 +3174,28 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // （`zheng`、`shru` 一类由简拼表负责）、单字（同音首字挨着，
         // 挪一条只是换一个同音字）。挂了权重通道的会话照走：插件的钩子
         // 是无条件挂的，挡住了等于这条通路在真机上不存在。越过谁要按
-        // 排序器的权重判，见循环里的判断。
+        // 排序器的权重判，见循环里的判断。三个键也收：`lje` 的 `连接`
+        // 就是这种长度，少键形状门只认子序列，不会把缩写读法带进来。
         if (corrector_ && !decodeKeys.empty() &&
-            decodeKeys.size() >= kMinSegmentKeys &&
+            decodeKeys.size() >= kMinMissingKeyKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
             !Corrector::isValidPinyin(decodeKeys) &&
             !hasSystemAbbrev(abbrevIndex_, keys_) &&
             cache_.size() > kLearnedGoalPosition) {
-            std::size_t source = cache_.size();
             // 少键串的目标常被先前垫进来的候选挤到第 6 名（0 起算 5）：
             // `gdong` 的 `滚动`、`yxji` 的 `优先级` 都是这种落点。
-            // 第 4、5 名照旧按「读音在权重表里学过」判；第 6 名再多一道
+            // 第 4、5 名照旧按「读音在权重表里学过」判；第 6 名起再多一道
             // 少键形状的门：候选读音必须比按键长，且按键是读音的子序列
             // （少打的字母插回去，剩下的键一一对上）。同音误读与多打一位
             // 的串在这道门上过不去，第 6 名不因它们提位，第 3 名起原有的
-            // 候选一条不挪。学习召回插进来的目标（`zieng` 的 `智能`）不是
-            // 原串解码项，本来就不在这一段的扫描范围里。
-            const std::size_t maxSource = kLearnedGoalMaxSource + 1;
+            // 候选一条不挪。形状门放到第 4 名，这一段只收同一类形状：
+            // 越深的名次里同音误读更多，只按「学过」找会换掉解码器已经
+            // 排好的整词（`xxibidui` 的 `详细`）。再深的目标（`jianc` 的
+            // `检测` 在第 9 名）走排在其后的「整句读音恰好只差漏键」那一段。
+            // 学习召回插进来的目标（`zieng` 的 `智能`）不是原串解码项，
+            // 本来就不在这一段的扫描范围里。
+            const std::size_t maxSource = kMissingKeyGoalPosition;
+            std::size_t source = cache_.size();
             for (std::size_t i = kLearnedGoalPosition + 1;
                  i <= maxSource && i < cache_.size(); ++i) {
                 const std::size_t origin = originIndex_[i];
@@ -3200,8 +3209,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 if (pattern.empty()) {
                     continue;
                 }
-                if (i >= kMissingKeyGoalPosition &&
-                    !containsAsSubsequence(pattern, decodeKeys)) {
+                if (!containsAsSubsequence(pattern, decodeKeys)) {
                     continue;
                 }
                 const std::vector<std::string> own =
