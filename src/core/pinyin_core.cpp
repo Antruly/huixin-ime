@@ -2111,6 +2111,11 @@ bool oneCharInserted(std::string_view from, std::string_view to) {
 
 /// 首键是不是单字母声母。zh/ch/sh 两键起头的不算：那两键合起来才是声母，
 /// 不属于「首段裸声母」。零声母也不在内。
+bool isBareInitialLetter(char c) {
+    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(c) !=
+           std::string_view::npos;
+}
+
 bool isBareInitialLead(const std::string &keys) {
     if (keys.empty()) {
         return false;
@@ -2119,8 +2124,7 @@ bool isBareInitialLead(const std::string &keys) {
         (keys[0] == 'z' || keys[0] == 'c' || keys[0] == 's')) {
         return false;
     }
-    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(keys.front()) !=
-           std::string_view::npos;
+    return isBareInitialLetter(keys.front());
 }
 
 /// 首段裸声母 + 末段差半个音节的串：`bdin` 的 b 是「绑」的声母，din 缺 g。
