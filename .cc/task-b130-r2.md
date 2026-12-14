@@ -126,6 +126,9 @@ slow zbhlm 20.94ms / zmyl 20.75ms / smsm 20.64ms / zbhl 19.70ms / bjyy 19.57ms /
 
 最多 22 轮，构建最多 3 次。
 
+- **第 1 次 Bash 之前（动手读代码前）**：先落地 `docs/verification/b130-r2.md` 的五节骨架（`## 1. 口径` …
+  `## 5. 遗留`，每节先写「本节要放什么」），`scripts/check-delivery.sh` 只认本轮 `docs/verification/`
+  有改动，缺文档整轮判废、代码随工作区丢。上一轮 PR #746 就是代码与文档错序。
 - 第 3 次 Bash 之前：只读 `tools/perf_probe.cpp` 与 `src/core/pinyin_core.cpp` 的
   `:2900-3100`、`:3550-3700`、`:1900-2050` 三段，不翻其他文件。
 - 第 6 次 Bash 之前：`--slow-top 25` 已能打出九行 bucket（探针改完就跑一次，别打磨格式）。
