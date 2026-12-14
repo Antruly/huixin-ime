@@ -96,6 +96,10 @@ public:
     /// 单个小写音节是否在 libime 的音节表里。模糊音切分用。
     static bool isPinyinSyllable(std::string_view syllable);
 
+    /// 以指定字母开头的全部合法音节，字典序。末段裸声母展开用。
+    /// initial 不是 a–z 时返回空表。
+    static const std::vector<std::string> &syllablesWithInitial(char initial);
+
     std::size_t typoCount() const { return typos_.size(); }
 
 private:

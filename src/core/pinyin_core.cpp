@@ -2111,6 +2111,11 @@ bool oneCharInserted(std::string_view from, std::string_view to) {
 
 /// 首键是不是单字母声母。zh/ch/sh 两键起头的不算：那两键合起来才是声母，
 /// 不属于「首段裸声母」。零声母也不在内。
+bool isBareInitialLetter(char c) {
+    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(c) !=
+           std::string_view::npos;
+}
+
 bool isBareInitialLead(const std::string &keys) {
     if (keys.empty()) {
         return false;
@@ -2119,8 +2124,7 @@ bool isBareInitialLead(const std::string &keys) {
         (keys[0] == 'z' || keys[0] == 'c' || keys[0] == 's')) {
         return false;
     }
-    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(keys.front()) !=
-           std::string_view::npos;
+    return isBareInitialLetter(keys.front());
 }
 
 /// 首段裸声母 + 末段差半个音节的串：`bdin` 的 b 是「绑」的声母，din 缺 g。
@@ -2260,6 +2264,12 @@ PinyinSession::missingKeyTargets(const std::string &keys,
             });
         return hasWord;
     };
+    // 末段裸声母展开：`shi` + `y` 这类串在最长合法前缀之后只剩一颗声母。
+    // 它不属于上面两条形态（末段不是半个音节，补一个字母也补不成整音节），
+    // 要先把这颗声母展开成整音节再解；下面的单字母插入照旧跑，两条各补各的。
+    const bool tailBareInitial =
+        !fullValid && !bareInitial && startPos > 0 &&
+        keys.size() - startPos == 1 && isBareInitialLetter(keys.back());
     {
         const DecodeCache &entry = decodeCacheEntry(stripKeySeparators(keys));
         if (entry.hasMissing) {
@@ -2271,6 +2281,76 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         double top = 0.0;
     };
     std::vector<MissingGroup> groups;
+    std::vector<MissingGroup> expanded;
+    if (tailBareInitial) {
+        const std::string prefix = keys.substr(0, startPos);
+        const std::size_t prefixCount = syllableCount(prefix);
+        // 原串自己已经解出来的文本不是新目标：它们本来就在候选表里，
+        // 让它们占掉展开组的名额，真正的缺口（`试用`）就被挤到名额之外。
+        // 判定与调用方按文本去重同一口径，只是提前一步，不减少任何名额。
+        std::unordered_set<std::string> original;
+        if (context_ != nullptr) {
+            original.reserve(context_->candidates().size() + recall_.size());
+            for (const auto &result : context_->candidates()) {
+                original.insert(result.toString());
+            }
+        }
+        // 解析类召回已经收进本轮的候选：落位时它们会出现在表里，
+        // 同样让出名额。
+        for (const auto &candidate : recall_) {
+            original.insert(candidate.text);
+        }
+        for (const auto &syllable :
+             Corrector::syllablesWithInitial(keys.back())) {
+            // 不带撇号：切分与解码都按纯字母串，与插入循环同一口径。
+            const std::string reading = prefix + syllable;
+            SyllableSplit split;
+            if (!Corrector::isValidPinyin(reading) ||
+                !splitFullPinyin(reading, prefixCount + 1, split) ||
+                !dictHasWord(split)) {
+                continue;
+            }
+            scratch_->clear();
+            if (!scratch_->type(reading)) {
+                continue;
+            }
+            const auto &results = scratch_->candidates();
+            if (results.empty() ||
+                static_cast<double>(results.front().score()) <=
+                    topScore + kMissingKeyLead) {
+                continue;
+            }
+            MissingGroup group;
+            group.top = static_cast<double>(results.front().score());
+            std::unordered_set<std::string> readingSeen;
+            for (std::size_t i = 0;
+                 i < results.size() &&
+                 group.hits.size() < kPerMissingKeyCandidate;
+                 ++i) {
+                // 整词读法：候选的完整读音逐音节等于展开后的读法。
+                // 音节数不对的是逐字碎片或别的读法，不收。
+                if (splitPinyin(scratch_->candidateFullPinyin(i)) !=
+                    split.syllables) {
+                    continue;
+                }
+                std::string text = results[i].toString();
+                if (text.empty() || original.contains(text)) {
+                    continue;
+                }
+                if (!readingSeen.insert(split.pinyin).second) {
+                    continue;
+                }
+                group.hits.push_back({std::move(text), results[i].score(),
+                                      prefixCount + 1, true, false});
+            }
+            if (!group.hits.empty()) {
+                expanded.push_back(std::move(group));
+            }
+        }
+    }
+    // 末段裸声母的展开与单字母插入并存：展开补的是整音节（`shiy` →
+    // `shi'yong`），插入补的仍是串尾差一个字母的读法。两条各自有名额，
+    // 一起按首条分排序，别的回捞分支一条不动。
     std::unordered_set<std::string> tried;
     for (std::size_t pos = startPos; pos <= keys.size(); ++pos) {
         for (char c = 'a'; c <= 'z'; ++c) {
@@ -2374,6 +2454,10 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         }
     }
     // 插入串之间按首条分排序；串内保持解码器顺序，不按分重排。
+    // 展开组与插入组同一把尺子，展开组的分也来自解码器首条。
+    groups.insert(groups.end(),
+                  std::make_move_iterator(expanded.begin()),
+                  std::make_move_iterator(expanded.end()));
     std::stable_sort(groups.begin(), groups.end(),
                      [](const MissingGroup &a, const MissingGroup &b) {
                          return a.top > b.top;

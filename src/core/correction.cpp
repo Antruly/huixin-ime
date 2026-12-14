@@ -1008,6 +1008,31 @@ bool Corrector::isPinyinSyllable(std::string_view syllable) {
     return syllables().contains(std::string(syllable));
 }
 
+/// 以声母字母开头的音节表：末段裸声母展开只枚举这一档，
+/// 不必对全部音节逐个试。建表一次，之后只读。
+const std::vector<std::string> &Corrector::syllablesWithInitial(char initial) {
+    static const std::vector<std::vector<std::string>> table = [] {
+        std::vector<std::vector<std::string>> result(26);
+        for (const auto &syllable : syllables()) {
+            if (syllable.empty() || syllable.front() < 'a' ||
+                syllable.front() > 'z') {
+                continue;
+            }
+            result[static_cast<std::size_t>(syllable.front() - 'a')]
+                .push_back(syllable);
+        }
+        for (auto &bucket : result) {
+            std::sort(bucket.begin(), bucket.end());
+        }
+        return result;
+    }();
+    if (initial < 'a' || initial > 'z') {
+        static const std::vector<std::string> empty;
+        return empty;
+    }
+    return table[static_cast<std::size_t>(initial - 'a')];
+}
+
 bool Corrector::completesTruncatedSyllable(std::string_view keys) {
     if (keys.size() < 2) {
         return false;
