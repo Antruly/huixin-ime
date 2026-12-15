@@ -533,6 +533,50 @@ void runArgsChecks() {
           missingStatus == ParseStatus::Error && !error.empty(),
           "error=" + error);
 
+    Options dataDirSeparate;
+    const auto dataDirSeparateStatus =
+        parse({"--data-dir", "/tmp/a"}, dataDirSeparate, error);
+    check("解析 --data-dir /tmp/a",
+          dataDirSeparateStatus == ParseStatus::Ok &&
+              dataDirSeparate.dir == "/tmp/a",
+          "dir=" + dataDirSeparate.dir);
+
+    Options dataDirEquals;
+    const auto dataDirEqualsStatus =
+        parse({"--data-dir=/tmp/a"}, dataDirEquals, error);
+    check("解析 --data-dir=/tmp/a",
+          dataDirEqualsStatus == ParseStatus::Ok &&
+              dataDirEquals.dir == "/tmp/a",
+          "dir=" + dataDirEquals.dir);
+
+    Options dataDirMissing;
+    const auto dataDirMissingStatus = parse({"--data-dir"}, dataDirMissing, error);
+    check("--data-dir 缺值报错",
+          dataDirMissingStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options dataDirEmpty;
+    const auto dataDirEmptyStatus = parse({"--data-dir="}, dataDirEmpty, error);
+    check("--data-dir= 空串报错",
+          dataDirEmptyStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options dirThenDataDir;
+    const auto dirThenDataDirStatus =
+        parse({"--dir", "A", "--data-dir", "B"}, dirThenDataDir, error);
+    check("--dir 先于 --data-dir 仍取 --dir",
+          dirThenDataDirStatus == ParseStatus::Ok &&
+              dirThenDataDir.dir == "A",
+          "dir=" + dirThenDataDir.dir);
+
+    Options dataDirThenDir;
+    const auto dataDirThenDirStatus =
+        parse({"--data-dir", "B", "--dir", "A"}, dataDirThenDir, error);
+    check("--data-dir 先于 --dir 仍取 --dir",
+          dataDirThenDirStatus == ParseStatus::Ok &&
+              dataDirThenDir.dir == "A",
+          "dir=" + dataDirThenDir.dir);
+
     Options extra;
     const auto extraStatus = parse({"zg", "yg"}, extra, error);
     check("多余位置参数报错",
