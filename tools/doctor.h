@@ -268,6 +268,24 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
     std::error_code ec;
     const bool learningDir =
         !root.empty() && std::filesystem::is_directory(learning, ec) && !ec;
+
+    // 三行条数按表本身可不可读判：enabled() 只反映配置开关，weights.tsv
+    // 打不开时它仍为 true，三个列表都是空表，三行会假报 ok 0。
+    // 读不了就不构造 GlobalLearner，它的 setEnabled 会 create_directories。
+    const std::filesystem::path weightsPath = learning / "weights.tsv";
+    std::error_code weightsEc;
+    const bool weightsPresent =
+        std::filesystem::exists(weightsPath, weightsEc) && !weightsEc;
+    const bool weightsUnreadable =
+        learningDir && weightsPresent && ::access(weightsPath.c_str(), R_OK) != 0;
+    if (weightsUnreadable) {
+        rows.push_back({label, Status::Warn, "正向条数", "0（学习表读不了）"});
+        rows.push_back({label, Status::Warn, "抑制条数", "0（学习表读不了）"});
+        rows.push_back(
+            {label, Status::Warn, "坏行", "未统计（学习表读不了）"});
+        return;
+    }
+
     bool opened = false;
     std::size_t entries = 0;
     std::size_t suppressions = 0;

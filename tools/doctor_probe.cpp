@@ -531,6 +531,35 @@ int main() {
         check("权限档退出码不是 fail", permRun.exitCode != 4,
               "exit=" + std::to_string(permRun.exitCode));
 
+        // 三行条数不能跟着 enabled() 假报 ok 0：表读不了时整档降级。
+        const std::string permPositive =
+            findRow(permRun.out, "学习/正向条数");
+        const std::string permSuppress =
+            findRow(permRun.out, "学习/抑制条数");
+        const std::string permBadRow = findRow(permRun.out, "学习/坏行");
+        check("权限档正向条数说读不了",
+              permPositive.rfind("warn\t", 0) == 0 &&
+                  permPositive.find("读不了") != std::string::npos,
+              "row=" + (permPositive.empty() ? std::string("-")
+                                             : permPositive));
+        check("权限档抑制条数说读不了",
+              permSuppress.rfind("warn\t", 0) == 0 &&
+                  permSuppress.find("读不了") != std::string::npos,
+              "row=" + (permSuppress.empty() ? std::string("-")
+                                             : permSuppress));
+        check("权限档坏行是未统计",
+              permBadRow.rfind("warn\t", 0) == 0 &&
+                  permBadRow.find("未统计") != std::string::npos,
+              "row=" + (permBadRow.empty() ? std::string("-") : permBadRow));
+        check("权限档条数三行没有 ok",
+              !permPositive.empty() && !permSuppress.empty() &&
+                  !permBadRow.empty() &&
+                  permPositive.rfind("ok\t", 0) != 0 &&
+                  permSuppress.rfind("ok\t", 0) != 0 &&
+                  permBadRow.rfind("ok\t", 0) != 0,
+              "positive=" + permPositive + " | suppress=" + permSuppress +
+                  " | bad=" + permBadRow);
+
         // 坏行档：现状已绿，只作防回归。
         const auto badRun = runDoctor({"--dir", bad.string(), "--tsv"});
         const std::string badAdvice = findRow(badRun.out, "建议/学习/坏行");
