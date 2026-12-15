@@ -3,6 +3,7 @@
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
 //   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
+//   --buckets       额外按 commit 串长分档（1-8 / 9-16 / 17-24 / 25+）打 p50/p95/p99
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
@@ -38,12 +39,44 @@ struct Options {
     std::uint64_t repeat = 1;
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
+    /// 诊断报表：按串长分档打分位数。默认关，判定线与退出码都不受影响。
+    bool buckets = false;
     bool help = false;
 };
 
+/// commit 串长分档的上界（含）。最后一档没有上界，串多长都落在这里。
+/// 键串的每个逐键样本按整条 commit 的长度归档：语料本来就按串长分文件，
+/// 一档里的 p95/p99 就是「敲这么长的串」的延迟。
+constexpr std::size_t kBucketBounds[] = {8, 16, 24};
+constexpr std::size_t kBucketCount =
+    sizeof(kBucketBounds) / sizeof(kBucketBounds[0]) + 1;
+
+const char *bucketName(std::size_t index) {
+    switch (index) {
+    case 0:
+        return "1-8";
+    case 1:
+        return "9-16";
+    case 2:
+        return "17-24";
+    default:
+        return "25+";
+    }
+}
+
+/// commit 键串长的档号：1-8 归 0，9-16 归 1，17-24 归 2，25 以上归 3。
+std::size_t bucketOf(std::size_t keyCount) {
+    for (std::size_t i = 0; i < kBucketCount - 1; ++i) {
+        if (keyCount <= kBucketBounds[i]) {
+            return i;
+        }
+    }
+    return kBucketCount - 1;
+}
+
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS]\n";
+                 "[--gate-ms MS] [--buckets]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -223,17 +256,23 @@ struct RoundResult {
     double p99 = 0;
     double firstP50 = 0;
     double firstP95 = 0;
+    /// 逐键样本按串长分档；只在开着 --buckets 时填。
+    std::vector<std::vector<double>> bucketSamples;
 };
 
 /// 跑一轮：每条 commit 新建会话，逐键计时。
 RoundResult runRound(const std::vector<std::string> &commits,
-                     huixin::PinyinCore &core) {
+                     huixin::PinyinCore &core, bool buckets) {
     RoundResult result;
     result.commits = commits.size();
     std::vector<double> samples;
     std::vector<double> firsts;
+    if (buckets) {
+        result.bucketSamples.resize(kBucketCount);
+    }
 
     for (const auto &keys : commits) {
+        const std::size_t commitBucket = bucketOf(keys.size());
         auto session = std::make_unique<huixin::PinyinSession>(
             core.ime(), &core.corrector());
         if (!session->available()) {
@@ -268,7 +307,11 @@ RoundResult runRound(const std::vector<std::string> &commits,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(end -
                                                                      start)
                     .count();
-            samples.push_back(static_cast<double>(nanos) / 1e6);
+            const double millis = static_cast<double>(nanos) / 1e6;
+            samples.push_back(millis);
+            if (buckets) {
+                result.bucketSamples[commitBucket].push_back(millis);
+            }
             ++typed;
         }
         result.keys += typed;
@@ -335,6 +378,8 @@ bool parseArgs(int argc, char **argv, Options &options) {
             if (!parseGateMs(arg.substr(10), options.gateMs)) {
                 return false;
             }
+        } else if (arg == "--buckets") {
+            options.buckets = true;
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -344,6 +389,24 @@ bool parseArgs(int argc, char **argv, Options &options) {
         }
     }
     return !options.logPath.empty();
+}
+
+/// --buckets 的诊断报表。只写 stdout，不参与门槛判定。
+void printBuckets(const RoundResult &result) {
+    std::cout << "buckets commit_length=n\n";
+    for (std::size_t i = 0; i < result.bucketSamples.size(); ++i) {
+        std::vector<double> samples = result.bucketSamples[i];
+        const std::size_t count = samples.size();
+        std::cout << "bucket=" << bucketName(i) << " n=" << count;
+        if (count == 0) {
+            std::cout << " p50=- p95=- p99=-\n";
+            continue;
+        }
+        std::cout << std::fixed << std::setprecision(2)
+                  << " p50=" << percentile(samples, 50) << "ms"
+                  << " p95=" << percentile(samples, 95) << "ms"
+                  << " p99=" << percentile(samples, 99) << "ms\n";
+    }
 }
 
 void printRound(std::uint64_t round, std::uint64_t total,
@@ -390,7 +453,7 @@ int main(int argc, char **argv) {
     std::vector<RoundResult> rounds;
     rounds.reserve(static_cast<std::size_t>(options.repeat));
     for (std::uint64_t r = 1; r <= options.repeat; ++r) {
-        RoundResult result = runRound(commits, core);
+        RoundResult result = runRound(commits, core, options.buckets);
         if (result.commits == 0 && !commits.empty()) {
             std::cerr << "会话不可用\n";
             return kExitUnavailable;
@@ -447,5 +510,9 @@ int main(int argc, char **argv) {
               << " gate_ms=" << options.gateMs
               << " rounds_over=" << roundsOver << " gate=" << (passed ? 1 : 0)
               << '\n';
+    // 分档报表只做诊断：放在两行汇总之后，不改任何一行的内容与退出码。
+    if (options.buckets) {
+        printBuckets(rounds[worstIndex]);
+    }
     return passed ? kExitOk : kExitGate;
 }

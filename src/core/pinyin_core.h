@@ -409,6 +409,9 @@ private:
     /// 纯拼音串调用前已被挡掉，这里只处理非法串。
     bool mixedSplit(std::string_view keys, MixedSplit &out) const;
     /// 一段拼音片段解出的首条文本；解不出来返回空。
+    /// 串长超过 kFragmentReuseKeys 时，若同一片段正好是上一片段多打一个
+    /// 字母，复用上一段的解码上下文再解这一个字母；结果与整段重解相同，
+    /// 但只付一个字母的价。别的片段照旧从头解。
     std::string decodeFragment(std::string_view piece) const;
     /// 解码一个串，结果追加到 out；topScore 非空时回传首条得分。
     /// requireSyllables=false 时放行切不出音节的串，简拼补充候选要它。
@@ -487,6 +490,23 @@ private:
     wideDecoded(const std::string &key, std::size_t nbest) const;
     /// 带撇号串的宽解暂存，只为让 wideDecoded 按引用返回。
     mutable std::vector<DecodedSentence> wideScratch_;
+    /// 混输片段的解码上下文：只给 decodeFragment 用，与 context_、
+    /// scratch_ 都不共享。上一个片段多打一个字母时，在这个上下文上补
+    /// 这一个字母，不必把整段重解一遍。
+    struct FragmentReuse {
+        /// 上下文里当前的片段；空表示没有可复用的状态。
+        std::string piece;
+        /// 当前片段的首条候选文本，同一片段再来时直接复用。
+        std::string top;
+        /// 上下文里当前片段的解码是否成功。失败不缓存，下一片段从头解。
+        bool valid = false;
+    };
+    mutable libime::PinyinContext *fragmentReuseContext_ = nullptr;
+    mutable FragmentReuse fragmentReuse_;
+    /// 复用片段的上下文按需建，随会话释放。
+    libime::PinyinContext *fragmentContext() const;
+    /// 清掉片段复用状态；会话清空、退格各调一次。
+    void resetFragmentReuse();
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
