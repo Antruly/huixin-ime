@@ -1,6 +1,7 @@
 // huixin-import：把关输入法的本机选择史导成会心的权重表。
 //   --from <dir>     源 learning 目录（只读）
 //   --to <root>      数据根目录，产物写 <root>/learning/weights.tsv
+//   --data-dir <dir> 与 --to 同义，--to 优先
 //   --replace        覆盖已有 weights.tsv；默认跳过
 // 只打印计数，不打印学到的内容。不联网。
 
@@ -14,11 +15,13 @@ namespace {
 struct Options {
     std::string from;
     std::string to;
+    std::string dataDir;
     bool replace = false;
 };
 
 void printUsage() {
-    std::cerr << "用法: huixin-import --from <dir> [--to <root>] [--replace]\n";
+    std::cerr << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace]\n"
+              << "  --data-dir <dir> 与 --to 同义，--to 优先\n";
 }
 
 } // namespace
@@ -48,6 +51,17 @@ int main(int argc, char **argv) {
             }
         } else if (arg.rfind("--to=", 0) == 0) {
             options.to = arg.substr(5);
+        } else if (arg == "--data-dir") {
+            if (!value(options.dataDir) || options.dataDir.empty()) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            options.dataDir = arg.substr(11);
+            if (options.dataDir.empty()) {
+                printUsage();
+                return 2;
+            }
         } else if (arg == "--replace") {
             options.replace = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -62,6 +76,9 @@ int main(int argc, char **argv) {
     if (options.from.empty()) {
         printUsage();
         return 2;
+    }
+    if (options.to.empty() && !options.dataDir.empty()) {
+        options.to = options.dataDir;
     }
     if (options.to.empty()) {
         options.to = huixin::importer::defaultDataHome();
