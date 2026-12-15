@@ -1,0 +1,2 @@
+date	commit	events	keys	nproc	cpu_some_avg10	io_full_avg10	load1	rounds	worst_p99_ms	gate_ms	rounds_over	gate	verdict
+2026-12-15T16:48:29+08:00	4b70c49	8000	-	28	0.00	39.49	1.83	-	-	-	-	-	busy
