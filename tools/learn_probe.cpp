@@ -204,6 +204,169 @@ bool hasTmp(const std::filesystem::path &dir) {
     return false;
 }
 
+// ---- 备份与读盘回退：三条断言，夹具落在 --dir 下，跑完删掉 ----
+
+int gChecks = 0;
+int gCheckFailures = 0;
+
+/// 与其余探针同一口径：PASS/FAIL\t名字\t细节，返回值便于串接。
+bool check(const std::string &name, bool ok, const std::string &detail) {
+    ++gChecks;
+    if (!ok) {
+        ++gCheckFailures;
+    }
+    std::printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name.c_str(),
+                detail.c_str());
+    return ok;
+}
+
+bool writeBytes(const std::filesystem::path &path, const std::string &text) {
+    std::ofstream out(path, std::ios::out | std::ios::trunc | std::ios::binary);
+    if (!out) {
+        return false;
+    }
+    out << text;
+    out.flush();
+    return static_cast<bool>(out);
+}
+
+std::string readBytes(const std::filesystem::path &path) {
+    std::ifstream input(path, std::ios::in | std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(input)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::string sha256Of(const std::filesystem::path &path) {
+    const std::string command = "sha256sum '" + path.string() + "' 2>/dev/null";
+    std::FILE *pipe = ::popen(command.c_str(), "r");
+    if (!pipe) {
+        return {};
+    }
+    char buffer[256] = {};
+    std::string out;
+    while (std::fgets(buffer, sizeof(buffer), pipe)) {
+        out += buffer;
+    }
+    ::pclose(pipe);
+    const auto space = out.find(' ');
+    return space == std::string::npos ? std::string() : out.substr(0, space);
+}
+
+/// 一条合法权重行：pattern、target、w、nEff、sessions、first、last、source、picks。
+constexpr const char *kGoodRow =
+    "wrzs\t无人值守\t1.0000\t3\t3\t2026-12-07T21:06:42\t"
+    "2026-12-07T21:06:42\timport\t0\n";
+
+/// 建一份只含 dataRoot/learning 的夹具目录。返回 weights.tsv 的路径。
+std::filesystem::path makeFixture(const std::filesystem::path &dataRoot,
+                                  const std::string &body,
+                                  const std::string &backup) {
+    std::error_code ec;
+    std::filesystem::remove_all(dataRoot, ec);
+    std::filesystem::create_directories(dataRoot / "learning", ec);
+    const auto weights = dataRoot / "learning" / "weights.tsv";
+    writeBytes(weights, body);
+    if (!backup.empty()) {
+        writeBytes(std::filesystem::path(weights.string() + ".bak"), backup);
+    }
+    return weights;
+}
+
+/// 主文件正常 → main；主文件全坏 + .bak 有一条合法行 → bak 且表非空；
+/// 连写两次 → .bak 正好是第一次写盘后的主文件（按字节与 sha256 比）。
+void runBackupChecks(const std::filesystem::path &dir) {
+    const auto clock = [] { return parseIso("2026-12-07T00:00:00"); };
+    const auto makeLearner = [&clock](const std::filesystem::path &dataRoot) {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = dataRoot.string();
+        return std::make_unique<huixin::GlobalLearner>(config, clock);
+    };
+
+    // 1. 主文件有一条合法行：用主文件，不看 .bak。
+    const auto mainRoot = dir / "backup-main-ok";
+    makeFixture(mainRoot, kGoodRow, "garbage\n");
+    std::size_t mainCount = 0;
+    std::string mainSource;
+    {
+        auto learner = makeLearner(mainRoot);
+        mainCount = learner->size();
+        mainSource = learner->loadSource();
+    }
+    check("读盘来源 main", mainSource == "main" && mainCount == 1,
+          "source=" + mainSource + " entries=" + std::to_string(mainCount));
+
+    // 2. 主文件整份是坏行、.bak 有一条：回退到备份，表不为空。
+    const auto fallbackRoot = dir / "backup-fallback";
+    makeFixture(fallbackRoot, "garbage\n!!!!\nnope\n", kGoodRow);
+    std::size_t fallbackCount = 0;
+    std::string fallbackSource;
+    {
+        auto learner = makeLearner(fallbackRoot);
+        fallbackCount = learner->size();
+        fallbackSource = learner->loadSource();
+    }
+    check("主文件全坏回退 .bak", fallbackSource == "bak" && fallbackCount == 1,
+          "source=" + fallbackSource +
+              " entries=" + std::to_string(fallbackCount));
+
+    // 2b. 主文件和 .bak 都是坏行：一份也交不出合法行时不许报 bak，只能是 none。
+    const auto deadRoot = dir / "backup-both-bad";
+    makeFixture(deadRoot, "garbage\n!!!!\n", "junk\n");
+    std::size_t deadCount = 0;
+    std::string deadSource;
+    {
+        auto learner = makeLearner(deadRoot);
+        deadCount = learner->size();
+        deadSource = learner->loadSource();
+    }
+    check("主/备都不可用报 none", deadSource == "none" && deadCount == 0,
+          "source=" + deadSource + " entries=" + std::to_string(deadCount));
+
+    // 3. 连写两次：第二次写盘前把第一次的主文件复制成 .bak。
+    const auto flushRoot = dir / "backup-flush";
+    const auto weights = makeFixture(flushRoot, "", "");
+    std::string firstBytes;
+    std::string expectedSha;
+    std::string bakSha;
+    std::string secondBytes;
+    bool bakPresent = false;
+    {
+        auto learner = makeLearner(flushRoot);
+        huixin::WeakSelection first;
+        first.pattern = "wrzs";
+        first.target = "无人值守";
+        first.session = 1;
+        learner->noteSelection(first);
+        learner->flush();
+        firstBytes = readBytes(weights);
+        expectedSha = sha256Of(weights);
+
+        huixin::WeakSelection second;
+        second.pattern = "nihao";
+        second.target = "你好";
+        second.session = 2;
+        learner->noteSelection(second);
+        learner->flush();
+
+        const std::filesystem::path bak(weights.string() + ".bak");
+        bakPresent = std::filesystem::exists(bak);
+        bakSha = sha256Of(bak);
+        secondBytes = readBytes(bak);
+    }
+    check("两次 flush 后 .bak 是上一代",
+          bakPresent && !expectedSha.empty() && bakSha == expectedSha &&
+              secondBytes == firstBytes,
+          "bak_present=" + std::to_string(bakPresent ? 1 : 0) +
+              " first=" + expectedSha + " bak=" + bakSha);
+
+    std::error_code ec;
+    std::filesystem::remove_all(mainRoot, ec);
+    std::filesystem::remove_all(fallbackRoot, ec);
+    std::filesystem::remove_all(deadRoot, ec);
+    std::filesystem::remove_all(flushRoot, ec);
+}
+
 class Runner {
 public:
     Runner(std::filesystem::path dir, bool enabled, std::size_t maxEntries)
@@ -800,6 +963,10 @@ int main(int argc, char **argv) {
             ++failed;
         }
     }
+    // 备份与回退的夹具独立于用例目录，跑完即删；命令行一条没给失败时也照样跑。
+    runBackupChecks(dir);
+    passed += static_cast<std::size_t>(gChecks - gCheckFailures);
+    failed += static_cast<std::size_t>(gCheckFailures);
     std::cout << "total=" << (passed + failed) << " pass=" << passed
               << " fail=" << failed << '\n';
     return failed == 0 ? kExitOk : kExitFail;

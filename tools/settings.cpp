@@ -849,6 +849,7 @@ int learnList(const std::string &root, long limit, std::ostream &out,
             << row.nEff << '\t' << row.sessions << '\t' << row.source << '\n';
         ++shown;
     }
+    out << "source=" << learner.loadSource() << '\n';
     out << "total=" << rows.size() << '\n';
     return kExitOk;
 }
@@ -2019,7 +2020,8 @@ int selftest() {
         std::ostringstream err;
         const int code = learnList(root, -1, out, err);
         harness.check("learn list 空表",
-                      code == kExitOk && out.str() == "total=0\n");
+                      code == kExitOk &&
+                          out.str() == "source=none\ntotal=0\n");
     }
 
     // 18. learn list 按 w 降序
@@ -2034,10 +2036,11 @@ int selftest() {
         std::ostringstream err;
         const int code = learnList(root, -1, out, err);
         const auto lines = splitLines(out.str());
-        const bool ok = code == kExitOk && lines.size() == 3 &&
-                        lines[0] == "ni\t你\t0.3000\t2\t2\tretract" &&
-                        lines[1] == "jian\t见\t0.0800\t1\t1\tselect" &&
-                        lines[2] == "total=2";
+        const bool ok =
+            code == kExitOk && lines.size() == 4 &&
+            lines[0] == "ni\t你\t0.3000\t2\t2\tretract" &&
+            lines[1] == "jian\t见\t0.0800\t1\t1\tselect" &&
+            lines[2] == "source=main" && lines[3] == "total=2";
         harness.check("learn list 按 w 降序", ok, out.str());
     }
 
@@ -2255,7 +2258,7 @@ int selftest() {
                                              std::to_string(before) + "\n";
         std::ostringstream listOut;
         const bool empty = learnList(root, -1, listOut, err) == kExitOk &&
-                           listOut.str() == "total=0\n";
+                           listOut.str() == "source=none\ntotal=0\n";
         harness.check("reset 带 --yes 删干净", before == 3 && reset && empty,
                       out.str());
     }

@@ -217,12 +217,18 @@ std::size_t GlobalLearner::clear() {
         dirty_ = false;
         // 文件随后整个删掉；同步基线跟着清零，下次写按空盘合并。
         syncedDisk_.clear();
+        // 主文件与备份都删，内存里也没有数据，读盘来源回到未读。
+        loadSource_ = '\0';
+        fellBack_ = false;
+        fallbackDisk_.clear();
         rebuildIndexLocked();
     }
     if (!path_.empty()) {
         std::error_code ec;
         std::filesystem::remove(path_, ec);
         std::filesystem::remove(path_.string() + ".tmp", ec);
+        // 备份一并删：留着它下次读盘会回退，等于清了个寂寞。
+        std::filesystem::remove(path_.string() + ".bak", ec);
     }
     if (!journalPath_.empty()) {
         std::error_code ec;
@@ -540,6 +546,8 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
         if (writeFile(outText)) {
             std::lock_guard<std::mutex> done(mutex_);
             syncedDisk_ = local;
+            fellBack_ = false;
+            fallbackDisk_.clear();
         }
     }
     return stats;
@@ -1283,17 +1291,39 @@ std::size_t GlobalLearner::badLineCount() const {
     return badLines_;
 }
 
+const char *GlobalLearner::loadSource() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    switch (loadSource_) {
+        case 'm':
+            return "main";
+        case 'b':
+            return "bak";
+        default:
+            return "none";
+    }
+}
+
 bool GlobalLearner::reload() {
     if (path_.empty()) {
         return true;
     }
-    std::ifstream input(path_);
-    std::string line;
-    std::size_t bad = 0;
-    std::vector<std::string> badLines;
-    std::unordered_map<std::string, Entry> loaded;
-    std::unordered_map<std::string, Entry> loadedSuppress;
-    if (input) {
+    // 一份权重文件的解析结果。opened=false 表示打不开，readError 表示读到一半出错。
+    struct ParsedWeights {
+        bool opened = false;
+        bool readError = false;
+        std::size_t bad = 0;
+        std::vector<std::string> badLines;
+        std::unordered_map<std::string, Entry> entries;
+        std::unordered_map<std::string, Entry> suppress;
+    };
+    const auto parse = [this](const std::filesystem::path &file) {
+        ParsedWeights out;
+        std::ifstream input(file);
+        if (!input) {
+            return out;
+        }
+        out.opened = true;
+        std::string line;
         while (std::getline(input, line)) {
             if (!line.empty() && line.back() == '\r') {
                 line.pop_back();
@@ -1303,8 +1333,8 @@ bool GlobalLearner::reload() {
             }
             Entry entry;
             if (!parseRowLocked(line, entry)) {
-                ++bad;
-                badLines.push_back(line);
+                ++out.bad;
+                out.badLines.push_back(line);
                 continue;
             }
             const std::string key = entryKey(entry.pattern, entry.target);
@@ -1340,31 +1370,68 @@ bool GlobalLearner::reload() {
             };
             if (isSuppressSource(entry.source)) {
                 if (entry.w >= kSuppressFloor) {
-                    merge(loadedSuppress, std::move(entry));
+                    merge(out.suppress, std::move(entry));
                 }
             } else {
-                merge(loaded, std::move(entry));
+                merge(out.entries, std::move(entry));
             }
         }
         if (!input.eof() && input.bad()) {
-            return false;
+            out.readError = true;
+        }
+        return out;
+    };
+
+    ParsedWeights main = parse(path_);
+    if (main.readError) {
+        return false;
+    }
+    // 只有「主文件打不开」或「主文件非空却一条合法行都没有」才回退。
+    // 主文件有 ≥1 条合法行时一律用主文件，坏行只计数，不拿旧备份盖新数据。
+    const bool mainEmpty = main.entries.empty() && main.suppress.empty();
+    const bool useBak = !main.opened || (mainEmpty && main.bad > 0);
+    char source = main.opened && !useBak ? 'm' : '\0';
+    if (useBak) {
+        ParsedWeights bak = parse(path_.string() + ".bak");
+        // 备份也得真能交出数据：一条合法行都没有的 .bak 与「没有备份」等价，
+        // 这时报 "bak" 会让 doctor 说「当前用的是 .bak（0 条）」并把人往坏文件上引。
+        const bool bakUsable =
+            bak.opened && !bak.readError && !(bak.entries.empty() && bak.suppress.empty());
+        if (bakUsable) {
+            main = std::move(bak);
+            source = 'b';
+        } else {
+            // 备份也没有、或者也一条合法行都没有：这次算没读到数据，主文件里的坏行照记。
+            source = '\0';
         }
     }
     std::deque<Snapshot> journal = loadJournal();
+    std::string fallbackDisk;
+    if (source == 'b') {
+        // 回退时主文件的原始字节，写盘前拿来判它有没有被外部换掉。
+        bool readOk = false;
+        const std::string raw = readWholeFile(path_, readOk);
+        if (readOk) {
+            fallbackDisk = raw;
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        entries_ = std::move(loaded);
-        suppress_ = std::move(loadedSuppress);
+        entries_ = std::move(main.entries);
+        suppress_ = std::move(main.suppress);
         // 撤销栈跟着权重一起换：读回盘上最新的快照，旧快照没有意义了。
         history_ = std::move(journal);
-        badLines_ = bad;
+        badLines_ = main.bad;
+        loadSource_ = source;
+        fellBack_ = source == 'b';
+        fallbackDisk_ = std::move(fallbackDisk);
         commits_ = 0;
         corrected_.clear();
         rebuildIndexLocked();
         // 读盘成功：以这次读到的规范正文为同步基线。读不出的坏行也记下，
         // 它们是本机已知的行，合并时不再当作外部新增。
         syncedDisk_ = snapshotLocked();
-        syncedBad_ = std::move(badLines);
+        syncedBad_ = std::move(main.badLines);
     }
     return true;
 }
@@ -1435,6 +1502,8 @@ void GlobalLearner::run() {
         lock.lock();
         if (wrote) {
             syncedDisk_ = local;
+            fellBack_ = false;
+            fallbackDisk_.clear();
         }
         writing_ = false;
         cv_.notify_all();
@@ -1534,6 +1603,16 @@ bool GlobalLearner::parseRowLocked(const std::string &line,
 std::string GlobalLearner::mergeWithDiskLocked(const std::string &local) const {
     if (path_.empty()) {
         return local;
+    }
+    if (fellBack_) {
+        // 这次读盘来自 .bak，盘上的主文件整份是坏行。拿它当合并基线，
+        // 回退回来的条目会被当成「本地删过」写没。主文件没被外部换掉时
+        // 直接写内存这份，坏行随之清掉；换了就照常合并，别盖掉别人的改动。
+        bool readOk = false;
+        const std::string disk = readWholeFile(path_, readOk);
+        if (readOk && disk == fallbackDisk_) {
+            return local;
+        }
     }
     bool readOk = false;
     const std::string disk = readWholeFile(path_, readOk);
@@ -1824,11 +1903,18 @@ std::deque<GlobalLearner::Snapshot> GlobalLearner::loadJournal() const {
 }
 
 bool GlobalLearner::writeFile(const std::string &text) {
-    return writeFileAt(path_, text);
+    bool backup = true;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // 从 .bak 回退后的第一次写：盘上主文件是坏的，照常复制会把唯一一份
+        // 好备份盖成坏文件，下次再坏就真没得退了。这一次跳过备份。
+        backup = !fellBack_;
+    }
+    return writeFileAt(path_, text, backup);
 }
 
 bool GlobalLearner::writeFileAt(const std::filesystem::path &target,
-                                const std::string &text) {
+                                const std::string &text, bool backup) {
     if (target.empty()) {
         return false;
     }
@@ -1836,6 +1922,17 @@ bool GlobalLearner::writeFileAt(const std::filesystem::path &target,
     std::filesystem::create_directories(target.parent_path(), ec);
     if (ec) {
         return false;
+    }
+    // 留一代备份：写新的之前先把现有文件复制成 <target>.bak。
+    // 只在真有旧文件时做；复制失败一律忽略，不让备份拖累这次写盘。
+    if (backup) {
+        std::error_code copyEc;
+        if (std::filesystem::is_regular_file(target, copyEc) && !copyEc) {
+            std::error_code ignored;
+            std::filesystem::copy_file(
+                target, target.string() + ".bak",
+                std::filesystem::copy_options::overwrite_existing, ignored);
+        }
     }
     const std::string tmp = target.string() + ".tmp";
     {
@@ -1880,6 +1977,8 @@ void GlobalLearner::writeNow() {
     if (wrote) {
         // 基线取本地正文，理由同 run()。
         syncedDisk_ = local;
+        fellBack_ = false;
+        fallbackDisk_.clear();
     }
 }
 
@@ -1888,7 +1987,7 @@ bool GlobalLearner::writeJournal(const std::string &text) {
         // 栈空、盘上也没有：不建文件。
         return true;
     }
-    return writeFileAt(journalPath_, text);
+    return writeFileAt(journalPath_, text, false);
 }
 
 void GlobalLearner::applyCapLocked() {

@@ -290,6 +290,7 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
     std::size_t entries = 0;
     std::size_t suppressions = 0;
     std::size_t bad = 0;
+    std::string loadedFrom;
     if (learningDir) {
         LearnConfig config;
         config.enabled = true;
@@ -300,6 +301,7 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
             entries = learner.listEntries().size();
             suppressions = learner.listSuppressions().size();
             bad = learner.badLineCount();
+            loadedFrom = learner.loadSource();
         }
     }
     if (opened) {
@@ -308,6 +310,14 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
             {label, Status::Ok, "抑制条数", std::to_string(suppressions)});
         rows.push_back({label, bad == 0 ? Status::Ok : Status::Warn, "坏行",
                         std::to_string(bad)});
+        // 主文件整份不可用、数据来自 weights.tsv.bak：要多说一句，
+        // 否则用户看到的条数是旧备份的，主文件坏了却毫不知情。
+        if (loadedFrom == "bak") {
+            rows.push_back({label, Status::Warn, "weights.tsv 回退",
+                            "主文件读不出来，当前用的是 weights.tsv.bak（" +
+                                std::to_string(entries) + " 条正向 / " +
+                                std::to_string(suppressions) + " 条抑制）"});
+        }
     } else {
         rows.push_back({label, Status::Warn, "正向条数",
                         learningDir ? "0（学习表读不了）" : "0（没有 learning 目录）"});
@@ -504,6 +514,12 @@ inline std::string adviceFor(const Row &row, const std::string &root) {
             return "这是格式问题，不是权限：先备份 cp " + path + " " + path +
                    ".bak，再重建：删掉备份里列数不对的行后存回原位，或换成新文件"
                    "让学习数据重新生成；坏行详情见 建议/学习/坏行";
+        }
+        if (row.item == "weights.tsv 回退") {
+            return "主文件 weights.tsv 现在读不出合法行，本次用的是上一代备份"
+                   "weights.tsv.bak。先别删这两份文件：把 " + learning +
+                   "weights.tsv 复制出来看一眼，确认坏在哪，再把 " + learning +
+                   "weights.tsv.bak 覆盖回去；留着不管的话下次写盘会重新落一份主文件";
         }
         if (row.item == "ngram.tsv" || row.item == "typos.tsv") {
             return "可选文件，不用管：随包的那份在 /usr/share/huixin；"
