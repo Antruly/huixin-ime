@@ -70,6 +70,8 @@ jobs:
           fi
       - name: core 纯度
         run: scripts/check-core-purity.sh
+      - name: libime 22.04 兼容
+        run: scripts/check-libime-compat.sh
       - name: docs 路径脱敏
         run: |
           hits=$(git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs || true)
