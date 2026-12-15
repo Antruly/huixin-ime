@@ -3,6 +3,7 @@
 //   --to <root>      数据根目录，产物写 <root>/learning/weights.tsv
 //   --data-dir <dir> 与 --to 同义，--to 优先
 //   --replace        覆盖已有 weights.tsv；默认跳过
+//   --json           汇总打成单行 JSON；不带则输出文本行
 // 只打印计数，不打印学到的内容。不联网。
 
 #include "import_core.h"
@@ -17,11 +18,13 @@ struct Options {
     std::string to;
     std::string dataDir;
     bool replace = false;
+    bool json = false;
 };
 
 void printUsage() {
-    std::cerr << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace]\n"
-              << "  --data-dir <dir> 与 --to 同义，--to 优先\n";
+    std::cerr << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace] [--json]\n"
+              << "  --data-dir <dir> 与 --to 同义，--to 优先\n"
+              << "  --json           汇总打成单行 JSON；不带则输出文本行\n";
 }
 
 } // namespace
@@ -64,6 +67,8 @@ int main(int argc, char **argv) {
             }
         } else if (arg == "--replace") {
             options.replace = true;
+        } else if (arg == "--json") {
+            options.json = true;
         } else if (arg == "--help" || arg == "-h") {
             printUsage();
             return 0;
@@ -99,11 +104,22 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    std::cout << "weights=" << (result.wroteWeights ? result.words : 0)
-              << " weights_skipped=" << (result.wroteWeights ? 0 : result.words)
-              << " bad_lines=" << result.badLines
-              << " ngram=" << (result.wroteNgram ? result.ngram : 0)
-              << " ngram_bad_lines=" << result.ngramBadLines << '\n';
+    const std::size_t weights = result.wroteWeights ? result.words : 0;
+    const std::size_t weightsSkipped = result.wroteWeights ? 0 : result.words;
+    const std::size_t ngram = result.wroteNgram ? result.ngram : 0;
+    if (options.json) {
+        std::cout << "{\"weights\":" << weights
+                  << ",\"weights_skipped\":" << weightsSkipped
+                  << ",\"bad_lines\":" << result.badLines
+                  << ",\"ngram\":" << ngram
+                  << ",\"ngram_bad_lines\":" << result.ngramBadLines << "}\n";
+    } else {
+        std::cout << "weights=" << weights
+                  << " weights_skipped=" << weightsSkipped
+                  << " bad_lines=" << result.badLines
+                  << " ngram=" << ngram
+                  << " ngram_bad_lines=" << result.ngramBadLines << '\n';
+    }
     if (!result.wroteWeights && result.words > 0) {
         std::cerr << "已有产物未覆盖；加 --replace 重写\n";
     }
