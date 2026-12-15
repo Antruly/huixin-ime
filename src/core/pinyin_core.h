@@ -43,8 +43,9 @@ struct WordForm {
 using WordIndex = std::unordered_map<std::string, std::vector<WordForm>>;
 
 /// 缩写串下的一个词形。prob 是词库给出的词频；系统词库这一档恒为 0，
-/// 同键内实际按文本升序排。见 buildDictionaries() 的注释。
-/// 学习数据并进来的词形 prob 是学习权重（> 0），排在同键系统词形之前。
+/// 同键内按 freq（语言模型词频 / 拼音字母数^0.3）降序排。见 buildDictionaries()。
+/// 学习数据并进来的词形 prob 是学习权重（> 0），freq 恒为 0，
+/// 排在同键系统词形之前。
 struct AbbrevForm {
     std::string text;
     float prob = 0.0f;
@@ -55,6 +56,8 @@ struct AbbrevForm {
     /// 来源置信档（见 loadLearnedAbbrev 的 sourceRank）。前置落位时
     /// 先比档、再比权重。系统词形恒为 0。
     int rank = 0;
+    /// 系统词形的静态归一排序分：词频 / 拼音字母数^0.3。学习词形恒为 0。
+    float freq = 0.0f;
 };
 
 /// 学习权重表的读盘结果，只给启动日志与探针看。按键路径不碰。

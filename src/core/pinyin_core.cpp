@@ -1,6 +1,7 @@
 #include "pinyin_core.h"
 
 #include "platform.h"
+#include "smartset.h"
 #include "system_data.h"
 
 #include <libime/core/languagemodel.h>
@@ -476,14 +477,22 @@ std::vector<std::string> splitPinyin(std::string_view pinyin) {
     return out;
 }
 
-/// 同键内按词频降序、文本升序，构造后不再改。系统词库这一档 prob 对同键词形
-/// 恒为 0，排序实际退化为文本升序；学过的词形 prob 带权重，排在同键系统词形之前。
+/// 同键内三档排序，构造后不再改：
+/// 学习词形永远排在系统词形之前；同为学习词形按 prob 降序、文本升序；
+/// 同为系统词形按静态分 freq 降序、文本升序。
 /// 同一词形多音读法会重复入键，排完按文本去重，留排在最前的那条。
 void sortAbbrevForms(std::vector<AbbrevForm> &forms) {
     std::stable_sort(forms.begin(), forms.end(),
                      [](const AbbrevForm &a, const AbbrevForm &b) {
-                         if (a.prob != b.prob) {
-                             return a.prob > b.prob;
+                         if (a.learned != b.learned) {
+                             return a.learned;
+                         }
+                         if (a.learned) {
+                             if (a.prob != b.prob) {
+                                 return a.prob > b.prob;
+                             }
+                         } else if (a.freq != b.freq) {
+                             return a.freq > b.freq;
                          }
                          return a.text < b.text;
                      });
@@ -508,7 +517,7 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
     }
     // 同一首字下同一词可能有多音读法；按「词 + 读法」去重，读法都留下。
     std::unordered_map<std::string, std::unordered_set<std::string>> seen;
-    trie->foreach([&chars, &index, &abbrev, &seen,
+    trie->foreach([&ime, &chars, &index, &abbrev, &seen,
                    trie](float prob, std::size_t len, std::uint64_t pos) {
         std::string key;
         trie->suffix(key, len, pos);
@@ -555,15 +564,23 @@ void buildDictionaries(const libime::PinyinIME &ime, PinyinOfChar &chars,
             for (const auto &syllable : syllables) {
                 abbrevKey.push_back(syllable.front());
             }
-            abbrev[abbrevKey].push_back(AbbrevForm{word, prob});
+            // 静态分 = 词频 / 拼音字母数^0.3。字母数只数 a–z，撇号不算。
+            std::size_t letters = 0;
+            for (const char c : pinyin) {
+                if (c >= 'a' && c <= 'z') {
+                    ++letters;
+                }
+            }
+            const float freq = static_cast<float>(
+                languageModelFrequency(ime, word) /
+                std::pow(static_cast<double>(letters == 0 ? 1 : letters), 0.3));
+            abbrev[abbrevKey].push_back(AbbrevForm{word, prob, false, false, 0,
+                                                   freq});
         }
         index[first].push_back(WordForm{word, std::move(pinyin)});
         return true;
     });
-    // 同键内按词频降序、文本升序，构造后不再改。
-    // 系统词库这一档 prob 对同键词形恒为 0，排序实际退化为文本升序；
-    // 保留 prob 分支是为了用户词库将来带词频时不用再改这里。
-    // 同一词形多音读法会重复入键，排完按文本去重，留排在最前的那条。
+    // 同键内按三档规则排序，构造后不再改。
     for (auto &[key, forms] : abbrev) {
         (void)key;
         sortAbbrevForms(forms);
@@ -1561,13 +1578,14 @@ void PinyinCore::loadLearnedAbbrev() {
             const bool promote = entry.w >= promoteMinWeight(entry.rank);
             abbrevIndex_[key].push_back(AbbrevForm{
                 entry.target, static_cast<float>(entry.w), true, promote,
-                entry.rank});
+                entry.rank, 0.0f});
             ++learnedStats_.forms;
             learnedKeySet.insert(key);
         }
     }
     learnedStats_.keys = learnedKeySet.size();
-    // 并入后整键重排：学习词形按权重排在同键系统词形之前，文本去重。
+    // 并入后整键重排：学习词形按权重排在同键系统词形之前，
+    // 系统词形按静态分 freq 排，文本去重。
     for (auto &[key, forms] : abbrevIndex_) {
         (void)key;
         sortAbbrevForms(forms);
