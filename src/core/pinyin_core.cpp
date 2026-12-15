@@ -3922,8 +3922,8 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
     {
         DecodeCache &entry = decodeCacheEntry(stripKeySeparators(decodeKeys));
         if (!entry.hasSegments) {
-            entry.segments =
-                corrector_->segments(decodeKeys, kMaxSegmentVariants);
+            entry.segments = corrector_->segments(
+                decodeKeys, kMaxSegmentVariants, segmentDpCache_);
             entry.hasSegments = true;
         }
         // 先拷出来：下面 decodeInto 会往同一张缓存里插项。
