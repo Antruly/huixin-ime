@@ -1,40 +1,57 @@
 #!/usr/bin/env bash
 # huixin-theme：会心配色的 fcitx5 主题开关。
 #
-#   huixin-theme            打印当前 fcitx5 全局主题名
-#   huixin-theme install    检查包里的主题文件，列出路径与文件
-#   huixin-theme on         全局主题切到 huixin，原主题记到 theme.prev
-#   huixin-theme off        按 theme.prev 恢复原主题
+#   huixin-theme                打印当前 fcitx5 全局主题名
+#   huixin-theme list           列出可用的会心主题
+#   huixin-theme install [名字] 检查主题文件，列出路径与文件
+#   huixin-theme on [名字]      全局主题切到指定主题，原主题记到 theme.prev
+#   huixin-theme off            按 theme.prev 恢复原主题
+#
+# 名字别名：ink→huixin-ink、ivory→huixin-ivory、contrast→huixin-contrast，
+# 其它名字原样当目录名。不带名字时 on / install 用 huixin。
 #
 # 只改 classicui.conf 里的 Theme= 一行，不碰其它键。
 # 本脚本不重启输入法，不调用 fcitx5 / dpkg / apt / systemctl；
 # 改完按提示自己执行 fcitx5 -rd。
 #
 # 测试用环境变量（正常使用不需要）：
-#   HUIXIN_THEME_DIR  覆盖系统主题目录，默认 /usr/share/fcitx5/themes/huixin
+#   HUIXIN_THEME_ROOT 主题根目录，默认 /usr/share/fcitx5/themes
+#   HUIXIN_THEME_DIR  兼容旧用法：设了它就把它的上级目录当主题根
 #   XDG_CONFIG_HOME   覆盖用户配置根目录，默认 ~/.config
+#   XDG_DATA_HOME     覆盖用户数据根目录，默认 ~/.local/share
 
 set -u
 
 theme_name=huixin
-system_theme_dir=${HUIXIN_THEME_DIR:-/usr/share/fcitx5/themes/$theme_name}
+packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast"
+if [ -n "${HUIXIN_THEME_ROOT:-}" ]; then
+    theme_root=$HUIXIN_THEME_ROOT
+elif [ -n "${HUIXIN_THEME_DIR:-}" ]; then
+    theme_root=$(dirname "$HUIXIN_THEME_DIR")
+else
+    theme_root=/usr/share/fcitx5/themes
+fi
 config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
 data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
+user_theme_root=${data_home}/fcitx5/themes
 conf=${config_home}/fcitx5/conf/classicui.conf
 backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [install|on|off]
+用法: huixin-theme [list|install [名字]|on [名字]|off]
 
-  （无参数）  打印当前 fcitx5 全局主题，形如 theme=default
-  install     检查会心主题是否已安装，输出路径与文件清单
-  on          把全局主题切到 huixin，原主题备份到 theme.prev
-  off         从 theme.prev 恢复原主题
+  （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
+  list            列出可用的会心主题
+  install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查四套）
+  on [名字]       把全局主题切到指定主题（默认 huixin），原主题备份到 theme.prev
+  off             从 theme.prev 恢复原主题
+
+名字可用 ink / ivory / contrast，即 huixin-ink / huixin-ivory / huixin-contrast。
 EOF
 }
 
-# 读一个键。文件不存在或没有该键时给默认值。
+# 读一个顶层键。文件不存在或没有该键时给默认值。
 # 只认顶层键；同名的段内键不会被读到。
 conf_value() {
     local file=$1 key=$2 fallback=$3
@@ -82,17 +99,57 @@ write_theme() {
     rm -f "$tmp"
 }
 
-# 主题是否装好：系统目录，或用户目录 ~/.local/share/fcitx5/themes/huixin。
+# 别名换成真实目录名；其余名字原样返回。
+resolve_theme() {
+    case "$1" in
+        ink) printf '%s\n' huixin-ink ;;
+        ivory) printf '%s\n' huixin-ivory ;;
+        contrast) printf '%s\n' huixin-contrast ;;
+        *) printf '%s\n' "$1" ;;
+    esac
+}
+
+# 主题目录：系统根目录优先，其次用户目录。
+theme_dir() {
+    local name=$1 dir
+    for dir in "${theme_root}/${name}" "${user_theme_root}/${name}"; do
+        if [ -d "$dir" ]; then
+            printf '%s\n' "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 可读的 theme.conf：系统根目录优先，其次用户目录。
 theme_file() {
-    local dir
-    for dir in "$system_theme_dir" \
-               "${data_home}/fcitx5/themes/${theme_name}"; do
+    local name=$1 dir
+    for dir in "${theme_root}/${name}" "${user_theme_root}/${name}"; do
         if [ -r "${dir}/theme.conf" ]; then
             printf '%s\n' "${dir}/theme.conf"
             return 0
         fi
     done
     return 1
+}
+
+# theme.conf 里 [Metadata] 段的 Name=，没有就空着。
+theme_display_name() {
+    awk '
+        /^[ \t]*\[/ {
+            sec = $0
+            gsub(/[][ \t]/, "", sec)
+            next
+        }
+        sec == "Metadata" && /^[ \t]*Name[ \t]*=/ {
+            v = $0
+            sub(/^[ \t]*Name[ \t]*=/, "", v)
+            sub(/[ \t\r]+$/, "", v)
+            gsub(/^"|"$/, "", v)
+            print v
+            exit
+        }
+    ' "$1"
 }
 
 # fcitx5 5.1 起有「跟随系统深浅色」；开着时 Theme 被 DarkTheme 取代。
@@ -123,51 +180,95 @@ cmd_show() {
     fi
 }
 
+cmd_list() {
+    local dir base shown current count=0 seen=" "
+    current=$(effective_theme)
+    for dir in "${theme_root}"/* "${user_theme_root}"/*; do
+        [ -r "${dir}/theme.conf" ] || continue
+        base=$(basename "$dir")
+        case "$seen" in
+            *" ${base} "*) continue ;;
+        esac
+        seen="${seen}${base} "
+        shown=$(theme_display_name "${dir}/theme.conf")
+        [ -n "$shown" ] || shown=$base
+        if [ "$base" = "$current" ]; then
+            printf 'theme=%s name=%s path=%s current=1\n' \
+                "$base" "$shown" "${dir}/theme.conf"
+        else
+            printf 'theme=%s name=%s path=%s current=0\n' \
+                "$base" "$shown" "${dir}/theme.conf"
+        fi
+        count=$((count + 1))
+    done
+    if [ "$count" -eq 0 ]; then
+        printf 'error=没有找到任何会心主题\n' >&2
+        printf 'hint=看过的目录：%s 与 %s\n' "$theme_root" "$user_theme_root" >&2
+        return 3
+    fi
+    printf 'count=%s\n' "$count"
+}
+
 cmd_install() {
-    local file missing=0
-    printf 'theme-dir=%s\n' "$system_theme_dir"
-    if [ -r "${system_theme_dir}/theme.conf" ]; then
-        printf 'theme.conf=%s ok=1\n' "${system_theme_dir}/theme.conf"
+    local wanted=${1:-} names name dir file missing=0
+    if [ -n "$wanted" ]; then
+        names=$(resolve_theme "$wanted")
     else
-        printf 'theme.conf=%s ok=0\n' "${system_theme_dir}/theme.conf"
-        missing=1
+        names=$packaged_themes
     fi
-    if [ -d "$system_theme_dir" ]; then
-        # theme.conf 上面已单独报过，这里只列其余文件。
-        for file in "$system_theme_dir"/*; do
-            [ -f "$file" ] || continue
-            [ "$(basename "$file")" = "theme.conf" ] && continue
-            if [ -r "$file" ]; then
-                printf 'file=%s ok=1\n' "$(basename "$file")"
-            else
-                printf 'file=%s ok=0\n' "$(basename "$file")"
-                missing=1
-            fi
-        done
-    fi
+    for name in $names; do
+        dir=$(theme_dir "$name") || dir=${theme_root}/${name}
+        printf 'theme-dir=%s\n' "$dir"
+        if [ -r "${dir}/theme.conf" ]; then
+            printf 'theme.conf=%s ok=1\n' "${dir}/theme.conf"
+        else
+            printf 'theme.conf=%s ok=0\n' "${dir}/theme.conf"
+            missing=1
+        fi
+        if [ -d "$dir" ]; then
+            # theme.conf 上面已单独报过，这里只列其余文件。
+            for file in "$dir"/*; do
+                [ -f "$file" ] || continue
+                [ "$(basename "$file")" = "theme.conf" ] && continue
+                if [ -r "$file" ]; then
+                    printf 'file=%s ok=1\n' "$(basename "$file")"
+                else
+                    printf 'file=%s ok=0\n' "$(basename "$file")"
+                    missing=1
+                fi
+            done
+        fi
+    done
     if [ "$missing" -ne 0 ]; then
-        printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/huixin 放到 %s\n' \
-            "$system_theme_dir"
+        printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放到 %s\n' \
+            "$theme_root"
         return 3
     fi
     return 0
 }
 
 cmd_on() {
-    local current found dir
-    found=$(theme_file) || {
-        printf 'error=找不到主题文件 %s/theme.conf\n' "$system_theme_dir" >&2
-        printf 'hint=先装 huixin-ime 包，或把 data/themes/huixin 放到该目录\n' >&2
-        return 3
-    }
+    local wanted=${1:-$theme_name} name found current dir
+    name=$(resolve_theme "$wanted")
+    if ! found=$(theme_file "$name"); then
+        if dir=$(theme_dir "$name"); then
+            printf 'error=主题文件缺失 %s/theme.conf\n' "$dir" >&2
+            printf 'hint=先装 huixin-ime 包，或把 data/themes/%s 放到 %s\n' \
+                "$name" "$theme_root" >&2
+            return 3
+        fi
+        printf 'error=未知主题 %s\n' "$wanted" >&2
+        printf 'hint=可选：list\n' >&2
+        return 2
+    fi
     current=$(conf_value "$conf" Theme default)
     # 只在第一次切换时记原值，连续 on 不覆盖备份。
-    if [ "$current" != "$theme_name" ]; then
+    if [ "$current" != "$name" ]; then
         dir=$(dirname "$backup")
         mkdir -p "$dir" || return 1
         printf '%s\n' "$current" >"$backup" || return 1
     fi
-    write_theme "$theme_name" || return 1
+    write_theme "$name" || return 1
     printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
     printf 'config=%s\n' "$conf"
     printf 'theme-file=%s\n' "$found"
@@ -204,11 +305,14 @@ case "${1:-}" in
     "")
         cmd_show
         ;;
+    list)
+        cmd_list
+        ;;
     install)
-        cmd_install
+        cmd_install "${2:-}"
         ;;
     on)
-        cmd_on
+        cmd_on "${2:-}"
         ;;
     off)
         cmd_off
