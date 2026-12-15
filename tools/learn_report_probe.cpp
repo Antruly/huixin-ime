@@ -172,6 +172,16 @@ std::vector<std::string> splitLines(const std::string &text) {
     return lines;
 }
 
+std::size_t countOf(const std::string &text, const std::string &needle) {
+    std::size_t count = 0;
+    std::string::size_type pos = 0;
+    while ((pos = text.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
 std::string join(const std::vector<std::string> &values) {
     std::string out;
     for (std::size_t i = 0; i < values.size(); ++i) {
@@ -507,6 +517,25 @@ void runArgsChecks() {
     check("--html 空路径报错",
           htmlEmptyStatus == ParseStatus::Error && !error.empty(),
           "error=" + error);
+
+    Options jsonOnly;
+    const auto jsonOnlyStatus = parse({"--json"}, jsonOnly, error);
+    check("解析 --json",
+          jsonOnlyStatus == ParseStatus::Ok && jsonOnly.json,
+          "json=" + std::to_string(jsonOnly.json));
+
+    Options jsonTsv;
+    const auto jsonTsvStatus = parse({"--json", "--tsv"}, jsonTsv, error);
+    check("--json 与 --tsv 冲突报错",
+          jsonTsvStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options jsonHtml;
+    const auto jsonHtmlStatus =
+        parse({"--json", "--html", "x"}, jsonHtml, error);
+    check("--json 与 --html 冲突报错",
+          jsonHtmlStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
 }
 
 void runEmptyChecks(const std::filesystem::path &root) {
@@ -688,6 +717,144 @@ void runHtmlChecks() {
     std::filesystem::remove_all(dirTarget, ec);
 }
 
+void runJsonChecks(const std::filesystem::path &fixtureRoot,
+                   const std::filesystem::path &emptyRoot) {
+    namespace lr = huixin::learn_report;
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = fixtureRoot.string();
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        check("JSON 夹具可读", false, "learner disabled");
+        return;
+    }
+    const auto entries = learner.listEntries();
+    const auto suppressions = learner.listSuppressions();
+    const auto before = snapshotTree(fixtureRoot);
+
+    Options jsonOptions;
+    jsonOptions.dir = fixtureRoot.string();
+    jsonOptions.limit = 0;
+    std::ostringstream full;
+    lr::writeJson(full, entries, suppressions, jsonOptions);
+    const std::string text = full.str();
+
+    check("JSON 以 {\"entries\":[ 开头",
+          text.rfind("{\"entries\":[", 0) == 0,
+          "head=" + text.substr(0, 13));
+    check("JSON 末尾换行",
+          text.size() >= 2 && text.back() == '\n' &&
+              text[text.size() - 2] == '}',
+          "tail=" + (text.size() >= 3 ? text.substr(text.size() - 3) : text));
+    const std::string sep = "],\"suppressed\":[";
+    const auto sepPos = text.find(sep);
+    check("JSON 两节分隔", sepPos != std::string::npos,
+          "sep=" + std::to_string(sepPos));
+    if (sepPos != std::string::npos) {
+        const std::string entriesPart = text.substr(0, sepPos);
+        const std::string suppressedPart = text.substr(sepPos + sep.size());
+        const auto entryCount = countOf(entriesPart, "\"pattern\":");
+        const auto suppressedCount = countOf(suppressedPart, "\"pattern\":");
+        check("JSON 两节条数正确",
+              entryCount == 5 && suppressedCount == 1,
+              "entries=" + std::to_string(entryCount) +
+                  " suppressed=" + std::to_string(suppressedCount));
+    } else {
+        check("JSON 两节条数正确", false, "no separator");
+    }
+    const std::string expectedFirst =
+        "{\"pattern\":\"zg\",\"target\":\"中国\",\"w\":0.6200,\"nEff\":6,"
+        "\"sessions\":4,\"source\":\"select\","
+        "\"first\":\"2026-12-01T09:00:00\",\"last\":\"2026-12-10T10:00:00\"}";
+    check("JSON 首条字段序与字段数",
+          text.find(expectedFirst) != std::string::npos,
+          "expected=" + expectedFirst);
+    bool eightKeys = true;
+    for (const char *key :
+         {"\"pattern\":", "\"target\":", "\"w\":", "\"nEff\":",
+          "\"sessions\":", "\"source\":", "\"first\":", "\"last\":"}) {
+        if (countOf(text, key) != 6) {
+            eightKeys = false;
+        }
+    }
+    check("JSON 每条 8 个固定字段", eightKeys, "records=6");
+
+    Options limitOne;
+    limitOne.dir = fixtureRoot.string();
+    limitOne.limit = 1;
+    std::ostringstream limited;
+    lr::writeJson(limited, entries, suppressions, limitOne);
+    const std::string limitedText = limited.str();
+    const auto limitedSep = limitedText.find(sep);
+    check("JSON --limit 1 两节各 1 条",
+          limitedSep != std::string::npos &&
+              countOf(limitedText.substr(0, limitedSep), "\"pattern\":") == 1 &&
+              countOf(limitedText.substr(limitedSep + sep.size()),
+                      "\"pattern\":") == 1 &&
+              limitedText.find("\"target\":\"这个\"") != std::string::npos &&
+              limitedText.find("\"target\":\"中国\"") != std::string::npos,
+          "records=" + std::to_string(countOf(limitedText, "\"pattern\":")));
+
+    Options onlyYg;
+    onlyYg.dir = fixtureRoot.string();
+    onlyYg.limit = 0;
+    onlyYg.pattern = "yg";
+    std::ostringstream filtered;
+    lr::writeJson(filtered, entries, suppressions, onlyYg);
+    const std::string filteredText = filtered.str();
+    const auto filteredSep = filteredText.find(sep);
+    check("JSON --pattern 两节过滤",
+          filteredSep != std::string::npos &&
+              countOf(filteredText.substr(0, filteredSep), "\"pattern\":") ==
+                  1 &&
+              countOf(filteredText.substr(filteredSep + sep.size()),
+                       "\"pattern\":") == 0 &&
+              filteredText.find("因果") != std::string::npos,
+          "text=" + filteredText);
+
+    huixin::LearnConfig emptyConfig;
+    emptyConfig.enabled = true;
+    emptyConfig.dir = emptyRoot.string();
+    huixin::GlobalLearner emptyLearner(emptyConfig);
+    std::ostringstream emptyJson;
+    lr::writeJson(emptyJson, emptyLearner.listEntries(),
+                  emptyLearner.listSuppressions(), jsonOptions);
+    check("JSON 缺数据给空两表",
+          emptyJson.str() == "{\"entries\":[],\"suppressed\":[]}\n",
+          "text=" + emptyJson.str());
+
+    std::vector<LearnedRecord> tricky;
+    LearnedRecord record;
+    record.pattern = "a\"b\\c";
+    record.target = "q\"\\\nend";
+    record.w = 0.5;
+    record.nEff = 1;
+    record.sessions = 2;
+    record.source = "select";
+    record.first = "f";
+    record.last = "l";
+    tricky.push_back(record);
+    std::ostringstream escaped;
+    lr::writeJson(escaped, tricky, {}, jsonOptions);
+    const std::string escapedText = escaped.str();
+    const std::string escapedBody =
+        !escapedText.empty() && escapedText.back() == '\n'
+            ? escapedText.substr(0, escapedText.size() - 1)
+            : escapedText;
+    check("JSON 引号反斜杠换行已转义",
+          escapedText.find("\\\"") != std::string::npos &&
+              escapedText.find("\\\\") != std::string::npos &&
+              escapedBody.find('\n') == std::string::npos &&
+              escapedText.find("\"target\":\"q\\\"\\\\\\nend\"") !=
+                  std::string::npos,
+          "text=" + escapedText);
+
+    const auto after = snapshotTree(fixtureRoot);
+    check("JSON 读取后夹具 sha256 不变", before == after,
+          "files=" + std::to_string(before.size()) + "->" +
+              std::to_string(after.size()));
+}
+
 } // namespace
 
 int main() {
@@ -739,6 +906,7 @@ int main() {
     runArgsChecks();
     runEmptyChecks(empty);
     runHtmlChecks();
+    runJsonChecks(fixture, empty);
 
     std::filesystem::remove_all(empty, ec);
     std::filesystem::remove_all(fixture, ec);

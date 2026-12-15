@@ -6,6 +6,7 @@
 #include "core/global_learner.h"
 #include "core/platform.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstddef>
 #include <cstdlib>
@@ -33,6 +34,8 @@ struct Options {
     bool tsv = false;
     /// 单文件 HTML 报告的输出路径；空表示不出 HTML。
     std::string html;
+    /// JSON 输出；两节都按 pattern / limit 过滤。
+    bool json = false;
 };
 
 enum class ParseStatus { Ok, Help, Error };
@@ -176,6 +179,40 @@ inline std::string escapeHtml(std::string_view text) {
     return out;
 }
 
+/// JSON 字符串转义：引号、反斜杠与控制字符；其余字节（含 UTF-8）原样。
+inline std::string escapeJson(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        switch (ch) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (byte < 0x20) {
+                static const char kHex[] = "0123456789ABCDEF";
+                out += "\\u00";
+                out.push_back(kHex[byte >> 4]);
+                out.push_back(kHex[byte & 0x0F]);
+            } else {
+                out.push_back(ch);
+            }
+            break;
+        }
+    }
+    return out;
+}
+
 } // namespace detail
 
 inline std::string helpText() {
@@ -187,9 +224,11 @@ inline std::string helpText() {
            "  --suppressed      改列抑制条目\n"
            "  --tsv             制表符输出，列序\n"
            "                    pattern target w nEff sessions source first last\n"
+           "  --json            JSON 输出（与 --tsv / --html 不能同用）\n"
            "  --html <文件>     写单文件 HTML 报告（与 --tsv 不能同用）\n"
            "  --html=<文件>     同上，等号写法\n"
            "  -h, --help        打这份帮助\n"
+           "  输出开关分两组：--json 一组，--tsv / --html 一组，两组不能同用。\n"
            "退出码: 0 正常，2 用法错误，3 数据根读不了或写不了报告文件\n";
 }
 
@@ -253,6 +292,8 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             options.suppressed = true;
         } else if (arg == "--tsv") {
             options.tsv = true;
+        } else if (arg == "--json") {
+            options.json = true;
         } else if (arg == "--html") {
             options.html = valueOf("--html");
             if (error.empty() && options.html.empty()) {
@@ -281,6 +322,14 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
     options.pattern = positional;
     if (options.tsv && !options.html.empty()) {
         error = "--tsv 与 --html 不能同时使用";
+        return ParseStatus::Error;
+    }
+    if (options.json && options.tsv) {
+        error = "--json 与 --tsv 不能同时使用";
+        return ParseStatus::Error;
+    }
+    if (options.json && !options.html.empty()) {
+        error = "--json 与 --html 不能同时使用";
         return ParseStatus::Error;
     }
     return ParseStatus::Ok;
@@ -418,6 +467,43 @@ inline void writeTsv(std::ostream &out,
             << record.sessions << '\t' << record.source << '\t'
             << record.first << '\t' << record.last << '\n';
     }
+}
+
+/// JSON：{"entries":[...],"suppressed":[...]}，末尾换行。
+/// 两节各按 select() 过滤；--suppressed 不影响。
+inline void writeJson(std::ostream &out,
+                      const std::vector<LearnedRecord> &entries,
+                      const std::vector<LearnedRecord> &suppressed,
+                      const Options &options) {
+    const auto writeRecord = [&out](const LearnedRecord &record) {
+        const double w = std::isfinite(record.w) ? record.w : 0.0;
+        out << "{\"pattern\":\"" << detail::escapeJson(record.pattern)
+            << "\",\"target\":\"" << detail::escapeJson(record.target)
+            << "\",\"w\":" << detail::formatW(w, 4)
+            << ",\"nEff\":" << record.nEff
+            << ",\"sessions\":" << record.sessions
+            << ",\"source\":\"" << detail::escapeJson(record.source)
+            << "\",\"first\":\"" << detail::escapeJson(record.first)
+            << "\",\"last\":\"" << detail::escapeJson(record.last)
+            << "\"}";
+    };
+    const auto writeSection = [&](const std::vector<LearnedRecord> &records) {
+        out << '[';
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            writeRecord(records[i]);
+        }
+        out << ']';
+    };
+    const auto shownEntries = select(entries, options);
+    const auto shownSuppressed = select(suppressed, options);
+    out << "{\"entries\":";
+    writeSection(shownEntries);
+    out << ",\"suppressed\":";
+    writeSection(shownSuppressed);
+    out << "}\n";
 }
 
 /// 单文件离线 HTML：内联样式，无外链、无脚本。两节各按 select() 过滤。

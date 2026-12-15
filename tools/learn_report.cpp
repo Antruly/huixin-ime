@@ -44,7 +44,11 @@ int main(int argc, char **argv) {
         return kExitUnreadable;
     }
     if (status.kind == huixin::learn_report::DataStatus::Kind::Missing) {
-        // 没有数据不算错：不建目录、不写学习数据；要 HTML 就写空报告。
+        // 没有数据不算错：不建目录、不写学习数据；JSON 给空两表，要 HTML 就写空报告。
+        if (options.json) {
+            huixin::learn_report::writeJson(std::cout, {}, {}, options);
+            return kExitOk;
+        }
         if (!options.html.empty()) {
             if (!huixin::learn_report::writeHtmlFile(options.html, {}, {},
                                                      options)) {
@@ -68,6 +72,13 @@ int main(int argc, char **argv) {
         std::cerr << "huixin-learn-report: 读不了学习数据："
                   << learner.path() << '\n';
         return kExitUnreadable;
+    }
+    if (options.json) {
+        const auto entries = learner.listEntries();
+        const auto suppressions = learner.listSuppressions();
+        huixin::learn_report::writeJson(std::cout, entries, suppressions,
+                                        options);
+        return kExitOk;
     }
     const auto rows = options.suppressed ? learner.listSuppressions()
                                          : learner.listEntries();
