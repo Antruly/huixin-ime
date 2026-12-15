@@ -1351,15 +1351,69 @@ int learnStats(const std::string &root, std::ostream &out,
 }
 
 int runLearn(int argc, char **argv) {
+    // 摘掉 --data-dir，子命令的 argc 精确计数照旧。
+    std::vector<std::string> storage;
+    storage.push_back(argv[0]);
+    storage.push_back(argv[1]);
+    std::string dataDir;
+    bool hasDataDir = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--data-dir") {
+            if (i + 1 >= argc) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            const std::string value = argv[++i];
+            if (value.empty()) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            dataDir = value;
+            hasDataDir = true;
+            continue;
+        }
+        if (arg.rfind("--data-dir=", 0) == 0) {
+            const std::string value = arg.substr(11);
+            if (value.empty()) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            dataDir = value;
+            hasDataDir = true;
+            continue;
+        }
+        storage.push_back(arg);
+    }
+    std::vector<char *> args;
+    args.reserve(storage.size());
+    for (auto &arg : storage) {
+        args.push_back(arg.data());
+    }
+    argc = static_cast<int>(args.size());
+    argv = args.data();
     if (argc < 3) {
         usage(std::cerr);
         return kExitUsage;
     }
     const std::string command = argv[2];
-    const std::string root = huixin::GlobalLearner::configFromEnv().dir;
-    if (root.empty()) {
-        std::cerr << "找不到用户数据目录\n";
-        return kExitFail;
+    std::string root;
+    if (hasDataDir) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(dataDir, ec);
+        const bool directory =
+            !ec && std::filesystem::is_directory(dataDir, ec);
+        if (ec || !exists || !directory) {
+            std::cerr << "数据目录不存在: " << dataDir << '\n';
+            return kExitFail;
+        }
+        root = dataDir;
+    } else {
+        root = huixin::GlobalLearner::configFromEnv().dir;
+        if (root.empty()) {
+            std::cerr << "找不到用户数据目录\n";
+            return kExitFail;
+        }
     }
     if (command == "stats") {
         if (argc != 3) {
@@ -2839,6 +2893,137 @@ int selftest() {
                       text);
     }
 
+    // 46. learn --data-dir 与 XDG_DATA_HOME 同口径，错误路径与缺省不变
+    {
+        const std::string parent = home + "/learn-data-dir-xdg";
+        const std::string root = parent + "/huixin";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string stamp = isoNow();
+        writeAll(weights,
+                 "zg\t这个\t0.9000\t3\t3\t" + stamp + "\t" + stamp +
+                     "\tselect\t0\n"
+                 "shi\t是\t0.5000\t2\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t0\n");
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code =
+                runLearn(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+
+        const char *previousXdg = std::getenv("XDG_DATA_HOME");
+        const bool hadXdg = previousXdg != nullptr;
+        const std::string savedXdg = hadXdg ? previousXdg : std::string();
+        ::setenv("XDG_DATA_HOME", parent.c_str(), 1);
+
+        std::string envStats;
+        std::string envStatsErr;
+        const int envStatsCode = invoke({"stats"}, envStats, envStatsErr);
+        std::string stats;
+        std::string statsErr;
+        const int statsCode =
+            invoke({"stats", "--data-dir", root}, stats, statsErr);
+        std::string statsEq;
+        std::string statsEqErr;
+        const int statsEqCode =
+            invoke({"stats", "--data-dir=" + root}, statsEq, statsEqErr);
+        std::string statsBeforeCmd;
+        std::string statsBeforeErr;
+        const int statsBeforeCode = invoke({"--data-dir", root, "stats"},
+                                          statsBeforeCmd, statsBeforeErr);
+
+        std::string envList;
+        std::string envListErr;
+        const int envListCode =
+            invoke({"list", "--limit", "3"}, envList, envListErr);
+        std::string list;
+        std::string listErr;
+        const int listCode =
+            invoke({"list", "--limit", "3", "--data-dir", root}, list, listErr);
+        std::string listBefore;
+        std::string listBeforeErr;
+        const int listBeforeCode = invoke(
+            {"--data-dir", root, "list", "--limit", "3"}, listBefore,
+            listBeforeErr);
+        std::string listEq;
+        std::string listEqErr;
+        const int listEqCode = invoke(
+            {"list", "--data-dir=" + root, "--limit", "3"}, listEq, listEqErr);
+
+        const bool envOk =
+            envStatsCode == kExitOk && envStatsErr.empty() &&
+            envStats.find("entries=2\tmax=2000\tsuppress=0\tbad=0\n") !=
+                std::string::npos &&
+            envStats.find("top\tzg\t1\t0.9000\n") != std::string::npos &&
+            envStats.find("top\tshi\t1\t0.5000\n") != std::string::npos;
+        const bool statsSame =
+            statsCode == kExitOk && statsErr.empty() && stats == envStats &&
+            statsEqCode == kExitOk && statsEqErr.empty() &&
+            statsEq == envStats && statsBeforeCode == kExitOk &&
+            statsBeforeErr.empty() && statsBeforeCmd == envStats;
+        const bool listSame =
+            envListCode == kExitOk && envListErr.empty() &&
+            envList.find("total=2\n") != std::string::npos &&
+            listCode == kExitOk && listErr.empty() && list == envList &&
+            listBeforeCode == kExitOk && listBeforeErr.empty() &&
+            listBefore == envList && listEqCode == kExitOk &&
+            listEqErr.empty() && listEq == envList;
+
+        std::string emptyOut;
+        std::string emptyErr;
+        const int emptyCode =
+            invoke({"stats", "--data-dir="}, emptyOut, emptyErr);
+        const bool emptyOk =
+            emptyCode == kExitUsage && emptyOut.empty() &&
+            emptyErr.rfind("用法: huixin-settings <命令>\n", 0) == 0;
+
+        std::string missingOut;
+        std::string missingErr;
+        const int missingCode =
+            invoke({"stats", "--data-dir"}, missingOut, missingErr);
+        const bool missingOk =
+            missingCode == kExitUsage && missingOut.empty() &&
+            missingErr.rfind("用法: huixin-settings <命令>\n", 0) == 0;
+
+        const std::string absent = home + "/learn-data-dir-absent";
+        std::string absentOut;
+        std::string absentErr;
+        const int absentCode =
+            invoke({"stats", "--data-dir", absent}, absentOut, absentErr);
+        const bool absentOk =
+            absentCode == kExitFail && absentOut.empty() &&
+            absentErr == "数据目录不存在: " + absent + "\n";
+
+        if (hadXdg) {
+            ::setenv("XDG_DATA_HOME", savedXdg.c_str(), 1);
+        } else {
+            ::unsetenv("XDG_DATA_HOME");
+        }
+        harness.check("learn --data-dir 与 XDG_DATA_HOME 同口径",
+                      envOk && statsSame && listSame, stats + list);
+        harness.check("learn --data-dir 错误路径与缺省不变",
+                      emptyOk && missingOk && absentOk &&
+                          statsCode == kExitOk && listCode == kExitOk,
+                      emptyErr + missingErr + absentErr);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2857,6 +3042,7 @@ void usage(std::ostream &out) {
            "  phrase del <缩写> <内容>\n"
            "  phrase export <文件>\n"
            "  phrase import <文件>\n"
+           "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N]\n"
            "  learn stats（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
