@@ -369,6 +369,7 @@ void usage() {
                  "复现插件的会话条件（只对 --keys 生效）\n"
                  "  --weights-table <dir>  读 <dir>/learning/weights.tsv 作真权重表，"
                  "替代 0 钩子（只对 --keys 生效；与 --global-lookup 同给时以本开关为准）\n"
+                 "  --data-dir <dir> 用 <dir> 作 PinyinCore 的数据根（缺省用默认数据目录）\n"
                  "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
                  "可组合（只对 --keys 生效）\n";
 }
@@ -381,6 +382,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> args;
     bool globalLookup = false;
     std::string weightsDir;
+    std::string dataDir;
     std::string prof;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -394,6 +396,22 @@ int main(int argc, char **argv) {
         }
         if (arg.rfind("--weights-table=", 0) == 0) {
             weightsDir = arg.substr(16);
+            continue;
+        }
+        if (arg == "--data-dir") {
+            if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
+                usage();
+                return kExitFail;
+            }
+            dataDir = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            if (dataDir.empty()) {
+                usage();
+                return kExitFail;
+            }
             continue;
         }
         if (arg == "--prof" && i + 1 < argc) {
@@ -413,8 +431,18 @@ int main(int argc, char **argv) {
         return kExitFail;
     }
 
+    if (!dataDir.empty()) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(dataDir, ec);
+        const bool directory = !ec && std::filesystem::is_directory(dataDir, ec);
+        if (ec || !exists || !directory) {
+            std::cerr << "数据目录不存在: " << dataDir << '\n';
+            return kExitFail;
+        }
+    }
+
     // 词库/模型缺了什么都不用往下走。
-    huixin::PinyinCore core;
+    huixin::PinyinCore core(dataDir);
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return kExitUnavailable;
