@@ -67,6 +67,7 @@ inline std::string helpText() {
            "  只读检查数据根、学习表、词典、模型、引擎与配置，并给出下一步建议，\n"
            "  不改任何文件。\n"
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
+           "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
            "  -h, --help        打这份帮助\n"
@@ -77,6 +78,7 @@ inline std::string helpText() {
 inline ParseStatus parseArgs(const std::vector<std::string> &args,
                              Options &options, std::string &error) {
     error.clear();
+    bool dirExplicit = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
         if (arg == "-h" || arg == "--help") {
@@ -92,11 +94,35 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
                 error = "--dir 不能为空";
                 return ParseStatus::Error;
             }
+            dirExplicit = true;
         } else if (arg.rfind("--dir=", 0) == 0) {
             options.dir = arg.substr(6);
             if (options.dir.empty()) {
                 error = "--dir 不能为空";
                 return ParseStatus::Error;
+            }
+            dirExplicit = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                error = "--data-dir 缺值";
+                return ParseStatus::Error;
+            }
+            const std::string value = args[++i];
+            if (value.empty()) {
+                error = "--data-dir 不能为空";
+                return ParseStatus::Error;
+            }
+            if (!dirExplicit) {
+                options.dir = value;
+            }
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            const std::string value = arg.substr(11);
+            if (value.empty()) {
+                error = "--data-dir 不能为空";
+                return ParseStatus::Error;
+            }
+            if (!dirExplicit) {
+                options.dir = value;
             }
         } else if (arg == "--tsv") {
             options.tsv = true;

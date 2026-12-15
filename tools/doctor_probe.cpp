@@ -1279,6 +1279,64 @@ int main() {
         check("--help 含 --json 一行",
               helpRun.out.find("--json") != std::string::npos,
               "hasJson=1");
+        check("--help 含 --data-dir 一行",
+              helpRun.out.find("--data-dir <路径>") != std::string::npos,
+              "hasDataDir=1");
+    }
+
+    // 7b2. --data-dir 与 --dir 同义：两种写法、缺值/空串、--dir 优先。
+    {
+        using huixin::doctor::Options;
+        using huixin::doctor::ParseStatus;
+        const auto parse = [](const std::vector<std::string> &args) {
+            Options options;
+            std::string error;
+            const ParseStatus status =
+                huixin::doctor::parseArgs(args, options, error);
+            return std::make_tuple(status, options, error);
+        };
+        const auto spaced = parse({"--data-dir", "/tmp/a"});
+        check("parseArgs --data-dir 空格写法",
+              std::get<0>(spaced) == ParseStatus::Ok &&
+                  std::get<1>(spaced).dir == "/tmp/a",
+              "status=" +
+                  std::to_string(std::get<0>(spaced) == ParseStatus::Ok) +
+                  " dir=" + std::get<1>(spaced).dir);
+        const auto equals = parse({"--data-dir=/tmp/a"});
+        check("parseArgs --data-dir= 等号写法",
+              std::get<0>(equals) == ParseStatus::Ok &&
+                  std::get<1>(equals).dir == "/tmp/a",
+              "status=" +
+                  std::to_string(std::get<0>(equals) == ParseStatus::Ok) +
+                  " dir=" + std::get<1>(equals).dir);
+        const auto missing = parse({"--data-dir"});
+        check("parseArgs --data-dir 缺值报错",
+              std::get<0>(missing) == ParseStatus::Error &&
+                  !std::get<2>(missing).empty(),
+              "status=" +
+                  std::to_string(std::get<0>(missing) == ParseStatus::Error) +
+                  " error=" + std::get<2>(missing));
+        const auto empty = parse({"--data-dir="});
+        check("parseArgs --data-dir= 空串报错",
+              std::get<0>(empty) == ParseStatus::Error &&
+                  !std::get<2>(empty).empty(),
+              "status=" +
+                  std::to_string(std::get<0>(empty) == ParseStatus::Error) +
+                  " error=" + std::get<2>(empty));
+        const auto dirFirst = parse({"--dir", "A", "--data-dir", "B"});
+        check("parseArgs --dir 先给时 --dir 优先",
+              std::get<0>(dirFirst) == ParseStatus::Ok &&
+                  std::get<1>(dirFirst).dir == "A",
+              "status=" +
+                  std::to_string(std::get<0>(dirFirst) == ParseStatus::Ok) +
+                  " dir=" + std::get<1>(dirFirst).dir);
+        const auto dataFirst = parse({"--data-dir", "B", "--dir", "A"});
+        check("parseArgs --data-dir 先给时 --dir 优先",
+              std::get<0>(dataFirst) == ParseStatus::Ok &&
+                  std::get<1>(dataFirst).dir == "A",
+              "status=" +
+                  std::to_string(std::get<0>(dataFirst) == ParseStatus::Ok) +
+                  " dir=" + std::get<1>(dataFirst).dir);
     }
 
     // 7c. --json 输出：三份夹具上的单行、字段序、计数与只读。
