@@ -241,6 +241,7 @@ inline std::string helpText() {
     return "用法: huixin-learn-report [选项] [键串]\n"
            "  只读列出学习权重，不改盘、不建目录。\n"
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
+           "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --limit <N>       最多列几条，默认 20，0 表示不限\n"
            "  --pattern <键串>  只看该键串；也可直接给一个位置参数\n"
            "  --source <名字>   只看该来源\n"
@@ -261,6 +262,7 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
                              Options &options, std::string &error) {
     error.clear();
     bool sawPattern = false;
+    bool sawDir = false;
     std::string positional;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -275,6 +277,7 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             return ParseStatus::Help;
         }
         if (arg == "--dir") {
+            sawDir = true;
             options.dir = valueOf("--dir");
             if (error.empty() && options.dir.empty()) {
                 error = "--dir 不能为空";
@@ -283,10 +286,31 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
                 return ParseStatus::Error;
             }
         } else if (arg.rfind("--dir=", 0) == 0) {
+            sawDir = true;
             options.dir = arg.substr(6);
             if (options.dir.empty()) {
                 error = "--dir 不能为空";
                 return ParseStatus::Error;
+            }
+        } else if (arg == "--data-dir") {
+            const std::string value = valueOf("--data-dir");
+            if (error.empty() && value.empty()) {
+                error = "--data-dir 不能为空";
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+            if (!sawDir) {
+                options.dir = value;
+            }
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            const std::string value = arg.substr(11);
+            if (value.empty()) {
+                error = "--data-dir 不能为空";
+                return ParseStatus::Error;
+            }
+            if (!sawDir) {
+                options.dir = value;
             }
         } else if (arg == "--limit") {
             const std::string text = valueOf("--limit");
