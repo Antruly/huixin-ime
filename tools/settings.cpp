@@ -826,9 +826,27 @@ constexpr const char *kWeightsHeader = "# huixin-weights v1";
 
 void usage(std::ostream &out);
 
+void writeJsonString(std::string_view text, std::ostream &out) {
+    static const char kHex[] = "0123456789abcdef";
+    out << '"';
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte == '"') {
+            out << "\\\"";
+        } else if (byte == '\\') {
+            out << "\\\\";
+        } else if (byte < 0x20) {
+            out << "\\u00" << kHex[byte >> 4] << kHex[byte & 0x0F];
+        } else {
+            out << static_cast<char>(byte);
+        }
+    }
+    out << '"';
+}
+
 /// 只读列全表。limit 为负表示不限；构造时 enabled=true 才会读盘。
 int learnList(const std::string &root, long limit, std::ostream &out,
-              std::ostream &err) {
+              std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -840,6 +858,31 @@ int learnList(const std::string &root, long limit, std::ostream &out,
     const auto rows = learner.listEntries();
     char number[32];
     long shown = 0;
+    if (json) {
+        out << "{\"entries\":[";
+        for (const auto &row : rows) {
+            if (limit >= 0 && shown >= limit) {
+                break;
+            }
+            if (shown > 0) {
+                out << ',';
+            }
+            std::snprintf(number, sizeof(number), "%.4f", row.w);
+            out << "{\"pattern\":";
+            writeJsonString(row.pattern, out);
+            out << ",\"target\":";
+            writeJsonString(row.target, out);
+            out << ",\"w\":" << number << ",\"nEff\":" << row.nEff
+                << ",\"sessions\":" << row.sessions << ",\"source\":";
+            writeJsonString(row.source, out);
+            out << '}';
+            ++shown;
+        }
+        out << "],\"source\":";
+        writeJsonString(learner.loadSource(), out);
+        out << ",\"total\":" << rows.size() << "}\n";
+        return kExitOk;
+    }
     for (const auto &row : rows) {
         if (limit >= 0 && shown >= limit) {
             break;
@@ -1424,8 +1467,13 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "list") {
         long limit = -1;
+        bool json = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
             std::string value;
             if (arg == "--limit") {
                 if (i + 1 >= argc) {
@@ -1451,7 +1499,7 @@ int runLearn(int argc, char **argv) {
             }
             limit = parsed;
         }
-        return learnList(root, limit, std::cout, std::cerr);
+        return learnList(root, limit, std::cout, std::cerr, json);
     }
     if (command == "drop") {
         if (argc != 5) {
@@ -3043,7 +3091,7 @@ void usage(std::ostream &out) {
            "  phrase export <文件>\n"
            "  phrase import <文件>\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
-           "  learn list [--limit N]\n"
+           "  learn list [--limit N] [--json]\n"
            "  learn stats（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
@@ -3057,6 +3105,7 @@ void usage(std::ostream &out) {
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
+           "learn list --json 输出单行 JSON，含 entries、source、total；\n"
            "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
