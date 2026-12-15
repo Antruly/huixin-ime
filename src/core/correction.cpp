@@ -5,6 +5,7 @@
 #include <libime/pinyin/pinyindata.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
@@ -136,9 +137,71 @@ void loadTypoFile(const std::string &path,
     }
 }
 
-/// 用户学习权重表里出现过的键。表就在用户敲错表同一目录下；
-/// 读不动不算错。键已有学习记录时目标本来由学习通道给出，
-/// 缩写路径不再重复补，免得扰动已学到的名次。
+/// 前置门槛，与 pinyin_core.cpp 的 promoteMinWeight 同值：
+/// 来源档 0（导入）→ 0.5、1（sibling/select）→ 0.0025、≥2 → 0.04。
+constexpr double kPromoteMinWeight = 0.5;
+constexpr double kPromoteMinSiblingWeight = 0.0025;
+constexpr double kPromoteMinStrongWeight = 0.04;
+
+/// 按来源档取前置门槛。
+double promoteMinWeight(int rank) {
+    if (rank >= 2) {
+        return kPromoteMinStrongWeight;
+    }
+    if (rank == 1) {
+        return kPromoteMinSiblingWeight;
+    }
+    return kPromoteMinWeight;
+}
+
+/// 按 tab 拆列，行尾 \r 去掉。空列保留。
+std::vector<std::string_view> splitTabFields(std::string_view line) {
+    std::vector<std::string_view> fields;
+    std::size_t start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.push_back(line.substr(start));
+            return fields;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+/// 权重表最后一列是来源档；老格式没有这一列时按来源名回退。
+int rowSourceRank(const std::vector<std::string_view> &fields) {
+    if (fields.size() >= 9) {
+        const auto &last = fields.back();
+        if (!last.empty()) {
+            const auto dot = last.find('.');
+            if (dot == std::string_view::npos) {
+                try {
+                    return std::stoi(std::string(last));
+                } catch (const std::exception &) {
+                }
+            }
+        }
+    }
+    if (fields.size() >= 8) {
+        const auto source = fields[7];
+        if (source == "retype" || source == "retract") {
+            return 3;
+        }
+        if (source == "assemble") {
+            return 2;
+        }
+        if (source == "sibling" || source == "select") {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/// 学习权重表里够格前置的键：权重达到来源档门槛的才收。
+/// 表就在用户敲错表同一目录下；读不动不算错。够格前置的键目标
+/// 由学习通道给出，缩写路径不再重复补，免得扰动已学到的名次；
+/// 权重不够前置的键仍让缩写路径补进来。
 void loadLearnedKeys(const std::string &userTyposPath,
                      std::unordered_set<std::string> &keys) {
     if (userTyposPath.empty()) {
@@ -162,12 +225,25 @@ void loadLearnedKeys(const std::string &userTyposPath,
         if (line.empty() || line.front() == '#') {
             continue;
         }
-        const auto first = line.find('\t');
-        if (first == std::string::npos || first == 0) {
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 3 || fields[0].empty()) {
             continue;
         }
-        const std::string pattern = line.substr(0, first);
-        if (isLetters(pattern)) {
+        const std::string pattern(fields[0]);
+        if (!isLetters(pattern)) {
+            continue;
+        }
+        double weight = 0.0;
+        try {
+            weight = std::stod(std::string(fields[2]));
+        } catch (const std::exception &) {
+            continue;
+        }
+        if (!(weight > 0.0) || !std::isfinite(weight)) {
+            continue;
+        }
+        const int rank = rowSourceRank(fields);
+        if (weight >= promoteMinWeight(rank)) {
             keys.insert(pattern);
         }
     }

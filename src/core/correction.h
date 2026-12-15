@@ -104,7 +104,8 @@ private:
 
     std::unordered_map<std::string, std::string> typos_;
     std::unordered_map<char, std::string> neighbors_;
-    /// 学习权重表里出现过的键：这些键已由学习通道给目标，缩写路径让位。
+    /// 学习权重表里够格前置的键：这些键已由学习通道给目标，缩写路径让位。
+    /// 权重低于来源档门槛的键不在其中，缩写路径照常补。
     std::unordered_set<std::string> learnedKeys_;
     /// 学习权重表：pattern → [(权重, 目标)]，按权重降序。只读。
     std::unordered_map<std::string,
