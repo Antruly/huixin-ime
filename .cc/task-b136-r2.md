@@ -11,7 +11,8 @@
 
 1. CI `lint` 的 docs 路径脱敏红（job 152297808721），`docs/verification/b136.md:101/106/111`
    三行写了 `/home/<user>/.local/share/huixin/learning/weights.tsv`；
-2. `docs/verification/b136.md:251` 写「本机 `TMPDIR=~/.hermes/cache/scratch`」，文档里出现会话缓存目录。
+2. `docs/verification/b136.md:251` 把本机 `TMPDIR` 的真名（会话缓存目录，带工具名）写进了文档，
+   违反任务单「不许」与仓库硬规则。
 
 根因不在抄写：`scripts/measure.sh` 把 `$log_path`、`$weights_file`、`$import_from` 与
 `mktemp -d` 的临时目录原样写进 `--out`（审查侧实测同一份输出 21 处 `/home/`），
@@ -30,8 +31,8 @@
 - 审查侧在 `/tmp/hx-rev-1` @ `2ef1e6c` 跑 `./scripts/measure.sh --out /tmp/hx-measure.md`，
   退出 0，全文 571 行，`grep -c '/home/' ` 为 21：§3.1 的 `wc -c` / `wc -l` / `md5sum` 回显、
   `weights_root=` / `import_from=`、§3.2 build 的本地前缀、§3.3 起各步命令行里的 `--log` 与 `--weights-dir`。
-- `mktemp -d "${TMPDIR:-/tmp}/measure.XXXXXX"`（`scripts/measure.sh:94`）在本机落在
-  `~/.hermes/cache/scratch` 下，命令行回显因此带会话缓存目录名，文档不能出现。
+- `mktemp -d "${TMPDIR:-/tmp}/measure.XXXXXX"`（`scripts/measure.sh:94`）在本机落在会话缓存目录下，
+  命令行回显因此带该目录名，文档不能出现。
 - `--deb` 出包行、`check-deb.sh` 汇总、probe 输出本身都不含 `/home/`；只有环境节与命令行回显带。
 - 第一轮的分支 `2ef1e6c` 保留在 origin（PR #770 已关，分支未删）。
 
@@ -49,7 +50,7 @@
 2. **`docs/verification/b136.md`：按改后的脚本重跑到 `--out build/measure.md` 重贴受影响各节。**
    - §3.1 的 `wc -c` / `wc -l` / `md5sum`、`weights_root=` / `import_from=`、§3.2 的 build 前缀、
      §3.3–§3.8 的命令行一律改成 `~/…` 与 `build/measure-work.…`；
-   - §3.10 那句「本机 `TMPDIR=~/.hermes/cache/scratch`」改成 `$TMPDIR` 泛指；
+   - §3.10 那句「本机 `TMPDIR=…`（会话缓存目录）」改成 `$TMPDIR` 泛指，不写该目录真名；
    - 在本节开头写明「家目录路径按 CI 门禁要求以 `~` 呈现，其余逐字节原样；`build/measure.md` 里同形」。
      `docs/verification/b136.md` 全文 `git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs` 必须为空。
 
@@ -59,7 +60,7 @@
 
 - 不改 `src/`、`data/`、`CMakeLists.txt`、`assets/`、`VERSION`（本单只碰 `scripts/measure.sh` 与 `docs/verification/b136.md`）。
 - 不重排、不删减第一轮的 12 节结构，不改 `run_step` 的判定逻辑，不把 `perf` 的 `gate=0` 写成通过。
-- 不写 `~/.hermes`、任何会话缓存目录、任何代理/IDE 工具名进 `docs/`、注释、提交信息。
+- 不把会话缓存目录名（工具名）写进 `docs/`、`.cc/` 任务单、注释或提交信息；需要提及时写「会话缓存目录」或 `$TMPDIR`。
 - 不写 `/home/<user>/` 形式绝对路径；`$HOME` 只出现在脚本命令里，不落到输出。
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`；
   不跑 `fcitx5`、`fcitx5 -rd`、`fcitx5-remote`、`dpkg`、`apt`、`systemctl`，不碰 `~/.config/fcitx5/`。
@@ -70,8 +71,8 @@
 - `scripts/measure.sh` 的路径替换与临时目录改动（保持 `set -uo pipefail`、可执行位）。
 - `docs/verification/b136.md` 重贴后的 §3.1 / §3.2 / §3.3–§3.8 / §3.10，且 `## 3. 原始输出` 仍是可独立看懂的一节。
 - §3 必须贴这些原始输出：`./scripts/measure.sh --out build/measure.md; echo exit=$?` 的逐行进度与退出码、
-  `tail -3 build/measure.md`、`grep -c '/home/' build/measure.md`（必须 0）、
-  `grep -c '\.hermes' build/measure.md`（必须 0）、
+  `tail -3 build/measure.md`、`grep -cE '/home/[A-Za-z0-9._-]+/' build/measure.md`（必须 0，家目录一律 `~/`）、
+  `grep -c 'measure-work' build/measure.md`（临时目录落在 `build/` 下，命令行回显是相对路径）、
   `git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs || echo none`（必须 `none`）、
   full / holdout 汇总行、`keys_total=… block_md5=…`、`same=1`、`check-deb` 的 `total/pass`、`./scripts/build.sh` 末尾 8 行。
 - §4 逐条核对：① 输出与 docs 均无 `/home/<user>/`；② 无工具名/会话目录；③ full `top1=0.978 top3=0.995 miss=2`
