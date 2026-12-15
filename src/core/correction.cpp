@@ -5,6 +5,7 @@
 #include <libime/pinyin/pinyindata.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
@@ -516,8 +517,13 @@ int alignCost(std::string_view syllable, std::string_view text,
     if (n > m + kMaxSyllableCost || m > n + kMaxSyllableCost) {
         return -1;
     }
-    std::vector<int> prev(m + 1);
-    std::vector<int> cur(m + 1);
+    // 音节最多 6 键、片段最多 8 键，栈上数组够用。
+    constexpr std::size_t kMaxAlignLen = 16;
+    if (m >= kMaxAlignLen) {
+        return -1;
+    }
+    std::array<int, kMaxAlignLen> prev{};
+    std::array<int, kMaxAlignLen> cur{};
     for (std::size_t j = 0; j <= m; ++j) {
         prev[j] = static_cast<int>(j);
     }
@@ -983,8 +989,25 @@ bool Corrector::isValidPinyin(std::string_view keys) {
 }
 
 bool Corrector::splitValid(std::string_view keys) {
-    const auto &dict = syllables();
+    const auto &dict = syllableViews();
     const std::size_t n = keys.size();
+    // 常见按键串都在 128 以内，栈上标记省掉每次查找的堆分配。
+    if (n < 128) {
+        std::array<bool, 128> reachable{};
+        reachable[0] = true;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!reachable[i]) {
+                continue;
+            }
+            const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+            for (std::size_t len = 1; len <= maxLen; ++len) {
+                if (dict.contains(keys.substr(i, len))) {
+                    reachable[i + len] = true;
+                }
+            }
+        }
+        return reachable[n];
+    }
     std::vector<bool> reachable(n + 1, false);
     reachable[0] = true;
     for (std::size_t i = 0; i < n; ++i) {
@@ -993,7 +1016,7 @@ bool Corrector::splitValid(std::string_view keys) {
         }
         const std::size_t maxLen = std::min<std::size_t>(6, n - i);
         for (std::size_t len = 1; len <= maxLen; ++len) {
-            if (dict.contains(std::string(keys.substr(i, len)))) {
+            if (dict.contains(keys.substr(i, len))) {
                 reachable[i + len] = true;
             }
         }
@@ -1132,6 +1155,13 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
 
 std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
                                                    std::size_t limit) const {
+    SegmentDpCache cache;
+    return segments(keys, limit, cache);
+}
+
+std::vector<CorrectionVariant>
+Corrector::segments(std::string_view keys, std::size_t limit,
+                    SegmentDpCache &cache) const {
     std::vector<CorrectionVariant> out;
     if (!isLetters(keys) || keys.size() < 3 || limit == 0) {
         return out;
@@ -1146,11 +1176,7 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
     const auto &neighbors =
         neighbors_.empty() ? builtinNeighbors() : neighbors_;
     const auto &byFirst = syllablesByFirst();
-    struct State {
-        int cost = 0;
-        std::size_t parts = 0;
-        std::string path;
-    };
+    using State = SegmentDpState;
     // 代价小的优先；同代价时音节少的优先，再按串排，保证结果稳定。
     const auto better = [](const State &a, const State &b) {
         if (a.cost != b.cost) {
@@ -1161,12 +1187,10 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
         }
         return a.path < b.path;
     };
-    std::vector<std::vector<State>> front(input.size() + 1);
-    front[0].push_back(State{});
-    for (std::size_t i = 0; i < input.size(); ++i) {
-        auto &states = front[i];
+    const auto finalizeRow = [&better](std::vector<State> &states,
+                                       bool truncate) {
         if (states.empty()) {
-            continue;
+            return;
         }
         std::sort(states.begin(), states.end(), better);
         states.erase(std::unique(states.begin(), states.end(),
@@ -1174,35 +1198,55 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
                                      return a.path == b.path;
                                  }),
                      states.end());
-        if (states.size() > kMaxSegmentStates) {
+        if (truncate && states.size() > kMaxSegmentStates) {
             states.resize(kMaxSegmentStates);
         }
-        const std::size_t remain = input.size() - i;
-        const std::string_view rest = std::string_view(input).substr(i);
-        // 音节可能整段对上，也可能首字母被多打一位挤开：两种都试。
-        const char first[2] = {
-            input[i],
-            i + 1 < input.size() ? input[i + 1] : input[i],
-        };
-        for (std::size_t k = 0; k < 2; ++k) {
-            if (k == 1 && first[1] == first[0]) {
+    };
+    // 算目标位置 target 的一行：所有能一步落到它的源位置一起贡献。
+    // 源行已归并截断；追加顺序与整串逐位 DP 相同（源位置升序、
+    // 首字母两路、音节表顺序、状态顺序）。
+    const auto buildRow = [&](std::size_t target) {
+        std::vector<State> row;
+        if (target == 0) {
+            row.push_back(State{});
+            return row;
+        }
+        // 音节最长 6 键，误差上限 2 键：更早的源位置到不了这里。
+        constexpr std::size_t kMaxStep = 6 + kMaxSyllableCost;
+        const std::size_t sourceBegin =
+            target > kMaxStep ? target - kMaxStep : 0;
+        for (std::size_t i = sourceBegin; i < target; ++i) {
+            const auto &states = cache.rows[i];
+            if (states.empty()) {
                 continue;
             }
-            const auto group = byFirst.find(first[k]);
-            if (group == byFirst.end()) {
-                continue;
-            }
-            for (const auto &syllable : group->second) {
-                // 片段长度在音节长度上下 kMaxSyllableCost 以内。
-                const std::size_t low =
-                    syllable.size() > kMaxSyllableCost
-                        ? syllable.size() - kMaxSyllableCost
-                        : 1;
-                const std::size_t high = std::min(
-                    remain, syllable.size() + kMaxSyllableCost);
-                for (std::size_t len = low; len <= high; ++len) {
-                    const int cost = alignCost(syllable, rest.substr(0, len),
-                                           neighbors);
+            const std::size_t remain = input.size() - i;
+            const std::string_view rest = std::string_view(input).substr(i);
+            const char first[2] = {
+                input[i],
+                i + 1 < input.size() ? input[i + 1] : input[i],
+            };
+            const std::size_t span = target - i;
+            for (std::size_t k = 0; k < 2; ++k) {
+                if (k == 1 && first[1] == first[0]) {
+                    continue;
+                }
+                const auto group = byFirst.find(first[k]);
+                if (group == byFirst.end()) {
+                    continue;
+                }
+                for (const auto &syllable : group->second) {
+                    const std::size_t low =
+                        syllable.size() > kMaxSyllableCost
+                            ? syllable.size() - kMaxSyllableCost
+                            : 1;
+                    const std::size_t high = std::min(
+                        remain, syllable.size() + kMaxSyllableCost);
+                    if (span < low || span > high) {
+                        continue;
+                    }
+                    const int cost =
+                        alignCost(syllable, rest.substr(0, span), neighbors);
                     if (cost < 0) {
                         continue;
                     }
@@ -1218,20 +1262,44 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
                             next.path.push_back(kSegmentSeparator);
                         }
                         next.path.append(syllable);
-                        front[i + len].push_back(std::move(next));
+                        row.push_back(std::move(next));
                     }
                 }
             }
         }
+        return row;
+    };
+    // 跨键复用：新串以上一次串为前缀时，旧行只依赖前面的字符，原样复用；
+    // 旧末行之后的行用复用行重新推。前缀判定与缓存同步。
+    const bool extendable =
+        !cache.input.empty() && input.size() >= cache.input.size() &&
+        input.compare(0, cache.input.size(), cache.input) == 0 &&
+        cache.rows.size() == cache.input.size();
+    if (!extendable) {
+        cache.input = input;
+        cache.rows.clear();
+        cache.rows.reserve(input.size());
+        for (std::size_t t = 0; t < input.size(); ++t) {
+            std::vector<State> row = buildRow(t);
+            finalizeRow(row, true);
+            cache.rows.push_back(std::move(row));
+        }
+    } else {
+        const std::size_t stable = cache.input.size();
+        cache.input = input;
+        // 旧末行的首字母取第二位；新字符进来后这一行变了，整行重算。
+        std::size_t from = stable > 0 ? stable - 1 : 0;
+        if (cache.rows.size() > from) {
+            cache.rows.resize(from);
+        }
+        for (std::size_t t = from; t < input.size(); ++t) {
+            std::vector<State> row = buildRow(t);
+            finalizeRow(row, true);
+            cache.rows.push_back(std::move(row));
+        }
     }
-
-    auto &last = front[input.size()];
-    std::sort(last.begin(), last.end(), better);
-    last.erase(std::unique(last.begin(), last.end(),
-                           [](const State &a, const State &b) {
-                               return a.path == b.path;
-                           }),
-               last.end());
+    std::vector<State> last = buildRow(input.size());
+    finalizeRow(last, false);
     // 缩写路径只保留「每个键各自当一个音节首字母」的那种形状：至少 4 段，
     // 且中间有单字母段（`wu'r'z'shou`）。中间全是完整音节的（`ben'jian`）
     // DP 自己就切得出，再追加只是多解一次整句，按键路径上白花时间。

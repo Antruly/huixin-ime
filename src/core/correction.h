@@ -29,6 +29,21 @@ struct CorrectionVariant {
     CorrectionRule rule = CorrectionRule::None;
 };
 
+/// 容错切分 DP 的一行状态。会话按前缀复用，新键只补新增的行。
+struct SegmentDpState {
+    int cost = 0;
+    std::size_t parts = 0;
+    std::string path;
+};
+
+/// 容错切分 DP 的跨键前缀缓存。
+/// `rows[i]` 是位置 i 已归并、截断后的状态行；`input` 是上一次算过的串。
+/// 新串以上一次串为前缀时，旧末行因首字母取第二位需重算，其后只补新行。
+struct SegmentDpCache {
+    std::string input;
+    std::vector<std::vector<SegmentDpState>> rows;
+};
+
 /// 敲错表 + 编辑距离 1 的修键。启动时读一次表，之后只读内存。
 class Corrector {
 public:
@@ -77,6 +92,10 @@ public:
     /// 结果里音节之间用撇号断开，交给 libime 时不会串到相邻音节。
     std::vector<CorrectionVariant> segments(std::string_view keys,
                                             std::size_t limit) const;
+    /// 带跨键 DP 行缓存的同一入口。结果与无缓存版本逐条相同。
+    std::vector<CorrectionVariant> segments(std::string_view keys,
+                                            std::size_t limit,
+                                            SegmentDpCache &cache) const;
 
     /// 合法串不修正；单键或空串也不修正。
     bool shouldRepair(std::string_view keys) const;

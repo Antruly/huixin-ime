@@ -477,7 +477,7 @@ private:
         bool hasMissing = false;
     };
     /// 缓存容量。超了整体清空，不做逐条淘汰。
-    static constexpr std::size_t kDecodeCacheCap = 32;
+    static constexpr std::size_t kDecodeCacheCap = 256;
     /// 取一项缓存；不存在时插入空项。缓存满时先整体清空。
     DecodeCache &decodeCacheEntry(const std::string &key) const;
     /// 宽解结果按 (串, n-best) 缓存：同一个串同一深度只解一次。
@@ -545,6 +545,8 @@ private:
     mutable std::vector<Candidate> cache_;
     /// 会话级解码缓存，随会话清空；按键路径只读复用。
     mutable std::unordered_map<std::string, DecodeCache> decodeCache_;
+    /// 容错切分 DP 的跨键行缓存。同一输入串单调加长时只补新行。
+    mutable SegmentDpCache segmentDpCache_;
     /// 前置时收集的解析类候选，与 recallScore_ 同序：libime 句子分按字数
     /// 归一后的值，越小越省。由调用方与原串候选一起按这个值落位。
     mutable std::vector<Candidate> recall_;
