@@ -28,12 +28,13 @@ constexpr const char *kDictHeader = "# huixin-userdict v1";
 void usage(std::ostream &out) {
     out << "用法: huixin-dict <子命令> [参数]\n"
            "  add <词> <拼音>            追加一条；同词同拼音已存在则不动\n"
-           "  list                       列全部条目，末尾 total=<n> bad=<m>\n"
+           "  list [--json]                  列全部条目，末尾 total=<n> bad=<m>\n"
            "  remove <词> [拼音]         删条目；不给拼音删该词全部读音\n"
            "  export <文件>              导出为带版本头行的文本\n"
            "  import <文件>              从导出文件合并，打印 added=/skipped=\n"
            "  --path <文件>              覆盖默认位置 <数据根>/userdict.txt\n"
            "  --data-dir <目录>          等价于 --path <目录>/userdict.txt（--path 优先）\n"
+           "  --json                     配合 list：单行 JSON 输出\n"
            "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
 }
 
@@ -186,6 +187,61 @@ int dictList(const std::string &path, std::ostream &out, std::ostream &err) {
         }
     }
     out << "total=" << total << " bad=" << bad << '\n';
+    return kExitOk;
+}
+
+void writeJsonString(std::string_view text, std::ostream &out) {
+    static const char kHex[] = "0123456789abcdef";
+    out << '"';
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        if (byte == '"') {
+            out << "\\\"";
+        } else if (byte == '\\') {
+            out << "\\\\";
+        } else if (byte < 0x20) {
+            out << "\\u00" << kHex[byte >> 4] << kHex[byte & 0x0F];
+        } else {
+            out << static_cast<char>(byte);
+        }
+    }
+    out << '"';
+}
+
+int dictListJson(const std::string &path, std::ostream &out,
+                 std::ostream &err) {
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t total = 0;
+    std::size_t bad = 0;
+    out << "{\"entries\":[";
+    for (const auto &line : doc.lines) {
+        std::string word;
+        std::string pinyin;
+        switch (huixin::parseUserDictLine(line, word, pinyin)) {
+            case huixin::UserDictLine::Entry:
+                if (total > 0) {
+                    out << ',';
+                }
+                out << "{\"word\":";
+                writeJsonString(word, out);
+                out << ",\"pinyin\":";
+                writeJsonString(pinyin, out);
+                out << '}';
+                ++total;
+                break;
+            case huixin::UserDictLine::Bad:
+                ++bad;
+                break;
+            case huixin::UserDictLine::Skip:
+                break;
+        }
+    }
+    out << "],\"total\":" << total << ",\"bad\":" << bad << "}\n";
     return kExitOk;
 }
 
@@ -453,11 +509,24 @@ int main(int argc, char **argv) {
     }
 
     if (command == "list") {
-        if (!args.empty()) {
+        bool json = false;
+        if (args.size() == 1 && args[0] == "--json") {
+            json = true;
+        } else if (!args.empty()) {
             usage(std::cerr);
             return kExitUsage;
         }
+        if (json) {
+            return dictListJson(path, std::cout, std::cerr);
+        }
         return dictList(path, std::cout, std::cerr);
+    }
+    if (command == "add" || command == "remove" || command == "export" ||
+        command == "import") {
+        if (std::find(args.begin(), args.end(), "--json") != args.end()) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
     }
     if (command == "add") {
         if (args.size() != 2) {
