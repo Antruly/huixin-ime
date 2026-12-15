@@ -51,6 +51,39 @@ fcitx5 -rd
 不想用脚本也行：打开 **fcitx5 配置 → 附加组件 → 经典用户界面 → 主题**，
 选「会心」。效果一样。
 
+### 换一套配色
+
+包里带四套配色，目录名就是主题名：
+
+| 名字 | 配置工具里显示 | 样子 |
+|---|---|---|
+| `huixin` | 会心 | 墨字象牙底，朱砂描边 |
+| `huixin-ink` | 会心·墨 | 深底宣纸字，夜里用 |
+| `huixin-ivory` | 会心·象牙 | 浅中性底，偏素 |
+| `huixin-contrast` | 会心·高对比 | 纯黑白加明黄高亮，看得最清 |
+
+先看装了哪几套：
+
+```bash
+huixin-theme list
+```
+
+每行一套，`current=1` 是当前在用的。切换时名字可以简写（`ink` / `ivory` /
+`contrast`），也可以写全：
+
+```bash
+huixin-theme on ink         # 切到 huixin-ink
+huixin-theme on contrast    # 再切到 huixin-contrast
+huixin-theme off            # 回到切换前的那套
+```
+
+连续 `on` 不会覆盖备份：`theme.prev` 记的始终是第一次切换之前的主题。
+`install` 不带名字会一次检查四套，带上名字只查那一套：
+
+```bash
+huixin-theme install ink
+```
+
 ## 3. 改颜色
 
 所有颜色都在 `theme.conf`。改之前先备份：
