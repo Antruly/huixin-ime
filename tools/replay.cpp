@@ -493,6 +493,8 @@ struct Options {
     std::string outPath;
     /// 全局权重夹具根目录，权重在 <dir>/learning/weights.tsv。
     std::string weightsDir;
+    /// --data-dir：PinyinCore 的数据根；空时按默认数据目录。
+    std::string dataDir;
     /// --global-weight 是否给了；没给时用 SessionRanker 的默认常量。
     bool hasGlobalWeight = false;
     double globalWeight = 0.0;
@@ -529,7 +531,8 @@ void printUsage() {
     std::cerr << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
                  " [--report-detail] [--diff session|full]"
-                 " [--by-keys] [--weights-dir <dir>] [--global-weight <x>]"
+                 " [--by-keys] [--data-dir <dir>] [--weights-dir <dir>]"
+                 " [--global-weight <x>]"
                  " [--holdout <ratio>] [--exclude-known]"
                  " [--stats <tsv> [--date YYYY-MM-DD]]"
                  " [--miss-audit] [--retype-audit] [--retype-unlocated]"
@@ -1064,8 +1067,8 @@ long long percentile(std::vector<long long> &samples, int p) {
 
 /// --wide-cost：合法串宽解回捞的代价核算。只在离线回放里跑，
 /// 不建会话、不改引擎；逐条一条 TSV，末尾一行汇总。
-int runWideCost(const std::vector<Event> &events) {
-    huixin::PinyinCore core;
+int runWideCost(const std::vector<Event> &events, const Options &options) {
+    huixin::PinyinCore core(options.dataDir);
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return 3;
@@ -1919,7 +1922,7 @@ int runRetypeAudit(const std::vector<Event> &events,
                    const Options *options = nullptr) {
     const bool wantUnlocated = options && options->retypeUnlocated;
     const bool wantTruncated = options && options->retypeTruncated;
-    huixin::PinyinCore core;
+    huixin::PinyinCore core(options ? options->dataDir : std::string());
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return 3;
@@ -2181,7 +2184,7 @@ void printHoldoutHeader(const HoldoutSplit &split,
 
 int runBase(const std::vector<Event> &events, const Options &options,
             Report &report, RunCapture *capture = nullptr) {
-    huixin::PinyinCore core;
+    huixin::PinyinCore core(options.dataDir);
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return 3;
@@ -2284,7 +2287,7 @@ int runSession(const std::vector<Event> &events, const Options &options,
         printHoldoutHeader(split, events);
     }
 
-    huixin::PinyinCore core;
+    huixin::PinyinCore core(options.dataDir);
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return 3;
@@ -3339,6 +3342,17 @@ int parseArgs(int argc, char **argv, Options &options) {
             }
         } else if (arg.rfind("--weights-dir=", 0) == 0) {
             options.weightsDir = arg.substr(14);
+        } else if (arg == "--data-dir") {
+            if (!value(options.dataDir) || options.dataDir.empty()) {
+                printUsage();
+                return 2;
+            }
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            options.dataDir = arg.substr(11);
+            if (options.dataDir.empty()) {
+                printUsage();
+                return 2;
+            }
         } else if (arg == "--holdout") {
             std::string ratio;
             if (!value(ratio) || !parseDouble(ratio, options.holdoutRatio)) {
@@ -3440,7 +3454,7 @@ int parseArgs(int argc, char **argv, Options &options) {
     if (options.reportDiff || options.hasCol || options.reportDiffSelftest) {
         if (options.reportDiffSelftest) {
             if (!options.logPath.empty() || options.reportDiff ||
-                options.hasCol) {
+                options.hasCol || !options.dataDir.empty()) {
                 std::cerr << "--report-diff-selftest 不能和别的参数一起用\n";
                 return 2;
             }
@@ -3459,6 +3473,7 @@ int parseArgs(int argc, char **argv, Options &options) {
         if (!options.logPath.empty() || options.hasDiff || options.sample ||
             !options.reportPath.empty() || !options.statsPath.empty() ||
             options.mode != Mode::Logged || !options.weightsDir.empty() ||
+            !options.dataDir.empty() ||
             options.holdout || options.excludeKnown ||
             !options.date.empty() || !options.outPath.empty() ||
             options.hasGlobalWeight || options.byKeys ||
@@ -3489,6 +3504,16 @@ int parseArgs(int argc, char **argv, Options &options) {
             !ec && std::filesystem::is_directory(options.weightsDir, ec);
         if (ec || !exists || !directory) {
             std::cerr << "权重目录不存在: " << options.weightsDir << '\n';
+            return 2;
+        }
+    }
+    if (!options.dataDir.empty()) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(options.dataDir, ec);
+        const bool directory =
+            !ec && std::filesystem::is_directory(options.dataDir, ec);
+        if (ec || !exists || !directory) {
+            std::cerr << "数据目录不存在: " << options.dataDir << '\n';
             return 2;
         }
     }
@@ -3614,7 +3639,7 @@ int main(int argc, char **argv) {
     }
 
     if (options.wideCost) {
-        return runWideCost(events);
+        return runWideCost(events, options);
     }
 
     // --retype-audit 单给时只跑审计；同时给了 --mode 就先审计再照常回放。
