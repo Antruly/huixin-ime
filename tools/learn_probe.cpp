@@ -310,6 +310,19 @@ void runBackupChecks(const std::filesystem::path &dir) {
           "source=" + fallbackSource +
               " entries=" + std::to_string(fallbackCount));
 
+    // 2b. 主文件和 .bak 都是坏行：一份也交不出合法行时不许报 bak，只能是 none。
+    const auto deadRoot = dir / "backup-both-bad";
+    makeFixture(deadRoot, "garbage\n!!!!\n", "junk\n");
+    std::size_t deadCount = 0;
+    std::string deadSource;
+    {
+        auto learner = makeLearner(deadRoot);
+        deadCount = learner->size();
+        deadSource = learner->loadSource();
+    }
+    check("主/备都不可用报 none", deadSource == "none" && deadCount == 0,
+          "source=" + deadSource + " entries=" + std::to_string(deadCount));
+
     // 3. 连写两次：第二次写盘前把第一次的主文件复制成 .bak。
     const auto flushRoot = dir / "backup-flush";
     const auto weights = makeFixture(flushRoot, "", "");
@@ -350,6 +363,7 @@ void runBackupChecks(const std::filesystem::path &dir) {
     std::error_code ec;
     std::filesystem::remove_all(mainRoot, ec);
     std::filesystem::remove_all(fallbackRoot, ec);
+    std::filesystem::remove_all(deadRoot, ec);
     std::filesystem::remove_all(flushRoot, ec);
 }
 

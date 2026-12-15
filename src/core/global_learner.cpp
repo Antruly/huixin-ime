@@ -1393,11 +1393,15 @@ bool GlobalLearner::reload() {
     char source = main.opened && !useBak ? 'm' : '\0';
     if (useBak) {
         ParsedWeights bak = parse(path_.string() + ".bak");
-        if (bak.opened && !bak.readError) {
+        // 备份也得真能交出数据：一条合法行都没有的 .bak 与「没有备份」等价，
+        // 这时报 "bak" 会让 doctor 说「当前用的是 .bak（0 条）」并把人往坏文件上引。
+        const bool bakUsable =
+            bak.opened && !bak.readError && !(bak.entries.empty() && bak.suppress.empty());
+        if (bakUsable) {
             main = std::move(bak);
             source = 'b';
         } else {
-            // 备份也没有或也读坏了：这次算没读到数据，主文件里的坏行照记。
+            // 备份也没有、或者也一条合法行都没有：这次算没读到数据，主文件里的坏行照记。
             source = '\0';
         }
     }
