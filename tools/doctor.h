@@ -248,7 +248,18 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
     for (const char *name : {"weights.tsv", "undo.tsv", "ngram.tsv",
                              "typos.tsv"}) {
         Row row{label, Status::Ok, name, {}};
-        describeFile(learning / name, row.value, row.status);
+        const std::filesystem::path path = learning / name;
+        describeFile(path, row.value, row.status);
+        // 只看文件系统状态判不出读位：存在、是普通文件，但当前用户打不开。
+        // 这两条是学习表的核心数据，读不了要报 warn，否则用户看不到这条故障。
+        const bool coreFile =
+            std::string_view(name) == "weights.tsv" ||
+            std::string_view(name) == "undo.tsv";
+        if (coreFile && row.status == Status::Ok &&
+            ::access(path.c_str(), R_OK) != 0) {
+            row.status = Status::Warn;
+            row.value += "，读不了";
+        }
         rows.push_back(std::move(row));
     }
 
@@ -436,13 +447,45 @@ inline std::string adviceFor(const Row &row, const std::string &root) {
         }
         const bool missing = row.value.find("缺失") != std::string::npos;
         if (row.item == "weights.tsv" || row.item == "undo.tsv") {
+            const std::string path = learning + row.item;
+            std::error_code fileEc;
+            const auto target = std::filesystem::status(path, fileEc);
+            const bool statOk = !fileEc;
+            if (statOk && std::filesystem::is_directory(target)) {
+                return "这里应该是一个文件，不是目录：给这个目录改名后重跑本工具："
+                       "mv " + path + " " + path +
+                       ".dir；学习数据会在下次打字时重新出现";
+            }
+            std::error_code linkEc;
+            const auto link = std::filesystem::symlink_status(path, linkEc);
+            const bool brokenLink =
+                !linkEc && std::filesystem::is_symlink(link) &&
+                !std::filesystem::exists(target);
+            const bool notRegular =
+                (statOk && std::filesystem::exists(target) &&
+                 !std::filesystem::is_regular_file(target)) ||
+                brokenLink;
+            if (notRegular) {
+                return "这个路径不是普通文件：先 ls -l " + path +
+                       " 看类型（断开的符号链接、fifo 之类），再把它换成真正的"
+                       "文件路径，然后重跑本工具";
+            }
             if (missing) {
                 return "还没学过词，不是故障：正常打字选几次词后再跑本工具，"
                        "这两个文件会自己出现";
             }
-            return "学习表读不了：先备份再处理：mv " + learning + row.item +
-                   " " + learning + row.item +
-                   ".bak；文件不是普通文件时也可直接挪走";
+            if (row.value.find("读不了") != std::string::npos ||
+                ::access(path.c_str(), R_OK) != 0) {
+                return "这是权限问题，文件本身没坏：先 ls -l " + path +
+                       " 看属主和读位，读位缺就 chmod u+r " + path +
+                       "；属主不是你自己的话用 sudo chown $(id -u):$(id -g) " +
+                       path +
+                       "。不要移动这个文件也别重建它：移动等于清零已学会的权重，"
+                       "修好权限后原样就能读";
+            }
+            return "这是格式问题，不是权限：先备份 cp " + path + " " + path +
+                   ".bak，再重建：删掉备份里列数不对的行后存回原位，或换成新文件"
+                   "让学习数据重新生成；坏行详情见 建议/学习/坏行";
         }
         if (row.item == "ngram.tsv" || row.item == "typos.tsv") {
             return "可选文件，不用管：随包的那份在 /usr/share/huixin；"
