@@ -350,6 +350,72 @@ void runListChecks(huixin::GlobalLearner &learner,
                         huixin::learn_report::select(entries, limitZero)
                             .size()));
 
+    // --source：只留该来源；不存在的来源 0 条。
+    Options bySource;
+    bySource.source = "select";
+    const auto selects = huixin::learn_report::select(entries, bySource);
+    bool selectTargets = selects.size() == 3;
+    if (selectTargets) {
+        selectTargets = selects[0].target == "中国" &&
+                        selects[1].target == "好" &&
+                        selects[2].target == "是";
+    }
+    check("--source select 剩 3 条", selectTargets,
+          "size=" + std::to_string(selects.size()));
+    Options bySplit;
+    bySplit.source = "split";
+    const auto splits = huixin::learn_report::select(entries, bySplit);
+    check("--source split 剩 1 条", splits.size() == 1,
+          "size=" + std::to_string(splits.size()));
+    Options byMissingSource;
+    byMissingSource.source = "assemble";
+    check("--source 不存在 0 条",
+          huixin::learn_report::select(entries, byMissingSource).empty(),
+          "size=" + std::to_string(
+                        huixin::learn_report::select(entries, byMissingSource)
+                            .size()));
+
+    // --since：按 last 前 10 位比较，不早于该日期的留下。
+    Options since09;
+    since09.since = "2026-12-09";
+    const auto since09Rows = huixin::learn_report::select(entries, since09);
+    bool since09Ok = since09Rows.size() == 2;
+    if (since09Ok) {
+        since09Ok = since09Rows[0].target == "中国" &&
+                    since09Rows[1].target == "这个";
+    }
+    check("--since 2026-12-09 剩 2 条", since09Ok,
+          "size=" + std::to_string(since09Rows.size()));
+    Options since07;
+    since07.since = "2026-12-07";
+    check("--since 2026-12-07 剩 4 条",
+          huixin::learn_report::select(entries, since07).size() == 4,
+          "size=" + std::to_string(
+                        huixin::learn_report::select(entries, since07).size()));
+    Options since11;
+    since11.since = "2026-12-11";
+    check("--since 2026-12-11 剩 0 条",
+          huixin::learn_report::select(entries, since11).empty(),
+          "size=" + std::to_string(
+                        huixin::learn_report::select(entries, since11).size()));
+
+    // 交集：--source select 且 --since 2026-12-08 只剩 中国。
+    Options both;
+    both.source = "select";
+    both.since = "2026-12-08";
+    const auto bothRows = huixin::learn_report::select(entries, both);
+    check("--source select --since 2026-12-08 剩 1 条",
+          bothRows.size() == 1 && bothRows[0].target == "中国",
+          "size=" + std::to_string(bothRows.size()));
+
+    Options defaultSelect;
+    defaultSelect.limit = 0;
+    check("不给新开关结果不变",
+          huixin::learn_report::select(entries, defaultSelect).size() == 5,
+          "size=" + std::to_string(
+                        huixin::learn_report::select(entries, defaultSelect)
+                            .size()));
+
     // --suppressed
     Options suppressed;
     suppressed.suppressed = true;
@@ -528,6 +594,68 @@ void runArgsChecks() {
     const auto jsonTsvStatus = parse({"--json", "--tsv"}, jsonTsv, error);
     check("--json 与 --tsv 冲突报错",
           jsonTsvStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options sourceSeparate;
+    const auto sourceSeparateStatus =
+        parse({"--source", "select"}, sourceSeparate, error);
+    check("解析 --source select",
+          sourceSeparateStatus == ParseStatus::Ok &&
+              sourceSeparate.source == "select",
+          "source=" + sourceSeparate.source);
+
+    Options sourceEquals;
+    const auto sourceEqualsStatus =
+        parse({"--source=split"}, sourceEquals, error);
+    check("解析 --source=split",
+          sourceEqualsStatus == ParseStatus::Ok &&
+              sourceEquals.source == "split",
+          "source=" + sourceEquals.source);
+
+    Options sinceSeparate;
+    const auto sinceSeparateStatus =
+        parse({"--since", "2026-12-09"}, sinceSeparate, error);
+    check("解析 --since 2026-12-09",
+          sinceSeparateStatus == ParseStatus::Ok &&
+              sinceSeparate.since == "2026-12-09",
+          "since=" + sinceSeparate.since);
+
+    Options sinceEquals;
+    const auto sinceEqualsStatus =
+        parse({"--since=2026-12-08"}, sinceEquals, error);
+    check("解析 --since=2026-12-08",
+          sinceEqualsStatus == ParseStatus::Ok &&
+              sinceEquals.since == "2026-12-08",
+          "since=" + sinceEquals.since);
+
+    Options sinceShort;
+    const auto sinceShortStatus = parse({"--since", "2026-12"}, sinceShort,
+                                        error);
+    check("--since 2026-12 报错",
+          sinceShortStatus == ParseStatus::Error &&
+              error == "--since 要 YYYY-MM-DD 日期: 2026-12",
+          "error=" + error);
+
+    Options sinceMonth;
+    const auto sinceMonthStatus = parse({"--since", "2026-13-01"}, sinceMonth,
+                                        error);
+    check("--since 2026-13-01 报错",
+          sinceMonthStatus == ParseStatus::Error &&
+              error == "--since 要 YYYY-MM-DD 日期: 2026-13-01",
+          "error=" + error);
+
+    Options sinceMissing;
+    const auto sinceMissingStatus = parse({"--since"}, sinceMissing, error);
+    check("--since 缺值报错",
+          sinceMissingStatus == ParseStatus::Error &&
+              error == "--since 缺值",
+          "error=" + error);
+
+    Options sourceEmpty;
+    const auto sourceEmptyStatus = parse({"--source="}, sourceEmpty, error);
+    check("--source= 空串报错",
+          sourceEmptyStatus == ParseStatus::Error &&
+              error == "--source 不能为空",
           "error=" + error);
 
     Options jsonHtml;
