@@ -10,10 +10,12 @@
 #include <cstddef>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unistd.h>
 #include <vector>
 
 namespace huixin::learn_report {
@@ -29,6 +31,8 @@ struct Options {
     bool suppressed = false;
     /// 无表头的制表符输出。
     bool tsv = false;
+    /// 单文件 HTML 报告的输出路径；空表示不出 HTML。
+    std::string html;
 };
 
 enum class ParseStatus { Ok, Help, Error };
@@ -143,6 +147,35 @@ inline std::string formatW(double w, int precision = 3) {
     return buffer;
 }
 
+/// HTML 文本转义：& < > " ' 全转实体。
+inline std::string escapeHtml(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        switch (ch) {
+        case '&':
+            out += "&amp;";
+            break;
+        case '<':
+            out += "&lt;";
+            break;
+        case '>':
+            out += "&gt;";
+            break;
+        case '"':
+            out += "&quot;";
+            break;
+        case '\'':
+            out += "&#39;";
+            break;
+        default:
+            out.push_back(ch);
+            break;
+        }
+    }
+    return out;
+}
+
 } // namespace detail
 
 inline std::string helpText() {
@@ -154,8 +187,10 @@ inline std::string helpText() {
            "  --suppressed      改列抑制条目\n"
            "  --tsv             制表符输出，列序\n"
            "                    pattern target w nEff sessions source first last\n"
+           "  --html <文件>     写单文件 HTML 报告（与 --tsv 不能同用）\n"
+           "  --html=<文件>     同上，等号写法\n"
            "  -h, --help        打这份帮助\n"
-           "退出码: 0 正常，2 用法错误，3 数据根读不了\n";
+           "退出码: 0 正常，2 用法错误，3 数据根读不了或写不了报告文件\n";
 }
 
 /// 逐项解析。多余位置参数、缺值、未知选项都算错误，原因写 error。
@@ -218,6 +253,20 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             options.suppressed = true;
         } else if (arg == "--tsv") {
             options.tsv = true;
+        } else if (arg == "--html") {
+            options.html = valueOf("--html");
+            if (error.empty() && options.html.empty()) {
+                error = "--html 不能为空";
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--html=", 0) == 0) {
+            options.html = arg.substr(7);
+            if (options.html.empty()) {
+                error = "--html 不能为空";
+                return ParseStatus::Error;
+            }
         } else if (!arg.empty() && arg.front() == '-') {
             error = "不认识的选项: " + arg;
             return ParseStatus::Error;
@@ -230,6 +279,10 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
         }
     }
     options.pattern = positional;
+    if (options.tsv && !options.html.empty()) {
+        error = "--tsv 与 --html 不能同时使用";
+        return ParseStatus::Error;
+    }
     return ParseStatus::Ok;
 }
 
@@ -365,6 +418,112 @@ inline void writeTsv(std::ostream &out,
             << record.sessions << '\t' << record.source << '\t'
             << record.first << '\t' << record.last << '\n';
     }
+}
+
+/// 单文件离线 HTML：内联样式，无外链、无脚本。两节各按 select() 过滤。
+inline void writeHtml(std::ostream &out,
+                      const std::vector<LearnedRecord> &entries,
+                      const std::vector<LearnedRecord> &suppressed,
+                      const Options &options) {
+    const auto shownEntries = select(entries, options);
+    const auto shownSuppressed = select(suppressed, options);
+    out << "<!DOCTYPE html>\n"
+        << "<html lang=\"zh\">\n"
+        << "<head>\n"
+        << "<meta charset=\"utf-8\">\n"
+        << "<title>会心输入法学习报告</title>\n"
+        << "<style>\n"
+        << "body { font-family: sans-serif; margin: 1.5rem; }\n"
+        << ".meta { color: #555; }\n"
+        << "table { border-collapse: collapse; margin-bottom: 2rem; }\n"
+        << "th, td { border: 1px solid #ccc; padding: 4px 8px; text-align: left; }\n"
+        << "th.num, td.num { text-align: right; }\n"
+        << ".empty { color: #777; }\n"
+        << "</style>\n"
+        << "</head>\n"
+        << "<body>\n"
+        << "<h1>会心输入法学习报告</h1>\n"
+        << "<p class=\"meta\">数据根: "
+        << detail::escapeHtml(resolveDataRoot(options))
+        << " entries=" << shownEntries.size()
+        << " suppressed=" << shownSuppressed.size() << "</p>\n";
+
+    const auto writeSection = [&](const char *title,
+                                  const std::vector<LearnedRecord> &records) {
+        out << "<h2>" << title << "</h2>\n";
+        if (records.empty()) {
+            out << "<p class=\"empty\">无条目</p>\n";
+            return;
+        }
+        out << "<table>\n"
+            << "<thead>\n"
+            << "<tr>"
+            << "<th>pattern</th><th>target</th><th class=\"num\">w</th>"
+            << "<th class=\"num\">nEff</th><th class=\"num\">sessions</th>"
+            << "<th>source</th><th>first</th><th>last</th>"
+            << "</tr>\n"
+            << "</thead>\n"
+            << "<tbody>\n";
+        for (const auto &record : records) {
+            out << "<tr>"
+                << "<td>" << detail::escapeHtml(record.pattern) << "</td>"
+                << "<td>" << detail::escapeHtml(record.target) << "</td>"
+                << "<td class=\"num\">" << detail::formatW(record.w, 4)
+                << "</td>"
+                << "<td class=\"num\">" << record.nEff << "</td>"
+                << "<td class=\"num\">" << record.sessions << "</td>"
+                << "<td>" << detail::escapeHtml(record.source) << "</td>"
+                << "<td>" << detail::escapeHtml(record.first) << "</td>"
+                << "<td>" << detail::escapeHtml(record.last) << "</td>"
+                << "</tr>\n";
+        }
+        out << "</tbody>\n</table>\n";
+    };
+    writeSection("正向权重", shownEntries);
+    writeSection("抑制权重", shownSuppressed);
+    out << "</body>\n</html>\n";
+}
+
+/// 写报告文件：先写同目录临时文件，再 rename；失败清掉临时文件。
+inline bool writeHtmlFile(const std::string &path,
+                          const std::vector<LearnedRecord> &entries,
+                          const std::vector<LearnedRecord> &suppressed,
+                          const Options &options) {
+    if (path.empty()) {
+        return false;
+    }
+    const std::filesystem::path target(path);
+    const std::filesystem::path parent =
+        target.has_parent_path() ? target.parent_path()
+                                 : std::filesystem::path(".");
+    const std::string name = target.filename().string();
+    if (name.empty()) {
+        return false;
+    }
+    const std::filesystem::path temp =
+        parent / ("." + name + ".tmp." +
+                  std::to_string(static_cast<long long>(::getpid())));
+    std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+    if (!file) {
+        return false;
+    }
+    writeHtml(file, entries, suppressed, options);
+    file.flush();
+    if (!file.good()) {
+        file.close();
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        return false;
+    }
+    file.close();
+    std::error_code ec;
+    std::filesystem::rename(temp, target, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(temp, ignored);
+        return false;
+    }
+    return true;
 }
 
 } // namespace huixin::learn_report

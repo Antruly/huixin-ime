@@ -44,7 +44,17 @@ int main(int argc, char **argv) {
         return kExitUnreadable;
     }
     if (status.kind == huixin::learn_report::DataStatus::Kind::Missing) {
-        // 没有数据不算错：不建目录、不写文件。
+        // 没有数据不算错：不建目录、不写学习数据；要 HTML 就写空报告。
+        if (!options.html.empty()) {
+            if (!huixin::learn_report::writeHtmlFile(options.html, {}, {},
+                                                     options)) {
+                std::cerr << "huixin-learn-report: 写不了报告: " << options.html
+                          << '\n';
+                return kExitUnreadable;
+            }
+            std::cout << "没有学习数据：" << status.path << '\n';
+            return kExitOk;
+        }
         std::cout << "没有学习数据：" << status.path << '\n';
         return kExitOk;
     }
@@ -62,6 +72,18 @@ int main(int argc, char **argv) {
     const auto rows = options.suppressed ? learner.listSuppressions()
                                          : learner.listEntries();
     const auto selected = huixin::learn_report::select(rows, options);
+    if (!options.html.empty()) {
+        // HTML 两节都要，不受 --suppressed 影响。
+        const auto entries = learner.listEntries();
+        const auto suppressions = learner.listSuppressions();
+        if (!huixin::learn_report::writeHtmlFile(options.html, entries,
+                                                 suppressions, options)) {
+            std::cerr << "huixin-learn-report: 写不了报告: " << options.html
+                      << '\n';
+            return kExitUnreadable;
+        }
+        return kExitOk;
+    }
     if (options.tsv) {
         huixin::learn_report::writeTsv(std::cout, selected);
     } else {

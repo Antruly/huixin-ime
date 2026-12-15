@@ -9,9 +9,11 @@
 
 #include "core/global_learner.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +40,106 @@ std::string readWholeFile(const std::filesystem::path &path) {
     std::ifstream input(path, std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(input)),
                        std::istreambuf_iterator<char>());
+}
+
+uint32_t rotr32(uint32_t x, uint32_t n) {
+    return (x >> n) | (x << (32 - n));
+}
+
+/// 自带的 SHA-256，只给夹具快照比对用。
+std::string sha256Hex(const std::string &data) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
+        0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+        0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
+        0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+        0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
+        0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+        0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+        0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+        0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    std::vector<unsigned char> msg(data.begin(), data.end());
+    const uint64_t bitLen = static_cast<uint64_t>(data.size()) * 8;
+    msg.push_back(0x80);
+    while (msg.size() % 64 != 56) {
+        msg.push_back(0);
+    }
+    for (int i = 7; i >= 0; --i) {
+        msg.push_back(static_cast<unsigned char>((bitLen >> (i * 8)) & 0xFF));
+    }
+    for (std::size_t off = 0; off < msg.size(); off += 64) {
+        uint32_t w[64];
+        for (std::size_t i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(msg[off + i * 4]) << 24) |
+                   (static_cast<uint32_t>(msg[off + i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(msg[off + i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(msg[off + i * 4 + 3]);
+        }
+        for (std::size_t i = 16; i < 64; ++i) {
+            const uint32_t s0 =
+                rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 =
+                rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3];
+        uint32_t e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (std::size_t i = 0; i < 64; ++i) {
+            const uint32_t S1 =
+                rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + S1 + ch + k[i] + w[i];
+            const uint32_t S0 =
+                rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + maj;
+            hh = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        h[0] += a;
+        h[1] += b;
+        h[2] += c;
+        h[3] += d;
+        h[4] += e;
+        h[5] += f;
+        h[6] += g;
+        h[7] += hh;
+    }
+    std::string out;
+    char buffer[16];
+    for (uint32_t value : h) {
+        std::snprintf(buffer, sizeof(buffer), "%08x", value);
+        out += buffer;
+    }
+    return out;
+}
+
+/// 数据根快照：相对路径 -> sha256。
+std::map<std::string, std::string>
+snapshotTree(const std::filesystem::path &root) {
+    std::map<std::string, std::string> out;
+    std::error_code ec;
+    for (const auto &item :
+         std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (!item.is_regular_file(ec)) {
+            continue;
+        }
+        out[std::filesystem::relative(item.path(), root).string()] =
+            sha256Hex(readWholeFile(item.path()));
+    }
+    return out;
 }
 
 std::vector<std::string> splitTabs(const std::string &line) {
@@ -372,6 +474,39 @@ void runArgsChecks() {
     Options help;
     const auto helpStatus = parse({"--help"}, help, error);
     check("--help", helpStatus == ParseStatus::Help, "status=help");
+
+    Options htmlSeparate;
+    const auto htmlSeparateStatus =
+        parse({"--html", "out.html"}, htmlSeparate, error);
+    check("解析 --html out.html",
+          htmlSeparateStatus == ParseStatus::Ok &&
+              htmlSeparate.html == "out.html",
+          "html=" + htmlSeparate.html);
+
+    Options htmlEquals;
+    const auto htmlEqualsStatus = parse({"--html=out.html"}, htmlEquals, error);
+    check("解析 --html=out.html",
+          htmlEqualsStatus == ParseStatus::Ok && htmlEquals.html == "out.html",
+          "html=" + htmlEquals.html);
+
+    Options htmlMissing;
+    const auto htmlMissingStatus = parse({"--html"}, htmlMissing, error);
+    check("--html 缺值报错",
+          htmlMissingStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options htmlConflict;
+    const auto htmlConflictStatus =
+        parse({"--tsv", "--html", "x"}, htmlConflict, error);
+    check("--tsv 与 --html 冲突报错",
+          htmlConflictStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options htmlEmpty;
+    const auto htmlEmptyStatus = parse({"--html="}, htmlEmpty, error);
+    check("--html 空路径报错",
+          htmlEmptyStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
 }
 
 void runEmptyChecks(const std::filesystem::path &root) {
@@ -406,6 +541,151 @@ void runEmptyChecks(const std::filesystem::path &root) {
     check("读空表不建权重文件",
           !std::filesystem::exists(root / "learning" / "weights.tsv"),
           "weights_exists=0");
+}
+
+void runHtmlChecks() {
+    namespace lr = huixin::learn_report;
+    const std::filesystem::path root("build/learn-report-probe-html");
+    const std::filesystem::path report("build/learn-report-probe-html-report.html");
+    const std::filesystem::path emptyReport(
+        "build/learn-report-probe-html-empty-report.html");
+    const std::filesystem::path dirTarget("build/learn-report-probe-html-dir");
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove(report, ec);
+    std::filesystem::remove(emptyReport, ec);
+    std::filesystem::remove_all(dirTarget, ec);
+    std::filesystem::create_directories(root / "learning", ec);
+    if (ec) {
+        check("HTML 夹具目录可建", false, "ec=" + ec.message());
+        return;
+    }
+    std::ofstream weights(root / "learning" / "weights.tsv",
+                          std::ios::binary | std::ios::trunc);
+    weights << "zg\t中国\t0.6200\t6\t4\t2026-12-01T09:00:00\t"
+               "2026-12-10T10:00:00\tselect\t6\n"
+            << "xss\t<script>alert(1)</script> &\t0.4100\t3\t2\t"
+               "2026-12-02T09:00:00\t2026-12-09T10:00:00\tsplit\t3\n"
+            << "zg\t这个\t0.3000\t0\t0\t2026-12-11T09:00:00\t"
+               "2026-12-11T09:00:00\tsuppress\t0\n";
+    if (!weights.good()) {
+        weights.close();
+        check("HTML 夹具写盘", false, "weights");
+        return;
+    }
+    weights.close();
+
+    const auto before = snapshotTree(root);
+    {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = root.string();
+        huixin::GlobalLearner learner(config);
+        if (!learner.enabled()) {
+            check("HTML 夹具可读", false, "learner disabled");
+            std::filesystem::remove_all(root, ec);
+            std::filesystem::remove(report, ec);
+            std::filesystem::remove(emptyReport, ec);
+            std::filesystem::remove_all(dirTarget, ec);
+            return;
+        }
+        const auto entries = learner.listEntries();
+        const auto suppressions = learner.listSuppressions();
+
+        Options htmlOptions;
+        htmlOptions.dir = root.string();
+        htmlOptions.limit = 0;
+        std::ostringstream html;
+        lr::writeHtml(html, entries, suppressions, htmlOptions);
+        const std::string text = html.str();
+        check("HTML 含 DOCTYPE",
+              text.find("<!DOCTYPE html>") != std::string::npos, "len=" +
+                                                                std::to_string(text.size()));
+        check("HTML 两节标题",
+              text.find("<h2>正向权重</h2>") != std::string::npos &&
+                  text.find("<h2>抑制权重</h2>") != std::string::npos,
+              "sections=2");
+        check("HTML 计数",
+              text.find("entries=2") != std::string::npos &&
+                  text.find("suppressed=1") != std::string::npos,
+              "counts=2/1");
+        check("HTML 原文 script 不出现",
+              text.find("<script>") == std::string::npos,
+              "raw=" + std::to_string(text.find("<script>")));
+        check("HTML script 已转义",
+              text.find("&lt;script&gt;alert(1)&lt;/script&gt;") !=
+                  std::string::npos,
+              "escaped=1");
+        check("HTML & 已转义",
+              text.find("&amp;") != std::string::npos, "amp=1");
+        check("HTML 无外链",
+              text.find("http://") == std::string::npos &&
+                  text.find("https://") == std::string::npos,
+              "links=0");
+
+        Options filtered;
+        filtered.dir = root.string();
+        filtered.pattern = "zg";
+        filtered.limit = 1;
+        std::ostringstream filteredHtml;
+        lr::writeHtml(filteredHtml, entries, suppressions, filtered);
+        const std::string filteredText = filteredHtml.str();
+        check("HTML 两节按 pattern/limit 过滤",
+              filteredText.find("entries=1") != std::string::npos &&
+                  filteredText.find("suppressed=1") != std::string::npos &&
+                  filteredText.find("xss") == std::string::npos,
+              "filtered=1/1");
+
+        check("writeHtmlFile 写报告失败在建不了临时文件时返回 false",
+              !lr::writeHtmlFile("/nonexistent-b141-dir/report.html", entries,
+                                 suppressions, htmlOptions),
+              "path=/nonexistent-b141-dir/report.html");
+        htmlOptions.html = report.string();
+        check("writeHtmlFile 写报告成功",
+              lr::writeHtmlFile(report.string(), entries, suppressions,
+                                htmlOptions),
+              "path=" + report.filename().string());
+        check("报告文件内容一致", readWholeFile(report) == text,
+              "bytes=" + std::to_string(readWholeFile(report).size()));
+
+        // 目标已存在目录：rename 失败，清掉临时文件。
+        std::filesystem::create_directories(dirTarget, ec);
+        check("writeHtmlFile 目标为目录返回 false",
+              !lr::writeHtmlFile(dirTarget.string(), entries, suppressions,
+                                 htmlOptions),
+              "target=dir");
+        bool tempLeft = false;
+        for (const auto &item :
+             std::filesystem::directory_iterator("build", ec)) {
+            if (item.path().filename().string().rfind(
+                    ".learn-report-probe-html-dir.tmp.", 0) == 0) {
+                tempLeft = true;
+            }
+        }
+        check("失败不留临时文件", !tempLeft, "temp_left=0");
+
+        Options emptyOptions;
+        emptyOptions.dir = "build/learn-report-probe-empty";
+        emptyOptions.limit = 0;
+        check("空数据根 HTML 可写",
+              lr::writeHtmlFile(emptyReport.string(), {}, {}, emptyOptions),
+              "path=" + emptyReport.filename().string());
+        const std::string emptyText = readWholeFile(emptyReport);
+        check("空数据根 HTML 含无条目",
+              emptyText.find("无条目") != std::string::npos &&
+                  emptyText.find("entries=0") != std::string::npos &&
+                  emptyText.find("suppressed=0") != std::string::npos,
+              "empty=1");
+    }
+    const auto after = snapshotTree(root);
+    check("夹具数据根文件 sha256 不变且无新建文件", before == after,
+          "files=" + std::to_string(before.size()) + "->" +
+              std::to_string(after.size()));
+
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::remove(report, ec);
+    std::filesystem::remove(emptyReport, ec);
+    std::filesystem::remove_all(dirTarget, ec);
 }
 
 } // namespace
@@ -458,6 +738,7 @@ int main() {
 
     runArgsChecks();
     runEmptyChecks(empty);
+    runHtmlChecks();
 
     std::filesystem::remove_all(empty, ec);
     std::filesystem::remove_all(fixture, ec);
