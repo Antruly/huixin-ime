@@ -91,8 +91,20 @@ out_dir=$(dirname "$out_path")
 mkdir -p "$out_dir" || missing "$out_dir"
 : > "$out_path" || missing "$out_path"
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/measure.XXXXXX") || missing "mktemp -d"
+# 临时目录落在工作区内，命令行回显是相对路径，不把 $TMPDIR 真名带进 --out。
+# 收尾统一把家目录换成 ~：只改 --out，不改原始 stdout；数字 / 指纹不动。
+# 声明行只由成功路径追加，失败时末行仍是 MEASURE_FAILED=。
+mkdir -p build || missing build
+work=$(mktemp -d "build/measure-work.XXXXXX") || missing "mktemp -d"
+redact_paths() {
+    [ -f "$out_path" ] || return 0
+    [ -s "$out_path" ] || return 0
+    if [ -n "${HOME:-}" ]; then
+        sed -i "s|${HOME}/|~/|g" "$out_path"
+    fi
+}
 cleanup() {
+    redact_paths
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -241,5 +253,9 @@ if [ "$same" -ne 1 ]; then
 fi
 
 printf 'MEASURE_DONE=1\n' >> "$out_path"
+printf 'paths_redacted=home->tilde\n' >> "$out_path"
+redact_paths
+trap - EXIT
+rm -rf "$work"
 echo "measure: ok -> $out_path"
 exit 0
