@@ -21,7 +21,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -2111,6 +2110,11 @@ bool oneCharInserted(std::string_view from, std::string_view to) {
 
 /// 首键是不是单字母声母。zh/ch/sh 两键起头的不算：那两键合起来才是声母，
 /// 不属于「首段裸声母」。零声母也不在内。
+bool isBareInitialLetter(char c) {
+    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(c) !=
+           std::string_view::npos;
+}
+
 bool isBareInitialLead(const std::string &keys) {
     if (keys.empty()) {
         return false;
@@ -2119,8 +2123,7 @@ bool isBareInitialLead(const std::string &keys) {
         (keys[0] == 'z' || keys[0] == 'c' || keys[0] == 's')) {
         return false;
     }
-    return std::string_view("bpmfdtnlgkhjqxrzcsyw").find(keys.front()) !=
-           std::string_view::npos;
+    return isBareInitialLetter(keys.front());
 }
 
 /// 首段裸声母 + 末段差半个音节的串：`bdin` 的 b 是「绑」的声母，din 缺 g。
@@ -2271,6 +2274,94 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         double top = 0.0;
     };
     std::vector<MissingGroup> groups;
+    // 末段裸声母展开：最长合法前缀之后只剩一颗声母（`shi` + `y`）。
+    // 单字母插入最多补到 `shiyou`，够不到 `shi'yong`；这里把末段声母展开成
+    // 整音节，按整词读法的首个合格音节回捞。判定依次过：前缀 == 按键、
+    // 整拼接得开 prefixCount + 1 段、末段以这颗声母开头、词库里有整词。
+    // 只有全过了的读法才解码；每个按键最多解一次。
+    const bool tailBareInitial =
+        !fullValid && !bareInitial && startPos > 0 &&
+        keys.size() - startPos == 1 && isBareInitialLetter(keys.back());
+    if (tailBareInitial) {
+        const std::string prefix = keys.substr(0, startPos);
+        const std::size_t prefixCount = syllableCount(prefix);
+        // 原串自己已经解出来的文本不是新目标：让它们占掉展开组的名额，
+        // 真正的缺口（`试用`）就会被挤到名额之外。判定与调用方按文本
+        // 去重同一口径，只是提前一步，不减少任何名额。
+        // 解析类召回已经收进本轮的候选，落位时同样会出现，一并让位。
+        std::unordered_set<std::string> original;
+        if (context_ != nullptr) {
+            original.reserve(context_->candidates().size() + recall_.size());
+            for (const auto &result : context_->candidates()) {
+                original.insert(result.toString());
+            }
+        }
+        for (const auto &candidate : recall_) {
+            original.insert(candidate.text);
+        }
+        for (const auto &candidate : cache_) {
+            original.insert(candidate.text);
+        }
+        // 展开读法不遍历整张音节表，也不逐候选解一遍：按原串候选自己的
+        // 完整读音找，命中第一条合格读法就收。`shiy` 的首条 `使用` 读
+        // shi'yong，目标读法已经在里面。整张音节表逐个查词库再解码
+        // 会在每次按键上解十几遍，p99 顶到 12ms；这里每个按键最多解一次。
+        std::unordered_set<std::string> readingSeen;
+        const auto &results = context_->candidates();
+        for (std::size_t r = 0; r < results.size(); ++r) {
+            const std::string full =
+                stripKeySeparators(context_->candidateFullPinyin(r));
+            if (full.size() <= keys.size() ||
+                full.compare(0, prefix.size(), prefix) != 0) {
+                continue;
+            }
+            SyllableSplit split;
+            if (!splitFullPinyin(full, prefixCount + 1, split) ||
+                split.syllables.back().front() != keys.back() ||
+                !dictHasWord(split) || !readingSeen.insert(full).second) {
+                continue;
+            }
+            if (scratch_ == nullptr) {
+                continue;
+            }
+            scratch_->clear();
+            if (!scratch_->type(full)) {
+                continue;
+            }
+            const auto &hits = scratch_->candidates();
+            if (hits.empty() ||
+                static_cast<double>(hits.front().score()) <=
+                    topScore + kMissingKeyLead) {
+                continue;
+            }
+            MissingGroup group;
+            group.top = static_cast<double>(hits.front().score());
+            // 去重键是逐候选读法：同一个读法只收一条，不同读法各占一席，
+            // 循环因此不是空的。原串已解出的文本先滤掉，缺口才轮得到。
+            std::unordered_set<std::string> hitReadings;
+            for (std::size_t i = 0;
+                 i < hits.size() &&
+                 group.hits.size() < kPerMissingKeyCandidate;
+                 ++i) {
+                const std::string text = hits[i].toString();
+                if (text.empty() || original.contains(text)) {
+                    continue;
+                }
+                if (!hitReadings
+                         .insert(stripKeySeparators(
+                             scratch_->candidateFullPinyin(i)))
+                         .second) {
+                    continue;
+                }
+                group.hits.push_back({text, hits[i].score(), prefixCount + 1,
+                                      true, false});
+            }
+            if (!group.hits.empty()) {
+                groups.push_back(std::move(group));
+            }
+            break;
+        }
+    }
     std::unordered_set<std::string> tried;
     for (std::size_t pos = startPos; pos <= keys.size(); ++pos) {
         for (char c = 'a'; c <= 'z'; ++c) {
