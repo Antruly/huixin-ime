@@ -15,10 +15,10 @@ closes: yes
 以下均在 `origin/main 92126aa`（`VERSION=0.3.39`）上复现。
 
 - `tools/learn_report.h:24` `struct Options`：现有字段 `dir / limit / pattern / suppressed / tsv / html / json`，没有来源与时间过滤。
-- `tools/learn_report.h:218` 起 `parseArgs()`：`--dir` / `--limit` / `--pattern` / `--html` 都有「空格」与「`=`」两种写法，
+- `tools/learn_report.h:236` 起 `parseArgs()`（`helpText()` 在 `:218`）：`--dir` / `--limit` / `--pattern` / `--html` 都有「空格」与「`=`」两种写法，
   缺值 / 空值的错误文案形如 `--dir 不能为空`、`--dir 缺值`；未知选项与多余位置参数都判 `ParseStatus::Error`。
 - `tools/learn_report.h:409` `select()` 只按 `pattern` 与 `limit` 过滤，四种输出都调用它：
-  `writeTable`、`writeTsv`、`writeJson`（`:496` 起两节各调一次）、`writeHtml`（`:522` 起两节各调一次）。
+  `writeTable`、`writeTsv`、`writeJson`（`:474` 起，`select()` 在 `:500-501`）、`writeHtml`（`:510` 起，`select()` 在 `:514-515`）。
   把 `--source` / `--since` 也放进 `select()`，「四种输出都生效」就自动成立。
 - `LearnedRecord` 字段：`pattern`、`target`、`w`、`nEff`、`sessions`、`source`、`first`、`last`；
   `last` 是 ISO 字符串 `YYYY-MM-DDTHH:MM:SS`（夹具：`2026-12-10T10:00:00`）。
@@ -44,7 +44,7 @@ closes: yes
 4. `tools/learn_report_probe.cpp` 在 `runListChecks()`（`:295` 附近）与 `runArgsChecks()`（`:421` 附近）补断言：
    - 夹具上 `--source select` 剩 3 条（zg/中国、hao/好、shi/是）、`--source split` 剩 1 条、不存在的来源 0 条；
    - `--since 2026-12-09` 剩 2 条（中国、这个）；`--since 2026-12-07` 剩 4 条；`--since 2026-12-11` 剩 0 条（正向表里没有 12-11）；
-   - `--source select` 与 `--since 2026-12-08` 交集剩 2 条（中国、好）；
+   - `--source select` 与 `--since 2026-12-08` 交集剩 1 条（中国；`好` 的 last 是 12-07，早于 12-08 被筛掉）；
    - `parseArgs`：空格与 `=` 两种写法都能解析；`--since 2026-12`、`--since 2026-13-01`、`--since`（缺值）、
      `--source=`（空串）四条都是 `ParseStatus::Error`；
    - 不给两个新开关时 `select()` 结果与改前条数一致（`--limit 0` 仍 5 条）；
