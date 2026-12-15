@@ -15,6 +15,7 @@ else
   exit 2
 fi
 
+./scripts/check-libime-compat.sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr "${prefix_args[@]}"
 cmake --build build --parallel "$(nproc)"
 

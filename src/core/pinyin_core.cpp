@@ -48,6 +48,13 @@ void logLine(std::source_location where, platform::LogLevel level,
     platform::appendLog(out.str(), level, where);
 }
 
+/// 22.04 的 libime 只有 candidateFullPinyin(size_t) 这一个重载，
+/// 传 SentenceResult 的版本在 CI 上编不过。调用一律走这里。
+std::string candidateFullPinyinAt(const libime::PinyinContext &context,
+                                  std::size_t index) {
+    return context.candidateFullPinyin(index);
+}
+
 /// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
 
@@ -2075,7 +2082,7 @@ bool shortKeysLearnedAt(const Corrector &corrector,
     const std::size_t origin = originIndex[index];
     if (origin < results.size()) {
         const std::string pattern =
-            stripKeySeparators(context.candidateFullPinyin(origin));
+            stripKeySeparators(candidateFullPinyinAt(context, origin));
         if (pattern.empty() || !containsAsSubsequence(pattern, decodeKeys)) {
             return false;
         }
@@ -2146,7 +2153,7 @@ bool bareInitialSplit(const libime::PinyinContext &context, std::size_t index,
         return false;
     }
     const std::vector<std::string> syllables =
-        splitPinyin(context.candidateFullPinyin(index));
+        splitPinyin(candidateFullPinyinAt(context, index));
     if (syllables.size() != 2 || syllables[0].size() < 2) {
         return false;
     }
@@ -2310,7 +2317,7 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         const auto &results = context_->candidates();
         for (std::size_t r = 0; r < results.size(); ++r) {
             const std::string full =
-                stripKeySeparators(context_->candidateFullPinyin(r));
+                stripKeySeparators(candidateFullPinyinAt(*context_, r));
             if (full.size() <= keys.size() ||
                 full.compare(0, prefix.size(), prefix) != 0) {
                 continue;
@@ -2349,7 +2356,7 @@ PinyinSession::missingKeyTargets(const std::string &keys,
                 }
                 if (!hitReadings
                          .insert(stripKeySeparators(
-                             scratch_->candidateFullPinyin(i)))
+                             candidateFullPinyinAt(*scratch_, i)))
                          .second) {
                     continue;
                 }
@@ -2649,7 +2656,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     topSpellExcess(results[0], decodeKeys) >= kSwapMinExcess;
             } else {
                 for (const auto &syllable :
-                     splitPinyin(context_->candidateFullPinyin(0))) {
+                     splitPinyin(candidateFullPinyinAt(*context_, 0))) {
                     if (syllable == "ng") {
                         swapWorth = true;
                         break;
@@ -3479,7 +3486,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
                 // 候选的整句读音：撇号只断音节，查表用归一后的串。
                 const std::string pattern = stripKeySeparators(
-                    context_->candidateFullPinyin(origin));
+                    candidateFullPinyinAt(*context_, origin));
                 if (pattern.empty()) {
                     continue;
                 }
@@ -3510,7 +3517,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             const std::string learnedHere =
                 firstOrigin < results.size()
                     ? stripKeySeparators(
-                          context_->candidateFullPinyin(firstOrigin))
+                          candidateFullPinyinAt(*context_, firstOrigin))
                     : std::string{};
             const std::vector<std::string> ownHere =
                 learnedHere.empty()
@@ -3819,7 +3826,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     const std::size_t origin = originIndex_[kColdRepairPosition];
                     if (origin < results.size()) {
                         const std::string pattern = stripKeySeparators(
-                            context_->candidateFullPinyin(origin));
+                            candidateFullPinyinAt(*context_, origin));
                         const std::vector<std::string> own =
                             pattern.empty()
                                 ? std::vector<std::string>{}
