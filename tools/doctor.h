@@ -56,6 +56,8 @@ struct Options {
     std::string dir;
     /// 无表头的制表符输出。
     bool tsv = false;
+    /// 单行 JSON 输出，不能与 --tsv 同用。
+    bool json = false;
 };
 
 enum class ParseStatus { Ok, Help, Error };
@@ -66,6 +68,7 @@ inline std::string helpText() {
            "  不改任何文件。\n"
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
+           "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
            "  -h, --help        打这份帮助\n"
            "退出码: 0 全 ok，2 用法错误，3 有 warn，4 有 fail\n";
 }
@@ -97,6 +100,8 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
         } else if (arg == "--tsv") {
             options.tsv = true;
+        } else if (arg == "--json") {
+            options.json = true;
         } else if (!arg.empty() && arg.front() == '-') {
             error = "不认识的选项: " + arg;
             return ParseStatus::Error;
@@ -104,6 +109,10 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             error = "多余的参数: " + arg;
             return ParseStatus::Error;
         }
+    }
+    if (options.json && options.tsv) {
+        error = "--json 与 --tsv 不能同时使用";
+        return ParseStatus::Error;
     }
     return ParseStatus::Ok;
 }
@@ -151,6 +160,60 @@ inline std::string join(const std::vector<std::string> &values,
         out += values[i];
     }
     return out;
+}
+
+/// JSON 字符串转义：引号、反斜杠与控制字符；其余字节（含 UTF-8）原样。
+inline std::string escapeJson(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        const auto byte = static_cast<unsigned char>(ch);
+        switch (ch) {
+            case '"':
+                out += "\\\"";
+                break;
+            case '\\':
+                out += "\\\\";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (byte < 0x20) {
+                    static const char kHex[] = "0123456789ABCDEF";
+                    out += "\\u00";
+                    out.push_back(kHex[byte >> 4]);
+                    out.push_back(kHex[byte & 0x0F]);
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+/// 单行 JSON：顶层字段固定有序，rows 每项 4 个字段固定有序。
+inline void writeJson(const std::vector<Row> &rows, std::size_t okCount,
+                      std::size_t warnCount, std::size_t failCount,
+                      Status overall, std::ostream &out) {
+    out << "{\"status\":\"" << statusName(overall) << "\",\"ok\":" << okCount
+        << ",\"warn\":" << warnCount << ",\"fail\":" << failCount
+        << ",\"rows\":[";
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) {
+            out << ',';
+        }
+        const auto &row = rows[i];
+        out << "{\"section\":\"" << escapeJson(row.section) << "\",\"item\":\""
+            << escapeJson(row.item) << "\",\"status\":\""
+            << statusName(row.status) << "\",\"value\":\""
+            << escapeJson(row.value) << "\"}";
+    }
+    out << "]}\n";
 }
 
 } // namespace detail
@@ -648,7 +711,11 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
                     "ok=" + std::to_string(okCount) +
                         " warn=" + std::to_string(warnCount) +
                         " fail=" + std::to_string(failCount)});
-    writeRows(rows, options.tsv, out);
+    if (options.json) {
+        detail::writeJson(rows, okCount, warnCount, failCount, overall, out);
+    } else {
+        writeRows(rows, options.tsv, out);
+    }
     if (failCount > 0) {
         return 4;
     }

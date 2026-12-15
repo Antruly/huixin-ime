@@ -17,6 +17,8 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -369,6 +371,495 @@ Counts countFactStatuses(const std::string &text) {
         }
     }
     return counts;
+}
+
+// ---- JSON 解析：只给探针核对字段序与转义用，不依赖外部库 ----
+
+struct JsonValue {
+    enum class Kind { String, Number, Object, Array };
+
+    Kind kind = Kind::String;
+    std::string text;
+    std::vector<std::pair<std::string, JsonValue>> members;
+    std::vector<JsonValue> elements;
+
+    const JsonValue *member(const std::string &key) const {
+        for (const auto &[name, value] : members) {
+            if (name == key) {
+                return &value;
+            }
+        }
+        return nullptr;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(const std::string &text) : text_(text) {}
+
+    bool parse(JsonValue &out) {
+        skipSpace();
+        if (!parseValue(out)) {
+            return false;
+        }
+        skipSpace();
+        return pos_ == text_.size();
+    }
+
+private:
+    static int hexValue(char ch) {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return ch - 'A' + 10;
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return ch - 'a' + 10;
+        }
+        return -1;
+    }
+
+    static void appendUtf8(std::string &out, unsigned code) {
+        if (code < 0x80) {
+            out.push_back(static_cast<char>(code));
+        } else if (code < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        }
+    }
+
+    void skipSpace() {
+        while (pos_ < text_.size()) {
+            const char ch = text_[pos_];
+            if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+                break;
+            }
+            ++pos_;
+        }
+    }
+
+    bool parseValue(JsonValue &out) {
+        if (pos_ >= text_.size()) {
+            return false;
+        }
+        const char ch = text_[pos_];
+        if (ch == '"') {
+            out.kind = JsonValue::Kind::String;
+            return parseString(out.text);
+        }
+        if (ch == '{') {
+            return parseObject(out);
+        }
+        if (ch == '[') {
+            return parseArray(out);
+        }
+        if (ch == '-' || (ch >= '0' && ch <= '9')) {
+            out.kind = JsonValue::Kind::Number;
+            return parseNumber(out.text);
+        }
+        return false;
+    }
+
+    bool parseString(std::string &out) {
+        if (pos_ >= text_.size() || text_[pos_] != '"') {
+            return false;
+        }
+        ++pos_;
+        while (pos_ < text_.size()) {
+            const char ch = text_[pos_++];
+            if (ch == '"') {
+                return true;
+            }
+            if (ch == '\\') {
+                if (pos_ >= text_.size()) {
+                    return false;
+                }
+                const char esc = text_[pos_++];
+                switch (esc) {
+                    case '"':
+                        out.push_back('"');
+                        break;
+                    case '\\':
+                        out.push_back('\\');
+                        break;
+                    case '/':
+                        out.push_back('/');
+                        break;
+                    case 'b':
+                        out.push_back('\b');
+                        break;
+                    case 'f':
+                        out.push_back('\f');
+                        break;
+                    case 'n':
+                        out.push_back('\n');
+                        break;
+                    case 'r':
+                        out.push_back('\r');
+                        break;
+                    case 't':
+                        out.push_back('\t');
+                        break;
+                    case 'u': {
+                        if (pos_ + 4 > text_.size()) {
+                            return false;
+                        }
+                        unsigned code = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const int value = hexValue(text_[pos_++]);
+                            if (value < 0) {
+                                return false;
+                            }
+                            code = code * 16 + static_cast<unsigned>(value);
+                        }
+                        appendUtf8(out, code);
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            } else {
+                if (static_cast<unsigned char>(ch) < 0x20) {
+                    return false;
+                }
+                out.push_back(ch);
+            }
+        }
+        return false;
+    }
+
+    bool parseNumber(std::string &out) {
+        const std::size_t start = pos_;
+        if (pos_ < text_.size() && text_[pos_] == '-') {
+            ++pos_;
+        }
+        while (pos_ < text_.size() && text_[pos_] >= '0' &&
+               text_[pos_] <= '9') {
+            ++pos_;
+        }
+        if (pos_ == start || (pos_ == start + 1 && text_[start] == '-')) {
+            return false;
+        }
+        out = text_.substr(start, pos_ - start);
+        return true;
+    }
+
+    bool parseObject(JsonValue &out) {
+        out.kind = JsonValue::Kind::Object;
+        ++pos_;
+        skipSpace();
+        if (pos_ < text_.size() && text_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            skipSpace();
+            if (pos_ >= text_.size() || text_[pos_] != '"') {
+                return false;
+            }
+            std::string key;
+            if (!parseString(key)) {
+                return false;
+            }
+            skipSpace();
+            if (pos_ >= text_.size() || text_[pos_] != ':') {
+                return false;
+            }
+            ++pos_;
+            skipSpace();
+            JsonValue value;
+            if (!parseValue(value)) {
+                return false;
+            }
+            out.members.emplace_back(std::move(key), std::move(value));
+            skipSpace();
+            if (pos_ >= text_.size()) {
+                return false;
+            }
+            if (text_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (text_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool parseArray(JsonValue &out) {
+        out.kind = JsonValue::Kind::Array;
+        ++pos_;
+        skipSpace();
+        if (pos_ < text_.size() && text_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            skipSpace();
+            JsonValue value;
+            if (!parseValue(value)) {
+                return false;
+            }
+            out.elements.push_back(std::move(value));
+            skipSpace();
+            if (pos_ >= text_.size()) {
+                return false;
+            }
+            if (text_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (text_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    const std::string &text_;
+    std::size_t pos_ = 0;
+};
+
+std::string joinKeys(const JsonValue &object) {
+    std::string out;
+    for (std::size_t i = 0; i < object.members.size(); ++i) {
+        if (i > 0) {
+            out += ",";
+        }
+        out += object.members[i].first;
+    }
+    return out;
+}
+
+std::string jsonString(const JsonValue *value) {
+    if (value == nullptr || value->kind != JsonValue::Kind::String) {
+        return {};
+    }
+    return value->text;
+}
+
+long long jsonNumber(const JsonValue *value) {
+    if (value == nullptr || value->kind != JsonValue::Kind::Number) {
+        return -1;
+    }
+    try {
+        return std::stoll(value->text);
+    } catch (...) {
+        return -1;
+    }
+}
+
+/// 对一份夹具同时跑 --json 与 --tsv，核对结构、计数、字段序与只读。
+void checkJsonFixture(const std::string &label,
+                      const std::filesystem::path &fixture) {
+    const auto before = snapshot(fixture);
+    const auto jsonRun = runDoctor({"--dir", fixture.string(), "--json"});
+    const auto tsvRun = runDoctor({"--dir", fixture.string(), "--tsv"});
+    const auto after = snapshot(fixture);
+    const std::string &out = jsonRun.out;
+
+    const bool endsNewline = !out.empty() && out.back() == '\n';
+    bool innerNewline = false;
+    bool rawControl = false;
+    for (std::size_t i = 0; i + (endsNewline ? 1 : 0) < out.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(out[i]);
+        if (out[i] == '\n' || out[i] == '\r') {
+            innerNewline = true;
+        }
+        if (byte < 0x20 || byte == 0x7F) {
+            rawControl = true;
+        }
+    }
+    const std::size_t newlineCount =
+        static_cast<std::size_t>(std::count(out.begin(), out.end(), '\n'));
+    check(label + " JSON 恰好一行且末尾换行",
+          endsNewline && !innerNewline && newlineCount == 1,
+          "len=" + std::to_string(out.size()) +
+              " newlines=" + std::to_string(newlineCount));
+    check(label + " JSON 无未转义控制字节", !rawControl,
+          "rawControl=" + std::to_string(rawControl ? 1 : 0));
+
+    const std::string body =
+        endsNewline ? out.substr(0, out.size() - 1) : out;
+    check(label + " JSON 首尾花括号",
+          body.size() >= 2 && body.front() == '{' && body.back() == '}',
+          "head=" + body.substr(0, 1) +
+              " tail=" + body.substr(body.empty() ? 0 : body.size() - 1));
+
+    JsonValue root;
+    JsonParser parser(out);
+    const bool parsed = parser.parse(root);
+    check(label + " JSON 可解析",
+          parsed && root.kind == JsonValue::Kind::Object, "len=" +
+              std::to_string(out.size()));
+    if (!parsed || root.kind != JsonValue::Kind::Object) {
+        return;
+    }
+
+    check(label + " JSON 顶层字段序",
+          joinKeys(root) == "status,ok,warn,fail,rows",
+          "keys=" + joinKeys(root));
+
+    const std::string statusStr = jsonString(root.member("status"));
+    const std::string expectedStatus = jsonRun.exitCode == 4   ? "fail"
+                                      : jsonRun.exitCode == 3 ? "warn"
+                                      : jsonRun.exitCode == 0 ? "ok"
+                                                              : "-";
+    check(label + " JSON status 与退出码一致",
+          (statusStr == "ok" || statusStr == "warn" ||
+           statusStr == "fail") &&
+              statusStr == expectedStatus &&
+              jsonRun.exitCode == tsvRun.exitCode,
+          "status=" + statusStr + " exit=" +
+              std::to_string(jsonRun.exitCode) + " tsvExit=" +
+              std::to_string(tsvRun.exitCode));
+
+    const Counts tsvCounts = parseCounts(tsvRun.out);
+    const long long okCount = jsonNumber(root.member("ok"));
+    const long long warnCount = jsonNumber(root.member("warn"));
+    const long long failCount = jsonNumber(root.member("fail"));
+    check(label + " JSON 三计数与 --tsv 一致",
+          okCount == tsvCounts.ok && warnCount == tsvCounts.warn &&
+              failCount == tsvCounts.fail,
+          "json=ok=" + std::to_string(okCount) + " warn=" +
+              std::to_string(warnCount) + " fail=" +
+              std::to_string(failCount) + " tsv=ok=" +
+              std::to_string(tsvCounts.ok) + " warn=" +
+              std::to_string(tsvCounts.warn) + " fail=" +
+              std::to_string(tsvCounts.fail));
+
+    const JsonValue *rows = root.member("rows");
+    const auto tsvLines = splitLines(tsvRun.out);
+    check(label + " JSON rows 条数与 --tsv 行数相等",
+          rows != nullptr && rows->kind == JsonValue::Kind::Array &&
+              rows->elements.size() == tsvLines.size(),
+          "rows=" +
+              std::to_string(rows != nullptr &&
+                                     rows->kind == JsonValue::Kind::Array
+                                 ? rows->elements.size()
+                                 : 0) +
+              " tsvLines=" + std::to_string(tsvLines.size()));
+
+    bool keysOk = true;
+    bool statusEnumOk = true;
+    bool matchesTsv = true;
+    bool hasAdvice = false;
+    bool hasConclusion = false;
+    std::string firstBadKey;
+    std::string firstBadStatus;
+    std::string firstMismatch;
+    if (rows != nullptr && rows->kind == JsonValue::Kind::Array) {
+        for (std::size_t i = 0; i < rows->elements.size(); ++i) {
+            const auto &row = rows->elements[i];
+            const std::string keys = joinKeys(row);
+            if (row.kind != JsonValue::Kind::Object ||
+                keys != "section,item,status,value") {
+                keysOk = false;
+                if (firstBadKey.empty()) {
+                    firstBadKey = "i=" + std::to_string(i) + " keys=" + keys;
+                }
+            }
+            const std::string rowStatus = jsonString(row.member("status"));
+            if (rowStatus != "ok" && rowStatus != "warn" &&
+                rowStatus != "fail") {
+                statusEnumOk = false;
+                if (firstBadStatus.empty()) {
+                    firstBadStatus =
+                        "i=" + std::to_string(i) + " status=" + rowStatus;
+                }
+            }
+            const std::string section = jsonString(row.member("section"));
+            const std::string item = jsonString(row.member("item"));
+            const std::string value = jsonString(row.member("value"));
+            if (section == "建议") {
+                hasAdvice = true;
+            }
+            if (section == "结论" && item == "总览") {
+                hasConclusion = true;
+            }
+            if (i < tsvLines.size()) {
+                const auto fields = splitTabs(tsvLines[i]);
+                if (fields.size() != 3 || fields[0] != rowStatus ||
+                    fields[1] != section + "/" + item ||
+                    fields[2] != value) {
+                    matchesTsv = false;
+                    if (firstMismatch.empty()) {
+                        firstMismatch = "i=" + std::to_string(i) + " tsv=" +
+                                        tsvLines[i];
+                    }
+                }
+            }
+        }
+    } else {
+        keysOk = false;
+    }
+    check(label + " JSON rows 每项四字段固定序", keysOk,
+          firstBadKey.empty() ? "keys=section,item,status,value"
+                              : firstBadKey);
+    check(label + " JSON rows 状态在三档枚举内", statusEnumOk,
+          firstBadStatus.empty() ? "statuses=ok|warn|fail" : firstBadStatus);
+    check(label + " JSON rows 与 --tsv 逐行一致", matchesTsv,
+          firstMismatch.empty() ? "rowsMatched=1" : firstMismatch);
+    check(label + " JSON 含建议行与结论行", hasAdvice && hasConclusion,
+          "advice=" + std::to_string(hasAdvice ? 1 : 0) + " conclusion=" +
+              std::to_string(hasConclusion ? 1 : 0));
+    check(label + " JSON 读取后夹具 SHA-256 不变", before == after,
+          "files={" + describeSnapshot(before) + "} after={" +
+              describeSnapshot(after) + "}");
+}
+
+/// 构造带引号、反斜杠、换行、制表符与控制字节的 Row，直接核对转义。
+void checkJsonEscape() {
+    using huixin::doctor::Row;
+    using huixin::doctor::Status;
+    const std::string raw =
+        "引\"号\\斜\n换\t制\x01\x1F尾";
+    const std::vector<Row> rows{{"节\"x", Status::Warn, "项\\y", raw}};
+    std::ostringstream out;
+    huixin::doctor::detail::writeJson(rows, 3, 2, 1, Status::Warn, out);
+    const std::string text = out.str();
+    const std::string expected =
+        "\"section\":\"节\\\"x\",\"item\":\"项\\\\y\","
+        "\"status\":\"warn\",\"value\":\"引\\\"号\\\\斜\\n换\\t制"
+        "\\u0001\\u001F尾\"";
+    check("JSON 转义引号反斜杠换行制表控制字节",
+          text.find(expected) != std::string::npos &&
+              text.back() == '\n' &&
+              text.find('\n') == text.size() - 1,
+          "out=" + text);
+    bool rawControl = false;
+    for (std::size_t i = 0; i + 1 < text.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(text[i]);
+        if (byte < 0x20 || byte == 0x7F) {
+            rawControl = true;
+        }
+    }
+    check("JSON 转义无原始控制字节", !rawControl,
+          "rawControl=" + std::to_string(rawControl ? 1 : 0));
+
+    JsonValue json;
+    JsonParser parser(text);
+    const bool parsed = parser.parse(json);
+    const JsonValue *rowsValue = parsed ? json.member("rows") : nullptr;
+    bool roundTrip = false;
+    if (rowsValue != nullptr && rowsValue->kind == JsonValue::Kind::Array &&
+        rowsValue->elements.size() == 1) {
+        const auto &row = rowsValue->elements.front();
+        roundTrip = jsonString(row.member("section")) == "节\"x" &&
+                    jsonString(row.member("item")) == "项\\y" &&
+                    jsonString(row.member("value")) == raw;
+    }
+    check("JSON 转义可还原", parsed && roundTrip,
+          "parsed=" + std::to_string(parsed ? 1 : 0) +
+              " roundTrip=" + std::to_string(roundTrip ? 1 : 0));
 }
 
 } // namespace
@@ -739,6 +1230,62 @@ int main() {
         check("--help 有退出码说明",
               result.out.find("退出码") != std::string::npos, "has=1");
     }
+
+    // 7b. --json 参数解析：单独认、--json --tsv 冲突、--json --help 仍走帮助。
+    {
+        using huixin::doctor::Options;
+        using huixin::doctor::ParseStatus;
+        const auto parse = [](const std::vector<std::string> &args) {
+            Options options;
+            std::string error;
+            const ParseStatus status =
+                huixin::doctor::parseArgs(args, options, error);
+            return std::make_tuple(status, options, error);
+        };
+        const auto only = parse({"--json"});
+        check("parseArgs 认 --json",
+              std::get<0>(only) == ParseStatus::Ok &&
+                  std::get<1>(only).json && !std::get<1>(only).tsv,
+              "json=" + std::to_string(std::get<1>(only).json ? 1 : 0));
+        const auto jsonThenTsv = parse({"--json", "--tsv"});
+        check("parseArgs --json --tsv 报错",
+              std::get<0>(jsonThenTsv) == ParseStatus::Error &&
+                  std::get<2>(jsonThenTsv) == "--json 与 --tsv 不能同时使用",
+              "status=" +
+                  std::to_string(std::get<0>(jsonThenTsv) ==
+                                 ParseStatus::Error) +
+                  " error=" + std::get<2>(jsonThenTsv));
+        const auto tsvThenJson = parse({"--tsv", "--json"});
+        check("parseArgs --tsv --json 报错",
+              std::get<0>(tsvThenJson) == ParseStatus::Error &&
+                  std::get<2>(tsvThenJson) == "--json 与 --tsv 不能同时使用",
+              "status=" +
+                  std::to_string(std::get<0>(tsvThenJson) ==
+                                 ParseStatus::Error) +
+                  " error=" + std::get<2>(tsvThenJson));
+        const auto withHelp = parse({"--json", "--help"});
+        check("parseArgs --json --help 走帮助",
+              std::get<0>(withHelp) == ParseStatus::Help,
+              "help=" +
+                  std::to_string(std::get<0>(withHelp) == ParseStatus::Help));
+        const auto jsonTsvRun = runDoctor({"--json", "--tsv"});
+        check("--json --tsv 退出码 2",
+              jsonTsvRun.exitCode == 2 && !jsonTsvRun.err.empty() &&
+                  jsonTsvRun.err.find("--json 与 --tsv 不能同时使用") !=
+                      std::string::npos,
+              "exit=" + std::to_string(jsonTsvRun.exitCode) + " err=" +
+                  jsonTsvRun.err.substr(0, 80));
+        const auto helpRun = runDoctor({"--help"});
+        check("--help 含 --json 一行",
+              helpRun.out.find("--json") != std::string::npos,
+              "hasJson=1");
+    }
+
+    // 7c. --json 输出：三份夹具上的单行、字段序、计数与只读。
+    checkJsonFixture("空根", empty);
+    checkJsonFixture("满夹具", full);
+    checkJsonFixture("坏行", bad);
+    checkJsonEscape();
 
     // 先把权限档夹具的读位恢复，否则 remove_all 删不掉。
     std::filesystem::permissions(permWeights, std::filesystem::perms::owner_all,
