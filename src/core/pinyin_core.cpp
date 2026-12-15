@@ -1,6 +1,7 @@
 #include "pinyin_core.h"
 
 #include "platform.h"
+#include "smartset.h"
 #include "system_data.h"
 
 #include <libime/core/languagemodel.h>
@@ -38,6 +39,10 @@
 namespace huixin {
 
 namespace {
+
+/// 简拼同键归一：候选分值 = 归一化词频 / 字母数^β。β 由实测表定，
+/// 见 docs/verification/b134.md。长词按真实字母数打折，不按汉字数。
+constexpr double kAbbrevLengthBeta = 0.3;
 
 /// 拼一条日志。where 由调用点显式传入，日志里保留 core 的源文件名与行号。
 template <typename... Args>
@@ -996,6 +1001,21 @@ std::vector<std::string> wordPinyin(std::string_view word,
         }
     }
     return out;
+}
+
+/// 词的拼音字母数：单字查字表，词查词形表，取第一条读法。
+/// 查不到读法返回 0，调用方按「无分」处理，不按汉字数估。
+std::size_t wordLetterCount(std::string_view word, const PinyinOfChar &chars,
+                            const WordIndex *index) {
+    const auto readings = wordPinyin(word, chars, index);
+    if (readings.empty()) {
+        return 0;
+    }
+    std::size_t letters = 0;
+    for (const auto &syllable : splitPinyin(readings.front())) {
+        letters += syllable.size();
+    }
+    return letters;
 }
 
 /// 候选文本能否整串吃完按键：逐字查读音，每个音节至少吃一键、键正好
@@ -2804,6 +2824,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             cache_.size() < kMaxCandidates ? kMaxCandidates - cache_.size() : 0;
         std::size_t added = 0;
         const std::size_t originBegin = cache_.size();
+        // 系统缩写解码段：缩写表命中、不是合法全拼、键长在补档窗口内且
+        // 不带分隔符。与前置、尾部补档同一口径，只动这一段。
+        const bool abbrevSegment =
+            hasSystemAbbrev(abbrevIndex_, keys_) &&
+            !Corrector::isValidPinyin(keys_) &&
+            keys_.size() >= kMinAbbrevKeys && keys_.size() <= kMaxAbbrevKeys &&
+            keys_.find(kKeySeparator) == std::string::npos;
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
             std::string text = results[i].toString();
             if (!seen.insert(text).second) {
@@ -2814,6 +2841,76 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                                        results[i].size() > 1, "", keys_, {}});
             originIndex_.push_back(i);
             ++added;
+        }
+        // 简拼同键归一：系统缩写解码段的多字候选按「词频 / 字母数^β」重排，
+        // 前面几十条来自 libime 缩写解码，是纯语言模型序，长词因此排在
+        // 短词前面（`zg` 的「中国」压住「这个」）。只动这一段、只动多字
+        // 候选：单字候选停在原索引，免得「在」「这」被顶到所有词前面。
+        // 多字候选只在它们自己原来的格子里换位，单字格一条不动。
+        if (abbrevSegment) {
+            const std::size_t begin = originBegin;
+            const std::size_t end = cache_.size();
+            std::vector<std::size_t> slots;
+            slots.reserve(end - begin);
+            for (std::size_t i = begin; i < end; ++i) {
+                if (utf8CharCount(cache_[i].text) >= 2) {
+                    slots.push_back(i);
+                }
+            }
+            std::vector<Candidate> words;
+            std::vector<std::size_t> wordOrigin;
+            words.reserve(slots.size());
+            wordOrigin.reserve(slots.size());
+            for (const std::size_t i : slots) {
+                words.push_back(std::move(cache_[i]));
+                wordOrigin.push_back(originIndex_[i]);
+            }
+            std::vector<double> value(words.size(), 0.0);
+            for (std::size_t i = 0; i < words.size(); ++i) {
+                const double frequency =
+                    ime_ ? languageModelFrequency(*ime_, words[i].text) : 0.0;
+                if (frequency <= 0.0) {
+                    continue;
+                }
+                // 字母数按读音算，不按汉字数估：先查字表 / 词形表，取不到
+                // 再用解码器给这条候选的整句读音；两路都没有算无分。
+                std::size_t letters = 0;
+                if (charPinyin_ != nullptr) {
+                    letters =
+                        wordLetterCount(words[i].text, *charPinyin_, wordIndex_);
+                }
+                if (letters == 0 && wordOrigin[i] < results.size()) {
+                    for (const auto &syllable : splitPinyin(
+                             context_->candidateFullPinyin(
+                                 results[wordOrigin[i]]))) {
+                        letters += syllable.size();
+                    }
+                }
+                if (letters == 0) {
+                    continue;
+                }
+                value[i] = frequency / std::pow(
+                    static_cast<double>(letters), kAbbrevLengthBeta);
+            }
+            // 无分候选排在有分候选之后；同分保持原次序。
+            std::vector<std::size_t> order(words.size());
+            for (std::size_t i = 0; i < order.size(); ++i) {
+                order[i] = i;
+            }
+            std::stable_sort(order.begin(), order.end(),
+                             [&value](std::size_t a, std::size_t b) {
+                                 const bool pa = value[a] > 0.0;
+                                 const bool pb = value[b] > 0.0;
+                                 if (pa != pb) {
+                                     return pa;
+                                 }
+                                 return pa && value[b] < value[a];
+                             });
+            for (std::size_t i = 0; i < slots.size(); ++i) {
+                const std::size_t from = order[i];
+                cache_[slots[i]] = std::move(words[from]);
+                originIndex_[slots[i]] = wordOrigin[from];
+            }
         }
         // 串尾漏 g：用补 g 的串再解一遍，只收首条。并入前先比句子分：
         // 低于门槛就整条不进，原串候选一条不动。能进时它的分数已高过
