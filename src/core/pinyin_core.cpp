@@ -48,6 +48,85 @@ void logLine(std::source_location where, platform::LogLevel level,
     platform::appendLog(out.str(), level, where);
 }
 
+/// 两代缓存：一代满了就整代换掉，旧一代仍可查。
+/// 单代清空时热串刚清完又来一次，等于每轮都重算；两代留一代兜底。
+template <typename Value> struct TwoGenCache {
+    static constexpr std::size_t kCap = 16384;
+    std::unordered_map<std::string, Value> current;
+    std::unordered_map<std::string, Value> previous;
+
+    /// 整体作废：两代一起清。
+    void clear() {
+        current.clear();
+        previous.clear();
+    }
+
+    const Value *find(const std::string &key) const {
+        if (const auto iter = current.find(key); iter != current.end()) {
+            return &iter->second;
+        }
+        if (const auto iter = previous.find(key); iter != previous.end()) {
+            return &iter->second;
+        }
+        return nullptr;
+    }
+
+    void insert(const std::string &key, const Value &value) {
+        if (current.size() >= kCap) {
+            previous = std::move(current);
+            current.clear();
+        }
+        current.emplace(key, value);
+    }
+};
+
+/// 进程级解码缓存：同一个串在真实输入里会反复重打（每敲一键都会把
+/// 前缀再解一遍），会话级的表按会话清空，跨会话重算一次就是几毫秒。
+/// 解码结果只取决于词库、语言模型与上屏历史：上屏会往 libime 的历史里
+/// 记词，改写随后所有整句分，所以 select() 一上屏就整表清掉，只有两次
+/// 上屏之间的重解才算复用。分表放在线程上，插件与探针各自单线程。
+struct SharedDecodeCache {
+    TwoGenCache<std::vector<DecodedSentence>> decoded;
+    TwoGenCache<std::vector<DecodedSentence>> wide;
+    /// 读音串 → 词库里有没有这个整词。只取决于词库，不随上屏变。
+    TwoGenCache<bool> words;
+};
+
+SharedDecodeCache &sharedDecodeCache(const libime::PinyinIME *ime) {
+    static thread_local std::unordered_map<const libime::PinyinIME *,
+                                           SharedDecodeCache>
+        caches;
+    return caches[ime];
+}
+
+/// 上屏会改 libime 的历史，历史进整句分，缓存里的解码结果随之作废。
+void clearSharedDecodeCaches(const libime::PinyinIME *ime) {
+    SharedDecodeCache &shared = sharedDecodeCache(ime);
+    shared.decoded.clear();
+    shared.wide.clear();
+}
+
+/// 宽解缓存键：同一个串按 n-best 深度分开。
+std::string wideCacheKey(const std::string &keys, std::size_t nbest) {
+    std::string key = keys;
+    key.push_back('\x1f');
+    key.append(std::to_string(nbest));
+    return key;
+}
+
+/// 纠错器侧的进程级缓存。切法、修键串与回捞目标只取决于键串、
+/// 原串首条分（回捞）与词库，跨会话复用不改结果。
+struct CorrectorCache {
+    TwoGenCache<std::vector<CorrectionVariant>> segments;
+    TwoGenCache<std::vector<CorrectionVariant>> variants;
+};
+
+CorrectorCache &correctorCache(const Corrector *corrector) {
+    static thread_local std::unordered_map<const Corrector *, CorrectorCache>
+        caches;
+    return caches[corrector];
+}
+
 /// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
 
@@ -1761,8 +1840,7 @@ bool PinyinSession::typeLower(std::string_view text) {
     }
     if (!context_->type(text)) {
         return false;
-    }
-    // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
+    }    // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
     if (keys_.empty()) {
         resetUnlearnGuard();
     }
@@ -1963,7 +2041,17 @@ PinyinSession::wideDecoded(const std::string &key,
     if (key.find(kKeySeparator) == std::string::npos) {
         DecodeCache &entry = decodeCacheEntry(stripKeySeparators(key));
         if (!entry.hasWide || entry.wideNBest != nbest) {
-            entry.wide = decodeWide(*ime_, key, nbest);
+            // 同一个串在别的会话里已经解过就直接拿：解码只取决于词库与
+            // 语言模型，跨会话复用不改结果。长串宽解一次几毫秒，重解
+            // 是这条路径上最贵的一段。
+            auto &shared = sharedDecodeCache(ime_.get());
+            const std::string sharedKey = wideCacheKey(key, nbest);
+            if (const auto *hit = shared.wide.find(sharedKey); hit != nullptr) {
+                entry.wide = *hit;
+            } else {
+                entry.wide = decodeWide(*ime_, key, nbest);
+                shared.wide.insert(sharedKey, entry.wide);
+            }
             entry.wideNBest = nbest;
             entry.hasWide = true;
         }
@@ -1993,16 +2081,27 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
     // 缓存键因此保留原串：只有逐字节相同的串才复用。
     DecodeCache &entry = decodeCacheEntry(keys);
     if (!entry.hasDecoded) {
-        scratch_->clear();
-        if (scratch_->type(keys)) {
-            const auto &results = scratch_->candidates();
-            entry.decoded.reserve(results.size());
-            for (std::size_t i = 0; i < results.size(); ++i) {
-                entry.decoded.push_back(
-                    {results[i].toString(), results[i].score(),
-                     std::max<std::size_t>(1, results[i].size()),
-                     hasCorrection(results[i]), results[i].size() > 1});
+        auto &shared = sharedDecodeCache(ime_.get());
+        if (const auto *hit = shared.decoded.find(keys); hit != nullptr) {
+            entry.decoded = *hit;
+        } else {
+            scratch_->clear();
+            if (scratch_->type(keys)) {
+                const auto &results = scratch_->candidates();
+                // 调用方从这条缓存里最多取 kReadingSplitCandidates 条，
+                // 再多的都用不上。长串的图解候选项常有上百条，逐条转成
+                // 字符串是这个解码里最贵的一段。
+                const std::size_t keep =
+                    std::min(results.size(), kMaxCandidates);
+                entry.decoded.reserve(keep);
+                for (std::size_t i = 0; i < keep; ++i) {
+                    entry.decoded.push_back(
+                        {results[i].toString(), results[i].score(),
+                         std::max<std::size_t>(1, results[i].size()),
+                         hasCorrection(results[i]), results[i].size() > 1});
+                }
             }
+            shared.decoded.insert(keys, entry.decoded);
         }
         entry.hasDecoded = true;
     }
@@ -2247,13 +2346,20 @@ PinyinSession::missingKeyTargets(const std::string &keys,
         }
     }
     // 整词读法要在词库里查得到整词，查不到就是逐字碎片，不收。
+    // 结果只取决于读音串，跨按键、跨会话都一样；同一个读音在一次输入里
+    // 会被反复查（每插一个字母都要过一遍），按读音缓存。
     const auto *dict = ime_ ? ime_->dict() : nullptr;
-    const auto dictHasWord = [dict](const SyllableSplit &split) {
+    TwoGenCache<bool> &dictWords = sharedDecodeCache(ime_.get()).words;
+    const auto dictHasWord = [dict, &dictWords](const SyllableSplit &split) {
         if (dict == nullptr) {
             return true;
         }
         const auto encoded =
             libime::PinyinEncoder::encodeFullPinyin(split.pinyin);
+        const std::string cacheKey(encoded.begin(), encoded.end());
+        if (const bool *hit = dictWords.find(cacheKey); hit != nullptr) {
+            return *hit;
+        }
         bool hasWord = false;
         dict->matchWords(
             encoded.data(), encoded.size(),
@@ -2261,6 +2367,7 @@ PinyinSession::missingKeyTargets(const std::string &keys,
                 hasWord = true;
                 return false;
             });
+        dictWords.insert(cacheKey, hasWord);
         return hasWord;
     };
     {
@@ -2557,7 +2664,17 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 合法串不修；只有不合法或命中敲错表才进修键。
         if (corrector_ && decodeKeys.size() <= kMaxRepairableKeys &&
             corrector_->shouldRepair(decodeKeys)) {
-            for (const auto &variant : corrector_->variants(decodeKeys)) {
+            // 修键串只取决于键串与敲错表，跨会话缓存；同一串在真实输入里
+            // 会反复重打，每键都重算这一遍是白花时间。
+            CorrectorCache &cache = correctorCache(corrector_);
+            const std::string variantKey(decodeKeys);
+            const auto *variants = cache.variants.find(variantKey);
+            if (variants == nullptr) {
+                cache.variants.insert(variantKey,
+                                      corrector_->variants(decodeKeys));
+                variants = cache.variants.find(variantKey);
+            }
+            for (const auto &variant : *variants) {
                 variants_.push_back(variant);
                 if (variants_.size() >= kMaxDecodedVariants) {
                     break;
@@ -2595,19 +2712,19 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         };
         std::vector<VariantBlock> variantCands;
         variantCands.reserve(variants_.size());
-        for (const auto &variant : variants_) {
-            std::vector<Candidate> decoded;
-            double topScore = 0.0;
-            decodeInto(variant.keys, true, ruleName(variant.rule), decoded,
-                       &topScore, true, nullptr, kPerVariantCandidates);
-            if (decoded.empty()) {
-                continue;
-            }
-            if (!hasCorrectionTop || topScore > correctionTop) {
-                correctionTop = topScore;
-                hasCorrectionTop = true;
-            }
-            variantCands.push_back({std::move(decoded), topScore});
+            for (const auto &variant : variants_) {
+                std::vector<Candidate> decoded;
+                double topScore = 0.0;
+                decodeInto(variant.keys, true, ruleName(variant.rule), decoded,
+                           &topScore, true, nullptr, kPerVariantCandidates);
+                if (decoded.empty()) {
+                    continue;
+                }
+                if (!hasCorrectionTop || topScore > correctionTop) {
+                    correctionTop = topScore;
+                    hasCorrectionTop = true;
+                }
+                variantCands.push_back({std::move(decoded), topScore});
         }
         std::stable_sort(variantCands.begin(), variantCands.end(),
                          [](const VariantBlock &a, const VariantBlock &b) {
@@ -2674,8 +2791,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
-        // 末尾补全的换位读法：挂上全局权重钩子的会话里也要跑。插件与回放
-        // 总是挂着钩子，钩子只是没数据时 `hasGlobalLookup()` 仍为真，
+        // 末尾补全的换位读法：挂上全局权重钩子的会话里也要跑。插件与回放        // 总是挂着钩子，钩子只是没数据时 `hasGlobalLookup()` 仍为真，
         // 把补全一起挡掉，真机上整段换位补读等于不存在。
         // 触发与原串门一致（不是合法全拼、且首条比按键多两个字母以上），
         // 只认「换位后严格切分不过、只差末尾半个音节」的读法。
@@ -3910,18 +4026,18 @@ void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
     // 容错切分：一种串常切出好几种音节划分。切法之间按 libime 自己的
     // 句子分比，句子分是逐词累加的负对数，音节越多越吃亏，先除以音节数。
     // 每种切法取头几条再轮转合并，免得最省的那种把名额吃光。
-    // 切法列表按串缓存：同一组候选里收集与落位两趟共用一份。
-    std::vector<CorrectionVariant> segments;
-    {
-        DecodeCache &entry = decodeCacheEntry(stripKeySeparators(decodeKeys));
-        if (!entry.hasSegments) {
-            entry.segments =
-                corrector_->segments(decodeKeys, kMaxSegmentVariants);
-            entry.hasSegments = true;
-        }
-        // 先拷出来：下面 decodeInto 会往同一张缓存里插项。
-        segments = entry.segments;
+    // 切法列表按串在进程级缓存：同一个串在不同会话、不同轮次只算一次。
+    CorrectorCache &cache = correctorCache(corrector_);
+    const std::string segmentKey(decodeKeys);
+    const std::vector<CorrectionVariant> *cachedSegments =
+        cache.segments.find(segmentKey);
+    if (cachedSegments == nullptr) {
+        cache.segments.insert(
+            segmentKey,
+            corrector_->segments(decodeKeys, kMaxSegmentVariants));
+        cachedSegments = cache.segments.find(segmentKey);
     }
+    const std::vector<CorrectionVariant> &segments = *cachedSegments;
     std::vector<std::vector<Hit>> perVariant;
     std::vector<double> perVariantTop;
     std::unordered_set<std::string> variantSeen;
@@ -4543,6 +4659,10 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     }
     if (!context_ || idx >= candidates().size()) {
         return false;
+    }
+    // 上屏会往 libime 的历史里记词，历史进整句分：进程级解码缓存整表作废。
+    if (ime_) {
+        clearSharedDecodeCaches(ime_.get());
     }
     const std::size_t origin = originIndex_[idx];
     // 学习要判断「候选数 ≥2 且不是第 1 条」，上屏前先取下来。

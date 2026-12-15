@@ -3,6 +3,7 @@
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
 //   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
+//   --slow-top N    打印按键位数分桶与最慢 N 条（默认 0 = 不打印）
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
@@ -38,12 +39,13 @@ struct Options {
     std::uint64_t repeat = 1;
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
+    std::uint64_t slowTop = 0; // 0 表示不打印。
     bool help = false;
 };
 
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS]\n";
+                 "[--gate-ms MS] [--slow-top N]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -214,6 +216,13 @@ double median(std::vector<double> values) {
     return (values[n / 2 - 1] + values[n / 2]) / 2.0;
 }
 
+/// 一次按键的耗时与当时的键入前缀，供分桶与慢样本归因。
+struct KeySample {
+    std::string prefix;
+    double ms = 0.0;
+    std::size_t position = 0; // 这条 commit 里的第几个键，从 1 起。
+};
+
 struct RoundResult {
     std::uint64_t keys = 0;
     std::uint64_t commits = 0;
@@ -223,6 +232,7 @@ struct RoundResult {
     double p99 = 0;
     double firstP50 = 0;
     double firstP95 = 0;
+    std::vector<KeySample> keySamples;
 };
 
 /// 跑一轮：每条 commit 新建会话，逐键计时。
@@ -268,7 +278,10 @@ RoundResult runRound(const std::vector<std::string> &commits,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(end -
                                                                      start)
                     .count();
-            samples.push_back(static_cast<double>(nanos) / 1e6);
+            const double ms = static_cast<double>(nanos) / 1e6;
+            samples.push_back(ms);
+            result.keySamples.push_back(
+                KeySample{keys.substr(0, i + 1), ms, i + 1});
             ++typed;
         }
         result.keys += typed;
@@ -326,6 +339,15 @@ bool parseArgs(int argc, char **argv, Options &options) {
                 options.limit == 0) {
                 return false;
             }
+        } else if (arg == "--slow-top") {
+            std::string text;
+            if (!value(text) || !parseUnsigned(text, options.slowTop)) {
+                return false;
+            }
+        } else if (arg.rfind("--slow-top=", 0) == 0) {
+            if (!parseUnsigned(arg.substr(11), options.slowTop)) {
+                return false;
+            }
         } else if (arg == "--gate-ms") {
             std::string text;
             if (!value(text) || !parseGateMs(text, options.gateMs)) {
@@ -354,6 +376,55 @@ void printRound(std::uint64_t round, std::uint64_t total,
               << "ms first_p50=" << static_cast<long long>(result.firstP50)
               << " first_p95=" << static_cast<long long>(result.firstP95)
               << " none=" << result.none << '\n';
+}
+
+/// 按键在 commit 里的位次分桶：1..8 单列，9 键及以上合并。
+void printBuckets(const std::vector<KeySample> &samples) {
+    std::vector<std::vector<double>> buckets(10);
+    for (const auto &sample : samples) {
+        const std::size_t index = sample.position >= 9 ? 9 : sample.position;
+        buckets[index].push_back(sample.ms);
+    }
+    for (std::size_t len = 1; len <= 9; ++len) {
+        std::vector<double> values = buckets[len];
+        const double p50 = percentile(values, 50);
+        const double p95 = percentile(values, 95);
+        const double p99 = percentile(values, 99);
+        std::size_t over = 0;
+        for (const double value : values) {
+            if (value > 8.0) {
+                ++over;
+            }
+        }
+        std::cout << "bucket len=";
+        if (len == 9) {
+            std::cout << "9+";
+        } else {
+            std::cout << len;
+        }
+        std::cout << " n=" << values.size() << std::fixed
+                  << std::setprecision(2) << " p50=" << p50 << " p95=" << p95
+                  << " p99=" << p99 << " over8=" << over << '\n';
+    }
+}
+
+/// 最慢的 N 次按键；同一耗时保首次出现的先序，便于对照日志顺序。
+void printSlow(const std::vector<KeySample> &samples, std::uint64_t top) {
+    std::vector<const KeySample *> ordered;
+    ordered.reserve(samples.size());
+    for (const auto &sample : samples) {
+        ordered.push_back(&sample);
+    }
+    std::stable_sort(ordered.begin(), ordered.end(),
+                     [](const KeySample *a, const KeySample *b) {
+                         return a->ms > b->ms;
+                     });
+    const std::size_t take = static_cast<std::size_t>(
+        std::min<std::uint64_t>(top, ordered.size()));
+    for (std::size_t i = 0; i < take; ++i) {
+        std::cout << "slow " << ordered[i]->prefix << ' ' << std::fixed
+                  << std::setprecision(2) << ordered[i]->ms << "ms\n";
+    }
 }
 
 } // namespace
@@ -447,5 +518,9 @@ int main(int argc, char **argv) {
               << " gate_ms=" << options.gateMs
               << " rounds_over=" << roundsOver << " gate=" << (passed ? 1 : 0)
               << '\n';
+    if (options.slowTop != 0) {
+        printBuckets(last.keySamples);
+        printSlow(last.keySamples, options.slowTop);
+    }
     return passed ? kExitOk : kExitGate;
 }
