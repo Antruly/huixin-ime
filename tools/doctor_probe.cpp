@@ -1,5 +1,6 @@
 // huixin-doctor-probe：诊断工具的离线断言。
-// 夹具只落在 build/ 下：空数据根、3 条正向 + 1 条抑制、坏行三套；
+// 夹具只落在 build/ 下：空数据根、3 条正向 + 1 条抑制、坏行、weights.tsv
+// 是目录、weights.tsv 读不了，五套；
 // 全程在同一进程里调 doctor 的 run()，不起子进程，绝不碰用户目录。
 // 只读断言用 SHA-256 对夹具目录逐文件比对，读前读后必须一致。
 // 输出每行 PASS/FAIL\t<名字>\t<细节>，末行 total=<n> pass=<n> fail=<n>。
@@ -377,15 +378,35 @@ int main() {
     const std::filesystem::path empty = base / "doctor-probe-empty";
     const std::filesystem::path full = base / "doctor-probe-full";
     const std::filesystem::path bad = base / "doctor-probe-bad";
+    const std::filesystem::path dirCase = base / "doctor-probe-dir";
+    const std::filesystem::path perm = base / "doctor-probe-perm";
     std::error_code ec;
-    for (const auto &path : {empty, full, bad}) {
+    for (const auto &path : {empty, full, bad, dirCase, perm}) {
         std::filesystem::remove_all(path, ec);
     }
     std::string reason;
     if (!createDirectories(empty, reason) ||
         !writeWeights(full, false, reason) ||
-        !writeWeights(bad, true, reason)) {
+        !writeWeights(bad, true, reason) ||
+        // weights.tsv 是目录：这里本该是文件。
+        !createDirectories(dirCase / "learning" / "weights.tsv", reason) ||
+        !writeWeights(perm, false, reason)) {
         std::fprintf(stderr, "%s\n", reason.c_str());
+        return 3;
+    }
+    // weights.tsv 读不了：0666 拿掉全部读位。夹具在当前用户下必须真读不了，
+    // 所以 root 下没有意义，直接判夹具不可用。
+    const std::filesystem::path permWeights = perm / "learning" / "weights.tsv";
+    std::filesystem::permissions(permWeights, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace, ec);
+    if (ec) {
+        std::fprintf(stderr, "打不了夹具权限 %s: %s\n", permWeights.c_str(),
+                     ec.message().c_str());
+        return 3;
+    }
+    if (::access(permWeights.c_str(), R_OK) == 0) {
+        std::fprintf(stderr, "夹具读位没生效（多半在以 root 跑）：%s\n",
+                     permWeights.c_str());
         return 3;
     }
 
@@ -467,6 +488,73 @@ int main() {
               findRow(tsv.out, "建议/学习/坏行").find("跳过") !=
                   std::string::npos,
               "row=" + findRow(tsv.out, "建议/学习/坏行"));
+    }
+
+    // 3b. 学习表故障按根因分档：目录 / 权限 / 坏行三套夹具各一句做法。
+    {
+        // weights.tsv 是目录：事实行 warn，建议说「目录」且不叫人挪走。
+        const auto dirRun = runDoctor({"--dir", dirCase.string(), "--tsv"});
+        const std::string dirFact = findRow(dirRun.out, "学习/weights.tsv");
+        const std::string dirAdvice =
+            findRow(dirRun.out, "建议/学习/weights.tsv");
+        check("目录档事实行是 warn",
+              dirFact.rfind("warn\t", 0) == 0,
+              "row=" + (dirFact.empty() ? std::string("-") : dirFact));
+        check("目录档建议含目录", dirAdvice.find("目录") != std::string::npos,
+              "row=" + (dirAdvice.empty() ? std::string("-") : dirAdvice));
+        check("目录档建议不说挪走",
+              dirAdvice.find("挪走") == std::string::npos,
+              "row=" + (dirAdvice.empty() ? std::string("-") : dirAdvice));
+        check("目录档退出码不是 fail", dirRun.exitCode != 4,
+              "exit=" + std::to_string(dirRun.exitCode));
+
+        // weights.tsv 读不了：事实行必须 warn 且说明读不了，建议只讲权限。
+        const auto permRun = runDoctor({"--dir", perm.string(), "--tsv"});
+        const std::string permFact = findRow(permRun.out, "学习/weights.tsv");
+        const std::string permAdvice =
+            findRow(permRun.out, "建议/学习/weights.tsv");
+        check("权限档事实行是 warn",
+              permFact.rfind("warn\t", 0) == 0,
+              "row=" + (permFact.empty() ? std::string("-") : permFact));
+        check("权限档事实行说读不了",
+              permFact.find("读不了") != std::string::npos,
+              "row=" + (permFact.empty() ? std::string("-") : permFact));
+        check("权限档建议含权限",
+              permAdvice.find("权限") != std::string::npos,
+              "row=" + (permAdvice.empty() ? std::string("-") : permAdvice));
+        check("权限档建议不说挪走",
+              permAdvice.find("挪走") == std::string::npos,
+              "row=" + (permAdvice.empty() ? std::string("-") : permAdvice));
+        check("权限档建议不说删掉",
+              permAdvice.find("删掉") == std::string::npos,
+              "row=" + (permAdvice.empty() ? std::string("-") : permAdvice));
+        check("权限档退出码不是 fail", permRun.exitCode != 4,
+              "exit=" + std::to_string(permRun.exitCode));
+
+        // 坏行档：现状已绿，只作防回归。
+        const auto badRun = runDoctor({"--dir", bad.string(), "--tsv"});
+        const std::string badAdvice = findRow(badRun.out, "建议/学习/坏行");
+        check("坏行档建议含坏行",
+              badAdvice.find("坏行") != std::string::npos,
+              "row=" + (badAdvice.empty() ? std::string("-") : badAdvice));
+
+        // 三档的句子两两不同（比较建议行的值列）。
+        const auto adviceValue = [](const std::string &line) {
+            const auto fields = splitTabs(line);
+            return fields.size() >= 3 ? fields[2] : std::string();
+        };
+        const std::string dirText = adviceValue(dirAdvice);
+        const std::string permText = adviceValue(permAdvice);
+        const std::string badText = adviceValue(badAdvice);
+        check("目录档与权限档建议不同",
+              !dirText.empty() && !permText.empty() && dirText != permText,
+              "dir=" + dirText + " perm=" + permText);
+        check("目录档与坏行档建议不同",
+              !dirText.empty() && !badText.empty() && dirText != badText,
+              "dir=" + dirText + " bad=" + badText);
+        check("权限档与坏行档建议不同",
+              !permText.empty() && !badText.empty() && permText != badText,
+              "perm=" + permText + " bad=" + badText);
     }
 
     // 4. --dir 指向普通文件：数据根不是目录，fail=1，退出码 4。
@@ -623,7 +711,10 @@ int main() {
               result.out.find("退出码") != std::string::npos, "has=1");
     }
 
-    for (const auto &path : {empty, full, bad}) {
+    // 先把权限档夹具的读位恢复，否则 remove_all 删不掉。
+    std::filesystem::permissions(permWeights, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    for (const auto &path : {empty, full, bad, dirCase, perm}) {
         std::filesystem::remove_all(path, ec);
     }
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
