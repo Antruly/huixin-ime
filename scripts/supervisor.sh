@@ -173,49 +173,10 @@ fi
 
 # ---- 开 PR ----
 # 正文必须能独立看懂：审查打回 PR #138 就是因为正文只有 Built target 行。
-# 验收文档里的「原始输出」整段搬进正文，命令、探针逐行结果、回放与 check-deb 都带上。
-# 任务单是 task-b7.md，验收文档是 docs/verification/b7.md：去掉 task- 前缀再拼。
-vdoc_name="${task##*/}"
-vdoc_name="${vdoc_name#task-}"
-vdoc="docs/verification/${vdoc_name%.md}.md"
+# 生成逻辑在 scripts/pr-body.sh：摘验收文档 §3 整段，续轮单退回上一轮同名文档。
 body=$(mktemp)
-{
-  echo "${closes_word} #${issue}"
-  echo
-  echo "## 改了什么"
-  echo
-  echo "$subject"
-  echo
-  echo "## 验证"
-  echo
-  echo '### 构建日志末尾'
-  echo
-  echo '```'
-  tail -8 "$build_log"
-  echo '```'
-  if [ -f "$vdoc" ]; then
-    echo
-    echo "### \`$vdoc\` 的原始输出"
-    echo
-    awk '
-      /^## 3[. ]/ { show = 1 }
-      /^## 4[. ]/ { show = 0 }
-      show {
-        # 整段嵌进「## 验证」下，标题降一级。
-        if ($0 ~ /^#+ /) print "#" $0; else print
-      }
-    ' "$vdoc"
-  else
-    echo
-    echo "缺 \`$vdoc\`：没有验收记录，交付不完整。"
-  fi
-  echo
-  echo "## 调度信息"
-  echo
-  echo "- 任务：\`$task\`，分支 \`$branch\`，commit \`$sha\`"
-  echo "- 运行日志：\`$log\`"
-  echo "- 自动提交，**审查通过前不得视为完成**"
-} >"$body"
+./scripts/pr-body.sh "$TASKFILE" "$build_log" "$issue" "$closes_word" \
+  --task "$task" --branch "$branch" --commit "$sha" --run-log "$log" >"$body"
 
 url=$(gh pr create -R "$GH_REPO_NAME" --base main --head "$branch" \
   --title "$subject" --body-file "$body" 2>/dev/null | tail -1 || true)
