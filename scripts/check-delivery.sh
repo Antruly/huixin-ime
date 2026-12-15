@@ -57,13 +57,21 @@ if [ -z "$docs_touched" ]; then
 fi
 
 # 5) 文档落地不等于证据落地。留着「（待填）」的骨架和缺文件一样贵：PR #744 就是
-#    docs 有了、四节全是占位，审查侧只能整轮判退。放在这里挡，别让骨架进 PR。
+#    docs 有了、四节全是占位，审查侧只能整轮判退。只查「待填」还不够——
+#    PR #752 用「本节要放什么：…」的写法绕过去了，五节一个字证据都没有。
+#    所以两件事都查：占位句，以及文档里到底有没有一段围栏代码块。
+placeholder_re='待填|本节要放什么|此处待补|待补原始输出'
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   [ -f "$f" ] || continue
-  n=$(grep -c '待填' "$f" || true)
+  n=$(grep -cE "$placeholder_re" "$f" || true)
   if [ "$n" -gt 0 ]; then
-    echo "验收文档还是骨架：$f 里有 $n 处「待填」，原始输出没贴。" >&2
+    echo "验收文档还是骨架：$f 里有 $n 处占位（待填 / 本节要放什么），原始输出没贴。" >&2
+    fail=1
+  fi
+  fences=$(grep -c '^```' "$f" || true)
+  if [ "$fences" -lt 2 ]; then
+    echo "验收文档没有围栏代码块：$f 里找不到一段贴出来的原始输出。" >&2
     fail=1
   fi
 done <<<"$docs_touched"
