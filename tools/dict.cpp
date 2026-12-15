@@ -33,6 +33,7 @@ void usage(std::ostream &out) {
            "  export <文件>              导出为带版本头行的文本\n"
            "  import <文件>              从导出文件合并，打印 added=/skipped=\n"
            "  --path <文件>              覆盖默认位置 <数据根>/userdict.txt\n"
+           "  --data-dir <目录>          等价于 --path <目录>/userdict.txt（--path 优先）\n"
            "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
 }
 
@@ -399,8 +400,9 @@ int main(int argc, char **argv) {
         usage(std::cout);
         return kExitOk;
     }
-    // --path 可出现在任意位置；先摘掉它和它的值。
+    // --path / --data-dir 可出现在任意位置；先摘掉它们和值。
     std::string path;
+    std::string dataDir;
     std::vector<std::string> args;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -412,12 +414,38 @@ int main(int argc, char **argv) {
             path = argv[++i];
         } else if (arg.rfind("--path=", 0) == 0) {
             path = arg.substr(7);
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            dataDir = argv[++i];
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            if (dataDir.empty()) {
+                usage(std::cerr);
+                return kExitUsage;
+            }
         } else {
             args.push_back(arg);
         }
     }
+    if (!dataDir.empty()) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(dataDir, ec);
+        const bool directory =
+            !ec && std::filesystem::is_directory(dataDir, ec);
+        if (ec || !exists || !directory) {
+            std::cerr << "数据目录不存在: " << dataDir << '\n';
+            return kExitFail;
+        }
+    }
     if (path.empty()) {
-        path = huixin::defaultUserDictPath();
+        if (!dataDir.empty()) {
+            path = (std::filesystem::path(dataDir) / "userdict.txt").string();
+        } else {
+            path = huixin::defaultUserDictPath();
+        }
     }
     if (path.empty()) {
         std::cerr << "找不到用户数据目录：给 --path\n";
