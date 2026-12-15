@@ -28,6 +28,10 @@ struct Options {
     std::size_t limit = 20;
     /// 只留该键串；空表示不过滤。
     std::string pattern;
+    /// 只留该来源；空表示不过滤。
+    std::string source;
+    /// 只留 last 不早于该日期的条目（YYYY-MM-DD）；空表示不过滤。
+    std::string since;
     /// 列抑制表而不是正向表。
     bool suppressed = false;
     /// 无表头的制表符输出。
@@ -78,6 +82,24 @@ inline bool parseLimit(const std::string &text, std::size_t &value) {
     } catch (...) {
         return false;
     }
+}
+
+/// 是否合法的 YYYY-MM-DD：第 5、8 位是 '-'，其余是数字，月 01–12、日 01–31。
+inline bool isValidDate(std::string_view text) {
+    if (text.size() != 10 || text[4] != '-' || text[7] != '-') {
+        return false;
+    }
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (i == 4 || i == 7) {
+            continue;
+        }
+        if (text[i] < '0' || text[i] > '9') {
+            return false;
+        }
+    }
+    const int month = (text[5] - '0') * 10 + (text[6] - '0');
+    const int day = (text[8] - '0') * 10 + (text[9] - '0');
+    return month >= 1 && month <= 12 && day >= 1 && day <= 31;
 }
 
 /// 终端显示宽度：ASCII 记 1，常见 CJK / 全角记 2，组合记号忽略。
@@ -221,6 +243,8 @@ inline std::string helpText() {
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
            "  --limit <N>       最多列几条，默认 20，0 表示不限\n"
            "  --pattern <键串>  只看该键串；也可直接给一个位置参数\n"
+           "  --source <名字>   只看该来源\n"
+           "  --since <YYYY-MM-DD>  只看 last 不早于该日的条目\n"
            "  --suppressed      改列抑制条目\n"
            "  --tsv             制表符输出，列序\n"
            "                    pattern target w nEff sessions source first last\n"
@@ -288,6 +312,40 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
         } else if (arg.rfind("--pattern=", 0) == 0) {
             positional = arg.substr(10);
             sawPattern = true;
+        } else if (arg == "--source") {
+            options.source = valueOf("--source");
+            if (error.empty() && options.source.empty()) {
+                error = "--source 不能为空";
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--source=", 0) == 0) {
+            options.source = arg.substr(9);
+            if (options.source.empty()) {
+                error = "--source 不能为空";
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--since") {
+            options.since = valueOf("--since");
+            if (error.empty() && options.since.empty()) {
+                error = "--since 不能为空";
+            } else if (error.empty() && !detail::isValidDate(options.since)) {
+                error = "--since 要 YYYY-MM-DD 日期: " + options.since;
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--since=", 0) == 0) {
+            options.since = arg.substr(8);
+            if (options.since.empty()) {
+                error = "--since 不能为空";
+                return ParseStatus::Error;
+            }
+            if (!detail::isValidDate(options.since)) {
+                error = "--since 要 YYYY-MM-DD 日期: " + options.since;
+                return ParseStatus::Error;
+            }
         } else if (arg == "--suppressed") {
             options.suppressed = true;
         } else if (arg == "--tsv") {
@@ -413,6 +471,14 @@ inline std::vector<LearnedRecord> select(const std::vector<LearnedRecord> &recor
     out.reserve(records.size());
     for (const auto &record : records) {
         if (!wanted.empty() && record.pattern != wanted) {
+            continue;
+        }
+        if (!options.source.empty() && record.source != options.source) {
+            continue;
+        }
+        if (!options.since.empty() &&
+            (record.last.size() < 10 ||
+             record.last.compare(0, 10, options.since) < 0)) {
             continue;
         }
         if (options.limit != 0 && out.size() >= options.limit) {
