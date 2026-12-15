@@ -131,7 +131,8 @@ public:
     /// 内存与盘上的已学数据都保留。
     bool setEnabled(bool enabled);
 
-    /// 停线程、删 weights.tsv、清内存，返回被删条数。
+    /// 停线程、删 weights.tsv 与它的 .bak、清内存，返回被删条数。
+    /// 备份一并删掉，否则下次读盘又会从备份回退回来。
     /// 只动权重文件，learning/ 目录与 typos.tsv 都不碰。
     /// 原本开着学习的话，清完重新拉起线程，从零继续。
     std::size_t clear();
@@ -159,6 +160,8 @@ public:
     /// 等后台线程把脏数据写完。
     void flush();
     /// 丢掉内存、重新读盘，模拟重启。文件缺失当空表。
+    /// 主文件打不开或整份没有合法行时改读 weights.tsv.bak，
+    /// 来源见 loadSource()。
     bool reload();
     /// 删掉单条并立即刷盘；不存在返回 false。
     bool undo(const std::string &pattern, const std::string &target);
@@ -198,6 +201,9 @@ public:
     std::size_t pruneBelow(double floor);
     /// 上次读盘时跳过的坏行数；没读过盘为 0。
     std::size_t badLineCount() const;
+    /// 上次读盘的数据来自哪里："main" 主文件，"bak" 上一代备份，
+    /// "none" 没读过盘或主/备都不可用。只读，返回静态字面量，调用方不用释放。
+    const char *loadSource() const;
     /// 权重文件的正文：正向表在前、抑制表在后，与 weights.tsv 逐字节一致，
     /// 不含 `# huixin-weights v1` 头行。导出直接用它，别另写一套序列化。
     std::string dump() const;
@@ -306,8 +312,9 @@ private:
     /// 写撤销栈；正文为空且盘上本来没有文件时不建文件。
     bool writeJournal(const std::string &text);
     bool writeFile(const std::string &text);
+    /// backup=false 时不复制上一代（撤销栈用，别让它也留一份）。
     bool writeFileAt(const std::filesystem::path &target,
-                     const std::string &text);
+                     const std::string &text, bool backup = true);
     void writeNow();
     void applyCapLocked();
     /// 每个 keys 下最多留 maxTargetsPerPattern 个目标，按权重淘汰。
@@ -356,6 +363,14 @@ private:
     /// 是否已经读过盘；运行中重新打开时不再 reload，免得覆盖内存。
     bool startedOnce_ = false;
     std::size_t badLines_ = 0;
+    /// 上次读盘用的哪份文件：'m' 主文件、'b' 备份、'\0' 没读到。
+    char loadSource_ = '\0';
+    /// 这次读盘是从 .bak 回退来的：主文件整份不可用。盘上那份坏文件不能当
+    /// 三方合并的基线，否则第一次写盘会把回退回来的条目当成「本地删过」写没。
+    /// 记下回退时主文件的原始字节，写盘前比对：盘没被外部换掉就直接写内存这份，
+    /// 换掉了就照常合并。写盘成功一次后清掉。
+    bool fellBack_ = false;
+    std::string fallbackDisk_;
     /// 上一次成功读或写的 weights.tsv 正文，不含头行，与 snapshotLocked()
     /// 同口径。写盘前拿它和盘上正文比对，判断有没有外部改动。
     std::string syncedDisk_;
