@@ -56,8 +56,8 @@ void usage(std::ostream &out) {
            "                             验配对码后把权重合并进数据根\n"
            "  unbundle <导出文件> --code <6位> [--data-dir <根>]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表\n"
-           "  diff <导出文件> --code <6位> [--data-dir <根>]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘\n"
+           "  diff <导出文件> --code <6位> [--data-dir <根>] [--list]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -909,7 +909,8 @@ void loadLocalWeightTables(const std::string &root, LocalWeightTable &entries,
 
 /// 只读统计一段条目会新增多少行：与目标文件已有整行及段内前行去重。
 int countSegmentAdded(const std::string &path, std::string_view segment,
-                      std::size_t &added, std::ostream &err) {
+                      std::size_t &added, std::ostream &err,
+                      std::vector<std::string> *outLines = nullptr) {
     added = 0;
     std::string existing;
     std::string reason;
@@ -931,13 +932,16 @@ int countSegmentAdded(const std::string &path, std::string_view segment,
             continue;
         }
         ++added;
+        if (outLines != nullptr) {
+            outLines->push_back(line);
+        }
     }
     return kExitOk;
 }
 
 int runDiff(const std::string &file, const std::string &code,
-            const std::string &dataDir, bool hasDataDir, std::ostream &out,
-            std::ostream &err) {
+            const std::string &dataDir, bool hasDataDir, bool list,
+            std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -982,6 +986,7 @@ int runDiff(const std::string &file, const std::string &code,
     std::size_t weightsChanged = 0;
     std::size_t weightsSame = 0;
     std::size_t weightsBad = 0;
+    std::vector<std::string> weightLines;
     for (const auto &line : splitLines(weightsBody)) {
         if (line.empty() || line.front() == '#') {
             continue;
@@ -1001,28 +1006,46 @@ int runDiff(const std::string &file, const std::string &code,
         const auto iter = table.find(row.pattern + "\t" + row.target);
         if (iter == table.end()) {
             ++weightsAdded;
+            if (list) {
+                char wbuf[32];
+                std::snprintf(wbuf, sizeof(wbuf), "%.4f", row.w);
+                weightLines.push_back("+weight " + row.pattern + " -> " +
+                                      row.target + " w=" + wbuf + " " +
+                                      row.source);
+            }
             continue;
         }
         const LocalWeightRow &local = iter->second;
         if (row.w > local.w || row.nEff > local.nEff ||
             row.sessions > local.sessions || row.picks > local.picks) {
             ++weightsChanged;
+            if (list) {
+                char wbuf[32];
+                std::snprintf(wbuf, sizeof(wbuf), "%.4f", row.w);
+                weightLines.push_back("~weight " + row.pattern + " -> " +
+                                      row.target + " w=" + wbuf + " " +
+                                      row.source);
+            }
         } else {
             ++weightsSame;
         }
     }
     std::size_t userdictAdded = 0;
     std::size_t typosAdded = 0;
+    std::vector<std::string> userdictLines;
+    std::vector<std::string> typosLines;
     if (bundle) {
         if (countSegmentAdded(
                 (std::filesystem::path(root) / "userdict.txt").string(),
-                sections.userdict, userdictAdded, err) != kExitOk) {
+                sections.userdict, userdictAdded, err,
+                list ? &userdictLines : nullptr) != kExitOk) {
             return kExitFail;
         }
         if (countSegmentAdded(
                 (std::filesystem::path(root) / "learning" / "typos.tsv")
                     .string(),
-                sections.typos, typosAdded, err) != kExitOk) {
+                sections.typos, typosAdded, err,
+                list ? &typosLines : nullptr) != kExitOk) {
             return kExitFail;
         }
     }
@@ -1031,6 +1054,17 @@ int runDiff(const std::string &file, const std::string &code,
         << " weights_same=" << weightsSame << " weights_bad=" << weightsBad
         << " userdict_added=" << userdictAdded
         << " typos_added=" << typosAdded << '\n';
+    if (list) {
+        for (const auto &line : weightLines) {
+            out << line << '\n';
+        }
+        for (const auto &line : userdictLines) {
+            out << "+userdict " << line << '\n';
+        }
+        for (const auto &line : typosLines) {
+            out << "+typos " << line << '\n';
+        }
+    }
     return kExitOk;
 }
 
@@ -1445,7 +1479,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc =
-            runDiff(diffPackFile, diffCode, diffRoot, true, out, err);
+            runDiff(diffPackFile, diffCode, diffRoot, true, false, out, err);
         const auto after = snapshotRoot(diffRoot);
         std::error_code existsEc;
         const bool rootExists = std::filesystem::exists(diffRoot, existsEc);
@@ -1478,7 +1512,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc =
-            runDiff(diffPackFile, wrongCode, dataRoot, true, out, err);
+            runDiff(diffPackFile, wrongCode, dataRoot, true, false, out, err);
         const auto after = snapshotRoot(dataRoot);
         harness.check("diff 错码退 3 且零写入",
                       rc == kExitMismatch && out.str().empty() &&
@@ -1493,7 +1527,7 @@ int selftest() {
         std::ostringstream existingOut;
         std::ostringstream existingErr;
         const int existingRc = runDiff(bundleFile, bundleCode, dataRoot, true,
-                                       existingOut, existingErr);
+                                       false, existingOut, existingErr);
         const std::string existingExpected =
             "weights_added=0 weights_changed=0 weights_same=2 weights_bad=0 "
             "userdict_added=0 typos_added=0\n";
@@ -1502,7 +1536,7 @@ int selftest() {
         std::ostringstream freshOut;
         std::ostringstream freshErr;
         const int freshRc = runDiff(bundleFile, bundleCode, diffBundleRoot,
-                                    true, freshOut, freshErr);
+                                    true, false, freshOut, freshErr);
         const auto after = snapshotRoot(diffBundleRoot);
         std::error_code existsEc;
         const bool rootExists =
@@ -1522,6 +1556,139 @@ int selftest() {
                           " freshRc=" + std::to_string(freshRc) +
                           " fresh=" + freshOut.str() + " freshErr=" +
                           freshErr.str());
+    }
+
+    // 15. diff --list 明细与计数一致
+    {
+        const std::string diffPackFile = work + "/diff-pack.txt";
+        const std::string diffRoot = work + "/diff-root";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        runCode(diffPackFile, codeOut, codeErr);
+        const std::string codeLine = codeOut.str();
+        const std::string diffCode =
+            codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
+        const auto before = snapshotRoot(diffRoot);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        std::ostringstream listOut;
+        std::ostringstream listErr;
+        const int plainRc =
+            runDiff(diffPackFile, diffCode, diffRoot, true, false, plainOut,
+                    plainErr);
+        const int listRc = runDiff(diffPackFile, diffCode, diffRoot, true,
+                                   true, listOut, listErr);
+        const auto after = snapshotRoot(diffRoot);
+        std::error_code existsEc;
+        const bool rootExists = std::filesystem::exists(diffRoot, existsEc);
+        const std::string plain = plainOut.str();
+        const std::string listed = listOut.str();
+        std::size_t added = 0;
+        const auto addedPos = plain.find("weights_added=");
+        if (addedPos != std::string::npos) {
+            added = std::stoull(plain.substr(addedPos + 14));
+        }
+        std::size_t weightLineCount = 0;
+        for (const auto &line : splitLines(listed)) {
+            if (line.rfind("+weight ", 0) == 0) {
+                ++weightLineCount;
+            }
+        }
+        harness.check(
+            "diff --list 明细与计数一致",
+            plainRc == kExitOk && plainErr.str().empty() &&
+                listRc == kExitOk && listErr.str().empty() &&
+                listed.rfind(plain, 0) == 0 &&
+                listed.find("+weight nihao -> 你好 w=0.3000 select\n") !=
+                    std::string::npos &&
+                listed.find("+weight shijie -> 世界 w=0.2000 select\n") !=
+                    std::string::npos &&
+                added > 0 && weightLineCount == added && before == after &&
+                !rootExists,
+            "plainRc=" + std::to_string(plainRc) + " plain=" + plain +
+                " listRc=" + std::to_string(listRc) + " list=" + listed +
+                " plainErr=" + plainErr.str() + " listErr=" + listErr.str());
+    }
+
+    // 16. diff --list 错码无输出
+    {
+        const std::string diffPackFile = work + "/diff-pack.txt";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        runCode(diffPackFile, codeOut, codeErr);
+        const std::string codeLine = codeOut.str();
+        const std::string rightCode =
+            codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
+        const std::string wrongCode =
+            rightCode == "000000" ? "000001" : "000000";
+        const auto before = snapshotRoot(dataRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runDiff(diffPackFile, wrongCode, dataRoot, true, true,
+                               out, err);
+        const auto after = snapshotRoot(dataRoot);
+        harness.check("diff --list 错码无输出",
+                      rc == kExitMismatch && out.str().empty() &&
+                          err.str().find("配对码不匹配") != std::string::npos &&
+                          before == after,
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str());
+    }
+
+    // 17. diff --list bundle 两段明细
+    {
+        const std::string diffBundleRoot = work + "/diff-bundle-root";
+        const auto freshBefore = snapshotRoot(diffBundleRoot);
+        std::ostringstream freshOut;
+        std::ostringstream freshErr;
+        const int freshRc = runDiff(bundleFile, bundleCode, diffBundleRoot,
+                                    true, true, freshOut, freshErr);
+        const auto freshAfter = snapshotRoot(diffBundleRoot);
+        const std::string fresh = freshOut.str();
+        std::size_t weightLines = 0;
+        std::size_t userdictLines = 0;
+        std::size_t typosLines = 0;
+        for (const auto &line : splitLines(fresh)) {
+            if (line.rfind("+weight ", 0) == 0) {
+                ++weightLines;
+            } else if (line.rfind("+userdict ", 0) == 0) {
+                ++userdictLines;
+            } else if (line.rfind("+typos ", 0) == 0) {
+                ++typosLines;
+            }
+        }
+        const bool freshOk =
+            freshRc == kExitOk && freshErr.str().empty() &&
+            fresh.rfind("weights_added=2 ", 0) == 0 && weightLines == 2 &&
+            userdictLines == 1 && typosLines == 1 &&
+            fresh.find("+userdict 会心\thuixin\n") != std::string::npos &&
+            fresh.find("+typos huixn\t会心\n") != std::string::npos &&
+            freshBefore == freshAfter;
+        const auto existingBefore = snapshotRoot(dataRoot);
+        std::ostringstream existingOut;
+        std::ostringstream existingErr;
+        const int existingRc = runDiff(bundleFile, bundleCode, dataRoot, true,
+                                       true, existingOut, existingErr);
+        const auto existingAfter = snapshotRoot(dataRoot);
+        const std::string existing = existingOut.str();
+        const auto existingLines = splitLines(existing);
+        bool anyPlus = false;
+        for (const auto &line : existingLines) {
+            if (!line.empty() && line.front() == '+') {
+                anyPlus = true;
+            }
+        }
+        const bool existingOk =
+            existingRc == kExitOk && existingErr.str().empty() &&
+            existingLines.size() == 1 && !anyPlus &&
+            existingBefore == existingAfter;
+        harness.check(
+            "diff --list bundle 两段明细", freshOk && existingOk,
+            "freshRc=" + std::to_string(freshRc) + " fresh=" + fresh +
+                " freshErr=" + freshErr.str() +
+                " existingRc=" + std::to_string(existingRc) +
+                " existing=" + existing +
+                " existingErr=" + existingErr.str());
     }
 
     std::filesystem::remove_all(work, ec);
@@ -1726,6 +1893,7 @@ int main(int argc, char **argv) {
         std::string code;
         bool haveDataDir = false;
         std::string dataDir;
+        bool list = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -1748,6 +1916,8 @@ int main(int argc, char **argv) {
             } else if (arg.rfind("--data-dir=", 0) == 0) {
                 dataDir = arg.substr(11);
                 haveDataDir = true;
+            } else if (arg == "--list") {
+                list = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -1763,7 +1933,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runDiff(file, code, dataDir, haveDataDir, std::cout, std::cerr);
+        return runDiff(file, code, dataDir, haveDataDir, list, std::cout,
+                       std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
