@@ -66,6 +66,7 @@ git push origin v0.1.1
 ```
 huixin-ime_0.1.1_amd64_ubuntu-22.04.deb
 huixin-ime_0.1.1_amd64_ubuntu-24.04.deb
+huixin-ime_0.1.1_amd64_ubuntu-26.04.deb
 SHA256SUMS
 ```
 
@@ -73,7 +74,7 @@ SHA256SUMS
 
 | 版本线 | 产物 | 支持范围 |
 |---|---|---|
-| `0.x` | 仅 `.deb`（amd64） | Ubuntu 22.04+（22.04 / 24.04 双构建验证） |
+| `0.x` | 仅 `.deb`（amd64） | Ubuntu 22.04+（22.04 / 24.04 / 26.04 三构建验证） |
 | `1.x` | 全 Linux 安装包 | 再评估 AppImage / Flatpak / 各发行版仓库 |
 
 `0.x` 不出的东西：AppImage、Flatpak、Snap、arm64、源码 tarball。别提前做。

@@ -67,11 +67,11 @@ git tag -a v0.1.2 -m "v0.1.2: M2 完成（日志与回放器）"
 git push origin v0.1.2
 ```
 
-tag 触发 Release 工作流：22.04 / 24.04 各出一个 deb + SHA256SUMS，0.x 自动标 pre-release。
+tag 触发 Release 工作流：22.04 / 24.04 / 26.04 各出一个 deb + SHA256SUMS，0.x 自动标 pre-release。
 
 ## 5. 发完
 
-- [ ] Release 页面三个资产都在（两个 deb + 校验和）
+- [ ] Release 页面四个资产都在（三个 deb + 校验和，共四个资产）
 - [ ] 下载回来 `sha256sum -c` 通过
 - [ ] `docs/DEVELOPMENT-PROCESS.md` 的队列表更新到下一阶段
 - [ ] 下一阶段 issue 建好后再往 `.cc/queue.txt` 加任务
