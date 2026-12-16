@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# 用户态 CLI 统一冒烟：逐个跑八个工具的 --version 与 --selftest。
+# 用法：scripts/check-cli-selftest.sh [构建目录]
+# 退出码：0 全过，1 有 FAIL，2 用法错误。
+
+usage() {
+    echo "用法: scripts/check-cli-selftest.sh [构建目录]"
+    echo "  依次运行八个用户态 CLI 的 --version 与 --selftest。"
+    echo "  构建目录缺省为 build（相对仓库根）。"
+}
+
+cd "$(dirname "$0")/.." || exit 2
+
+case "${1:-}" in
+    -h|--help)
+        if [ "$#" -ne 1 ]; then
+            usage >&2
+            exit 2
+        fi
+        usage
+        exit 0
+        ;;
+esac
+
+if [ "$#" -gt 1 ]; then
+    usage >&2
+    exit 2
+fi
+
+build_dir=${1:-build}
+version=$(tr -d '[:space:]' < VERSION)
+
+tmp=$(mktemp -d)
+cleanup() {
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+export XDG_DATA_HOME="$tmp/data"
+export XDG_CONFIG_HOME="$tmp/config"
+mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+
+out_file="$tmp/out.txt"
+err_file="$tmp/err.txt"
+
+total=0
+pass=0
+fail=0
+
+record_pass() {
+    total=$((total + 1))
+    pass=$((pass + 1))
+    echo "PASS $1"
+}
+
+record_fail() {
+    total=$((total + 1))
+    fail=$((fail + 1))
+    echo "FAIL $1 ($2)"
+}
+
+tools=(
+    huixin-settings
+    huixin-theme
+    huixin-dict
+    huixin-import
+    huixin-learn-report
+    huixin-doctor
+    huixin-replay
+    huixin-probe
+)
+
+for tool in "${tools[@]}"; do
+    bin="$build_dir/$tool"
+
+    if [ ! -e "$bin" ]; then
+        record_fail "$tool --version" "缺少二进制"
+        record_fail "$tool --selftest" "缺少二进制"
+        continue
+    fi
+    if [ ! -x "$bin" ]; then
+        record_fail "$tool --version" "不可执行"
+        record_fail "$tool --selftest" "不可执行"
+        continue
+    fi
+
+    # --version：rc=0，stdout 恰为 "<工具名> <VERSION>" 一行。
+    "$bin" --version > "$out_file" 2> "$err_file"
+    rc=$?
+    got=$(cat "$out_file")
+    expected="$tool $version"
+    if [ "$rc" -ne 0 ]; then
+        record_fail "$tool --version" "rc=$rc"
+    elif [ "$got" != "$expected" ]; then
+        record_fail "$tool --version" "输出不符: ${got:-<空>}"
+    elif [ "$(wc -l < "$out_file")" -gt 1 ]; then
+        record_fail "$tool --version" "输出不是一行"
+    else
+        record_pass "$tool --version ($got)"
+    fi
+
+    # --selftest：rc=0，末个非空行是自洽的汇总行。
+    "$bin" --selftest > "$out_file" 2> "$err_file"
+    rc=$?
+    last=$(awk 'NF { line = $0 } END { print line }' "$out_file")
+    if [ "$rc" -ne 0 ]; then
+        record_fail "$tool --selftest" "rc=$rc"
+    elif [[ ! "$last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]]; then
+        record_fail "$tool --selftest" "汇总行不符: ${last:-<空>}"
+    else
+        t=${BASH_REMATCH[1]}
+        p=${BASH_REMATCH[2]}
+        if [ "$t" -lt 1 ]; then
+            record_fail "$tool --selftest" "total=$t 小于 1"
+        elif [ "$t" -ne "$p" ]; then
+            record_fail "$tool --selftest" "total=$t 与 pass=$p 不一致"
+        else
+            record_pass "$tool --selftest ($last)"
+        fi
+    fi
+done
+
+echo "total=$total pass=$pass fail=$fail"
+
+if [ "$fail" -ne 0 ]; then
+    exit 1
+fi
+exit 0
