@@ -1,0 +1,601 @@
+// huixin-sync：学习权重导出文件的配对码与校验拉取。
+// code <导出文件> 算整份文件原始字节的 SHA-256 与 6 位配对码；
+// pull <导出文件> --code <6位> [--data-dir <根>] 验码后才导入。
+// 不建 socket、不调网络接口。
+// 退出码：0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配。
+
+#include "core/global_learner.h"
+#include "core/platform.h"
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+namespace {
+
+constexpr int kExitOk = 0;
+constexpr int kExitFail = 1;
+constexpr int kExitUsage = 2;
+constexpr int kExitMismatch = 3;
+
+/// 学习权重导出文件的头行，与 huixin-settings learn export 一致。
+constexpr const char *kWeightsHeader = "# huixin-weights v1";
+
+void usage(std::ostream &out) {
+    out << "用法: huixin-sync <子命令> [参数]\n"
+           "  --version                  打版本号\n"
+           "  --selftest                 在临时目录里跑内置自检\n"
+           "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
+           "  pull <导出文件> --code <6位> [--data-dir <根>]\n"
+           "                             验配对码后把权重合并进数据根\n"
+           "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
+           "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
+}
+
+// ---- SHA-256：只依赖标准库，不 shell 出去调外部命令 ----
+
+class Sha256 {
+public:
+    Sha256() { reset(); }
+
+    void reset() {
+        state_[0] = 0x6a09e667;
+        state_[1] = 0xbb67ae85;
+        state_[2] = 0x3c6ef372;
+        state_[3] = 0xa54ff53a;
+        state_[4] = 0x510e527f;
+        state_[5] = 0x9b05688c;
+        state_[6] = 0x1f83d9ab;
+        state_[7] = 0x5be0cd19;
+        buffered_ = 0;
+        length_ = 0;
+    }
+
+    void update(const std::string &text) {
+        for (const char ch : text) {
+            buffer_[buffered_++] = static_cast<std::uint8_t>(ch);
+            if (buffered_ == 64) {
+                compress();
+                buffered_ = 0;
+            }
+        }
+        length_ += text.size();
+    }
+
+    std::string hex() {
+        const std::uint64_t bits = length_ * 8;
+        buffer_[buffered_++] = 0x80;
+        if (buffered_ > 56) {
+            while (buffered_ < 64) {
+                buffer_[buffered_++] = 0;
+            }
+            compress();
+            buffered_ = 0;
+        }
+        while (buffered_ < 56) {
+            buffer_[buffered_++] = 0;
+        }
+        for (int i = 7; i >= 0; --i) {
+            buffer_[buffered_++] = static_cast<std::uint8_t>(bits >> (i * 8));
+        }
+        compress();
+        char out[65];
+        for (int i = 0; i < 8; ++i) {
+            std::snprintf(out + i * 8, 9, "%08x", state_[i]);
+        }
+        return out;
+    }
+
+private:
+    static std::uint32_t rotr(std::uint32_t value, int bits) {
+        return (value >> bits) | (value << (32 - bits));
+    }
+
+    void compress() {
+        static const std::uint32_t k[64] = {
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b,
+            0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01,
+            0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7,
+            0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+            0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152,
+            0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147,
+            0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+            0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08,
+            0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f,
+            0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+            0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+        std::uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<std::uint32_t>(buffer_[i * 4]) << 24) |
+                   (static_cast<std::uint32_t>(buffer_[i * 4 + 1]) << 16) |
+                   (static_cast<std::uint32_t>(buffer_[i * 4 + 2]) << 8) |
+                   static_cast<std::uint32_t>(buffer_[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            const std::uint32_t s0 =
+                rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const std::uint32_t s1 =
+                rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        std::uint32_t a = state_[0];
+        std::uint32_t b = state_[1];
+        std::uint32_t c = state_[2];
+        std::uint32_t d = state_[3];
+        std::uint32_t e = state_[4];
+        std::uint32_t f = state_[5];
+        std::uint32_t g = state_[6];
+        std::uint32_t h = state_[7];
+        for (int i = 0; i < 64; ++i) {
+            const std::uint32_t s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const std::uint32_t ch = (e & f) ^ (~e & g);
+            const std::uint32_t temp1 = h + s1 + ch + k[i] + w[i];
+            const std::uint32_t s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            const std::uint32_t temp2 = s0 + maj;
+            h = g;
+            g = f;
+            f = e;
+            e = d + temp1;
+            d = c;
+            c = b;
+            b = a;
+            a = temp1 + temp2;
+        }
+        state_[0] += a;
+        state_[1] += b;
+        state_[2] += c;
+        state_[3] += d;
+        state_[4] += e;
+        state_[5] += f;
+        state_[6] += g;
+        state_[7] += h;
+    }
+
+    std::uint32_t state_[8];
+    std::uint8_t buffer_[64];
+    std::size_t buffered_ = 0;
+    std::uint64_t length_ = 0;
+};
+
+enum class LoadStatus { Ok, IoError, BadHeader };
+
+/// 整份读入原始字节，再按 learnImport 同口径校验头行（去 BOM、容忍行尾 \r）。
+/// raw 保持原始字节不动；body 是头行之后的内容。
+LoadStatus loadExport(const std::string &file, std::string &raw,
+                      std::string &body, std::string &reason) {
+    std::error_code existsEc;
+    if (!std::filesystem::exists(file, existsEc)) {
+        reason = "文件不存在: " + file;
+        return LoadStatus::IoError;
+    }
+    std::ifstream input(file, std::ios::in | std::ios::binary);
+    if (!input) {
+        reason = "读不了: " + file;
+        return LoadStatus::IoError;
+    }
+    raw.assign((std::istreambuf_iterator<char>(input)),
+               std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        reason = "读不了: " + file;
+        return LoadStatus::IoError;
+    }
+    std::string_view text = raw;
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
+        text.remove_prefix(3);
+    }
+    const auto newline = text.find('\n');
+    std::string_view header =
+        newline == std::string_view::npos ? text : text.substr(0, newline);
+    if (!header.empty() && header.back() == '\r') {
+        header.remove_suffix(1);
+    }
+    if (header != kWeightsHeader) {
+        reason = std::string("头行不是 ") + kWeightsHeader + ": " + file;
+        return LoadStatus::BadHeader;
+    }
+    const auto bodyStart = newline == std::string_view::npos ? text.size()
+                                                             : newline + 1;
+    body.assign(text.substr(bodyStart));
+    return LoadStatus::Ok;
+}
+
+struct PackageDigest {
+    std::string sha256;
+    std::string code;
+};
+
+/// 配对码与 code 子命令共用的唯一算法：整份原始字节的 SHA-256，
+/// 前 4 字节大端 uint32 对 1000000 取模，左补 0 成 6 位。
+PackageDigest digestOf(const std::string &raw) {
+    Sha256 hash;
+    hash.update(raw);
+    PackageDigest result;
+    result.sha256 = hash.hex();
+    std::uint32_t head = 0;
+    for (int i = 0; i < 8; ++i) {
+        const char ch = result.sha256[i];
+        const std::uint32_t nibble = (ch >= '0' && ch <= '9')
+                                         ? static_cast<std::uint32_t>(ch - '0')
+                                         : static_cast<std::uint32_t>(ch - 'a' + 10);
+        head = (head << 4) | nibble;
+    }
+    char buffer[8];
+    std::snprintf(buffer, sizeof(buffer), "%06u", head % 1000000u);
+    result.code = buffer;
+    return result;
+}
+
+bool isSixDigits(std::string_view text) {
+    if (text.size() != 6) {
+        return false;
+    }
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+int runCode(const std::string &file, std::ostream &out, std::ostream &err) {
+    std::string raw;
+    std::string body;
+    std::string reason;
+    switch (loadExport(file, raw, body, reason)) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    out << "code=" << digest.code << " sha256=" << digest.sha256
+        << " bytes=" << raw.size() << '\n';
+    return kExitOk;
+}
+
+int runPull(const std::string &file, const std::string &code,
+            const std::string &dataDir, bool hasDataDir, std::ostream &out,
+            std::ostream &err) {
+    if (!isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    std::string raw;
+    std::string body;
+    std::string reason;
+    switch (loadExport(file, raw, body, reason)) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (digest.code != code) {
+        err << "配对码不匹配\n";
+        return kExitMismatch;
+    }
+    const std::string root = hasDataDir ? dataDir : huixin::platform::dataDir();
+    if (root.empty()) {
+        err << "找不到数据目录：给 --data-dir\n";
+        return kExitFail;
+    }
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const auto stats = learner.load(body);
+    out << "added=" << stats.added << " merged=" << stats.merged
+        << " bad=" << stats.bad << '\n';
+    return kExitOk;
+}
+
+// ---- 自检 ----
+
+struct Harness {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+
+    void check(const std::string &name, bool ok,
+               const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            ++pass;
+            std::cout << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        std::cout << "FAIL\t" << name;
+        if (!detail.empty()) {
+            std::cout << '\t' << detail;
+        }
+        std::cout << '\n';
+    }
+};
+
+std::string readAll(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+bool writeAll(const std::string &path, const std::string &content) {
+    const std::filesystem::path target(path);
+    std::error_code ec;
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) {
+            return false;
+        }
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        return false;
+    }
+    out << content;
+    return out.good();
+}
+
+std::map<std::string, std::string> snapshotRoot(const std::string &root) {
+    std::map<std::string, std::string> files;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root, ec) || ec) {
+        return files;
+    }
+    for (const auto &entry :
+         std::filesystem::recursive_directory_iterator(root, ec)) {
+        if (ec) {
+            break;
+        }
+        if (!entry.is_regular_file(ec) || ec) {
+            continue;
+        }
+        const auto rel = std::filesystem::relative(entry.path(), root, ec);
+        if (ec) {
+            continue;
+        }
+        files[rel.generic_string()] = readAll(entry.path().string());
+    }
+    return files;
+}
+
+int selftest() {
+    std::error_code ec;
+    const auto tempBase = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        std::cerr << "拿不到临时目录\n";
+        return kExitFail;
+    }
+    std::string tmpl = (tempBase / "huixin-sync-selftest-XXXXXX").string();
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        std::cerr << "建不了临时目录: " << std::strerror(errno) << '\n';
+        return kExitFail;
+    }
+    const std::string work(buffer.data());
+    const std::string exportFile = work + "/weights-export.txt";
+    const std::string badFile = work + "/weights-bad.txt";
+    const std::string dataRoot = work + "/data-root";
+    const std::string fixtureBody =
+        "nihao\t你好\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+        "2026-01-02T00:00:00\tselect\t0\n"
+        "shijie\t世界\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+        "2026-01-02T00:00:00\tselect\t0\n"
+        "broken-line\n";
+    const bool fixturesOk =
+        writeAll(exportFile, std::string(kWeightsHeader) + "\n" + fixtureBody) &&
+        writeAll(badFile, std::string("# huixin-userdict v1\n") + fixtureBody);
+    if (!fixturesOk) {
+        std::cerr << "夹具写不进: " << work << '\n';
+        std::filesystem::remove_all(work, ec);
+        return kExitFail;
+    }
+
+    Harness harness;
+
+    // 1. SHA-256 已知向量
+    {
+        Sha256 empty;
+        empty.update("");
+        Sha256 abc;
+        abc.update("abc");
+        const std::string emptyHex = empty.hex();
+        const std::string abcHex = abc.hex();
+        const bool ok =
+            emptyHex ==
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
+            abcHex ==
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        harness.check("SHA-256 已知向量", ok, emptyHex + " " + abcHex);
+    }
+
+    // 2. 同一文件两次 code 输出相同，code= 后恰 6 位数字
+    std::ostringstream firstOut;
+    std::ostringstream firstErr;
+    std::ostringstream secondOut;
+    std::ostringstream secondErr;
+    const int codeRc1 = runCode(exportFile, firstOut, firstErr);
+    const int codeRc2 = runCode(exportFile, secondOut, secondErr);
+    const std::string codeLine = firstOut.str();
+    const bool codeShape = codeLine.rfind("code=", 0) == 0 &&
+                           codeLine.size() > 11 &&
+                           isSixDigits(std::string_view(codeLine).substr(5, 6)) &&
+                           codeLine[11] == ' ';
+    const std::string pairingCode =
+        codeShape ? codeLine.substr(5, 6) : std::string("000000");
+    {
+        harness.check("code 两次一致",
+                      codeRc1 == kExitOk && codeRc2 == kExitOk &&
+                          firstErr.str().empty() && secondErr.str().empty() &&
+                          codeLine == secondOut.str() && codeShape,
+                      codeLine + secondOut.str());
+    }
+
+    // 3. 错码 pull 退 3，目标根下 learning/ 不存在
+    {
+        const std::string wrongCode =
+            pairingCode == "000000" ? "000001" : "000000";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPull(exportFile, wrongCode, dataRoot, true, out, err);
+        std::error_code existsEc;
+        const bool learningExists = std::filesystem::exists(
+            std::filesystem::path(dataRoot) / "learning", existsEc);
+        harness.check("错码 pull 零写入",
+                      rc == kExitMismatch && out.str().empty() &&
+                          err.str().find("配对码不匹配") != std::string::npos &&
+                          !learningExists,
+                      "rc=" + std::to_string(rc) + " " + err.str());
+    }
+
+    // 4. 正码 pull 退 0，统计与夹具一致，weights.tsv 含预期行
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPull(exportFile, pairingCode, dataRoot, true, out, err);
+        const std::string weights =
+            readAll(dataRoot + "/learning/weights.tsv");
+        const bool hasRows =
+            weights.find("nihao\t你好\t") != std::string::npos &&
+            weights.find("shijie\t世界\t") != std::string::npos;
+        harness.check("正码 pull 导入",
+                      rc == kExitOk && err.str().empty() &&
+                          out.str() == "added=2 merged=0 bad=1\n" && hasRows,
+                      "rc=" + std::to_string(rc) + " " + out.str() +
+                          err.str() + weights);
+    }
+
+    // 5. 坏头行：code 与 pull 均退 2，目标根字节不变
+    {
+        const auto before = snapshotRoot(dataRoot);
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        const int codeRc = runCode(badFile, codeOut, codeErr);
+        const int pullRc =
+            runPull(badFile, pairingCode, dataRoot, true, pullOut, pullErr);
+        const auto after = snapshotRoot(dataRoot);
+        harness.check("坏头行拒绝且不写",
+                      codeRc == kExitUsage && codeOut.str().empty() &&
+                          !codeErr.str().empty() && pullRc == kExitUsage &&
+                          pullOut.str().empty() && !pullErr.str().empty() &&
+                          before == after,
+                      "codeRc=" + std::to_string(codeRc) +
+                          " pullRc=" + std::to_string(pullRc));
+    }
+
+    std::filesystem::remove_all(work, ec);
+    std::cout << "total=" << harness.total << " pass=" << harness.pass
+              << " fail=" << harness.fail << '\n';
+    return harness.fail == 0 ? kExitOk : kExitFail;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-sync " << HUIXIN_VERSION << '\n';
+            return kExitOk;
+        }
+    }
+    if (argc < 2) {
+        usage(std::cerr);
+        return kExitUsage;
+    }
+    const std::string command = argv[1];
+    if (command == "--help" || command == "-h") {
+        usage(std::cout);
+        return kExitOk;
+    }
+    if (command == "--selftest") {
+        return selftest();
+    }
+    if (command == "code") {
+        if (argc != 3 || argv[2][0] == '-' || argv[2][0] == '\0') {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runCode(argv[2], std::cout, std::cerr);
+    }
+    if (command == "pull") {
+        std::string file;
+        bool haveFile = false;
+        bool haveCode = false;
+        std::string code;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--code") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                code = argv[++i];
+                haveCode = true;
+            } else if (arg.rfind("--code=", 0) == 0) {
+                code = arg.substr(7);
+                haveCode = true;
+            } else if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile || !haveCode || !isSixDigits(code)) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runPull(file, code, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    usage(std::cerr);
+    return kExitUsage;
+}

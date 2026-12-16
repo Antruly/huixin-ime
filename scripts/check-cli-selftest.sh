@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 用户态 CLI 统一冒烟：逐个跑八个工具的 --version / --selftest / --help / 未知参数。
+# 用户态 CLI 统一冒烟：逐个跑九个工具的 --version / --selftest / --help / 未知参数。
 # 用法：scripts/check-cli-selftest.sh [构建目录]
 # 退出码：0 全过，1 有 FAIL，2 用法错误。
 
 usage() {
     echo "用法: scripts/check-cli-selftest.sh [构建目录]"
-    echo "  依次运行八个用户态 CLI 的 --version / --selftest / --help / 未知参数。"
+    echo "  依次运行九个用户态 CLI 的 --version / --selftest / --help / 未知参数。"
     echo "  构建目录缺省为 build（相对仓库根）。"
 }
 
@@ -68,6 +68,7 @@ tools=(
     huixin-doctor
     huixin-replay
     huixin-probe
+    huixin-sync
 )
 
 for tool in "${tools[@]}"; do
