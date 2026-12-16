@@ -1300,7 +1300,7 @@ struct DoctorBucket {
 /// 只读体检：conflict / truncated / mixed / bad 四档。
 /// --fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘。
 int learnDoctor(const std::string &root, bool fix, long limit,
-                std::ostream &out, std::ostream &err) {
+                std::ostream &out, std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1368,6 +1368,60 @@ int learnDoctor(const std::string &root, bool fix, long limit,
     sortRows(conflict);
     sortRows(truncated);
     sortRows(mixed);
+
+    if (json) {
+        const std::size_t bad = learner.badLineCount();
+        std::size_t fixed = 0;
+        if (fix) {
+            const auto dropOne = [&learner, &fixed](const DoctorBucket &bucket) {
+                if (bucket.rows.empty()) {
+                    return;
+                }
+                const DoctorRow &row = bucket.rows.front();
+                if (learner.dropEntry(row.pattern, row.target,
+                                      row.suppressRow)) {
+                    ++fixed;
+                }
+            };
+            dropOne(conflict);
+            dropOne(truncated);
+            dropOne(mixed);
+        }
+        out << "{\"conflict\":" << conflict.count
+            << ",\"truncated\":" << truncated.count
+            << ",\"mixed\":" << mixed.count << ",\"bad\":" << bad
+            << ",\"rows\":[";
+        bool first = true;
+        char number[32];
+        const auto emitRows = [&](const char *name, const DoctorBucket &bucket) {
+            long shown = 0;
+            for (const auto &row : bucket.rows) {
+                if (shown >= limit) {
+                    break;
+                }
+                if (!first) {
+                    out << ',';
+                }
+                first = false;
+                std::snprintf(number, sizeof(number), "%.4f", row.w);
+                out << "{\"bucket\":";
+                writeJsonString(name, out);
+                out << ",\"pattern\":";
+                writeJsonString(row.pattern, out);
+                out << ",\"target\":";
+                writeJsonString(row.target, out);
+                out << ",\"w\":" << number << ",\"source\":";
+                writeJsonString(row.source, out);
+                out << '}';
+                ++shown;
+            }
+        };
+        emitRows("conflict", conflict);
+        emitRows("truncated", truncated);
+        emitRows("mixed", mixed);
+        out << "],\"fixed\":" << fixed << "}\n";
+        return kExitOk;
+    }
 
     const auto printBucket = [&out, limit](const char *name,
                                            const DoctorBucket &bucket) {
@@ -1755,12 +1809,17 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "doctor") {
         bool fix = false;
+        bool json = false;
         long limit = 10;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             std::string value;
             if (arg == "--fix") {
                 fix = true;
+                continue;
+            }
+            if (arg == "--json") {
+                json = true;
                 continue;
             }
             if (arg == "--limit") {
@@ -1786,7 +1845,7 @@ int runLearn(int argc, char **argv) {
             }
             limit = parsed;
         }
-        return learnDoctor(root, fix, limit, std::cout, std::cerr);
+        return learnDoctor(root, fix, limit, std::cout, std::cerr, json);
     }
     if (command == "explain") {
         bool json = false;
@@ -3256,6 +3315,87 @@ int selftest() {
         harness.check("短语 list --json", ok, jsonOut.str());
     }
 
+    // 48. learn doctor --json 单行、计数/明细与文本一致、只读
+    {
+        const std::string root = home + "/learn-doctor-json";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights,
+                 "pian\t片\t0.5000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "pian\t便\t0.4800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t长\t0.4000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t厂\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t场\t0.1900\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t常\t0.1800\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t唱\t0.1700\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t尝\t0.1600\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t昌\t0.1500\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t畅\t0.1400\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "chang\t肠\t0.1300\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "jian\t件\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tselect\t1\n"
+                 "jian\t件\t0.3000\t0\t0\t2026-01-01T00:00:00\t"
+                 "2026-01-01T00:00:00\tsuppress\t0\n"
+                 "broken\trow\n");
+        const std::string before = readAll(weights);
+        std::ostringstream textOut;
+        std::ostringstream jsonOut;
+        std::ostringstream err;
+        const int textCode = learnDoctor(root, false, 10, textOut, err);
+        const int jsonCode = learnDoctor(root, false, 10, jsonOut, err, true);
+        const std::string expectedText =
+            "conflict=1\n"
+            "pian\t便\t0.4800\tselect\n"
+            "truncated=1\n"
+            "chang\t肠\t0.1300\tselect\n"
+            "mixed=1\n"
+            "jian\t件\t0.3000\tsuppress\n"
+            "bad=1\n";
+        const std::string expectedJson =
+            "{\"conflict\":1,\"truncated\":1,\"mixed\":1,\"bad\":1,\"rows\":["
+            "{\"bucket\":\"conflict\",\"pattern\":\"pian\",\"target\":\"便\","
+            "\"w\":0.4800,\"source\":\"select\"},"
+            "{\"bucket\":\"truncated\",\"pattern\":\"chang\",\"target\":\"肠\","
+            "\"w\":0.1300,\"source\":\"select\"},"
+            "{\"bucket\":\"mixed\",\"pattern\":\"jian\",\"target\":\"件\","
+            "\"w\":0.3000,\"source\":\"suppress\"}],\"fixed\":0}\n";
+        const bool readonlyOk =
+            textCode == kExitOk && jsonCode == kExitOk && err.str().empty() &&
+            textOut.str() == expectedText && jsonOut.str() == expectedJson &&
+            readAll(weights) == before;
+        jsonOut.str("");
+        jsonOut.clear();
+        const int fixCode = learnDoctor(root, true, 10, jsonOut, err, true);
+        const std::string expectedFixed =
+            "{\"conflict\":1,\"truncated\":1,\"mixed\":1,\"bad\":1,\"rows\":["
+            "{\"bucket\":\"conflict\",\"pattern\":\"pian\",\"target\":\"便\","
+            "\"w\":0.4800,\"source\":\"select\"},"
+            "{\"bucket\":\"truncated\",\"pattern\":\"chang\",\"target\":\"肠\","
+            "\"w\":0.1300,\"source\":\"select\"},"
+            "{\"bucket\":\"mixed\",\"pattern\":\"jian\",\"target\":\"件\","
+            "\"w\":0.3000,\"source\":\"suppress\"}],\"fixed\":3}\n";
+        std::ostringstream afterErr;
+        std::ostringstream afterOut;
+        const int afterCode = learnDoctor(root, false, 10, afterOut, afterErr);
+        const bool fixOk =
+            fixCode == kExitOk && jsonOut.str() == expectedFixed &&
+            afterCode == kExitOk &&
+            afterOut.str() ==
+                "conflict=0\ntruncated=0\nmixed=0\nbad=0\n";
+        harness.check("learn doctor --json", readonlyOk && fixOk,
+                      jsonOut.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3283,7 +3423,7 @@ void usage(std::ostream &out) {
            "  learn export <文件>\n"
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
-           "  learn doctor [--fix] [--limit N]\n"
+           "  learn doctor [--fix] [--limit N] [--json]\n"
            "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
            "  learn prune [--yes] [--floor F]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
@@ -3300,6 +3440,7 @@ void usage(std::ostream &out) {
            "每档最多 N 条明细（默认 10），只读不写盘；\n"
            "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
            "输出 fixed=<n>，没问题时 fixed=0 且退出码 0。\n"
+           "learn doctor --json 输出单行 JSON，含 conflict、truncated、mixed、bad 计数，rows（bucket、pattern、target、w、source）与 fixed；\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
