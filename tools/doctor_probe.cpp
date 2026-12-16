@@ -871,8 +871,9 @@ int main() {
     const std::filesystem::path bad = base / "doctor-probe-bad";
     const std::filesystem::path dirCase = base / "doctor-probe-dir";
     const std::filesystem::path perm = base / "doctor-probe-perm";
+    const std::filesystem::path crashDir = base / "doctor-probe-crash";
     std::error_code ec;
-    for (const auto &path : {empty, full, bad, dirCase, perm}) {
+    for (const auto &path : {empty, full, bad, dirCase, perm, crashDir}) {
         std::filesystem::remove_all(path, ec);
     }
     std::string reason;
@@ -881,7 +882,8 @@ int main() {
         !writeWeights(bad, true, reason) ||
         // weights.tsv 是目录：这里本该是文件。
         !createDirectories(dirCase / "learning" / "weights.tsv", reason) ||
-        !writeWeights(perm, false, reason)) {
+        !writeWeights(perm, false, reason) ||
+        !createDirectories(crashDir, reason)) {
         std::fprintf(stderr, "%s\n", reason.c_str());
         return 3;
     }
@@ -899,6 +901,28 @@ int main() {
         std::fprintf(stderr, "夹具读位没生效（多半在以 root 跑）：%s\n",
                      permWeights.c_str());
         return 3;
+    }
+
+    const std::filesystem::path crashLog = crashDir / "crash.log";
+    const std::filesystem::path cleanLog = crashDir / "clean.log";
+    const std::filesystem::path missingLog = crashDir / "missing.log";
+    {
+        std::ofstream crash(crashLog, std::ios::binary | std::ios::trunc);
+        crash << "2026-03-04T05:06:07 host fcitx5[123]: Segmentation fault "
+                 "(core dumped), signal SIGSEGV\n"
+              << "2026-03-04T05:06:08 host kernel: SIGABRT and SIGSEGV again\n"
+              << "  #9 0x1 in unrelated::frame()\n"
+              << "#0 0x2 in huixin::Engine::foo()\n"
+              << "    #1 0x3 in libime::something()\n"
+              << "#2 0x4 in fcitx5::addon()\n"
+              << "#3 0x5 in huixin::fourth()\n";
+        std::ofstream clean(cleanLog, std::ios::binary | std::ios::trunc);
+        clean << "2026-03-04T05:06:07 host fcitx5[123]: startup ok\n"
+              << "2026-03-04T05:06:08 host fcitx5[123]: ready\n";
+        if (!crash.good() || !clean.good()) {
+            std::fprintf(stderr, "写不了崩溃日志夹具\n");
+            return 3;
+        }
     }
 
     // 1. 空数据根：四项学习表都缺，没有 fail，退出码 3。
@@ -1345,10 +1369,304 @@ int main() {
     checkJsonFixture("坏行", bad);
     checkJsonEscape();
 
+    // 8. --crash 参数解析：空格/等号写法、缺值/空串、组合与重复。
+    {
+        using huixin::doctor::Options;
+        using huixin::doctor::ParseStatus;
+        const auto parse = [](const std::vector<std::string> &args) {
+            Options options;
+            std::string error;
+            const ParseStatus status =
+                huixin::doctor::parseArgs(args, options, error);
+            return std::make_tuple(status, options, error);
+        };
+        const auto spaced = parse({"--crash", "/tmp/crash.log"});
+        check("parseArgs --crash 空格写法",
+              std::get<0>(spaced) == ParseStatus::Ok &&
+                  std::get<1>(spaced).crashLog == "/tmp/crash.log",
+              "status=" +
+                  std::to_string(std::get<0>(spaced) == ParseStatus::Ok) +
+                  " log=" + std::get<1>(spaced).crashLog);
+        const auto equals = parse({"--crash=/tmp/crash.log"});
+        check("parseArgs --crash= 等号写法",
+              std::get<0>(equals) == ParseStatus::Ok &&
+                  std::get<1>(equals).crashLog == "/tmp/crash.log",
+              "status=" +
+                  std::to_string(std::get<0>(equals) == ParseStatus::Ok) +
+                  " log=" + std::get<1>(equals).crashLog);
+        const auto missing = parse({"--crash"});
+        check("parseArgs --crash 缺值报错",
+              std::get<0>(missing) == ParseStatus::Error &&
+                  std::get<2>(missing) == "--crash 缺值",
+              "status=" +
+                  std::to_string(std::get<0>(missing) == ParseStatus::Error) +
+                  " error=" + std::get<2>(missing));
+        const auto emptyArg = parse({"--crash="});
+        check("parseArgs --crash= 空串报错",
+              std::get<0>(emptyArg) == ParseStatus::Error &&
+                  std::get<2>(emptyArg) == "--crash 不能为空",
+              "status=" +
+                  std::to_string(std::get<0>(emptyArg) ==
+                                 ParseStatus::Error) +
+                  " error=" + std::get<2>(emptyArg));
+        const auto emptyValue = parse({"--crash", ""});
+        check("parseArgs --crash 空串报错",
+              std::get<0>(emptyValue) == ParseStatus::Error &&
+                  std::get<2>(emptyValue) == "--crash 不能为空",
+              "status=" +
+                  std::to_string(std::get<0>(emptyValue) ==
+                                 ParseStatus::Error) +
+                  " error=" + std::get<2>(emptyValue));
+        const auto withTsv = parse({"--tsv", "--crash", "/tmp/a.log"});
+        check("parseArgs --crash 与 --tsv 组合",
+              std::get<0>(withTsv) == ParseStatus::Ok &&
+                  std::get<1>(withTsv).tsv &&
+                  !std::get<1>(withTsv).json &&
+                  std::get<1>(withTsv).crashLog == "/tmp/a.log",
+              "status=" +
+                  std::to_string(std::get<0>(withTsv) == ParseStatus::Ok) +
+                  " log=" + std::get<1>(withTsv).crashLog);
+        const auto withJson = parse({"--json", "--crash=/tmp/b.log"});
+        check("parseArgs --crash 与 --json 组合",
+              std::get<0>(withJson) == ParseStatus::Ok &&
+                  std::get<1>(withJson).json &&
+                  !std::get<1>(withJson).tsv &&
+                  std::get<1>(withJson).crashLog == "/tmp/b.log",
+              "status=" +
+                  std::to_string(std::get<0>(withJson) == ParseStatus::Ok) +
+                  " log=" + std::get<1>(withJson).crashLog);
+        const auto repeated =
+            parse({"--crash", "/tmp/a.log", "--crash=/tmp/b.log"});
+        check("parseArgs --crash 重复取最后一个",
+              std::get<0>(repeated) == ParseStatus::Ok &&
+                  std::get<1>(repeated).crashLog == "/tmp/b.log",
+              "log=" + std::get<1>(repeated).crashLog);
+    }
+
+    // 8b. 崩溃判定纯函数：多模式 1 行、信号去重、时间缺失、帧上限与过滤。
+    {
+        using huixin::doctor::detail::analyzeCrashLog;
+        using huixin::doctor::detail::isCrashLine;
+        const auto oneLine = analyzeCrashLog("SIGSEGV core dumped\n");
+        check("崩溃同一行多命中只算 1 条",
+              oneLine.crashLines == 1 && oneLine.signals == "SIGSEGV",
+              "lines=" + std::to_string(oneLine.crashLines) +
+                  " signals=" + oneLine.signals);
+        const auto dedup = analyzeCrashLog(
+            "2026-01-01T00:00:01 SIGABRT SIGSEGV\n"
+            "2026-01-01T00:00:02 SIGSEGV SIGABRT SIGBUS\n");
+        check("崩溃信号去重保序",
+              dedup.crashLines == 2 &&
+                  dedup.signals == "SIGABRT,SIGSEGV,SIGBUS",
+              "lines=" + std::to_string(dedup.crashLines) +
+                  " signals=" + dedup.signals);
+        const auto noTime = analyzeCrashLog("SIGILL happened\n");
+        check("崩溃无时间戳首末时间为无",
+              noTime.crashLines == 1 && noTime.firstTime == "无" &&
+                  noTime.lastTime == "无" && noTime.signals == "SIGILL" &&
+                  noTime.frames == "无" && !noTime.hasFrames,
+              "first=" + noTime.firstTime + " last=" + noTime.lastTime);
+        const auto frames = analyzeCrashLog(
+            "  #9 0x1 in unrelated::frame()\n"
+            "    #0 0x2 in huixin::a()\n"
+            "#1 0x3 in libime::b()\n"
+            "#2 0x4 in fcitx5::c()\n"
+            "#3 0x5 in huixin::d()\n");
+        check("崩溃命中帧最多 3 行并跳过无关帧",
+              frames.hasFrames &&
+                  frames.frames ==
+                      "#0 0x2 in huixin::a(); #1 0x3 in libime::b(); "
+                      "#2 0x4 in fcitx5::c()",
+              "frames=" + frames.frames);
+        check("崩溃行模式与断言间隔",
+              isCrashLine("Segmentation fault") && isCrashLine("段错误") &&
+                  isCrashLine("Aborted") &&
+                  isCrashLine("terminate called after throwing") &&
+                  isCrashLine("Assertion 'x' failed") &&
+                  !isCrashLine("Assertion failed"),
+              "ok");
+    }
+
+    // 8c. --crash 真跑：错误路径、TSV 报告、建议、干净日志、JSON 与只读。
+    {
+        const std::string emptyPath = empty.string();
+        const std::string crashPath = crashLog.string();
+        const std::string cleanPath = cleanLog.string();
+        const auto missing = runDoctor(
+            {"--dir", emptyPath, "--tsv", "--crash", missingLog.string()});
+        check("--crash 日志不存在退 1 且 stdout 空",
+              missing.exitCode == 1 && missing.out.empty() &&
+                  !missing.err.empty() &&
+                  missing.err.find("崩溃日志读不了") != std::string::npos,
+              "exit=" + std::to_string(missing.exitCode) +
+                  " out=" + std::to_string(missing.out.size()) +
+                  " errBytes=" + std::to_string(missing.err.size()));
+        const auto dirAsLog = runDoctor(
+            {"--dir", emptyPath, "--tsv", "--crash", crashDir.string()});
+        check("--crash 日志是目录退 1 且 stdout 空",
+              dirAsLog.exitCode == 1 && dirAsLog.out.empty() &&
+                  !dirAsLog.err.empty(),
+              "exit=" + std::to_string(dirAsLog.exitCode) +
+                  " out=" + std::to_string(dirAsLog.out.size()));
+
+        const auto emptyBefore = snapshot(empty);
+        const auto crashBefore = snapshot(crashDir);
+        const auto crashRun = runDoctor(
+            {"--dir", emptyPath, "--tsv", "--crash", crashPath});
+        const auto cleanRun = runDoctor(
+            {"--dir", emptyPath, "--tsv", "--crash", cleanPath});
+        const auto plainRun = runDoctor({"--dir", emptyPath, "--tsv"});
+        const auto plainAgain = runDoctor({"--dir", emptyPath, "--tsv"});
+        const auto emptyAfter = snapshot(empty);
+        const auto crashAfter = snapshot(crashDir);
+
+        const std::string expectedFrames =
+            "#0 0x2 in huixin::Engine::foo(); #1 0x3 in libime::something(); "
+            "#2 0x4 in fcitx5::addon()";
+        const std::string logBytes =
+            std::to_string(readWholeFile(crashLog).size());
+        check("--crash 崩溃日志 TSV 报告与退出码",
+              crashRun.exitCode == 4 && crashRun.err.empty() &&
+                  findRow(crashRun.out, "崩溃/日志") ==
+                      "ok\t崩溃/日志\t" + crashPath + " 存在 " + logBytes +
+                          " 字节" &&
+                  findRow(crashRun.out, "崩溃/崩溃行数") ==
+                      "fail\t崩溃/崩溃行数\t2" &&
+                  findRow(crashRun.out, "崩溃/信号") ==
+                      "fail\t崩溃/信号\tSIGSEGV,SIGABRT" &&
+                  findRow(crashRun.out, "崩溃/首次时间") ==
+                      "fail\t崩溃/首次时间\t2026-03-04T05:06:07" &&
+                  findRow(crashRun.out, "崩溃/末次时间") ==
+                      "fail\t崩溃/末次时间\t2026-03-04T05:06:08" &&
+                  findRow(crashRun.out, "崩溃/命中帧") ==
+                      "fail\t崩溃/命中帧\t" + expectedFrames,
+              "exit=" + std::to_string(crashRun.exitCode) + " rows=" +
+                  findRow(crashRun.out, "崩溃/崩溃行数") + " | " +
+                  findRow(crashRun.out, "崩溃/信号") + " | " +
+                  findRow(crashRun.out, "崩溃/命中帧"));
+
+        const std::string crashAdvice =
+            findRow(crashRun.out, "建议/崩溃/崩溃行数");
+        check("--crash 崩溃建议可执行且非兜底",
+              crashAdvice.rfind("fail\t", 0) == 0 &&
+                  crashAdvice.find("看命中帧") != std::string::npos &&
+                  crashAdvice.find("库/符号") != std::string::npos &&
+                  crashAdvice.find("huixin-doctor --version") !=
+                      std::string::npos &&
+                  crashAdvice.find("fcitx5 --version") != std::string::npos &&
+                  crashAdvice.find("issue") != std::string::npos &&
+                  crashAdvice.find("huixin-doctor --dir") !=
+                      std::string::npos &&
+                  crashAdvice.find("learning") != std::string::npos &&
+                  crashAdvice.find("改名") != std::string::npos &&
+                  crashAdvice.find("按上面这一项的提示处理后再跑一次本工具") ==
+                      std::string::npos,
+              "row=" + crashAdvice);
+
+        check("--crash 崩溃节在配置之后建议之前",
+              [&crashRun]() {
+                  const auto lines = splitLines(crashRun.out);
+                  std::size_t lastConfig = 0;
+                  bool sawConfig = false;
+                  std::size_t firstCrash = lines.size();
+                  std::size_t lastCrash = 0;
+                  std::size_t firstAdvice = lines.size();
+                  for (std::size_t i = 0; i < lines.size(); ++i) {
+                      const auto fields = splitTabs(lines[i]);
+                      if (fields.size() < 2) {
+                          continue;
+                      }
+                      if (fields[1].rfind("配置/", 0) == 0) {
+                          sawConfig = true;
+                          lastConfig = i;
+                      } else if (fields[1].rfind("崩溃/", 0) == 0) {
+                          firstCrash = std::min(firstCrash, i);
+                          lastCrash = i;
+                      } else if (fields[1].rfind("建议/", 0) == 0) {
+                          firstAdvice = std::min(firstAdvice, i);
+                      }
+                  }
+                  return sawConfig && lastConfig < firstCrash &&
+                         lastCrash < firstAdvice;
+              }(),
+              "lines=" + std::to_string(splitLines(crashRun.out).size()));
+
+        check("--crash 干净日志不改退出码",
+              cleanRun.exitCode == plainRun.exitCode &&
+                  cleanRun.err.empty() &&
+                  findRow(cleanRun.out, "崩溃/崩溃行数") ==
+                      "ok\t崩溃/崩溃行数\t0" &&
+                  findRow(cleanRun.out, "崩溃/信号") ==
+                      "ok\t崩溃/信号\t无" &&
+                  findRow(cleanRun.out, "崩溃/命中帧") ==
+                      "ok\t崩溃/命中帧\t无" &&
+                  cleanRun.out.find("fail\t崩溃/") == std::string::npos &&
+                  cleanRun.out.find("warn\t崩溃/") == std::string::npos,
+              "exit=" + std::to_string(cleanRun.exitCode) +
+                  " plainExit=" + std::to_string(plainRun.exitCode));
+
+        check("不带 --crash 的 TSV 输出无崩溃字样且稳定",
+              plainRun.exitCode == plainAgain.exitCode &&
+                  plainRun.err.empty() && plainRun.out == plainAgain.out &&
+                  plainRun.out.find("崩溃/") == std::string::npos,
+              "exit=" + std::to_string(plainRun.exitCode));
+
+        check("--crash 读取后夹具与空根 SHA-256 不变",
+              emptyBefore == emptyAfter && crashBefore == crashAfter,
+              "empty={" + describeSnapshot(emptyBefore) + "}->{" +
+                  describeSnapshot(emptyAfter) + "} crash={" +
+                  describeSnapshot(crashBefore) + "}->{" +
+                  describeSnapshot(crashAfter) + "}");
+
+        const auto jsonRun = runDoctor(
+            {"--dir", emptyPath, "--json", "--crash", crashPath});
+        const std::size_t newlineCount = static_cast<std::size_t>(
+            std::count(jsonRun.out.begin(), jsonRun.out.end(), '\n'));
+        bool jsonOk = jsonRun.exitCode == 4 && jsonRun.err.empty() &&
+                      newlineCount == 1 && !jsonRun.out.empty() &&
+                      jsonRun.out.back() == '\n';
+        JsonValue root;
+        if (jsonOk) {
+            JsonParser parser(jsonRun.out);
+            jsonOk =
+                parser.parse(root) && root.kind == JsonValue::Kind::Object;
+        }
+        const Counts crashCounts = parseCounts(crashRun.out);
+        const Counts plainCounts = parseCounts(plainRun.out);
+        long long jsonFail = -1;
+        long long jsonOkCount = -1;
+        long long jsonWarn = -1;
+        bool hasCrashSection = false;
+        if (jsonOk) {
+            jsonFail = jsonNumber(root.member("fail"));
+            jsonOkCount = jsonNumber(root.member("ok"));
+            jsonWarn = jsonNumber(root.member("warn"));
+            jsonOk = jsonString(root.member("status")) == "fail" &&
+                     jsonFail == crashCounts.fail &&
+                     jsonFail == plainCounts.fail + 5 &&
+                     jsonOkCount == crashCounts.ok &&
+                     jsonWarn == crashCounts.warn;
+            const JsonValue *rows = root.member("rows");
+            if (rows != nullptr && rows->kind == JsonValue::Kind::Array) {
+                for (const auto &row : rows->elements) {
+                    if (jsonString(row.member("section")) == "崩溃") {
+                        hasCrashSection = true;
+                    }
+                }
+            }
+            jsonOk = jsonOk && hasCrashSection;
+        }
+        check("--crash --json 单行且 fail 含崩溃",
+              jsonOk, "exit=" + std::to_string(jsonRun.exitCode) +
+                  " fail=" + std::to_string(jsonFail) +
+                  " baseFail=" + std::to_string(plainCounts.fail) +
+                  " newlines=" + std::to_string(newlineCount));
+    }
+
     // 先把权限档夹具的读位恢复，否则 remove_all 删不掉。
     std::filesystem::permissions(permWeights, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, ec);
-    for (const auto &path : {empty, full, bad, dirCase, perm}) {
+    for (const auto &path : {empty, full, bad, dirCase, perm, crashDir}) {
         std::filesystem::remove_all(path, ec);
     }
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
