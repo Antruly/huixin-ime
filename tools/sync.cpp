@@ -1,6 +1,8 @@
 // huixin-sync：学习权重导出、配对码与校验拉取。
 // code <导出文件> 算整份文件原始字节的 SHA-256 与 6 位配对码；
 // pack <导出文件> [--data-dir <根>] 从数据根导出并给出配对码；
+// bundle <导出文件> [--data-dir <根>] 把权重、用户词库与敲错表打成一个包；
+// unbundle <导出文件> --code <6位> [--data-dir <根>] 验码后整份导入；
 // pull <导出文件> --code <6位> [--data-dir <根>] 验码后才导入。
 // 不建 socket、不调网络接口。
 // 退出码：0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配。
@@ -15,9 +17,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -33,6 +37,11 @@ constexpr int kExitMismatch = 3;
 
 /// 学习权重导出文件的头行，与 huixin-settings learn export 一致。
 constexpr const char *kWeightsHeader = "# huixin-weights v1";
+/// 整份学习数据包的头行与三段段名，顺序固定：weights、userdict、typos。
+constexpr const char *kBundleHeader = "# huixin-bundle v1";
+constexpr const char *kWeightsSection = "## weights";
+constexpr const char *kUserdictSection = "## userdict";
+constexpr const char *kTyposSection = "## typos";
 
 void usage(std::ostream &out) {
     out << "用法: huixin-sync <子命令> [参数]\n"
@@ -41,8 +50,12 @@ void usage(std::ostream &out) {
            "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
            "  pack <导出文件> [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要\n"
+           "  bundle <导出文件> [--data-dir <根>]\n"
+           "                             从数据根导出权重、用户词库与敲错表\n"
            "  pull <导出文件> --code <6位> [--data-dir <根>]\n"
            "                             验配对码后把权重合并进数据根\n"
+           "  unbundle <导出文件> --code <6位> [--data-dir <根>]\n"
+           "                             验配对码后合并权重并追加用户词库与敲错表\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -180,7 +193,8 @@ enum class LoadStatus { Ok, IoError, BadHeader };
 /// 整份读入原始字节，再按 learnImport 同口径校验头行（去 BOM、容忍行尾 \r）。
 /// raw 保持原始字节不动；body 是头行之后的内容。
 LoadStatus loadExport(const std::string &file, std::string &raw,
-                      std::string &body, std::string &reason) {
+                      std::string &body, std::string &reason,
+                      std::initializer_list<std::string_view> headers) {
     std::error_code existsEc;
     if (!std::filesystem::exists(file, existsEc)) {
         reason = "文件不存在: " + file;
@@ -207,8 +221,24 @@ LoadStatus loadExport(const std::string &file, std::string &raw,
     if (!header.empty() && header.back() == '\r') {
         header.remove_suffix(1);
     }
-    if (header != kWeightsHeader) {
-        reason = std::string("头行不是 ") + kWeightsHeader + ": " + file;
+    bool headerOk = false;
+    for (const auto accepted : headers) {
+        if (header == accepted) {
+            headerOk = true;
+            break;
+        }
+    }
+    if (!headerOk) {
+        reason = "头行不是 ";
+        bool firstHeader = true;
+        for (const auto accepted : headers) {
+            if (!firstHeader) {
+                reason += " 或 ";
+            }
+            reason += accepted;
+            firstHeader = false;
+        }
+        reason += ": " + file;
         return LoadStatus::BadHeader;
     }
     const auto bodyStart = newline == std::string_view::npos ? text.size()
@@ -259,7 +289,8 @@ int runCode(const std::string &file, std::ostream &out, std::ostream &err) {
     std::string raw;
     std::string body;
     std::string reason;
-    switch (loadExport(file, raw, body, reason)) {
+    switch (loadExport(file, raw, body, reason,
+                       {kWeightsHeader, kBundleHeader})) {
         case LoadStatus::IoError:
             err << reason << '\n';
             return kExitFail;
@@ -275,6 +306,32 @@ int runCode(const std::string &file, std::ostream &out, std::ostream &err) {
     return kExitOk;
 }
 
+std::string resolveRoot(const std::string &dataDir, bool hasDataDir,
+                        std::ostream &err) {
+    const std::string root = hasDataDir ? dataDir : huixin::platform::dataDir();
+    if (root.empty()) {
+        err << "找不到数据目录：给 --data-dir\n";
+        return {};
+    }
+    return root;
+}
+
+/// 打开数据根的学习表并导入一段权重正文；pull 与 unbundle 共用这一份。
+int importWeights(const std::string &root, const std::string &body,
+                  huixin::GlobalLearner::ImportStats &stats,
+                  std::ostream &err) {
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    stats = learner.load(body);
+    return kExitOk;
+}
+
 int runPull(const std::string &file, const std::string &code,
             const std::string &dataDir, bool hasDataDir, std::ostream &out,
             std::ostream &err) {
@@ -285,7 +342,7 @@ int runPull(const std::string &file, const std::string &code,
     std::string raw;
     std::string body;
     std::string reason;
-    switch (loadExport(file, raw, body, reason)) {
+    switch (loadExport(file, raw, body, reason, {kWeightsHeader})) {
         case LoadStatus::IoError:
             err << reason << '\n';
             return kExitFail;
@@ -300,20 +357,14 @@ int runPull(const std::string &file, const std::string &code,
         err << "配对码不匹配\n";
         return kExitMismatch;
     }
-    const std::string root = hasDataDir ? dataDir : huixin::platform::dataDir();
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
-        err << "找不到数据目录：给 --data-dir\n";
         return kExitFail;
     }
-    huixin::LearnConfig config;
-    config.dir = root;
-    config.enabled = true;
-    huixin::GlobalLearner learner(config);
-    if (!learner.enabled()) {
-        err << "学习数据打不开: " << root << '\n';
+    huixin::GlobalLearner::ImportStats stats;
+    if (importWeights(root, body, stats, err) != kExitOk) {
         return kExitFail;
     }
-    const auto stats = learner.load(body);
     out << "added=" << stats.added << " merged=" << stats.merged
         << " bad=" << stats.bad << '\n';
     return kExitOk;
@@ -338,11 +389,108 @@ std::size_t countDataLines(std::string_view text) {
     return count;
 }
 
+/// 按 \n 拆行，去掉行尾 \r；末尾换行不额外产出一行空行。
+std::vector<std::string> splitLines(std::string_view text) {
+    std::vector<std::string> lines;
+    std::string::size_type start = 0;
+    while (start < text.size()) {
+        const auto newline = text.find('\n', start);
+        const auto end =
+            newline == std::string_view::npos ? text.size() : newline;
+        std::string_view line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') {
+            line.remove_suffix(1);
+        }
+        lines.emplace_back(line);
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        start = newline + 1;
+    }
+    return lines;
+}
+
+/// 段体只留非空且不以 # 开头的行，每行补一个 \n。
+std::string filterSectionLines(std::string_view text, std::size_t &count) {
+    std::string out;
+    count = 0;
+    for (const auto &line : splitLines(text)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        out += line;
+        out += '\n';
+        ++count;
+    }
+    return out;
+}
+
+bool writeFileAtomic(const std::string &file, const std::string &content,
+                     std::ostream &err) {
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream stream(tmp, std::ios::out | std::ios::trunc |
+                                      std::ios::binary);
+        if (!stream) {
+            err << "写不进: " << tmp << '\n';
+            return false;
+        }
+        stream << content;
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmp, removeEc);
+            err << "写不进: " << tmp << '\n';
+            return false;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        err << "改名失败: " << file << ": " << ec.message() << '\n';
+        return false;
+    }
+    return true;
+}
+
+/// 读可选数据文件：不存在算空串，存在但读不了算失败。
+bool readOptionalFile(const std::string &path, std::string &out,
+                      std::string &reason) {
+    out.clear();
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) {
+        reason = "读不了: " + path;
+        return false;
+    }
+    if (!exists) {
+        return true;
+    }
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        reason = "读不了: " + path;
+        return false;
+    }
+    std::ifstream input(path, std::ios::in | std::ios::binary);
+    if (!input) {
+        reason = "读不了: " + path;
+        return false;
+    }
+    out.assign((std::istreambuf_iterator<char>(input)),
+               std::istreambuf_iterator<char>());
+    if (input.bad()) {
+        reason = "读不了: " + path;
+        return false;
+    }
+    return true;
+}
+
 int runPack(const std::string &file, const std::string &dataDir,
             bool hasDataDir, std::ostream &out, std::ostream &err) {
-    const std::string root = hasDataDir ? dataDir : huixin::platform::dataDir();
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
-        err << "找不到数据目录：给 --data-dir\n";
         return kExitFail;
     }
     huixin::LearnConfig config;
@@ -354,36 +502,14 @@ int runPack(const std::string &file, const std::string &dataDir,
         return kExitFail;
     }
     const std::string body = learner.dump();
-    const std::string tmp = file + ".tmp";
-    {
-        std::ofstream stream(tmp, std::ios::out | std::ios::trunc |
-                                      std::ios::binary);
-        if (!stream) {
-            err << "写不进: " << tmp << '\n';
-            return kExitFail;
-        }
-        stream << kWeightsHeader << '\n' << body;
-        stream.flush();
-        if (!stream) {
-            stream.close();
-            std::error_code removeEc;
-            std::filesystem::remove(tmp, removeEc);
-            err << "写不进: " << tmp << '\n';
-            return kExitFail;
-        }
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, file, ec);
-    if (ec) {
-        std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
-        err << "改名失败: " << file << ": " << ec.message() << '\n';
+    const std::string content = std::string(kWeightsHeader) + "\n" + body;
+    if (!writeFileAtomic(file, content, err)) {
         return kExitFail;
     }
     std::string raw;
     std::string readBody;
     std::string reason;
-    switch (loadExport(file, raw, readBody, reason)) {
+    switch (loadExport(file, raw, readBody, reason, {kWeightsHeader})) {
         case LoadStatus::IoError:
             err << reason << '\n';
             return kExitFail;
@@ -397,6 +523,227 @@ int runPack(const std::string &file, const std::string &dataDir,
     out << "code=" << digest.code << " sha256=" << digest.sha256
         << " bytes=" << raw.size()
         << " entries=" << countDataLines(readBody) << '\n';
+    return kExitOk;
+}
+
+int runBundle(const std::string &file, const std::string &dataDir,
+              bool hasDataDir, std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    std::string userdictRaw;
+    std::string typosRaw;
+    std::string reason;
+    if (!readOptionalFile((std::filesystem::path(root) / "userdict.txt").string(),
+                          userdictRaw, reason) ||
+        !readOptionalFile(
+            (std::filesystem::path(root) / "learning" / "typos.tsv").string(),
+            typosRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::string weightsBody = learner.dump();
+    const std::size_t weightsCount = countDataLines(weightsBody);
+    if (!weightsBody.empty() && weightsBody.back() != '\n') {
+        weightsBody += '\n';
+    }
+    std::size_t userdictCount = 0;
+    std::size_t typosCount = 0;
+    const std::string userdictBody =
+        filterSectionLines(userdictRaw, userdictCount);
+    const std::string typosBody = filterSectionLines(typosRaw, typosCount);
+    std::string content;
+    content += kBundleHeader;
+    content += '\n';
+    content += kWeightsSection;
+    content += '\n';
+    content += weightsBody;
+    content += kUserdictSection;
+    content += '\n';
+    content += userdictBody;
+    content += kTyposSection;
+    content += '\n';
+    content += typosBody;
+    if (!writeFileAtomic(file, content, err)) {
+        return kExitFail;
+    }
+    std::string raw;
+    std::string readBody;
+    switch (loadExport(file, raw, readBody, reason, {kBundleHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    out << "code=" << digest.code << " sha256=" << digest.sha256
+        << " bytes=" << raw.size()
+        << " entries=" << (weightsCount + userdictCount + typosCount)
+        << " weights=" << weightsCount << " userdict=" << userdictCount
+        << " typos=" << typosCount << '\n';
+    return kExitOk;
+}
+
+struct BundleSections {
+    std::string weights;
+    std::string userdict;
+    std::string typos;
+};
+
+BundleSections parseBundleBody(std::string_view body) {
+    BundleSections sections;
+    int current = -1;
+    for (const auto &line : splitLines(body)) {
+        if (line == kWeightsSection) {
+            current = 0;
+            continue;
+        }
+        if (line == kUserdictSection) {
+            current = 1;
+            continue;
+        }
+        if (line == kTyposSection) {
+            current = 2;
+            continue;
+        }
+        std::string *target = nullptr;
+        if (current == 0) {
+            target = &sections.weights;
+        } else if (current == 1) {
+            target = &sections.userdict;
+        } else if (current == 2) {
+            target = &sections.typos;
+        }
+        if (target == nullptr || line.empty()) {
+            continue;
+        }
+        *target += line;
+        *target += '\n';
+    }
+    return sections;
+}
+
+/// 把一段条目按整行去重追加进目标文件；非空且不以 # 开头的行才算条目。
+int appendUniqueLines(const std::string &path, std::string_view segment,
+                      std::size_t &added, std::ostream &err) {
+    added = 0;
+    std::string existing;
+    std::string reason;
+    if (!readOptionalFile(path, existing, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::set<std::string> seen;
+    for (const auto &line : splitLines(existing)) {
+        if (!line.empty()) {
+            seen.insert(line);
+        }
+    }
+    std::string addition;
+    for (const auto &line : splitLines(segment)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        if (!seen.insert(line).second) {
+            continue;
+        }
+        addition += line;
+        addition += '\n';
+        ++added;
+    }
+    if (addition.empty()) {
+        return kExitOk;
+    }
+    const std::filesystem::path target(path);
+    std::error_code ec;
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+        if (ec) {
+            err << "写不进: " << path << '\n';
+            return kExitFail;
+        }
+    }
+    std::ofstream stream(path, std::ios::out | std::ios::app | std::ios::binary);
+    if (!stream) {
+        err << "写不进: " << path << '\n';
+        return kExitFail;
+    }
+    if (!existing.empty() && existing.back() != '\n') {
+        stream << '\n';
+    }
+    stream << addition;
+    stream.flush();
+    if (!stream) {
+        err << "写不进: " << path << '\n';
+        return kExitFail;
+    }
+    return kExitOk;
+}
+
+int runUnbundle(const std::string &file, const std::string &code,
+                const std::string &dataDir, bool hasDataDir,
+                std::ostream &out, std::ostream &err) {
+    if (!isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    std::string raw;
+    std::string body;
+    std::string reason;
+    switch (loadExport(file, raw, body, reason, {kBundleHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (digest.code != code) {
+        err << "配对码不匹配\n";
+        return kExitMismatch;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const BundleSections sections = parseBundleBody(body);
+    huixin::GlobalLearner::ImportStats stats;
+    if (importWeights(root, sections.weights, stats, err) != kExitOk) {
+        return kExitFail;
+    }
+    std::size_t userdictAdded = 0;
+    std::size_t typosAdded = 0;
+    if (appendUniqueLines(
+            (std::filesystem::path(root) / "userdict.txt").string(),
+            sections.userdict, userdictAdded, err) != kExitOk) {
+        return kExitFail;
+    }
+    if (appendUniqueLines(
+            (std::filesystem::path(root) / "learning" / "typos.tsv").string(),
+            sections.typos, typosAdded, err) != kExitOk) {
+        return kExitFail;
+    }
+    out << "weights_added=" << stats.added
+        << " weights_merged=" << stats.merged
+        << " weights_bad=" << stats.bad
+        << " userdict_added=" << userdictAdded
+        << " typos_added=" << typosAdded << '\n';
     return kExitOk;
 }
 
@@ -658,6 +1005,131 @@ int selftest() {
                       "rc=" + std::to_string(rc) + " " + err.str());
     }
 
+    // 8. bundle 导出三段，计数正确，摘要与 code 一致
+    const std::string bundleFile = work + "/bundle.txt";
+    const std::string unbundleRoot = work + "/unbundle-root";
+    const bool bundleFixturesOk =
+        writeAll(dataRoot + "/userdict.txt", "# 注释\n会心\thuixin\n") &&
+        writeAll(dataRoot + "/learning/typos.tsv", "\nhuixn\t会心\n");
+    if (!bundleFixturesOk) {
+        std::cerr << "bundle 夹具写不进: " << work << '\n';
+        std::filesystem::remove_all(work, ec);
+        return kExitFail;
+    }
+    std::string bundleCode = "000000";
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundle(bundleFile, dataRoot, true, out, err);
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(bundleFile, codeOut, codeErr);
+        const std::string bundleLine = out.str();
+        std::string codeText = codeOut.str();
+        if (!codeText.empty() && codeText.back() == '\n') {
+            codeText.pop_back();
+        }
+        const auto entriesPos = bundleLine.find(" entries=");
+        const bool prefixMatch =
+            entriesPos != std::string::npos &&
+            bundleLine.substr(0, entriesPos) == codeText;
+        const bool countsOk =
+            bundleLine.find(" entries=4 weights=2 userdict=1 typos=1\n") !=
+            std::string::npos;
+        const std::string raw = readAll(bundleFile);
+        const auto weightsPos = raw.find(kWeightsSection);
+        const auto userdictPos = raw.find(kUserdictSection);
+        const auto typosPos = raw.find(kTyposSection);
+        const bool orderOk =
+            weightsPos != std::string::npos &&
+            userdictPos != std::string::npos &&
+            typosPos != std::string::npos && weightsPos < userdictPos &&
+            userdictPos < typosPos;
+        if (bundleLine.size() > 5) {
+            bundleCode = bundleLine.substr(5, 6);
+        }
+        harness.check("bundle 导出三段且与 code 一致",
+                      rc == kExitOk && err.str().empty() &&
+                          codeRc == kExitOk && codeErr.str().empty() &&
+                          raw.rfind(std::string(kBundleHeader) + "\n", 0) ==
+                              0 &&
+                          countsOk && prefixMatch && orderOk,
+                      "rc=" + std::to_string(rc) + " out=" + bundleLine +
+                          " code=" + codeOut.str() + " err=" + err.str());
+    }
+
+    // 9. 正码 unbundle 进空根，三份数据都落下
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
+                                   out, err);
+        const std::string weights =
+            readAll(unbundleRoot + "/learning/weights.tsv");
+        const std::string userdict = readAll(unbundleRoot + "/userdict.txt");
+        const std::string typos =
+            readAll(unbundleRoot + "/learning/typos.tsv");
+        const bool ok =
+            rc == kExitOk && err.str().empty() &&
+            out.str() ==
+                "weights_added=2 weights_merged=0 weights_bad=0 "
+                "userdict_added=1 typos_added=1\n" &&
+            weights.find("nihao\t你好\t") != std::string::npos &&
+            weights.find("shijie\t世界\t") != std::string::npos &&
+            userdict.find("会心\thuixin") != std::string::npos &&
+            typos.find("huixn\t会心") != std::string::npos;
+        harness.check("正码 unbundle 整份导入", ok,
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str() + " weights=" + weights +
+                          " userdict=" + userdict + " typos=" + typos);
+    }
+
+    // 10. 第二次 unbundle 同根：不再新增，三份文件字节不变
+    {
+        const std::string weightsBefore =
+            readAll(unbundleRoot + "/learning/weights.tsv");
+        const std::string userdictBefore =
+            readAll(unbundleRoot + "/userdict.txt");
+        const std::string typosBefore =
+            readAll(unbundleRoot + "/learning/typos.tsv");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
+                                   out, err);
+        const std::string line = out.str();
+        const bool countsOk =
+            line.rfind("weights_added=0 ", 0) == 0 &&
+            line.find(" userdict_added=0 ") != std::string::npos &&
+            line.find(" typos_added=0\n") != std::string::npos;
+        const bool unchanged =
+            weightsBefore ==
+                readAll(unbundleRoot + "/learning/weights.tsv") &&
+            userdictBefore == readAll(unbundleRoot + "/userdict.txt") &&
+            typosBefore == readAll(unbundleRoot + "/learning/typos.tsv");
+        harness.check("重复 unbundle 不新增不改字节",
+                      rc == kExitOk && err.str().empty() && countsOk &&
+                          unchanged,
+                      "rc=" + std::to_string(rc) + " out=" + line +
+                          " err=" + err.str());
+    }
+
+    // 11. 错码 unbundle 退 3，目标根零写入
+    {
+        const auto before = snapshotRoot(unbundleRoot);
+        const std::string wrongCode =
+            bundleCode == "000000" ? "000001" : "000000";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, wrongCode, unbundleRoot, true,
+                                   out, err);
+        const auto after = snapshotRoot(unbundleRoot);
+        harness.check("错码 unbundle 零写入",
+                      rc == kExitMismatch && out.str().empty() &&
+                          err.str().find("配对码不匹配") != std::string::npos &&
+                          before == after,
+                      "rc=" + std::to_string(rc) + " " + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -771,6 +1243,87 @@ int main(int argc, char **argv) {
             return kExitUsage;
         }
         return runPack(file, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "bundle") {
+        std::string file;
+        bool haveFile = false;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runBundle(file, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "unbundle") {
+        std::string file;
+        bool haveFile = false;
+        bool haveCode = false;
+        std::string code;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--code") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                code = argv[++i];
+                haveCode = true;
+            } else if (arg.rfind("--code=", 0) == 0) {
+                code = arg.substr(7);
+                haveCode = true;
+            } else if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile || !haveCode || !isSixDigits(code)) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runUnbundle(file, code, dataDir, haveDataDir, std::cout,
+                           std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
