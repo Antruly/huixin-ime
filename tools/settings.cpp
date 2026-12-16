@@ -392,12 +392,38 @@ bool validPhraseText(std::string_view text, std::string &reason) {
     return true;
 }
 
-int phraseList(const std::string &path, std::ostream &out, std::ostream &err) {
+void writeJsonString(std::string_view text, std::ostream &out);
+
+int phraseList(const std::string &path, std::ostream &out, std::ostream &err,
+               bool json = false) {
     PhraseDocument doc;
     std::string reason;
     if (!readPhraseDocument(path, doc, reason)) {
         err << reason << '\n';
         return kExitFail;
+    }
+    if (json) {
+        std::vector<std::pair<std::string, std::string>> rows;
+        for (const auto &line : doc.lines) {
+            std::string key;
+            std::string text;
+            if (parsePhraseLine(line, key, text)) {
+                rows.emplace_back(std::move(key), std::move(text));
+            }
+        }
+        out << "{\"entries\":" << rows.size() << ",\"rows\":[";
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            out << "{\"key\":";
+            writeJsonString(rows[i].first, out);
+            out << ",\"text\":";
+            writeJsonString(rows[i].second, out);
+            out << '}';
+        }
+        out << "]}\n";
+        return kExitOk;
     }
     for (const auto &line : doc.lines) {
         std::string key;
@@ -3206,6 +3232,30 @@ int selftest() {
                       emptyErr + missingErr + absentErr);
     }
 
+    // 47. phrase list --json 单行、转义与只读
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        writeAll(phrases,
+                 "waijian\t外检\nyouxiang\ta\"b\\c\nbadline\n");
+        const std::string before = readAll(phrases);
+        std::ostringstream textOut;
+        std::ostringstream err;
+        const int textCode = phraseList(phrases, textOut, err);
+        std::ostringstream jsonOut;
+        const int jsonCode = phraseList(phrases, jsonOut, err, true);
+        const std::string expected =
+            "{\"entries\":2,\"rows\":[{\"key\":\"waijian\",\"text\":\"外检\"},"
+            "{\"key\":\"youxiang\",\"text\":\"a\\\"b\\\\c\"}]}\n";
+        const bool ok =
+            textCode == kExitOk && jsonCode == kExitOk && err.str().empty() &&
+            textOut.str() == "waijian\t外检\nyouxiang\ta\"b\\c\n" &&
+            jsonOut.str() == expected &&
+            jsonOut.str().find("badline") == std::string::npos &&
+            readAll(phrases) == before;
+        harness.check("短语 list --json", ok, jsonOut.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3219,7 +3269,7 @@ void usage(std::ostream &out) {
            "  set <名称> <值>\n"
            "  reload\n"
            "  migrate --from <目录> [--to <数据根>] [--apply]\n"
-           "  phrase list\n"
+           "  phrase list [--json]\n"
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
            "  phrase export <文件>\n"
@@ -3253,6 +3303,7 @@ void usage(std::ostream &out) {
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
+           "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
@@ -3263,18 +3314,39 @@ int runPhrase(int argc, char **argv) {
         usage(std::cerr);
         return kExitUsage;
     }
-    const std::string command = argv[2];
+    int cmdIndex = 2;
+    bool leadingJson = false;
+    while (cmdIndex < argc && std::string(argv[cmdIndex]) == "--json") {
+        leadingJson = true;
+        ++cmdIndex;
+    }
+    if (cmdIndex >= argc) {
+        usage(std::cerr);
+        return kExitUsage;
+    }
+    const std::string command = argv[cmdIndex];
     const std::string path = huixin::defaultPhrasesPath();
     if (path.empty()) {
         std::cerr << "找不到用户配置目录\n";
         return kExitFail;
     }
     if (command == "list") {
-        if (argc != 3) {
+        bool json = leadingJson;
+        for (int i = cmdIndex + 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
             usage(std::cerr);
             return kExitUsage;
         }
-        return phraseList(path, std::cout, std::cerr);
+        return phraseList(path, std::cout, std::cerr, json);
     }
     if (command == "add" || command == "del") {
         if (argc != 5) {
