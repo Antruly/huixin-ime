@@ -88,14 +88,43 @@ std::string tooltipOf(const fcitx::RawConfig &desc, const std::string &key) {
     return text;
 }
 
-int listConfig(const std::string &path, std::ostream &out) {
+void writeJsonString(std::string_view text, std::ostream &out);
+
+int listConfig(const std::string &path, std::ostream &out, bool json = false) {
     huixin::HuixinConfig config;
     loadOrDefaults(config, path);
     fcitx::RawConfig desc;
     config.dumpDescription(desc);
+    const auto keys = huixin_cli::configKeys();
+
+    if (json) {
+        out << "{\"entries\":" << keys.size() << ",\"rows\":[";
+        bool first = true;
+        for (const auto &key : keys) {
+            std::string current;
+            if (!huixin_cli::readKeyValue(config, key, current)) {
+                current = "?";
+            }
+            if (!first) {
+                out << ',';
+            }
+            first = false;
+            out << "{\"key\":";
+            writeJsonString(key, out);
+            out << ",\"value\":";
+            writeJsonString(current, out);
+            out << ",\"default\":";
+            writeJsonString(defaultOf(desc, key), out);
+            out << ",\"tip\":";
+            writeJsonString(tooltipOf(desc, key), out);
+            out << '}';
+        }
+        out << "]}\n";
+        return kExitOk;
+    }
 
     out << "名称\t当前值\t默认值\t说明\n";
-    for (const auto &key : huixin_cli::configKeys()) {
+    for (const auto &key : keys) {
         std::string current;
         if (!huixin_cli::readKeyValue(config, key, current)) {
             current = "?";
@@ -107,7 +136,7 @@ int listConfig(const std::string &path, std::ostream &out) {
 }
 
 int getConfig(const std::string &path, const std::string &name,
-              std::ostream &out, std::ostream &err) {
+              std::ostream &out, std::ostream &err, bool json = false) {
     const std::string key = huixin_cli::canonicalKey(name);
     if (key.empty()) {
         err << "未知配置项: " << name << '\n';
@@ -119,6 +148,14 @@ int getConfig(const std::string &path, const std::string &name,
     if (!huixin_cli::readKeyValue(config, key, value)) {
         err << "读不出配置项: " << key << '\n';
         return kExitFail;
+    }
+    if (json) {
+        out << "{\"key\":";
+        writeJsonString(key, out);
+        out << ",\"value\":";
+        writeJsonString(value, out);
+        out << "}\n";
+        return kExitOk;
     }
     out << value << '\n';
     return kExitOk;
@@ -222,7 +259,8 @@ bool applyValue(huixin::HuixinConfig &config, const std::string &key,
 }
 
 int setConfig(const std::string &path, const std::string &name,
-              const std::string &raw, std::ostream &err) {
+              const std::string &raw, std::ostream &out, std::ostream &err,
+              bool json = false) {
     const std::string key = huixin_cli::canonicalKey(name);
     if (key.empty()) {
         err << "未知配置项: " << name << '\n';
@@ -239,6 +277,18 @@ int setConfig(const std::string &path, const std::string &name,
     if (!huixin::saveConfig(config, path)) {
         err << "写不进配置: " << path << '\n';
         return kExitFail;
+    }
+    if (json) {
+        std::string value;
+        if (!huixin_cli::readKeyValue(config, key, value)) {
+            err << "读不出配置项: " << key << '\n';
+            return kExitFail;
+        }
+        out << "{\"key\":";
+        writeJsonString(key, out);
+        out << ",\"value\":";
+        writeJsonString(value, out);
+        out << "}\n";
     }
     return kExitOk;
 }
@@ -2086,8 +2136,9 @@ std::string isoDaysAgo(int days) {
 
 bool setOk(const std::string &path, const std::string &name,
            const std::string &value) {
+    std::ostringstream out;
     std::ostringstream err;
-    return setConfig(path, name, value, err) == kExitOk;
+    return setConfig(path, name, value, out, err) == kExitOk;
 }
 
 /// 自检用的导入夹具目录；构建时注入源码根。
@@ -4001,6 +4052,124 @@ int selftest() {
                       addJson + addTextOut.str() + esc + delJson + dup);
     }
 
+    // 54. list/get/set --json 单行、字段与磁盘副作用一致、错误路径不变
+    {
+        const std::string dir = home + "/list-get-set-json";
+        std::filesystem::create_directories(dir);
+        const std::string conf = dir + "/huixin.conf";
+        const auto keys = huixin_cli::configKeys();
+
+        // list --json：单行、entries、rows 与文本模式同一来源。
+        std::ostringstream listJsonOut;
+        const int listJsonCode = listConfig(conf, listJsonOut, true);
+        const std::string listJson = listJsonOut.str();
+        const bool singleLine =
+            !listJson.empty() && listJson.back() == '\n' &&
+            listJson.find('\n') == listJson.size() - 1;
+        const std::string entriesWant =
+            "{\"entries\":" + std::to_string(keys.size()) + ",\"rows\":[";
+        std::size_t keyMarks = 0;
+        for (std::size_t at = listJson.find("\"key\":");
+             at != std::string::npos;
+             at = listJson.find("\"key\":", at + 6)) {
+            ++keyMarks;
+        }
+        const bool hasPageSize =
+            listJson.find(R"("key":"PageSize","value":"5","default":"5","tip":"每页候选数)") !=
+            std::string::npos;
+        const bool listJsonOk =
+            listJsonCode == kExitOk && singleLine &&
+            listJson.rfind(entriesWant, 0) == 0 &&
+            keyMarks == keys.size() &&
+            listJson.size() >= 3 &&
+            listJson.compare(listJson.size() - 3, 3, "]}\n") == 0 &&
+            hasPageSize;
+
+        std::ostringstream listTextOut;
+        const int listTextCode = listConfig(conf, listTextOut);
+        const bool listTextOk =
+            listTextCode == kExitOk &&
+            listTextOut.str().rfind("名称\t当前值\t默认值\t说明\n", 0) == 0;
+
+        // get --json：规范键名、两种写法一致、未知键原句退 1。
+        std::ostringstream getJsonOut;
+        std::ostringstream getJsonErr;
+        const int getJsonCode =
+            getConfig(conf, "PageSize", getJsonOut, getJsonErr, true);
+        const bool getJsonOk =
+            getJsonCode == kExitOk && getJsonErr.str().empty() &&
+            getJsonOut.str() == "{\"key\":\"PageSize\",\"value\":\"5\"}\n";
+
+        std::ostringstream getAliasOut;
+        std::ostringstream getAliasErr;
+        const int getAliasCode =
+            getConfig(conf, "page-size", getAliasOut, getAliasErr, true);
+        const bool getAliasOk =
+            getAliasCode == kExitOk && getAliasErr.str().empty() &&
+            getAliasOut.str() == "{\"key\":\"PageSize\",\"value\":\"5\"}\n";
+
+        std::ostringstream getBadOut;
+        std::ostringstream getBadErr;
+        const int getBadCode =
+            getConfig(conf, "NoSuchKey", getBadOut, getBadErr, true);
+        const bool getBadOk =
+            getBadCode == kExitFail && getBadOut.str().empty() &&
+            getBadErr.str() == "未知配置项: NoSuchKey\n";
+
+        // set --json：回读规范值、写盘生效、坏值退 1 且 stdout 为空、文本模式无输出。
+        std::ostringstream setOut;
+        std::ostringstream setErr;
+        const int setCode =
+            setConfig(conf, "PageSize", "7", setOut, setErr, true);
+        const bool setJsonOk =
+            setCode == kExitOk && setErr.str().empty() &&
+            setOut.str() == "{\"key\":\"PageSize\",\"value\":\"7\"}\n";
+
+        std::ostringstream setBackOut;
+        std::ostringstream setBackErr;
+        const int setBackCode =
+            getConfig(conf, "PageSize", setBackOut, setBackErr, true);
+        const bool setBackOk =
+            setBackCode == kExitOk && setBackErr.str().empty() &&
+            setBackOut.str() == "{\"key\":\"PageSize\",\"value\":\"7\"}\n";
+
+        std::ostringstream boolOut;
+        std::ostringstream boolErr;
+        const int boolCode =
+            setConfig(conf, "DualTrack", "TRUE", boolOut, boolErr, true);
+        const bool boolOk =
+            boolCode == kExitOk && boolErr.str().empty() &&
+            boolOut.str() == "{\"key\":\"DualTrack\",\"value\":\"true\"}\n";
+
+        std::ostringstream setBadOut;
+        std::ostringstream setBadErr;
+        const int setBadCode =
+            setConfig(conf, "PageSize", "99", setBadOut, setBadErr, true);
+        const bool setBadOk =
+            setBadCode == kExitFail && setBadOut.str().empty() &&
+            !setBadErr.str().empty();
+
+        std::ostringstream setTextOut;
+        std::ostringstream setTextErr;
+        const int setTextCode =
+            setConfig(conf, "PageSize", "6", setTextOut, setTextErr);
+        const bool setTextOk =
+            setTextCode == kExitOk && setTextErr.str().empty() &&
+            setTextOut.str().empty();
+
+        // 引号、反斜杠、控制字符转义。
+        std::ostringstream escOut;
+        writeJsonString("a\"b\\c\n", escOut);
+        const bool escOk = escOut.str() == "\"a\\\"b\\\\c\\u000a\"";
+
+        harness.check("list/get/set --json",
+                      listJsonOk && listTextOk && getJsonOk && getAliasOk &&
+                          getBadOk && setJsonOk && setBackOk && boolOk &&
+                          setBadOk && setTextOk && escOk,
+                      listJson + listTextOut.str() + getJsonOut.str() +
+                          getAliasOut.str() + setOut.str() + boolOut.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4009,9 +4178,9 @@ int selftest() {
 
 void usage(std::ostream &out) {
     out << "用法: huixin-settings <命令>\n"
-           "  list\n"
-           "  get <名称>\n"
-           "  set <名称> <值>\n"
+           "  list [--json]\n"
+           "  get <名称> [--json]\n"
+           "  set <名称> <值> [--json]\n"
            "  reload\n"
            "  migrate --from <目录> [--to <数据根>] [--apply]\n"
            "  phrase list [--json]\n"
@@ -4060,6 +4229,9 @@ void usage(std::ostream &out) {
            "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
            "phrase add --json 输出单行 JSON，含 key、text、added；\n"
            "phrase del --json 输出单行 JSON，含 key、text、removed；\n"
+           "list --json 输出单行 JSON，含 entries、rows（key、value、default、tip）；\n"
+           "get --json 输出单行 JSON，含 key、value；\n"
+           "set --json 输出单行 JSON，含 key、value（写入后回读的规范值）；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
@@ -4183,8 +4355,26 @@ int main(int argc, char **argv) {
     if (command == "--selftest") {
         return selftest();
     }
-    if (command == "list") {
-        if (argc != 2) {
+    if (command == "list" || command == "get" || command == "set") {
+        bool json = false;
+        std::vector<std::string> positional;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            positional.push_back(arg);
+        }
+        const std::size_t want = command == "list"
+                                     ? 0
+                                     : (command == "get" ? 1 : 2);
+        if (positional.size() != want) {
             usage(std::cerr);
             return kExitUsage;
         }
@@ -4193,23 +4383,14 @@ int main(int argc, char **argv) {
             std::cerr << "找不到用户配置目录\n";
             return kExitFail;
         }
-        return listConfig(path, std::cout);
-    }
-    if (command == "get" || command == "set") {
-        if ((command == "get" && argc != 3) ||
-            (command == "set" && argc != 4)) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        const std::string path = huixin::defaultConfigPath();
-        if (path.empty()) {
-            std::cerr << "找不到用户配置目录\n";
-            return kExitFail;
+        if (command == "list") {
+            return listConfig(path, std::cout, json);
         }
         if (command == "get") {
-            return getConfig(path, argv[2], std::cout, std::cerr);
+            return getConfig(path, positional[0], std::cout, std::cerr, json);
         }
-        return setConfig(path, argv[2], argv[3], std::cerr);
+        return setConfig(path, positional[0], positional[1], std::cout,
+                         std::cerr, json);
     }
     if (command == "reload") {
         if (argc != 2) {
