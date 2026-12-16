@@ -15,7 +15,7 @@ b192 的 `huixin-sync diff` 只印一行六个计数字段，用户看到「会�
 - `countSegmentAdded(path, segment, added, err)` 在 `:911`，只计数不返回具体行；段内跳过空行与 `#` 开头行，与目标文件已有整行及段内前面出现过的行去重。
 - 汇总输出在 `:1029-1034`，固定一行 `weights_added=… weights_changed=… weights_same=… weights_bad=… userdict_added=… typos_added=…\n`。
 - `main()` 的 `diff` 分派在 `:1722-1767`，参数解析逐条照抄 `pull` / `unbundle`：`--code` / `--data-dir` 的空格与等号两种写法、缺值退 2、未知 `-` 开头退 2、多个位置参数退 2；`:1766` 调 `runDiff`。
-- `selftest()` 现有 diff 断言：`:1420` 第 12 条「diff 正码预测新增且零写入」、`:1466` 第 13 条「diff 错码退 3 且零写入」、`:1491` 第 14 条「diff bundle 三段计数」，末行在 `:1528-1529` 打印 `total=<N> pass=<N> fail=<N>`。
+- `selftest()` 现有 diff 断言：`:1456` 第 12 条「diff 正码预测新增且零写入」、`:1483` 第 13 条「diff 错码退 3 且零写入」、`:1513` 第 14 条「diff bundle 三段计数」，末行在 `:1528-1529` 打印 `total=<N> pass=<N> fail=<N>`。
 - 夹具：`fixtureBody` 两条权重（`nihao\t你好\t0.3000…`、`shijie\t世界\t0.2000…`）+ 一条 `broken-line`；`bundleFile` / `bundleCode` 两段正文各 1 条（第 14 条断言里 `userdict_added=1 typos_added=1`）。
 - 本机实测：`./build/huixin-sync --selftest` 末行 `total=14 pass=14 fail=0`；`bash scripts/check-cli-selftest.sh` 末行 `total=36 pass=36 fail=0`；`scripts/check-deb.sh` 末行 `total=39 pass=39 fail=0`。
 - `tools/sync.cpp` 现有 `#include` 无 `<iomanip>`；数字格式化可用 `<cstdio>` 的 `snprintf("%.4f", …)` 或补 `<iomanip>`。
@@ -40,7 +40,7 @@ b192 的 `huixin-sync diff` 只印一行六个计数字段，用户看到「会�
 5. `VERSION` 写 `0.3.59`。
 6. 新建 `docs/verification/b193.md`，五节：`## 1. 改动范围`、`## 2. 检查项与口径`、`## 3. 原始输出`、`## 4. 结论`、`## 5. 未覆盖项`。
    `## 3. 原始输出` 贴真实命令与原始输出：
-   - `git diff origin/main --stat`（只应含 `tools/sync.cpp`、`VERSION`、`docs/verification/b193.md`、`.cc/task-b193.md`）；
+   - `git diff origin/main --stat`（只应含 `tools/sync.cpp`、`VERSION`、`docs/verification/b193.md`）；
    - `./scripts/build.sh` 末尾 8 行（退出码 0）；
    - `./build/huixin-sync --selftest` 完整输出（末行 `total=<N> pass=<N> fail=0`，N ≥ 17，逐条列出原样的 PASS 行）；
    - `./build/huixin-sync --help` 前 16 行（含带 `[--list]` 的 `diff` 行）；
