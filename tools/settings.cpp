@@ -1075,7 +1075,7 @@ int learnExplain(const std::string &root, const std::string &pattern,
 /// 删一条并立即落盘；没有这条返回 kExitNotFound。
 int learnDrop(const std::string &root, const std::string &pattern,
               const std::string &target, std::ostream &out,
-              std::ostream &err) {
+              std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1085,12 +1085,21 @@ int learnDrop(const std::string &root, const std::string &pattern,
         return kExitFail;
     }
     const bool removed = learner.undo(pattern, target);
-    out << "removed=" << (removed ? 1 : 0) << '\n';
+    if (json) {
+        out << "{\"pattern\":";
+        writeJsonString(pattern, out);
+        out << ",\"target\":";
+        writeJsonString(target, out);
+        out << ",\"removed\":" << (removed ? 1 : 0) << "}\n";
+    } else {
+        out << "removed=" << (removed ? 1 : 0) << '\n';
+    }
     return removed ? kExitOk : kExitNotFound;
 }
 
 /// 回滚最近一条学习并立即落盘；栈空返回 kExitNotFound，不碰盘。
-int learnUndo(const std::string &root, std::ostream &out, std::ostream &err) {
+int learnUndo(const std::string &root, std::ostream &out, std::ostream &err,
+              bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1101,11 +1110,22 @@ int learnUndo(const std::string &root, std::ostream &out, std::ostream &err) {
     }
     const huixin::UndoResult result = learner.undoLast();
     if (!result.found) {
-        out << "found=0\n";
+        out << (json ? "{\"found\":0}\n" : "found=0\n");
         return kExitNotFound;
     }
     // undoLast() 只置脏，等后台写完才算数。
     learner.flush();
+    if (json) {
+        char number[32];
+        std::snprintf(number, sizeof(number), "%.4f", result.w);
+        out << "{\"found\":1,\"pattern\":";
+        writeJsonString(result.pattern, out);
+        out << ",\"target\":";
+        writeJsonString(result.target, out);
+        out << ",\"removed\":" << (result.removed ? 1 : 0)
+            << ",\"w\":" << number << "}\n";
+        return kExitOk;
+    }
     char number[32];
     std::snprintf(number, sizeof(number), "%.4f", result.w);
     out << "found=1\tpattern=" << result.pattern
@@ -1747,18 +1767,43 @@ int runLearn(int argc, char **argv) {
         return learnList(root, limit, std::cout, std::cerr, json);
     }
     if (command == "drop") {
-        if (argc != 5) {
+        bool json = false;
+        std::vector<std::string> positional;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            positional.push_back(arg);
+        }
+        if (positional.size() != 2) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return learnDrop(root, argv[3], argv[4], std::cout, std::cerr);
+        return learnDrop(root, positional[0], positional[1], std::cout,
+                         std::cerr, json);
     }
     if (command == "undo") {
-        if (argc != 3) {
+        bool json = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+            }
             usage(std::cerr);
             return kExitUsage;
         }
-        return learnUndo(root, std::cout, std::cerr);
+        return learnUndo(root, std::cout, std::cerr, json);
     }
     if (command == "history") {
         // 缺省看 10 条；0 只给深度，最多 kUndoDepth 条。
@@ -3722,6 +3767,113 @@ int selftest() {
                           resetJsonOut.str());
     }
 
+    // 52. learn drop/undo --json 单行、字段与文本一致、错误路径不变
+    {
+        const std::string weights =
+            "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tretract\t0\n";
+        const std::string root = home + "/learn-drop-undo-json";
+        writeAll(root + "/learning/weights.tsv", weights);
+        std::ostringstream dropJsonOut;
+        std::ostringstream dropJsonErr;
+        const int dropJsonCode = learnDrop(
+            root, "jian", "见", dropJsonOut, dropJsonErr, true);
+        const std::string dropJson = dropJsonOut.str();
+        std::ostringstream dropMissOut;
+        std::ostringstream dropMissErr;
+        const int dropMissCode = learnDrop(
+            root, "jian", "见", dropMissOut, dropMissErr, true);
+        const bool dropJsonOk =
+            dropJsonCode == kExitOk && dropJsonErr.str().empty() &&
+            dropJson == "{\"pattern\":\"jian\",\"target\":\"见\",\"removed\":1}\n" &&
+            dropMissCode == kExitNotFound && dropMissErr.str().empty() &&
+            dropMissOut.str() ==
+                "{\"pattern\":\"jian\",\"target\":\"见\",\"removed\":0}\n";
+
+        const std::string textRoot = home + "/learn-drop-undo-json-text";
+        writeAll(textRoot + "/learning/weights.tsv", weights);
+        std::ostringstream dropTextOut;
+        std::ostringstream dropTextErr;
+        const int dropTextCode = learnDrop(
+            textRoot, "jian", "见", dropTextOut, dropTextErr);
+        std::ostringstream dropTextMissOut;
+        std::ostringstream dropTextMissErr;
+        const int dropTextMissCode = learnDrop(
+            textRoot, "jian", "见", dropTextMissOut, dropTextMissErr);
+        const bool dropTextOk =
+            dropTextCode == kExitOk && dropTextErr.str().empty() &&
+            dropTextOut.str() == "removed=1\n" &&
+            dropTextMissCode == kExitNotFound && dropTextMissErr.str().empty() &&
+            dropTextMissOut.str() == "removed=0\n";
+
+        const std::string undoRoot = home + "/learn-drop-undo-json-stack";
+        writeAll(undoRoot + "/learning/weights.tsv", weights);
+        std::ostringstream undoEmptyOut;
+        std::ostringstream undoEmptyErr;
+        const int undoEmptyCode =
+            learnUndo(undoRoot, undoEmptyOut, undoEmptyErr, true);
+        const bool undoEmptyOk =
+            undoEmptyCode == kExitNotFound && undoEmptyErr.str().empty() &&
+            undoEmptyOut.str() == "{\"found\":0}\n";
+
+        std::ostringstream dropStackOut;
+        std::ostringstream dropStackErr;
+        const int dropStackCode = learnDrop(
+            undoRoot, "jian", "见", dropStackOut, dropStackErr);
+        std::ostringstream undoJsonOut;
+        std::ostringstream undoJsonErr;
+        const int undoJsonCode =
+            learnUndo(undoRoot, undoJsonOut, undoJsonErr, true);
+        const std::string undoJson = undoJsonOut.str();
+        const bool undoJsonOk =
+            dropStackCode == kExitOk && dropStackErr.str().empty() &&
+            undoJsonCode == kExitOk && undoJsonErr.str().empty() &&
+            undoJson ==
+                "{\"found\":1,\"pattern\":\"jian\",\"target\":\"见\","
+                "\"removed\":0,\"w\":0.0800}\n";
+
+        std::ostringstream undoTextOut;
+        std::ostringstream undoTextErr;
+        const int undoTextCode = learnDrop(
+            textRoot, "ni", "你", undoTextOut, undoTextErr);
+        std::ostringstream undoTextRealOut;
+        std::ostringstream undoTextRealErr;
+        const int undoTextRealCode =
+            learnUndo(textRoot, undoTextRealOut, undoTextRealErr);
+        const std::string undoText = undoTextRealOut.str();
+        const bool undoTextOk =
+            undoTextCode == kExitOk && undoTextErr.str().empty() &&
+            undoTextRealCode == kExitOk && undoTextRealErr.str().empty() &&
+            undoText ==
+                "found=1\tpattern=ni\ttarget=你\tremoved=0\tw=0.3000\n";
+
+        // 根是普通文件时 learning/ 建不出来，enabled() 为假。
+        const std::string badRoot = home + "/learn-drop-undo-notdir";
+        writeAll(badRoot, "x\n");
+        std::ostringstream badDropOut;
+        std::ostringstream badDropErr;
+        const int badDropCode =
+            learnDrop(badRoot, "jian", "见", badDropOut, badDropErr, true);
+        std::ostringstream badUndoOut;
+        std::ostringstream badUndoErr;
+        const int badUndoCode =
+            learnUndo(badRoot, badUndoOut, badUndoErr, true);
+        const std::string badErrLine =
+            "学习数据打不开: " + badRoot + "\n";
+        const bool badOk =
+            badDropCode == kExitFail && badDropOut.str().empty() &&
+            badDropErr.str() == badErrLine && badUndoCode == kExitFail &&
+            badUndoOut.str().empty() && badUndoErr.str() == badErrLine;
+
+        harness.check("learn drop/undo --json",
+                      dropJsonOk && dropTextOk && undoEmptyOk && undoJsonOk &&
+                          undoTextOk && badOk,
+                      dropJson + dropMissOut.str() + dropTextOut.str() +
+                          undoEmptyOut.str() + undoJson + undoText);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3743,8 +3895,8 @@ void usage(std::ostream &out) {
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N] [--json]\n"
            "  learn stats [--json]（只读总览）\n"
-           "  learn drop <缩写> <词>（删不到时退出码 4）\n"
-           "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
+           "  learn drop <缩写> <词> [--json]（删不到时退出码 4）\n"
+           "  learn undo [--json]（回滚最近一条学习，栈空退出码 4）\n"
            "  learn history [--limit N] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
            "  learn export <文件> [--json]\n"
            "  learn import <文件> [--json]\n"
@@ -3774,6 +3926,8 @@ void usage(std::ostream &out) {
            "learn export --json 输出单行 JSON，含 entries 与 file；\n"
            "learn import --json 输出单行 JSON，含 added、merged、bad；\n"
            "learn reset --json 输出单行 JSON，含 removed；\n"
+           "learn drop --json 输出单行 JSON，含 pattern、target、removed；\n"
+           "learn undo --json 输出单行 JSON，含 found，成功时附 pattern、target、removed、w；\n"
            "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
            "phrase export --json 输出单行 JSON，含 entries 与 file；\n"
            "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
