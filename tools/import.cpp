@@ -84,7 +84,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
         } else if (arg == "--json") {
             options.json = true;
         } else if (arg == "--help" || arg == "-h") {
-            printUsage(out);
+            printUsage(err);
             return kExitOk;
         } else {
             err << "未知参数: " << arg << '\n';
