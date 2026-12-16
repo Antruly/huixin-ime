@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=会心短语编辑器
+Comment=编辑会心输入法的用户短语表
+Exec=huixin-phrases-gui
+Icon=huixin
+Terminal=false
+Categories=Utility;
