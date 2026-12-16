@@ -28,3 +28,16 @@ b122 落地的三包专业词库（code / med / law）每包只有 50 条占位�
 - 不许碰用户桌面；不许 git commit / push / 开 PR / 合 PR
 - 提交只加本单文件（不许 `git add -A`）
 - `VERSION` 第三位 +1
+
+## 审查回炉（第 3 轮，PR #911 打回）
+
+上一轮实现全部硬指标达标（build、profdict-probe 41/41、三包 2100/2080/2100 bad=0、
+deb 0.3.45、check-deb 36/36、VERSION 只动第三位），只栽在 CI `lint`：
+
+- `docs/verification/b179.md` 不得出现家目录点目录绝对路径（`/home/<用户>/.xxx`），
+  CI「docs 路径脱敏」只放行 `.local/opt/huixin-deps/` 与 `.local/share/qingjian/`；
+  日志样例里的路径改写成相对路径或占位符（如 `<tmp>/huixin-profdict-limit-over.tsv`）。
+- 文档与代码里不得出现任何工具名（含日志路径里带工具目录名的情况）。
+- 分支要基于当时的 `origin/main` 最新提交，避免 BEHIND。
+- 贴原始输出时自己先跑一遍 lint 同款检查：
+  `git grep -nE '/home/[A-Za-z0-9._-]+/\.' -- docs`。
