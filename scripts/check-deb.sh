@@ -110,7 +110,8 @@ fi
 for f in huixin-replay huixin-probe huixin-session-probe \
          huixin-retop-probe huixin-unlearn-probe huixin-learn-probe \
          huixin-jianpin-probe huixin-xrep-probe \
-         huixin-config-probe huixin-settings huixin-panel; do
+         huixin-config-probe huixin-settings huixin-panel \
+         huixin-phrases-gui; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else
@@ -123,6 +124,13 @@ if list_has "./etc/xdg/autostart/huixin-panel.desktop"; then
     pass "包含 etc/xdg/autostart/huixin-panel.desktop"
 else
     fail "包含 etc/xdg/autostart/huixin-panel.desktop" "清单里没有"
+fi
+
+# 短语编辑器桌面入口，缺了应用菜单里找不到。
+if list_has "./usr/share/applications/huixin-phrases-gui.desktop"; then
+    pass "包含 usr/share/applications/huixin-phrases-gui.desktop"
+else
+    fail "包含 usr/share/applications/huixin-phrases-gui.desktop" "清单里没有"
 fi
 
 # 4. 六档图标，解包后的尺寸要对得上目录名
