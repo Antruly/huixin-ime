@@ -32,6 +32,7 @@ namespace {
 constexpr int kExitOk = 0;
 constexpr int kExitFail = 1;
 constexpr int kExitUnavailable = 3;
+constexpr int kExitUsage = 2;
 
 void printCandidates(const std::vector<huixin::Candidate> &candidates) {
     for (std::size_t i = 0; i < candidates.size(); ++i) {
@@ -438,7 +439,8 @@ void printUsage(std::ostream &out) {
            "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
            "可组合（只对 --keys 生效）\n"
            "  --version          打版本号\n"
-           "  --selftest         在临时目录里跑内置自检\n";
+           "  --selftest         在临时目录里跑内置自检\n"
+           "  退出码: 0 成功，1 参数值不合法或探测失败，2 用法错误，3 词库或语言模型不可用\n";
 }
 
 int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
@@ -468,7 +470,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
             return selftest(out);
         }
         err << "--selftest 不能和别的参数一起用\n";
-        return kExitFail;
+        return kExitUsage;
     }
 
     std::vector<std::string> args;
@@ -489,7 +491,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
         if (arg == "--data-dir") {
             if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
                 printUsage(err);
-                return kExitFail;
+                return kExitUsage;
             }
             opts.dataDir = argv[++i];
             continue;
@@ -498,7 +500,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
             opts.dataDir = arg.substr(11);
             if (opts.dataDir.empty()) {
                 printUsage(err);
-                return kExitFail;
+                return kExitUsage;
             }
             continue;
         }
@@ -510,13 +512,13 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
     }
     if (args.size() != 2) {
         printUsage(err);
-        return kExitFail;
+        return kExitUsage;
     }
     const std::string mode = args[0];
     if (mode != "--keys" && mode != "--segments" && mode != "--cases" &&
         mode != "--dict-lookup") {
         printUsage(err);
-        return kExitFail;
+        return kExitUsage;
     }
 
     if (!opts.dataDir.empty()) {
@@ -531,15 +533,15 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
     if (mode != "--keys") {
         if (!opts.prof.empty()) {
             err << "--prof 只对 --keys 生效\n";
-            return kExitFail;
+            return kExitUsage;
         }
         if (!opts.weightsDir.empty()) {
             err << "--weights-table 只对 --keys 生效\n";
-            return kExitFail;
+            return kExitUsage;
         }
         if (opts.globalLookup) {
             err << "--global-lookup 只对 --keys 生效\n";
-            return kExitFail;
+            return kExitUsage;
         }
     }
 
@@ -637,7 +639,8 @@ int selftest(std::ostream &out) {
         harness.check("--help 退 0",
                       code == kExitOk && errText.empty() &&
                           contains(outText, "--version") &&
-                          contains(outText, "--selftest"),
+                          contains(outText, "--selftest") &&
+                          contains(outText, "退出码: "),
                       outText + errText);
     }
     {
@@ -652,8 +655,8 @@ int selftest(std::ostream &out) {
         std::string outText;
         std::string errText;
         const int code = run({}, outText, errText);
-        harness.check("无参数退 1",
-                      code == kExitFail && outText.empty() &&
+        harness.check("无参数退 2",
+                      code == kExitUsage && outText.empty() &&
                           contains(errText, "用法: huixin-probe"),
                       outText + errText);
     }
@@ -661,8 +664,8 @@ int selftest(std::ostream &out) {
         std::string outText;
         std::string errText;
         const int code = run({"--bogus", "x"}, outText, errText);
-        harness.check("未知模式退 1",
-                      code == kExitFail && outText.empty() &&
+        harness.check("未知模式退 2",
+                      code == kExitUsage && outText.empty() &&
                           contains(errText, "用法: huixin-probe"),
                       outText + errText);
     }
@@ -670,8 +673,8 @@ int selftest(std::ostream &out) {
         std::string outText;
         std::string errText;
         const int code = run({"--selftest", "--keys", "a"}, outText, errText);
-        harness.check("--selftest 与别的参数互斥退 1",
-                      code == kExitFail &&
+        harness.check("--selftest 与别的参数互斥退 2",
+                      code == kExitUsage &&
                           contains(errText, "--selftest 不能和别的参数一起用"),
                       outText + errText);
     }
@@ -686,12 +689,26 @@ int selftest(std::ostream &out) {
                       outText + errText);
     }
     {
+        std::string out1;
+        std::string err1;
+        std::string out2;
+        std::string err2;
+        const int codeMissing = run({"--data-dir"}, out1, err1);
+        const int codeEmpty = run({"--data-dir=", "--keys", "a"}, out2, err2);
+        harness.check("--data-dir 缺值或空退 2",
+                      codeMissing == kExitUsage && out1.empty() &&
+                          contains(err1, "用法: huixin-probe") &&
+                          codeEmpty == kExitUsage && out2.empty() &&
+                          contains(err2, "用法: huixin-probe"),
+                      out1 + err1 + out2 + err2);
+    }
+    {
         std::string outText;
         std::string errText;
         const int code =
             run({"--prof", "c", "--segments", "ab"}, outText, errText);
-        harness.check("--prof 仅对 --keys 生效退 1",
-                      code == kExitFail &&
+        harness.check("--prof 仅对 --keys 生效退 2",
+                      code == kExitUsage &&
                           contains(errText, "--prof 只对 --keys 生效"),
                       outText + errText);
     }
@@ -699,8 +716,8 @@ int selftest(std::ostream &out) {
         std::string outText;
         std::string errText;
         const int code = run({weightsArg, "--segments", "ab"}, outText, errText);
-        harness.check("--weights-table 仅对 --keys 生效退 1",
-                      code == kExitFail &&
+        harness.check("--weights-table 仅对 --keys 生效退 2",
+                      code == kExitUsage &&
                           contains(errText, "--weights-table 只对 --keys 生效"),
                       outText + errText);
     }
@@ -709,8 +726,8 @@ int selftest(std::ostream &out) {
         std::string errText;
         const int code =
             run({"--global-lookup", "--segments", "ab"}, outText, errText);
-        harness.check("--global-lookup 仅对 --keys 生效退 1",
-                      code == kExitFail &&
+        harness.check("--global-lookup 仅对 --keys 生效退 2",
+                      code == kExitUsage &&
                           contains(errText, "--global-lookup 只对 --keys 生效"),
                       outText + errText);
     }
