@@ -1331,7 +1331,7 @@ int learnPrune(const std::string &root, double floor, bool confirmed,
 /// 只读总览：一共学了多条、散在多少串、前 5 个串是谁。
 /// 只调 listEntries / listSuppressions，不写盘。
 int learnStats(const std::string &root, std::ostream &out,
-               std::ostream &err) {
+               std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1378,13 +1378,35 @@ int learnStats(const std::string &root, std::ostream &out,
     const std::string path = absEc ? raw : absolute.string();
 
     char number[32];
+    const std::size_t top = std::min<std::size_t>(ranked.size(), 5);
+    if (json) {
+        out << "{\"path\":";
+        writeJsonString(path, out);
+        out << ",\"entries\":" << positives.size()
+            << ",\"max\":" << config.maxEntries
+            << ",\"suppress\":" << suppressions.size()
+            << ",\"bad\":" << learner.badLineCount()
+            << ",\"patterns\":" << ranked.size()
+            << ",\"top\":[";
+        for (std::size_t i = 0; i < top; ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            std::snprintf(number, sizeof(number), "%.4f", ranked[i].best);
+            out << "{\"pattern\":";
+            writeJsonString(ranked[i].pattern, out);
+            out << ",\"count\":" << ranked[i].count << ",\"best\":" << number
+                << '}';
+        }
+        out << "]}\n";
+        return kExitOk;
+    }
     out << "path=" << path << '\n'
         << "entries=" << positives.size()
         << "\tmax=" << config.maxEntries
         << "\tsuppress=" << suppressions.size()
         << "\tbad=" << learner.badLineCount() << '\n'
         << "patterns=" << ranked.size() << '\n';
-    const std::size_t top = std::min<std::size_t>(ranked.size(), 5);
     for (std::size_t i = 0; i < top; ++i) {
         std::snprintf(number, sizeof(number), "%.4f", ranked[i].best);
         out << "top\t" << ranked[i].pattern << '\t' << ranked[i].count
@@ -1459,11 +1481,18 @@ int runLearn(int argc, char **argv) {
         }
     }
     if (command == "stats") {
-        if (argc != 3) {
+        bool json = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            std::cerr << "未知参数: " << arg << '\n';
             usage(std::cerr);
             return kExitUsage;
         }
-        return learnStats(root, std::cout, std::cerr);
+        return learnStats(root, std::cout, std::cerr, json);
     }
     if (command == "list") {
         long limit = -1;
@@ -3092,7 +3121,7 @@ void usage(std::ostream &out) {
            "  phrase import <文件>\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N] [--json]\n"
-           "  learn stats（只读总览）\n"
+           "  learn stats [--json]（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
            "  learn history [--limit N]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
@@ -3107,6 +3136,7 @@ void usage(std::ostream &out) {
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
            "learn list --json 输出单行 JSON，含 entries、source、total；\n"
            "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
+           "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
