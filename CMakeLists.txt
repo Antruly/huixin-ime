@@ -149,6 +149,8 @@ target_compile_options(huixin-import-core PRIVATE -Wall -Wextra)
 add_executable(huixin-import tools/import.cpp)
 target_link_libraries(huixin-import PRIVATE huixin-import-core)
 target_compile_options(huixin-import PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-import PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-import RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -270,7 +272,8 @@ target_link_libraries(huixin-settings PRIVATE huixin_host huixin-import-core)
 target_compile_options(huixin-settings PRIVATE -Wall -Wextra)
 # 自检要读仓库里的导入夹具。
 target_compile_definitions(huixin-settings PRIVATE
-  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -278,6 +281,8 @@ install(TARGETS huixin-settings RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_executable(huixin-dict tools/dict.cpp)
 target_link_libraries(huixin-dict PRIVATE huixin_core)
 target_compile_options(huixin-dict PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-dict PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -285,6 +290,8 @@ install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 add_executable(huixin-learn-report tools/learn_report.cpp)
 target_link_libraries(huixin-learn-report PRIVATE huixin_core)
 target_compile_options(huixin-learn-report PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-learn-report PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-learn-report RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -303,7 +310,8 @@ target_compile_options(huixin-doctor PRIVATE -Wall -Wextra)
 # 构建树里直接跑时也要能读仓库里的表，与其它工具同口径。
 target_compile_definitions(huixin-doctor PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
-  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-doctor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

@@ -4469,6 +4469,7 @@ int selftest() {
 
 void usage(std::ostream &out) {
     out << "用法: huixin-settings <命令>\n"
+           "  --version          打版本号\n"
            "  list [--json]\n"
            "  get <名称> [--json]\n"
            "  set <名称> <值> [--json]\n"
@@ -4666,6 +4667,12 @@ int runPhrase(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-settings " << HUIXIN_VERSION << '\n';
+            return kExitOk;
+        }
+    }
     if (argc < 2) {
         usage(std::cerr);
         return kExitUsage;

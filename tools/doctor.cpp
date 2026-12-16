@@ -8,6 +8,12 @@
 #include <vector>
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-doctor " << HUIXIN_VERSION << '\n';
+            return 0;
+        }
+    }
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc > 0 ? argc - 1 : 0));
     for (int i = 1; i < argc; ++i) {

@@ -18,6 +18,12 @@ constexpr int kExitUnreadable = 3;
 } // namespace
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-learn-report " << HUIXIN_VERSION << '\n';
+            return kExitOk;
+        }
+    }
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc));
     for (int i = 1; i < argc; ++i) {
