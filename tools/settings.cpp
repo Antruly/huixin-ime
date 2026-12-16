@@ -1465,7 +1465,7 @@ int learnDoctor(const std::string &root, bool fix, long limit,
 /// 按地板清理正向表：先摊开会删什么，--yes 才真删。
 /// 干跑只用 belowFloor()，不写盘；确认后走 pruneBelow() 的原子写路径。
 int learnPrune(const std::string &root, double floor, bool confirmed,
-               std::ostream &out, std::ostream &err) {
+               std::ostream &out, std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1479,10 +1479,32 @@ int learnPrune(const std::string &root, double floor, bool confirmed,
     const std::size_t kept = entries - below.size();
     char floorText[32];
     std::snprintf(floorText, sizeof(floorText), "%.4f", floor);
+    const std::size_t top = std::min<std::size_t>(below.size(), 5);
+    if (json) {
+        char number[32];
+        out << "{\"floor\":" << floorText << ",\"below\":" << below.size()
+            << ",\"entries\":" << entries << ",\"kept\":" << kept
+            << ",\"rows\":[";
+        for (std::size_t i = 0; i < top; ++i) {
+            if (i != 0) {
+                out << ',';
+            }
+            std::snprintf(number, sizeof(number), "%.4f", below[i].w);
+            out << "{\"pattern\":";
+            writeJsonString(below[i].pattern, out);
+            out << ",\"target\":";
+            writeJsonString(below[i].target, out);
+            out << ",\"w\":" << number << ",\"last\":";
+            writeJsonString(below[i].last, out);
+            out << '}';
+        }
+        const std::size_t removed = confirmed ? learner.pruneBelow(floor) : 0;
+        out << "],\"removed\":" << removed << "}\n";
+        return kExitOk;
+    }
     out << "floor=" << floorText << "\tbelow=" << below.size()
         << "\tentries=" << entries << "\tkept=" << kept << '\n';
     char number[32];
-    const std::size_t top = std::min<std::size_t>(below.size(), 5);
     for (std::size_t i = 0; i < top; ++i) {
         std::snprintf(number, sizeof(number), "%.4f", below[i].w);
         out << "D\t" << below[i].pattern << '\t' << below[i].target << '\t'
@@ -1762,13 +1784,18 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "prune") {
         bool confirmed = false;
+        bool json = false;
         // 默认地板与抑制表同一个：0.01。
         double floor = huixin::GlobalLearner::kSuppressFloor;
-        // argc 是 3–5；4 只有一个选项，5 最多两个。重复或多余参数都是用法错误。
+        // --yes / --floor 最多两个；--json 是布尔项，不计入上限。
         int seen = 0;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             std::string value;
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
             if (arg == "--yes") {
                 if (++seen > 2) {
                     usage(std::cerr);
@@ -1805,7 +1832,7 @@ int runLearn(int argc, char **argv) {
             }
             floor = parsed;
         }
-        return learnPrune(root, floor, confirmed, std::cout, std::cerr);
+        return learnPrune(root, floor, confirmed, std::cout, std::cerr, json);
     }
     if (command == "doctor") {
         bool fix = false;
@@ -3396,6 +3423,80 @@ int selftest() {
                       jsonOut.str());
     }
 
+    // 49. learn prune --json 单行、与文本一致、干跑只读、--yes 真删
+    {
+        const std::string root = home + "/learn-prune-json";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string fresh = isoNow();
+        const std::string old = isoDaysAgo(400);
+        // 与第 43 项同款两行夹具：一条近期、一条四百天前。
+        writeAll(weights,
+                 "pian\t片\t0.5000\t1\t1\t" + fresh + "\t" + fresh +
+                     "\tselect\t1\n"
+                     "pian\t便\t0.0005\t1\t1\t" + old + "\t" + old +
+                     "\tselect\t1\n");
+        const std::string before = readAll(weights);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonCode =
+            learnPrune(root, 0.01, false, jsonOut, jsonErr, true);
+        const std::string json = jsonOut.str();
+        const std::string jsonPrefix =
+            "{\"floor\":0.0100,\"below\":1,\"entries\":2,\"kept\":1,"
+            "\"rows\":[{\"pattern\":\"pian\",\"target\":\"便\",\"w\":";
+        const auto endsWith = [](const std::string &text,
+                                 const std::string &suffix) {
+            return text.size() >= suffix.size() &&
+                   text.compare(text.size() - suffix.size(), suffix.size(),
+                                suffix) == 0;
+        };
+        const bool jsonDryOk =
+            jsonCode == kExitOk && jsonErr.str().empty() &&
+            json.rfind(jsonPrefix, 0) == 0 &&
+            json.find(",\"last\":\"") != std::string::npos &&
+            !json.empty() && json.find('\n') == json.size() - 1 &&
+            endsWith(json, "],\"removed\":0}\n") &&
+            readAll(weights) == before;
+
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textCode = learnPrune(root, 0.01, false, textOut, textErr);
+        const std::string text = textOut.str();
+        const bool textOk =
+            textCode == kExitOk && textErr.str().empty() &&
+            text.rfind("floor=0.0100\tbelow=1\tentries=2\tkept=1\n", 0) == 0 &&
+            text.find("D\tpian\t便\t") != std::string::npos &&
+            text.find("removed=0\n") != std::string::npos &&
+            readAll(weights) == before;
+
+        jsonOut.str("");
+        jsonOut.clear();
+        const int yesCode =
+            learnPrune(root, 0.01, true, jsonOut, jsonErr, true);
+        const std::string yes = jsonOut.str();
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner probe(config);
+        const bool yesOk =
+            yesCode == kExitOk && endsWith(yes, "\"removed\":1}\n") &&
+            probe.size() == 1 && probe.find("pian", "片").has_value() &&
+            !probe.find("pian", "便").has_value();
+
+        jsonOut.str("");
+        jsonOut.clear();
+        const int againCode =
+            learnPrune(root, 0.01, true, jsonOut, jsonErr, true);
+        const std::string again = jsonOut.str();
+        const bool againOk =
+            againCode == kExitOk &&
+            again.find("\"below\":0") != std::string::npos &&
+            endsWith(again, "\"removed\":0}\n") && probe.size() == 1;
+        harness.check("learn prune --json", jsonDryOk && textOk && yesOk &&
+                                                 againOk,
+                      json + text + again);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3425,7 +3526,7 @@ void usage(std::ostream &out) {
            "  learn reset [--yes]\n"
            "  learn doctor [--fix] [--limit N] [--json]\n"
            "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
-           "  learn prune [--yes] [--floor F]（默认干跑，--yes 才删）\n"
+           "  learn prune [--yes] [--floor F] [--json]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
@@ -3441,6 +3542,7 @@ void usage(std::ostream &out) {
            "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
            "输出 fixed=<n>，没问题时 fixed=0 且退出码 0。\n"
            "learn doctor --json 输出单行 JSON，含 conflict、truncated、mixed、bad 计数，rows（bucket、pattern、target、w、source）与 fixed；\n"
+           "learn prune --json 输出单行 JSON，含 floor、below、entries、kept，rows（pattern、target、w、last）与 removed；\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
