@@ -32,6 +32,8 @@ jobs:
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
       - name: 编译
         run: cmake --build build --parallel "$(nproc)"
+      - name: 用户态 CLI 冒烟
+        run: scripts/check-cli-selftest.sh
       - name: 打包 deb
         working-directory: build
         run: cpack -G DEB
