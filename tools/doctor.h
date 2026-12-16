@@ -72,6 +72,7 @@ inline std::string helpText() {
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
            "  -h, --help        打这份帮助\n"
            "  --version         打版本号\n"
+           "  --selftest        在临时目录里跑内置自检\n"
            "退出码: 0 全 ok，2 用法错误，3 有 warn，4 有 fail\n";
 }
 
@@ -748,5 +749,8 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
     }
     return warnCount > 0 ? 3 : 0;
 }
+
+/// 在临时目录里跑内置自检；全过退 0，有失败退 1。
+int selftest();
 
 } // namespace huixin::doctor
