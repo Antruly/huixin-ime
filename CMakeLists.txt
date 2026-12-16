@@ -132,6 +132,7 @@ add_executable(huixin-replay tools/replay.cpp)
 target_link_libraries(huixin-replay PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-replay PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-replay PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}"
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 

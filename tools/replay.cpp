@@ -527,8 +527,8 @@ bool isBlank(std::string_view line) {
     return true;
 }
 
-void printUsage() {
-    std::cerr << "用法: huixin-replay --log <path>"
+void printUsage(std::ostream &out = std::cerr) {
+    out << "用法: huixin-replay --log <path>"
                  " [--mode logged|base|session|full] [--report <tsv>]"
                  " [--report-detail] [--diff session|full]"
                  " [--by-keys] [--data-dir <dir>] [--weights-dir <dir>]"
@@ -541,7 +541,9 @@ void printUsage() {
                  " [--sample N --seed S --out <path>]\n"
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
                  " [--col full_rank|base_rank|session_rank]\n"
-                 "       huixin-replay --report-diff-selftest\n";
+                 "       huixin-replay --report-diff-selftest\n"
+                 "  --version          打版本号\n"
+                 "  --selftest         在临时目录里跑内置自检\n";
 }
 
 std::string stringField(const std::map<std::string, Value> &object,
@@ -2997,39 +2999,51 @@ bool writeFile(const std::string &path, const std::string &content) {
     return static_cast<bool>(out);
 }
 
+/// 自检计数与输出。
+struct SelftestReporter {
+    std::ostream &out;
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+
+    void check(const std::string &name, bool ok,
+               const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            ++pass;
+            out << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        out << "FAIL\t" << name;
+        if (!detail.empty()) {
+            out << '\t' << detail;
+        }
+        out << '\n';
+    }
+};
+
 /// --report-diff-selftest：造两份小报表，断言统计与退出码。
-int reportDiffSelftest() {
+int reportDiffSelftest(SelftestReporter &rep, std::ostream &err) {
     std::error_code ec;
     std::string tmpl =
         std::filesystem::temp_directory_path(ec).string() +
         "/huixin-replay-selftest-XXXXXX";
     if (ec) {
-        std::cerr << "拿不到临时目录\n";
+        err << "拿不到临时目录\n";
         return 1;
     }
     std::vector<char> buffer(tmpl.begin(), tmpl.end());
     buffer.push_back('\0');
     if (::mkdtemp(buffer.data()) == nullptr) {
-        std::cerr << "建不了临时目录: " << std::strerror(errno) << '\n';
+        err << "建不了临时目录: " << std::strerror(errno) << '\n';
         return 1;
     }
     const std::string dir(buffer.data());
 
-    int total = 0;
-    int fail = 0;
-    auto check = [&total, &fail](const std::string &name, bool ok,
-                                 const std::string &detail = std::string()) {
-        ++total;
-        if (ok) {
-            std::cout << "PASS\t" << name << '\n';
-            return;
-        }
-        ++fail;
-        std::cout << "FAIL\t" << name;
-        if (!detail.empty()) {
-            std::cout << '\t' << detail;
-        }
-        std::cout << '\n';
+    auto check = [&rep](const std::string &name, bool ok,
+                        const std::string &detail = std::string()) {
+        rep.check(name, ok, detail);
     };
 
     // 主用例：列顺序两表不同，按表头找列；末尾带汇总行。
@@ -3150,9 +3164,18 @@ int reportDiffSelftest() {
     }
 
     std::filesystem::remove_all(dir, ec);
-    std::cout << "total=" << total << " pass=" << (total - fail)
-              << " fail=" << fail << '\n';
-    return fail == 0 ? 0 : 1;
+    return 0;
+}
+
+/// --report-diff-selftest 的 CLI 入口：只跑原有 13 项。
+int runReportDiffSelftestCli(std::ostream &out, std::ostream &err) {
+    SelftestReporter rep{out};
+    if (reportDiffSelftest(rep, err) != 0) {
+        return 1;
+    }
+    out << "total=" << rep.total << " pass=" << rep.pass
+        << " fail=" << rep.fail << '\n';
+    return rep.fail == 0 ? 0 : 1;
 }
 
 std::uint64_t nextRandom(std::uint64_t &state) {
@@ -3248,7 +3271,7 @@ bool parseMode(const std::string &text, Mode &mode) {
 }
 
 /// 返回 0 继续，非 0 直接作为退出码。
-int parseArgs(int argc, char **argv, Options &options) {
+int parseArgs(int argc, char **argv, Options &options, std::ostream &err) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto value = [&](std::string &out) -> bool {
@@ -3260,7 +3283,7 @@ int parseArgs(int argc, char **argv, Options &options) {
         };
         if (arg == "--log") {
             if (!value(options.logPath)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--log=", 0) == 0) {
@@ -3268,46 +3291,46 @@ int parseArgs(int argc, char **argv, Options &options) {
         } else if (arg == "--mode") {
             std::string mode;
             if (!value(mode) || !parseMode(mode, options.mode)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.modeGiven = true;
         } else if (arg.rfind("--mode=", 0) == 0) {
             if (!parseMode(arg.substr(7), options.mode)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.modeGiven = true;
         } else if (arg == "--diff") {
             std::string mode;
             if (!value(mode) || !parseMode(mode, options.diffMode)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.hasDiff = true;
         } else if (arg.rfind("--diff=", 0) == 0) {
             if (!parseMode(arg.substr(7), options.diffMode)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.hasDiff = true;
         } else if (arg == "--report") {
             if (!value(options.reportPath)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--report=", 0) == 0) {
             options.reportPath = arg.substr(9);
         } else if (arg == "--report-diff") {
             if (!value(options.reportDiffA) || !value(options.reportDiffB)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.reportDiff = true;
         } else if (arg == "--col") {
             std::string col;
             if (!value(col)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.reportDiffCol = col;
@@ -3337,32 +3360,32 @@ int parseArgs(int argc, char **argv, Options &options) {
             options.wideCost = true;
         } else if (arg == "--weights-dir") {
             if (!value(options.weightsDir)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--weights-dir=", 0) == 0) {
             options.weightsDir = arg.substr(14);
         } else if (arg == "--data-dir") {
             if (!value(options.dataDir) || options.dataDir.empty()) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--data-dir=", 0) == 0) {
             options.dataDir = arg.substr(11);
             if (options.dataDir.empty()) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg == "--holdout") {
             std::string ratio;
             if (!value(ratio) || !parseDouble(ratio, options.holdoutRatio)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.holdout = true;
         } else if (arg.rfind("--holdout=", 0) == 0) {
             if (!parseDouble(arg.substr(10), options.holdoutRatio)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.holdout = true;
@@ -3372,81 +3395,81 @@ int parseArgs(int argc, char **argv, Options &options) {
             std::string weight;
             if (!value(weight) || !parseDouble(weight, options.globalWeight) ||
                 options.globalWeight < 0.0 || options.globalWeight > 1.0) {
-                std::cerr << "--global-weight 取值须在 [0,1]\n";
-                printUsage();
+                err << "--global-weight 取值须在 [0,1]\n";
+                printUsage(err);
                 return 2;
             }
             options.hasGlobalWeight = true;
         } else if (arg.rfind("--global-weight=", 0) == 0) {
             if (!parseDouble(arg.substr(16), options.globalWeight) ||
                 options.globalWeight < 0.0 || options.globalWeight > 1.0) {
-                std::cerr << "--global-weight 取值须在 [0,1]\n";
-                printUsage();
+                err << "--global-weight 取值须在 [0,1]\n";
+                printUsage(err);
                 return 2;
             }
             options.hasGlobalWeight = true;
         } else if (arg == "--stats") {
             if (!value(options.statsPath) || options.statsPath.empty()) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--stats=", 0) == 0) {
             options.statsPath = arg.substr(8);
             if (options.statsPath.empty()) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg == "--date") {
             if (!value(options.date) || !isValidDate(options.date)) {
-                std::cerr << "--date 须为 YYYY-MM-DD\n";
-                printUsage();
+                err << "--date 须为 YYYY-MM-DD\n";
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--date=", 0) == 0) {
             options.date = arg.substr(7);
             if (!isValidDate(options.date)) {
-                std::cerr << "--date 须为 YYYY-MM-DD\n";
-                printUsage();
+                err << "--date 须为 YYYY-MM-DD\n";
+                printUsage(err);
                 return 2;
             }
         } else if (arg == "--sample") {
             std::string count;
             if (!value(count) || !parseUnsigned(count, options.sampleCount)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.sample = true;
         } else if (arg.rfind("--sample=", 0) == 0) {
             if (!parseUnsigned(arg.substr(9), options.sampleCount)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
             options.sample = true;
         } else if (arg == "--seed") {
             std::string seed;
             if (!value(seed) || !parseUnsigned(seed, options.seed)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--seed=", 0) == 0) {
             if (!parseUnsigned(arg.substr(7), options.seed)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg == "--out") {
             if (!value(options.outPath)) {
-                printUsage();
+                printUsage(err);
                 return 2;
             }
         } else if (arg.rfind("--out=", 0) == 0) {
             options.outPath = arg.substr(6);
         } else if (arg == "--help" || arg == "-h") {
-            printUsage();
+            printUsage(err);
             options.help = true;
             return 0;
         } else {
-            std::cerr << "未知参数: " << arg << '\n';
-            printUsage();
+            err << "未知参数: " << arg << '\n';
+            printUsage(err);
             return 2;
         }
     }
@@ -3455,19 +3478,19 @@ int parseArgs(int argc, char **argv, Options &options) {
         if (options.reportDiffSelftest) {
             if (!options.logPath.empty() || options.reportDiff ||
                 options.hasCol || !options.dataDir.empty()) {
-                std::cerr << "--report-diff-selftest 不能和别的参数一起用\n";
+                err << "--report-diff-selftest 不能和别的参数一起用\n";
                 return 2;
             }
             return 0;
         }
         if (!options.reportDiff) {
-            std::cerr << "--col 只能和 --report-diff 一起用\n";
+            err << "--col 只能和 --report-diff 一起用\n";
             return 2;
         }
         if (options.reportDiffCol != "full_rank" &&
             options.reportDiffCol != "base_rank" &&
             options.reportDiffCol != "session_rank") {
-            std::cerr << "--col 只接受 full_rank|base_rank|session_rank\n";
+            err << "--col 只接受 full_rank|base_rank|session_rank\n";
             return 2;
         }
         if (!options.logPath.empty() || options.hasDiff || options.sample ||
@@ -3478,13 +3501,13 @@ int parseArgs(int argc, char **argv, Options &options) {
             !options.date.empty() || !options.outPath.empty() ||
             options.hasGlobalWeight || options.byKeys ||
             options.reportDetail || options.wideCost) {
-            std::cerr << "--report-diff 不能和别的回放参数一起用\n";
+            err << "--report-diff 不能和别的回放参数一起用\n";
             return 2;
         }
         return 0;
     }
     if (options.logPath.empty()) {
-        printUsage();
+        printUsage(err);
         return 2;
     }
     // --wide-cost 自成一份测量：它不建会话、不读权重，也不产出报表。
@@ -3494,7 +3517,7 @@ int parseArgs(int argc, char **argv, Options &options) {
          options.hasDiff || options.holdout || options.sample ||
          options.reportDetail || options.missAudit ||
          !options.weightsDir.empty())) {
-        std::cerr << "--wide-cost 只和 --log 一起用\n";
+        err << "--wide-cost 只和 --log 一起用\n";
         return 2;
     }
     if (!options.weightsDir.empty()) {
@@ -3503,7 +3526,7 @@ int parseArgs(int argc, char **argv, Options &options) {
         const bool directory =
             !ec && std::filesystem::is_directory(options.weightsDir, ec);
         if (ec || !exists || !directory) {
-            std::cerr << "权重目录不存在: " << options.weightsDir << '\n';
+            err << "权重目录不存在: " << options.weightsDir << '\n';
             return 2;
         }
     }
@@ -3513,65 +3536,65 @@ int parseArgs(int argc, char **argv, Options &options) {
         const bool directory =
             !ec && std::filesystem::is_directory(options.dataDir, ec);
         if (ec || !exists || !directory) {
-            std::cerr << "数据目录不存在: " << options.dataDir << '\n';
+            err << "数据目录不存在: " << options.dataDir << '\n';
             return 2;
         }
     }
     if (options.sample && options.outPath.empty()) {
-        std::cerr << "--sample 需要 --out <path>\n";
+        err << "--sample 需要 --out <path>\n";
         return 2;
     }
     if (!options.sample && !options.outPath.empty()) {
-        std::cerr << "--out 只能和 --sample 一起用\n";
+        err << "--out 只能和 --sample 一起用\n";
         return 2;
     }
     if (options.retypeAudit && (options.sample || !options.statsPath.empty() ||
                                 options.hasDiff)) {
-        std::cerr << "--retype-audit 不能和 --sample / --stats / --diff 一起用\n";
+        err << "--retype-audit 不能和 --sample / --stats / --diff 一起用\n";
         return 2;
     }
     if (!options.statsPath.empty() && options.sample) {
-        std::cerr << "--stats 与 --sample 不能同时用\n";
+        err << "--stats 与 --sample 不能同时用\n";
         return 2;
     }
     if (!options.date.empty() && options.statsPath.empty()) {
-        std::cerr << "--date 只能和 --stats 一起用\n";
+        err << "--date 只能和 --stats 一起用\n";
         return 2;
     }
     if (options.holdout &&
         !(options.holdoutRatio > 0.0 && options.holdoutRatio < 1.0)) {
-        std::cerr << "--holdout 取值须在 (0,1)\n";
+        err << "--holdout 取值须在 (0,1)\n";
         return 2;
     }
     if (options.holdout && options.mode == Mode::Logged) {
-        std::cerr << "--holdout 只用于 base/session/full\n";
+        err << "--holdout 只用于 base/session/full\n";
         return 2;
     }
     if (options.holdout && !options.statsPath.empty()) {
-        std::cerr << "--holdout 与 --stats 不能同时用\n";
+        err << "--holdout 与 --stats 不能同时用\n";
         return 2;
     }
     if (options.excludeKnown && !options.holdout) {
-        std::cerr << "--exclude-known 必须和 --holdout 一起用\n";
+        err << "--exclude-known 必须和 --holdout 一起用\n";
         return 2;
     }
     if (options.excludeKnown && options.mode != Mode::Full) {
-        std::cerr << "--exclude-known 只用于 --mode full\n";
+        err << "--exclude-known 只用于 --mode full\n";
         return 2;
     }
     if (options.hasDiff) {
         if (options.mode != Mode::Base) {
-            std::cerr << "--diff 需要 --mode base\n";
+            err << "--diff 需要 --mode base\n";
             return 2;
         }
         if (options.diffMode == Mode::Logged ||
             options.diffMode == Mode::Base) {
-            std::cerr << "--diff 的 mode 只接受 session 或 full\n";
+            err << "--diff 的 mode 只接受 session 或 full\n";
             return 2;
         }
         if (options.holdout || options.excludeKnown || options.sample ||
             !options.reportPath.empty() || !options.statsPath.empty()) {
-            std::cerr << "--diff 不能和 --holdout / --exclude-known /"
+            err << "--diff 不能和 --holdout / --exclude-known /"
                          " --sample / --report / --stats 一起用\n";
             return 2;
         }
@@ -3579,28 +3602,146 @@ int parseArgs(int argc, char **argv, Options &options) {
     return 0;
 }
 
-} // namespace
+/// 回放分支的哨兵：CLI 层返回它表示交给 main 继续回放。
+constexpr int kContinueReplay = -1;
 
-int main(int argc, char **argv) {
-    // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+int runSelftest(std::ostream &out, std::ostream &err);
 
-    Options options;
-    const int argStatus = parseArgs(argc, argv, options);
+/// CLI 层：版本、帮助、自检与参数校验。
+/// 返回 >=0 表示已处理完、直接作为退出码；返回 kContinueReplay 交给 main 回放。
+int runCli(int argc, char **argv, Options &options, std::ostream &out,
+           std::ostream &err) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            out << "huixin-replay " << HUIXIN_VERSION << '\n';
+            return 0;
+        }
+    }
+    bool hasSelftest = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--selftest") {
+            hasSelftest = true;
+        }
+    }
+    if (hasSelftest) {
+        if (argc != 2 || std::string(argv[1]) != "--selftest") {
+            err << "--selftest 不能和别的参数一起用\n";
+            return 2;
+        }
+        return runSelftest(out, err);
+    }
+    const int argStatus = parseArgs(argc, argv, options, err);
     if (options.help) {
         return 0;
     }
     if (argStatus != 0) {
         return argStatus;
     }
-
     if (options.reportDiffSelftest) {
-        return reportDiffSelftest();
+        return runReportDiffSelftestCli(out, err);
     }
     if (options.reportDiff) {
         return reportDiff(options.reportDiffA, options.reportDiffB,
-                          options.reportDiffCol, std::cout, std::cerr);
+                          options.reportDiffCol, out, err);
     }
+    return kContinueReplay;
+}
+
+/// --selftest：原有 13 项 + 7 项 CLI 自检。
+int runSelftest(std::ostream &out, std::ostream &err) {
+    SelftestReporter rep{out};
+    if (reportDiffSelftest(rep, err) != 0) {
+        return 1;
+    }
+
+    struct CliRun {
+        int status;
+        std::string out;
+        std::string err;
+    };
+    auto invoke = [](std::vector<std::string> args) {
+        args.insert(args.begin(), "huixin-replay");
+        std::vector<char *> argv;
+        argv.reserve(args.size());
+        for (auto &arg : args) {
+            argv.push_back(arg.data());
+        }
+        Options options;
+        std::ostringstream outStream;
+        std::ostringstream errStream;
+        const int status = runCli(static_cast<int>(argv.size()), argv.data(),
+                                  options, outStream, errStream);
+        return CliRun{status, outStream.str(), errStream.str()};
+    };
+    const std::string versionLine =
+        std::string("huixin-replay ") + HUIXIN_VERSION + "\n";
+
+    {
+        const CliRun r = invoke({"--version"});
+        rep.check("--version 输出",
+                  r.status == 0 && r.out == versionLine && r.err.empty(),
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--bogus", "--version"});
+        rep.check("--version 优先于非法参数",
+                  r.status == 0 && r.out == versionLine && r.err.empty(),
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--help"});
+        const bool ok = r.status == 0 && r.out.empty() &&
+            r.err.find("--version") != std::string::npos &&
+            r.err.find("--selftest") != std::string::npos;
+        rep.check("--help 退 0", ok, "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--bogus"});
+        const bool ok = r.status == 2 && r.out.empty() &&
+            r.err.find("未知参数: --bogus") != std::string::npos;
+        rep.check("未知参数退 2", ok, "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--report-diff-selftest", "--log", "x"});
+        const bool ok = r.status == 2 && r.out.empty() &&
+            r.err.find("--report-diff-selftest 不能和别的参数一起用") !=
+                std::string::npos;
+        rep.check("--report-diff-selftest 与 --log 互斥退 2", ok,
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--col", "full_rank"});
+        const bool ok = r.status == 2 && r.out.empty() &&
+            r.err.find("--col 只能和 --report-diff 一起用") !=
+                std::string::npos;
+        rep.check("--col 单独退 2", ok,
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r =
+            invoke({"--holdout", "1.5", "--log", "x", "--mode", "full"});
+        const bool ok = r.status == 2 && r.out.empty() &&
+            r.err.find("--holdout 取值须在 (0,1)") != std::string::npos;
+        rep.check("--holdout 越界退 2", ok,
+                  "status=" + std::to_string(r.status));
+    }
+
+    out << "total=" << rep.total << " pass=" << rep.pass
+        << " fail=" << rep.fail << '\n';
+    return rep.fail == 0 ? 0 : 1;
+}
+
+} // namespace
+
+int main(int argc, char **argv) {
+    Options options;
+    const int cliStatus = runCli(argc, argv, options, std::cout, std::cerr);
+    if (cliStatus != kContinueReplay) {
+        return cliStatus;
+    }
+
+    // 命令行输出要能直接比对，日志只留告警。
+    fcitx::Log::setLogRule("default=3");
 
     std::ifstream input(options.logPath);
     if (!input) {
