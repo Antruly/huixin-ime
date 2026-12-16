@@ -84,7 +84,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
         } else if (arg == "--json") {
             options.json = true;
         } else if (arg == "--help" || arg == "-h") {
-            printUsage(err);
+            printUsage(out);
             return kExitOk;
         } else {
             err << "未知参数: " << arg << '\n';
@@ -260,6 +260,19 @@ int selftest() {
     writeAll(src + "/user-ngram.tsv",
              "我\t你\t8\n"
              "前\t后\tx\n");
+
+    // --help 走 stdout 退 0
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runArgs({"huixin-import", "--help"}, out, err);
+        harness.check("--help 走 stdout 退 0",
+                      code == kExitOk &&
+                          out.str().find("用法: huixin-import") !=
+                              std::string::npos &&
+                          err.str().empty(),
+                      out.str() + err.str());
+    }
 
     // 1. 缺 --from 退 2
     {
