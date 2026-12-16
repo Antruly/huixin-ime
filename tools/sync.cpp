@@ -56,6 +56,8 @@ void usage(std::ostream &out) {
            "                             验配对码后把权重合并进数据根\n"
            "  unbundle <导出文件> --code <6位> [--data-dir <根>]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表\n"
+           "  diff <导出文件> --code <6位> [--data-dir <根>]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -747,6 +749,291 @@ int runUnbundle(const std::string &file, const std::string &code,
     return kExitOk;
 }
 
+/// 权重行按 tab 切列，保留空列。
+std::vector<std::string> splitTabFields(const std::string &line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            fields.push_back(line.substr(start));
+            break;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+    return fields;
+}
+
+/// 去键分隔符：与 parseRowLocked 同款去 `'`，另去弯撇 `’`。
+std::string stripDiffSeparators(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\'') {
+            continue;
+        }
+        if (i + 2 < text.size() &&
+            static_cast<unsigned char>(text[i]) == 0xE2 &&
+            static_cast<unsigned char>(text[i + 1]) == 0x80 &&
+            static_cast<unsigned char>(text[i + 2]) == 0x99) {
+            i += 2;
+            continue;
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+struct DiffWeightRow {
+    std::string pattern;
+    std::string target;
+    double w = 0.0;
+    std::size_t nEff = 0;
+    std::size_t sessions = 0;
+    std::size_t picks = 0;
+    std::string source;
+};
+
+/// 与 GlobalLearner::parseRowLocked 同口径解析一行权重。
+bool parseDiffWeightRow(const std::string &line, DiffWeightRow &row) {
+    const auto fields = splitTabFields(line);
+    if (fields.size() != 8 && fields.size() != 9) {
+        return false;
+    }
+    row = DiffWeightRow{};
+    row.pattern = stripDiffSeparators(fields[0]);
+    row.target = fields[1];
+    try {
+        row.w = std::stod(fields[2]);
+        row.nEff = static_cast<std::size_t>(std::stoull(fields[3]));
+        row.sessions = static_cast<std::size_t>(std::stoull(fields[4]));
+        if (fields.size() == 9) {
+            row.picks = static_cast<std::size_t>(std::stoull(fields[8]));
+        }
+    } catch (...) {
+        return false;
+    }
+    row.source = fields[7];
+    return !row.pattern.empty() && !row.target.empty() && row.w > 0.0;
+}
+
+struct LocalWeightRow {
+    double w = 0.0;
+    std::size_t nEff = 0;
+    std::size_t sessions = 0;
+    std::size_t picks = 0;
+};
+
+using LocalWeightTable = std::map<std::string, LocalWeightRow>;
+
+bool isBundleRaw(const std::string &raw) {
+    std::string_view text = raw;
+    if (text.rfind("\xEF\xBB\xBF", 0) == 0) {
+        text.remove_prefix(3);
+    }
+    const auto newline = text.find('\n');
+    std::string_view header =
+        newline == std::string_view::npos ? text : text.substr(0, newline);
+    if (!header.empty() && header.back() == '\r') {
+        header.remove_suffix(1);
+    }
+    return header == kBundleHeader;
+}
+
+/// 只读加载本地权重表；根不存在或文件缺失按空表算，不建目录。
+void loadLocalWeightTables(const std::string &root, LocalWeightTable &entries,
+                           LocalWeightTable &suppressions) {
+    namespace fs = std::filesystem;
+    const fs::path weights = fs::path(root) / "learning" / "weights.tsv";
+    std::error_code mainEc;
+    const bool mainExists = fs::exists(weights, mainEc) && !mainEc;
+    std::error_code bakEc;
+    const bool bakExists =
+        fs::exists(weights.string() + ".bak", bakEc) && !bakEc;
+    if (!mainExists && !bakExists) {
+        return;
+    }
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        return;
+    }
+    std::map<std::string, std::size_t> entryPicks;
+    std::map<std::string, std::size_t> suppressPicks;
+    for (const auto &line : splitLines(learner.dump())) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 9) {
+            continue;
+        }
+        std::size_t picks = 0;
+        try {
+            picks = static_cast<std::size_t>(std::stoull(fields[8]));
+        } catch (...) {
+            continue;
+        }
+        const std::string key =
+            stripDiffSeparators(fields[0]) + "\t" + fields[1];
+        const bool suppressRow =
+            std::string_view(fields[7]) ==
+            huixin::GlobalLearner::kSuppressSource;
+        auto &table = suppressRow ? suppressPicks : entryPicks;
+        auto [it, fresh] = table.emplace(key, picks);
+        if (!fresh && picks > it->second) {
+            it->second = picks;
+        }
+    }
+    const auto pickOf = [](const std::map<std::string, std::size_t> &picks,
+                           const std::string &key) {
+        const auto it = picks.find(key);
+        return it == picks.end() ? std::size_t{0} : it->second;
+    };
+    for (const auto &record : learner.listEntries()) {
+        const std::string key =
+            stripDiffSeparators(record.pattern) + "\t" + record.target;
+        entries[key] = LocalWeightRow{record.w, record.nEff, record.sessions,
+                                      pickOf(entryPicks, key)};
+    }
+    for (const auto &record : learner.listSuppressions()) {
+        const std::string key =
+            stripDiffSeparators(record.pattern) + "\t" + record.target;
+        suppressions[key] = LocalWeightRow{
+            record.w, record.nEff, record.sessions, pickOf(suppressPicks, key)};
+    }
+}
+
+/// 只读统计一段条目会新增多少行：与目标文件已有整行及段内前行去重。
+int countSegmentAdded(const std::string &path, std::string_view segment,
+                      std::size_t &added, std::ostream &err) {
+    added = 0;
+    std::string existing;
+    std::string reason;
+    if (!readOptionalFile(path, existing, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::set<std::string> seen;
+    for (const auto &line : splitLines(existing)) {
+        if (!line.empty()) {
+            seen.insert(line);
+        }
+    }
+    for (const auto &line : splitLines(segment)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        if (!seen.insert(line).second) {
+            continue;
+        }
+        ++added;
+    }
+    return kExitOk;
+}
+
+int runDiff(const std::string &file, const std::string &code,
+            const std::string &dataDir, bool hasDataDir, std::ostream &out,
+            std::ostream &err) {
+    if (!isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    std::string raw;
+    std::string body;
+    std::string reason;
+    switch (loadExport(file, raw, body, reason,
+                       {kWeightsHeader, kBundleHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (digest.code != code) {
+        err << "配对码不匹配\n";
+        return kExitMismatch;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const bool bundle = isBundleRaw(raw);
+    BundleSections sections;
+    std::string weightsBody;
+    if (bundle) {
+        sections = parseBundleBody(body);
+        weightsBody = sections.weights;
+    } else {
+        weightsBody = body;
+    }
+    LocalWeightTable entries;
+    LocalWeightTable suppressions;
+    loadLocalWeightTables(root, entries, suppressions);
+
+    std::size_t weightsAdded = 0;
+    std::size_t weightsChanged = 0;
+    std::size_t weightsSame = 0;
+    std::size_t weightsBad = 0;
+    for (const auto &line : splitLines(weightsBody)) {
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        DiffWeightRow row;
+        if (!parseDiffWeightRow(line, row)) {
+            ++weightsBad;
+            continue;
+        }
+        const bool suppressRow =
+            std::string_view(row.source) ==
+            huixin::GlobalLearner::kSuppressSource;
+        if (suppressRow && row.w < huixin::GlobalLearner::kSuppressFloor) {
+            continue;
+        }
+        const LocalWeightTable &table = suppressRow ? suppressions : entries;
+        const auto iter = table.find(row.pattern + "\t" + row.target);
+        if (iter == table.end()) {
+            ++weightsAdded;
+            continue;
+        }
+        const LocalWeightRow &local = iter->second;
+        if (row.w > local.w || row.nEff > local.nEff ||
+            row.sessions > local.sessions || row.picks > local.picks) {
+            ++weightsChanged;
+        } else {
+            ++weightsSame;
+        }
+    }
+    std::size_t userdictAdded = 0;
+    std::size_t typosAdded = 0;
+    if (bundle) {
+        if (countSegmentAdded(
+                (std::filesystem::path(root) / "userdict.txt").string(),
+                sections.userdict, userdictAdded, err) != kExitOk) {
+            return kExitFail;
+        }
+        if (countSegmentAdded(
+                (std::filesystem::path(root) / "learning" / "typos.tsv")
+                    .string(),
+                sections.typos, typosAdded, err) != kExitOk) {
+            return kExitFail;
+        }
+    }
+    out << "weights_added=" << weightsAdded
+        << " weights_changed=" << weightsChanged
+        << " weights_same=" << weightsSame << " weights_bad=" << weightsBad
+        << " userdict_added=" << userdictAdded
+        << " typos_added=" << typosAdded << '\n';
+    return kExitOk;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -1130,6 +1417,113 @@ int selftest() {
                       "rc=" + std::to_string(rc) + " " + err.str());
     }
 
+    // 12. diff 正码预测新增且零写入
+    {
+        const std::string diffPackFile = work + "/diff-pack.txt";
+        const std::string diffRoot = work + "/diff-root";
+        std::ostringstream packOut;
+        std::ostringstream packErr;
+        const int packRc =
+            runPack(diffPackFile, dataRoot, true, packOut, packErr);
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(diffPackFile, codeOut, codeErr);
+        const std::string packLine = packOut.str();
+        std::string diffCode = "000000";
+        if (packLine.size() > 5) {
+            diffCode = packLine.substr(5, 6);
+        }
+        const auto entriesPos = packLine.find(" entries=");
+        std::string entriesText;
+        if (entriesPos != std::string::npos) {
+            entriesText = packLine.substr(entriesPos + 9);
+            if (!entriesText.empty() && entriesText.back() == '\n') {
+                entriesText.pop_back();
+            }
+        }
+        const auto before = snapshotRoot(diffRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runDiff(diffPackFile, diffCode, diffRoot, true, out, err);
+        const auto after = snapshotRoot(diffRoot);
+        std::error_code existsEc;
+        const bool rootExists = std::filesystem::exists(diffRoot, existsEc);
+        const std::string expected = "weights_added=" + entriesText +
+                                     " weights_changed=0 weights_same=0 "
+                                     "weights_bad=0 userdict_added=0 "
+                                     "typos_added=0\n";
+        harness.check("diff 正码预测新增且零写入",
+                      packRc == kExitOk && packErr.str().empty() &&
+                          codeRc == kExitOk && codeErr.str().empty() &&
+                          !entriesText.empty() && rc == kExitOk &&
+                          err.str().empty() && out.str() == expected &&
+                          before == after && !rootExists,
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str() + " expected=" + expected);
+    }
+
+    // 13. diff 错码退 3 且零写入
+    {
+        const std::string diffPackFile = work + "/diff-pack.txt";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        runCode(diffPackFile, codeOut, codeErr);
+        const std::string codeLine = codeOut.str();
+        const std::string rightCode =
+            codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
+        const std::string wrongCode =
+            rightCode == "000000" ? "000001" : "000000";
+        const auto before = snapshotRoot(dataRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runDiff(diffPackFile, wrongCode, dataRoot, true, out, err);
+        const auto after = snapshotRoot(dataRoot);
+        harness.check("diff 错码退 3 且零写入",
+                      rc == kExitMismatch && out.str().empty() &&
+                          err.str().find("配对码不匹配") != std::string::npos &&
+                          before == after,
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str());
+    }
+
+    // 14. diff bundle 三段计数
+    {
+        std::ostringstream existingOut;
+        std::ostringstream existingErr;
+        const int existingRc = runDiff(bundleFile, bundleCode, dataRoot, true,
+                                       existingOut, existingErr);
+        const std::string existingExpected =
+            "weights_added=0 weights_changed=0 weights_same=2 weights_bad=0 "
+            "userdict_added=0 typos_added=0\n";
+        const std::string diffBundleRoot = work + "/diff-bundle-root";
+        const auto before = snapshotRoot(diffBundleRoot);
+        std::ostringstream freshOut;
+        std::ostringstream freshErr;
+        const int freshRc = runDiff(bundleFile, bundleCode, diffBundleRoot,
+                                    true, freshOut, freshErr);
+        const auto after = snapshotRoot(diffBundleRoot);
+        std::error_code existsEc;
+        const bool rootExists =
+            std::filesystem::exists(diffBundleRoot, existsEc);
+        const std::string freshExpected =
+            "weights_added=2 weights_changed=0 weights_same=0 weights_bad=0 "
+            "userdict_added=1 typos_added=1\n";
+        harness.check("diff bundle 三段计数",
+                      existingRc == kExitOk && existingErr.str().empty() &&
+                          existingOut.str() == existingExpected &&
+                          freshRc == kExitOk && freshErr.str().empty() &&
+                          freshOut.str() == freshExpected && before == after &&
+                          !rootExists,
+                      "existingRc=" + std::to_string(existingRc) +
+                          " existing=" + existingOut.str() +
+                          " existingErr=" + existingErr.str() +
+                          " freshRc=" + std::to_string(freshRc) +
+                          " fresh=" + freshOut.str() + " freshErr=" +
+                          freshErr.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1324,6 +1718,52 @@ int main(int argc, char **argv) {
         }
         return runUnbundle(file, code, dataDir, haveDataDir, std::cout,
                            std::cerr);
+    }
+    if (command == "diff") {
+        std::string file;
+        bool haveFile = false;
+        bool haveCode = false;
+        std::string code;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--code") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                code = argv[++i];
+                haveCode = true;
+            } else if (arg.rfind("--code=", 0) == 0) {
+                code = arg.substr(7);
+                haveCode = true;
+            } else if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile || !haveCode || !isSixDigits(code)) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runDiff(file, code, dataDir, haveDataDir, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
