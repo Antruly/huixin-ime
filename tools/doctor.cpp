@@ -1,11 +1,692 @@
 // huixin-doctor：安装与数据自助诊断的入口。
-// 具体检查在 doctor.h；这里只把命令行转成参数并映射退出码。
+// 具体检查在 doctor.h；这里只把命令行转成参数并映射退出码，
+// 以及 --selftest 的自检。
 
 #include "doctor.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <iostream>
+#include <map>
+#include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
+
+namespace {
+
+constexpr int kSelftestOk = 0;
+constexpr int kSelftestFail = 1;
+
+struct Harness {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+
+    void check(const std::string &name, bool ok,
+               const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            ++pass;
+            std::cout << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        std::cout << "FAIL\t" << name;
+        if (!detail.empty()) {
+            std::cout << '\t' << detail;
+        }
+        std::cout << '\n';
+    }
+};
+
+bool contains(const std::string &text, const std::string &needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+std::vector<std::string> splitLines(const std::string &text) {
+    std::vector<std::string> lines;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t newline = text.find('\n', start);
+        if (newline == std::string::npos) {
+            lines.push_back(text.substr(start));
+            break;
+        }
+        lines.push_back(text.substr(start, newline - start));
+        start = newline + 1;
+    }
+    return lines;
+}
+
+std::vector<std::string> splitTabs(const std::string &line) {
+    std::vector<std::string> fields;
+    std::string::size_type start = 0;
+    for (;;) {
+        const auto tab = line.find('\t', start);
+        if (tab == std::string::npos) {
+            fields.push_back(line.substr(start));
+            return fields;
+        }
+        fields.push_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+int runDoctor(const std::vector<std::string> &args, std::string &out,
+              std::string &err) {
+    std::ostringstream outStream;
+    std::ostringstream errStream;
+    const int code = huixin::doctor::run(args, outStream, errStream);
+    out = outStream.str();
+    err = errStream.str();
+    return code;
+}
+
+// ---- JSON 解析：只给自检核对 --json 输出用，不依赖外部库 ----
+
+struct JsonValue {
+    enum class Kind { String, Number, Object, Array };
+
+    Kind kind = Kind::String;
+    std::string text;
+    std::vector<std::pair<std::string, JsonValue>> members;
+    std::vector<JsonValue> elements;
+
+    const JsonValue *member(std::string_view key) const {
+        for (const auto &entry : members) {
+            if (entry.first == key) {
+                return &entry.second;
+            }
+        }
+        return nullptr;
+    }
+};
+
+class JsonParser {
+public:
+    explicit JsonParser(std::string text) : text_(std::move(text)) {}
+
+    bool parse(JsonValue &out) {
+        skipSpace();
+        if (!parseValue(out)) {
+            return false;
+        }
+        skipSpace();
+        return pos_ == text_.size();
+    }
+
+private:
+    static int hexValue(char ch) {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return ch - 'A' + 10;
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return ch - 'a' + 10;
+        }
+        return -1;
+    }
+
+    static void appendUtf8(std::string &out, unsigned code) {
+        if (code < 0x80) {
+            out.push_back(static_cast<char>(code));
+        } else if (code < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+        }
+    }
+
+    void skipSpace() {
+        while (pos_ < text_.size()) {
+            const char ch = text_[pos_];
+            if (ch != ' ' && ch != '\t' && ch != '\n' && ch != '\r') {
+                break;
+            }
+            ++pos_;
+        }
+    }
+
+    bool parseValue(JsonValue &out) {
+        if (pos_ >= text_.size()) {
+            return false;
+        }
+        const char ch = text_[pos_];
+        if (ch == '"') {
+            out.kind = JsonValue::Kind::String;
+            return parseString(out.text);
+        }
+        if (ch == '{') {
+            return parseObject(out);
+        }
+        if (ch == '[') {
+            return parseArray(out);
+        }
+        if (ch == '-' || (ch >= '0' && ch <= '9')) {
+            out.kind = JsonValue::Kind::Number;
+            return parseNumber(out.text);
+        }
+        return false;
+    }
+
+    bool parseString(std::string &out) {
+        if (pos_ >= text_.size() || text_[pos_] != '"') {
+            return false;
+        }
+        ++pos_;
+        while (pos_ < text_.size()) {
+            const char ch = text_[pos_++];
+            if (ch == '"') {
+                return true;
+            }
+            if (ch == '\\') {
+                if (pos_ >= text_.size()) {
+                    return false;
+                }
+                const char esc = text_[pos_++];
+                switch (esc) {
+                    case '"':
+                        out.push_back('"');
+                        break;
+                    case '\\':
+                        out.push_back('\\');
+                        break;
+                    case '/':
+                        out.push_back('/');
+                        break;
+                    case 'b':
+                        out.push_back('\b');
+                        break;
+                    case 'f':
+                        out.push_back('\f');
+                        break;
+                    case 'n':
+                        out.push_back('\n');
+                        break;
+                    case 'r':
+                        out.push_back('\r');
+                        break;
+                    case 't':
+                        out.push_back('\t');
+                        break;
+                    case 'u': {
+                        if (pos_ + 4 > text_.size()) {
+                            return false;
+                        }
+                        unsigned code = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            const int value = hexValue(text_[pos_++]);
+                            if (value < 0) {
+                                return false;
+                            }
+                            code = code * 16 + static_cast<unsigned>(value);
+                        }
+                        appendUtf8(out, code);
+                        break;
+                    }
+                    default:
+                        return false;
+                }
+            } else {
+                if (static_cast<unsigned char>(ch) < 0x20) {
+                    return false;
+                }
+                out.push_back(ch);
+            }
+        }
+        return false;
+    }
+
+    bool parseNumber(std::string &out) {
+        const std::size_t start = pos_;
+        if (pos_ < text_.size() && text_[pos_] == '-') {
+            ++pos_;
+        }
+        while (pos_ < text_.size() && text_[pos_] >= '0' &&
+               text_[pos_] <= '9') {
+            ++pos_;
+        }
+        if (pos_ == start || (pos_ == start + 1 && text_[start] == '-')) {
+            return false;
+        }
+        out = text_.substr(start, pos_ - start);
+        return true;
+    }
+
+    bool parseObject(JsonValue &out) {
+        out.kind = JsonValue::Kind::Object;
+        ++pos_;
+        skipSpace();
+        if (pos_ < text_.size() && text_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            skipSpace();
+            if (pos_ >= text_.size() || text_[pos_] != '"') {
+                return false;
+            }
+            std::string key;
+            if (!parseString(key)) {
+                return false;
+            }
+            skipSpace();
+            if (pos_ >= text_.size() || text_[pos_] != ':') {
+                return false;
+            }
+            ++pos_;
+            skipSpace();
+            JsonValue value;
+            if (!parseValue(value)) {
+                return false;
+            }
+            out.members.emplace_back(std::move(key), std::move(value));
+            skipSpace();
+            if (pos_ >= text_.size()) {
+                return false;
+            }
+            if (text_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (text_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    bool parseArray(JsonValue &out) {
+        out.kind = JsonValue::Kind::Array;
+        ++pos_;
+        skipSpace();
+        if (pos_ < text_.size() && text_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        for (;;) {
+            skipSpace();
+            JsonValue value;
+            if (!parseValue(value)) {
+                return false;
+            }
+            out.elements.push_back(std::move(value));
+            skipSpace();
+            if (pos_ >= text_.size()) {
+                return false;
+            }
+            if (text_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (text_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            return false;
+        }
+    }
+
+    std::string text_;
+    std::size_t pos_ = 0;
+};
+
+std::string jsonString(const JsonValue *value) {
+    if (value == nullptr || value->kind != JsonValue::Kind::String) {
+        return {};
+    }
+    return value->text;
+}
+
+bool jsonNumber(const JsonValue *value, long long &out) {
+    if (value == nullptr || value->kind != JsonValue::Kind::Number ||
+        value->text.empty()) {
+        return false;
+    }
+    try {
+        out = std::stoll(value->text);
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+struct SavedEnv {
+    bool had = false;
+    std::string value;
+};
+
+SavedEnv saveEnv(const char *name) {
+    const char *value = std::getenv(name);
+    return {value != nullptr,
+            value != nullptr ? std::string(value) : std::string()};
+}
+
+void restoreEnv(const char *name, const SavedEnv &saved) {
+    if (saved.had) {
+        ::setenv(name, saved.value.c_str(), 1);
+    } else {
+        ::unsetenv(name);
+    }
+}
+
+} // namespace
+
+namespace huixin::doctor {
+
+int selftest() {
+    std::error_code ec;
+    const std::string tempBase =
+        std::filesystem::temp_directory_path(ec).string();
+    if (ec) {
+        std::cerr << "huixin-doctor: 拿不到临时目录\n";
+        return kSelftestFail;
+    }
+    std::string tmpl = tempBase + "/huixin-doctor-selftest-XXXXXX";
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        std::cerr << "huixin-doctor: 建不了临时目录: "
+                  << std::strerror(errno) << '\n';
+        return kSelftestFail;
+    }
+    const std::string tempRoot(buffer.data());
+    const std::string xdgData = tempRoot + "/xdg-data";
+    const std::string xdgConfig = tempRoot + "/xdg-config";
+    std::filesystem::create_directories(xdgData, ec);
+    std::filesystem::create_directories(xdgConfig, ec);
+
+    const SavedEnv oldHome = saveEnv("HOME");
+    const SavedEnv oldXdgData = saveEnv("XDG_DATA_HOME");
+    const SavedEnv oldXdgConfig = saveEnv("XDG_CONFIG_HOME");
+    ::setenv("HOME", tempRoot.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", xdgData.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", xdgConfig.c_str(), 1);
+
+    const std::string emptyRoot = tempRoot + "/empty-root";
+    const std::string otherRoot = tempRoot + "/other-root";
+    const std::string missingRoot = tempRoot + "/missing-root";
+    std::filesystem::create_directories(emptyRoot, ec);
+    std::filesystem::create_directories(otherRoot, ec);
+
+    Harness harness;
+
+    // 1. 帮助含 --selftest
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--help"}, out, err);
+        harness.check("帮助含 --selftest",
+                      code == 0 && err.empty() &&
+                          contains(out,
+                                   "  --selftest        在临时目录里跑内置自检"),
+                      out + err);
+    }
+
+    // 2. 未知选项退 2
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--bogus"}, out, err);
+        harness.check("未知选项退 2",
+                      code == 2 && out.empty() &&
+                          contains(err, "不认识的选项: --bogus") &&
+                          contains(err, "用法:"),
+                      out + err);
+    }
+
+    // 3. 缺值退 2
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--dir"}, out, err);
+        harness.check("缺值退 2",
+                      code == 2 && out.empty() &&
+                          contains(err, "--dir 缺值") &&
+                          contains(err, "用法:"),
+                      out + err);
+    }
+
+    // 4. --json --tsv 互斥退 2
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--json", "--tsv"}, out, err);
+        harness.check("--json --tsv 互斥退 2",
+                      code == 2 && out.empty() &&
+                          contains(err, "--json 与 --tsv 不能同时使用"),
+                      out + err);
+    }
+
+    // 5. --dir 不存在退 3
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--dir", missingRoot}, out, err);
+        harness.check("--dir 不存在退 3",
+                      code == 3 && err.empty() && contains(out, "结论") &&
+                          contains(out, "总览"),
+                      out + err);
+    }
+
+    // 6. --json 单行自洽
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--dir", emptyRoot, "--json"}, out, err);
+        const auto lines = splitLines(out);
+        bool ok = code == 3 && err.empty() && lines.size() == 1;
+        JsonValue json;
+        bool parsed = false;
+        if (ok) {
+            JsonParser parser(out);
+            parsed = parser.parse(json) &&
+                     json.kind == JsonValue::Kind::Object;
+        }
+        std::size_t factRows = 0;
+        long long okCount = 0;
+        long long warnCount = 0;
+        long long failCount = 0;
+        if (parsed) {
+            const JsonValue *rows = json.member("rows");
+            const bool fieldsOk =
+                json.member("status") != nullptr &&
+                jsonNumber(json.member("ok"), okCount) &&
+                jsonNumber(json.member("warn"), warnCount) &&
+                jsonNumber(json.member("fail"), failCount) &&
+                rows != nullptr && rows->kind == JsonValue::Kind::Array;
+            ok = ok && fieldsOk;
+            if (fieldsOk) {
+                for (const auto &row : rows->elements) {
+                    const std::string section =
+                        jsonString(row.member("section"));
+                    const std::string item = jsonString(row.member("item"));
+                    const std::string status =
+                        jsonString(row.member("status"));
+                    if (row.kind != JsonValue::Kind::Object ||
+                        row.member("section") == nullptr ||
+                        row.member("item") == nullptr || item.empty() ||
+                        row.member("status") == nullptr ||
+                        (status != "ok" && status != "warn" &&
+                         status != "fail") ||
+                        row.member("value") == nullptr) {
+                        ok = false;
+                        break;
+                    }
+                    if (section != "建议" && section != "结论") {
+                        ++factRows;
+                    }
+                }
+                ok = ok &&
+                     (okCount + warnCount + failCount ==
+                      static_cast<long long>(factRows));
+                const std::string status = jsonString(json.member("status"));
+                const std::string expected = failCount > 0   ? "fail"
+                                             : warnCount > 0 ? "warn"
+                                                             : "ok";
+                ok = ok && status == expected;
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        harness.check("--json 单行自洽", ok, out + err);
+    }
+
+    // 7. --tsv 三列
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--dir", emptyRoot, "--tsv"}, out, err);
+        const auto lines = splitLines(out);
+        bool ok = code == 3 && err.empty() && !lines.empty();
+        for (const auto &line : lines) {
+            const auto fields = splitTabs(line);
+            if (fields.size() != 3 ||
+                (fields[0] != "ok" && fields[0] != "warn" &&
+                 fields[0] != "fail")) {
+                ok = false;
+                break;
+            }
+        }
+        harness.check("--tsv 三列", ok, out + err);
+    }
+
+    // 8. 建议行数等于 warn+fail 事实行数
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--dir", emptyRoot, "--tsv"}, out, err);
+        long long okCount = 0;
+        long long warnCount = 0;
+        long long failCount = 0;
+        bool countsOk = false;
+        bool layoutOk = true;
+        std::map<std::string, std::string> facts;
+        std::vector<std::pair<std::string, std::string>> advice;
+        for (const auto &line : splitLines(out)) {
+            const auto fields = splitTabs(line);
+            if (fields.size() != 3) {
+                layoutOk = false;
+                continue;
+            }
+            const std::string &status = fields[0];
+            const std::string &key = fields[1];
+            if (key == "结论/总览") {
+                countsOk = std::sscanf(fields[2].c_str(),
+                                       "ok=%lld warn=%lld fail=%lld", &okCount,
+                                       &warnCount, &failCount) == 3;
+            } else if (key.rfind("建议/", 0) == 0) {
+                advice.emplace_back(key.substr(std::string("建议/").size()),
+                                    status);
+            } else {
+                facts[key] = status;
+            }
+        }
+        bool ok = code == 3 && err.empty() && layoutOk && countsOk;
+        if (ok) {
+            bool allOkAdvice = false;
+            if (advice.size() == 1 && advice.front().first == "无") {
+                allOkAdvice = warnCount == 0 && failCount == 0 &&
+                              advice.front().second == "ok";
+            }
+            if (allOkAdvice) {
+                ok = true;
+            } else {
+                if (static_cast<long long>(advice.size()) !=
+                    warnCount + failCount) {
+                    ok = false;
+                }
+                std::map<std::string, int> covered;
+                for (const auto &entry : advice) {
+                    const auto it = facts.find(entry.first);
+                    if (it == facts.end() || it->second == "ok" ||
+                        it->second != entry.second) {
+                        ok = false;
+                        break;
+                    }
+                    ++covered[entry.first];
+                }
+                for (const auto &fact : facts) {
+                    if (fact.second != "ok" && covered[fact.first] != 1) {
+                        ok = false;
+                    }
+                }
+            }
+        }
+        harness.check("建议行数等于 warn+fail 事实行数", ok, out + err);
+    }
+
+    // 9. --dir 优先于 --data-dir
+    {
+        std::string firstOut;
+        std::string firstErr;
+        const int firstCode = runDoctor(
+            {"--data-dir", otherRoot, "--dir", emptyRoot, "--tsv"}, firstOut,
+            firstErr);
+        std::string secondOut;
+        std::string secondErr;
+        const int secondCode = runDoctor(
+            {"--dir", emptyRoot, "--data-dir", otherRoot, "--tsv"}, secondOut,
+            secondErr);
+        const auto dataRootOf = [](const std::string &text) {
+            for (const auto &line : splitLines(text)) {
+                const auto fields = splitTabs(line);
+                if (fields.size() == 3 && fields[1] == "根/数据根") {
+                    return fields[2];
+                }
+            }
+            return std::string();
+        };
+        const std::string firstRoot = dataRootOf(firstOut);
+        const std::string secondRoot = dataRootOf(secondOut);
+        harness.check("--dir 优先于 --data-dir",
+                      firstCode == 3 && secondCode == 3 && firstErr.empty() &&
+                          secondErr.empty() && firstRoot == emptyRoot &&
+                          secondRoot == emptyRoot,
+                      firstOut + firstErr + secondOut + secondErr);
+    }
+
+    // 10. 默认数据根未建目录
+    {
+        const bool xdgClean = !std::filesystem::exists(xdgData + "/huixin");
+        const bool homeClean =
+            !std::filesystem::exists(tempRoot + "/.local/share/huixin");
+        harness.check("默认数据根未建目录", xdgClean && homeClean,
+                      std::string("xdg=") + (xdgClean ? "ok" : "dirty") +
+                          " home=" + (homeClean ? "ok" : "dirty"));
+    }
+
+    std::error_code cleanupEc;
+    std::filesystem::remove_all(tempRoot, cleanupEc);
+    harness.check("临时根已清理",
+                  !std::filesystem::exists(tempRoot) && !cleanupEc,
+                  cleanupEc ? cleanupEc.message()
+                            : std::string("still exists"));
+
+    restoreEnv("HOME", oldHome);
+    restoreEnv("XDG_DATA_HOME", oldXdgData);
+    restoreEnv("XDG_CONFIG_HOME", oldXdgConfig);
+
+    std::cout << "total=" << harness.total << " pass=" << harness.pass
+              << " fail=" << harness.fail << '\n';
+    return harness.fail == 0 ? kSelftestOk : kSelftestFail;
+}
+
+} // namespace huixin::doctor
 
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
@@ -13,6 +694,9 @@ int main(int argc, char **argv) {
             std::cout << "huixin-doctor " << HUIXIN_VERSION << '\n';
             return 0;
         }
+    }
+    if (argc >= 2 && std::string(argv[1]) == "--selftest") {
+        return huixin::doctor::selftest();
     }
     std::vector<std::string> args;
     args.reserve(static_cast<std::size_t>(argc > 0 ? argc - 1 : 0));
