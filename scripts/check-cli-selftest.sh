@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 用户态 CLI 统一冒烟：逐个跑八个工具的 --version 与 --selftest。
+# 用户态 CLI 统一冒烟：逐个跑八个工具的 --version / --selftest / --help。
 # 用法：scripts/check-cli-selftest.sh [构建目录]
 # 退出码：0 全过，1 有 FAIL，2 用法错误。
 
 usage() {
     echo "用法: scripts/check-cli-selftest.sh [构建目录]"
-    echo "  依次运行八个用户态 CLI 的 --version 与 --selftest。"
+    echo "  依次运行八个用户态 CLI 的 --version / --selftest / --help。"
     echo "  构建目录缺省为 build（相对仓库根）。"
 }
 
@@ -76,11 +76,13 @@ for tool in "${tools[@]}"; do
     if [ ! -e "$bin" ]; then
         record_fail "$tool --version" "缺少二进制"
         record_fail "$tool --selftest" "缺少二进制"
+        record_fail "$tool --help" "缺少二进制"
         continue
     fi
     if [ ! -x "$bin" ]; then
         record_fail "$tool --version" "不可执行"
         record_fail "$tool --selftest" "不可执行"
+        record_fail "$tool --help" "不可执行"
         continue
     fi
 
@@ -117,6 +119,20 @@ for tool in "${tools[@]}"; do
         else
             record_pass "$tool --selftest ($last)"
         fi
+    fi
+
+    # --help：rc=0，stdout 首行以「用法: 」开头，stderr 为空。
+    "$bin" --help > "$out_file" 2> "$err_file"
+    rc=$?
+    first=$(head -n 1 "$out_file")
+    if [ "$rc" -ne 0 ]; then
+        record_fail "$tool --help" "rc=$rc"
+    elif ! grep -q '^用法: ' "$out_file"; then
+        record_fail "$tool --help" "stdout 无用法"
+    elif [ -s "$err_file" ]; then
+        record_fail "$tool --help" "stderr 非空"
+    else
+        record_pass "$tool --help ($first)"
     fi
 done
 

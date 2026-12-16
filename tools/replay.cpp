@@ -3271,7 +3271,8 @@ bool parseMode(const std::string &text, Mode &mode) {
 }
 
 /// 返回 0 继续，非 0 直接作为退出码。
-int parseArgs(int argc, char **argv, Options &options, std::ostream &err) {
+int parseArgs(int argc, char **argv, Options &options, std::ostream &stdOut,
+              std::ostream &err) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto value = [&](std::string &out) -> bool {
@@ -3464,7 +3465,7 @@ int parseArgs(int argc, char **argv, Options &options, std::ostream &err) {
         } else if (arg.rfind("--out=", 0) == 0) {
             options.outPath = arg.substr(6);
         } else if (arg == "--help" || arg == "-h") {
-            printUsage(err);
+            printUsage(stdOut);
             options.help = true;
             return 0;
         } else {
@@ -3630,7 +3631,7 @@ int runCli(int argc, char **argv, Options &options, std::ostream &out,
         }
         return runSelftest(out, err);
     }
-    const int argStatus = parseArgs(argc, argv, options, err);
+    const int argStatus = parseArgs(argc, argv, options, out, err);
     if (options.help) {
         return 0;
     }
@@ -3690,9 +3691,9 @@ int runSelftest(std::ostream &out, std::ostream &err) {
     }
     {
         const CliRun r = invoke({"--help"});
-        const bool ok = r.status == 0 && r.out.empty() &&
-            r.err.find("--version") != std::string::npos &&
-            r.err.find("--selftest") != std::string::npos;
+        const bool ok = r.status == 0 && !r.out.empty() &&
+            r.out.find("--version") != std::string::npos &&
+            r.out.find("--selftest") != std::string::npos && r.err.empty();
         rep.check("--help 退 0", ok, "status=" + std::to_string(r.status));
     }
     {
