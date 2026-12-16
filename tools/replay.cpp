@@ -543,7 +543,8 @@ void printUsage(std::ostream &out = std::cerr) {
                  " [--col full_rank|base_rank|session_rank]\n"
                  "       huixin-replay --report-diff-selftest\n"
                  "  --version          打版本号\n"
-                 "  --selftest         在临时目录里跑内置自检\n";
+                 "  --selftest         在临时目录里跑内置自检\n"
+                 "退出码: 0 正常，1 审计或自检失败，2 用法错误或打不开日志/报表文件\n";
 }
 
 std::string stringField(const std::map<std::string, Value> &object,
