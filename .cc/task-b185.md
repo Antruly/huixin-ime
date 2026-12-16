@@ -74,7 +74,10 @@ b173–b184 把八个用户态 CLI 的 `--version` / `--selftest` / `--help` 输
      （用例名里的「退 1」改「退 2」）；
    - `:683` `--data-dir 不存在退 1` 保持不动；
    - `--help` 那条（`:635-649`）补断言 `contains(outText, "退出码: ")`；
-   - 自检总数不变，末行仍 `total=11 pass=11 fail=0`。
+   - 新增一条用法错误断言（对应验收第 1 条点名的 `--data-dir` 缺值 / 空）：`run({"--data-dir"}, …)` 与
+     `run({"--data-dir=", "--keys", "a"}, …)` 都退 `kExitUsage`，且 stderr 含 `用法: huixin-probe`；
+     用例名如「`--data-dir` 缺值或空退 2」；
+   - 自检总数 11 → 12，末行 `total=12 pass=12 fail=0`。
 4. 给另外四个工具的 `--help`（stdout）各加一行 `退出码: …`（独占一行，行首统一 `退出码: `，
    theme 在 heredoc 里可缩进两个空格）：
    - `tools/settings.cpp` `usage()`（`:4471` 起，在 `:4536` 那行之后）：`退出码: 0 成功，1 读写失败，2 用法错误，4 找不到条目\n`；
@@ -124,7 +127,7 @@ b173–b184 把八个用户态 CLI 的 `--version` / `--selftest` / `--help` 输
     `--weights-table <临时目录无表> --keys a`（rc=3）、`--help`（rc=0，stdout 含 `退出码: `）、`-h`（rc=0）、
     `--bogus --version`（rc=0）；
   - 八工具 `--help | grep '^ *退出码: '` 的原始行（八行都在）；
-  - `huixin-probe --selftest` 末行（`fail=0`）、八工具 `--selftest` 末行；
+  - `huixin-probe --selftest` 末行（必须 `total=12 pass=12 fail=0`）、八工具 `--selftest` 末行；
   - `./scripts/check-cli-selftest.sh` 完整 33 行输出与 `rc=`（末行 `total=32 pass=32 fail=0`）；
   - 失败路径：`d=$(mktemp -d); ./scripts/check-cli-selftest.sh "$d" >/tmp/b185-fail.txt 2>&1; echo rc=$?; tail -1 /tmp/b185-fail.txt; grep -c '^FAIL' /tmp/b185-fail.txt`
     （期望 `rc=1`、末行 `total=32 pass=0 fail=32`、`FAIL` 32 行；跑完删掉 `$d`）；
