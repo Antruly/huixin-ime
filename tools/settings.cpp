@@ -499,6 +499,8 @@ int phraseDel(const std::string &path, const std::string &key,
 /// 导出文件的头行，import 必须原样见到它。
 constexpr const char *kPhrasesHeader = "# huixin-phrases v1";
 
+void writeJsonString(std::string_view text, std::ostream &out);
+
 /// 去掉行尾 \r，方便处理从 Windows 拷来的文件。
 std::string_view stripCr(std::string_view line) {
     if (!line.empty() && line.back() == '\r') {
@@ -510,7 +512,7 @@ std::string_view stripCr(std::string_view line) {
 /// 把短语表写成导出格式：头行 + 数据行，注释与空行不导出。
 /// 先写 <文件>.tmp 再 rename；父目录不存在也不自建。
 int phraseExport(const std::string &path, const std::string &file,
-                 std::ostream &out, std::ostream &err) {
+                 std::ostream &out, std::ostream &err, bool json = false) {
     PhraseDocument doc;
     std::string reason;
     if (!readPhraseDocument(path, doc, reason)) {
@@ -558,15 +560,21 @@ int phraseExport(const std::string &path, const std::string &file,
     }
     std::error_code absEc;
     const auto absolute = std::filesystem::absolute(file, absEc);
-    out << "entries=" << rows.size() << " file="
-        << (absEc ? file : absolute.string()) << '\n';
+    const std::string absolutePath = absEc ? file : absolute.string();
+    if (json) {
+        out << "{\"entries\":" << rows.size() << ",\"file\":";
+        writeJsonString(absolutePath, out);
+        out << "}\n";
+    } else {
+        out << "entries=" << rows.size() << " file=" << absolutePath << '\n';
+    }
     return kExitOk;
 }
 
 /// 读入导出文件，按 (缩写, 内容) 去重合并进短语表。
 /// 头行不对直接退 2，盘上一个字节都不动。
 int phraseImport(const std::string &path, const std::string &file,
-                 std::ostream &out, std::ostream &err) {
+                 std::ostream &out, std::ostream &err, bool json = false) {
     std::error_code existsEc;
     if (!std::filesystem::exists(file, existsEc)) {
         err << "文件不存在: " << file << '\n';
@@ -655,8 +663,13 @@ int phraseImport(const std::string &path, const std::string &file,
             return kExitFail;
         }
     }
-    out << "added=" << added << " skipped=" << skipped << " bad=" << bad
-        << '\n';
+    if (json) {
+        out << "{\"added\":" << added << ",\"skipped\":" << skipped
+            << ",\"bad\":" << bad << "}\n";
+    } else {
+        out << "added=" << added << " skipped=" << skipped << " bad=" << bad
+            << '\n';
+    }
     return kExitOk;
 }
 
@@ -3497,6 +3510,88 @@ int selftest() {
                       json + text + again);
     }
 
+    // 50. phrase export/import --json 单行、字段与文本一致、错误路径不变
+    {
+        std::error_code removeEc;
+        std::filesystem::remove(phrases, removeEc);
+        std::ostringstream seedErr;
+        const bool seeded =
+            phraseAdd(phrases, "waijian", "外检", seedErr) == kExitOk &&
+            phraseAdd(phrases, "youxiang", "a@example.com", seedErr) ==
+                kExitOk;
+        const std::string dir = home + "/phrase-json";
+        std::filesystem::create_directories(dir);
+        const std::string exportFile = dir + "/out.txt";
+        const std::string absolute =
+            std::filesystem::absolute(exportFile).string();
+
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int exportJsonCode =
+            phraseExport(phrases, exportFile, jsonOut, jsonErr, true);
+        const std::string exportJson = jsonOut.str();
+        const bool exportJsonOk =
+            exportJsonCode == kExitOk && jsonErr.str().empty() &&
+            exportJson ==
+                "{\"entries\":2,\"file\":\"" + absolute + "\"}\n";
+
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int exportTextCode =
+            phraseExport(phrases, exportFile, textOut, textErr);
+        const std::string exportText = textOut.str();
+        const bool exportTextOk =
+            exportTextCode == kExitOk && textErr.str().empty() &&
+            exportText == "entries=2 file=" + absolute + "\n";
+
+        const std::string importFile = dir + "/in.txt";
+        writeAll(importFile, "# huixin-phrases v1\n"
+                             "haoma\t110\n"
+                             "waijian\t外检\n"
+                             "badline\n");
+        std::ostringstream importJsonOut;
+        std::ostringstream importJsonErr;
+        const int importJsonCode = phraseImport(
+            phrases, importFile, importJsonOut, importJsonErr, true);
+        const std::string importJson = importJsonOut.str();
+        std::ostringstream listOut;
+        const bool importJsonOk =
+            importJsonCode == kExitOk && importJsonErr.str().empty() &&
+            importJson == "{\"added\":1,\"skipped\":1,\"bad\":1}\n" &&
+            phraseList(phrases, listOut, seedErr) == kExitOk &&
+            listOut.str() ==
+                "waijian\t外检\nyouxiang\ta@example.com\nhaoma\t110\n";
+
+        const std::string importTextFile = dir + "/in-text.txt";
+        writeAll(importTextFile, "# huixin-phrases v1\n"
+                                 "haoma\t110\n"
+                                 "xinpian\t新片\n");
+        std::ostringstream importTextOut;
+        std::ostringstream importTextErr;
+        const int importTextCode = phraseImport(
+            phrases, importTextFile, importTextOut, importTextErr);
+        const std::string importText = importTextOut.str();
+        const bool importTextOk =
+            importTextCode == kExitOk && importTextErr.str().empty() &&
+            importText == "added=1 skipped=1 bad=0\n";
+
+        const std::string badFile = dir + "/bad.txt";
+        writeAll(badFile, "nope\nhaoma\t110\n");
+        const std::string before = readAll(phrases);
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badCode =
+            phraseImport(phrases, badFile, badOut, badErr, true);
+        const bool badOk = badCode == kExitUsage && badOut.str().empty() &&
+                           !badErr.str().empty() &&
+                           readAll(phrases) == before;
+
+        harness.check("phrase export/import --json",
+                      seeded && exportJsonOk && exportTextOk && importJsonOk &&
+                          importTextOk && badOk,
+                      exportJson + exportText + importJson + importText);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3513,8 +3608,8 @@ void usage(std::ostream &out) {
            "  phrase list [--json]\n"
            "  phrase add <缩写> <内容>\n"
            "  phrase del <缩写> <内容>\n"
-           "  phrase export <文件>\n"
-           "  phrase import <文件>\n"
+           "  phrase export <文件> [--json]\n"
+           "  phrase import <文件> [--json]\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N] [--json]\n"
            "  learn stats [--json]（只读总览）\n"
@@ -3547,6 +3642,8 @@ void usage(std::ostream &out) {
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
            "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
+           "phrase export --json 输出单行 JSON，含 entries 与 file；\n"
+           "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
@@ -3602,14 +3699,33 @@ int runPhrase(int argc, char **argv) {
         return phraseDel(path, argv[3], argv[4], std::cerr);
     }
     if (command == "export" || command == "import") {
-        if (argc != 4) {
+        bool json = leadingJson;
+        std::string file;
+        int positional = 0;
+        for (int i = cmdIndex + 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            ++positional;
+            if (positional == 1) {
+                file = arg;
+            }
+        }
+        if (positional != 1) {
             usage(std::cerr);
             return kExitUsage;
         }
         if (command == "export") {
-            return phraseExport(path, argv[3], std::cout, std::cerr);
+            return phraseExport(path, file, std::cout, std::cerr, json);
         }
-        return phraseImport(path, argv[3], std::cout, std::cerr);
+        return phraseImport(path, file, std::cout, std::cerr, json);
     }
     usage(std::cerr);
     return kExitUsage;
