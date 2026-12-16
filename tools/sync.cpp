@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -52,10 +53,10 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重并给出配对码与摘要\n"
            "  bundle <导出文件> [--data-dir <根>]\n"
            "                             从数据根导出权重、用户词库与敲错表\n"
-           "  pull <导出文件> --code <6位> [--data-dir <根>]\n"
-           "                             验配对码后把权重合并进数据根\n"
-           "  unbundle <导出文件> --code <6位> [--data-dir <根>]\n"
-           "                             验配对码后合并权重并追加用户词库与敲错表\n"
+           "  pull <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
+           "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表\n"
+           "  unbundle <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
+           "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
            "  diff <导出文件> --code <6位> [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
@@ -334,9 +335,50 @@ int importWeights(const std::string &root, const std::string &body,
     return kExitOk;
 }
 
+/// 把数据根里已有的三份学习表原样复制到 learning/backups/<code>/。
+int backupLearningTables(const std::string &root, const std::string &code,
+                         std::ostream &err) {
+    const std::filesystem::path rootPath(root);
+    const std::filesystem::path backupDir =
+        rootPath / "learning" / "backups" / code;
+    std::error_code ec;
+    std::filesystem::create_directories(backupDir, ec);
+    if (ec) {
+        err << "备份失败: " << backupDir.string() << '\n';
+        return kExitFail;
+    }
+    const std::pair<std::filesystem::path, std::filesystem::path> tables[] = {
+        {rootPath / "learning" / "weights.tsv", backupDir / "weights.tsv"},
+        {rootPath / "userdict.txt", backupDir / "userdict.txt"},
+        {rootPath / "learning" / "typos.tsv", backupDir / "typos.tsv"},
+    };
+    for (const auto &table : tables) {
+        const auto &src = table.first;
+        const auto &dst = table.second;
+        std::error_code existsEc;
+        const bool srcExists = std::filesystem::exists(src, existsEc);
+        if (existsEc) {
+            err << "备份失败: " << src.string() << '\n';
+            return kExitFail;
+        }
+        if (!srcExists) {
+            continue;
+        }
+        std::error_code copyEc;
+        std::filesystem::copy_file(
+            src, dst, std::filesystem::copy_options::overwrite_existing,
+            copyEc);
+        if (copyEc) {
+            err << "备份失败: " << dst.string() << '\n';
+            return kExitFail;
+        }
+    }
+    return kExitOk;
+}
+
 int runPull(const std::string &file, const std::string &code,
-            const std::string &dataDir, bool hasDataDir, std::ostream &out,
-            std::ostream &err) {
+            const std::string &dataDir, bool hasDataDir, bool backup,
+            std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -363,12 +405,18 @@ int runPull(const std::string &file, const std::string &code,
     if (root.empty()) {
         return kExitFail;
     }
+    if (backup && backupLearningTables(root, code, err) != kExitOk) {
+        return kExitFail;
+    }
     huixin::GlobalLearner::ImportStats stats;
     if (importWeights(root, body, stats, err) != kExitOk) {
         return kExitFail;
     }
     out << "added=" << stats.added << " merged=" << stats.merged
         << " bad=" << stats.bad << '\n';
+    if (backup) {
+        out << "backup=learning/backups/" << code << '\n';
+    }
     return kExitOk;
 }
 
@@ -696,7 +744,7 @@ int appendUniqueLines(const std::string &path, std::string_view segment,
 }
 
 int runUnbundle(const std::string &file, const std::string &code,
-                const std::string &dataDir, bool hasDataDir,
+                const std::string &dataDir, bool hasDataDir, bool backup,
                 std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
@@ -724,6 +772,9 @@ int runUnbundle(const std::string &file, const std::string &code,
     if (root.empty()) {
         return kExitFail;
     }
+    if (backup && backupLearningTables(root, code, err) != kExitOk) {
+        return kExitFail;
+    }
     const BundleSections sections = parseBundleBody(body);
     huixin::GlobalLearner::ImportStats stats;
     if (importWeights(root, sections.weights, stats, err) != kExitOk) {
@@ -746,6 +797,9 @@ int runUnbundle(const std::string &file, const std::string &code,
         << " weights_bad=" << stats.bad
         << " userdict_added=" << userdictAdded
         << " typos_added=" << typosAdded << '\n';
+    if (backup) {
+        out << "backup=learning/backups/" << code << '\n';
+    }
     return kExitOk;
 }
 
@@ -1220,7 +1274,8 @@ int selftest() {
             pairingCode == "000000" ? "000001" : "000000";
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPull(exportFile, wrongCode, dataRoot, true, out, err);
+        const int rc =
+            runPull(exportFile, wrongCode, dataRoot, true, false, out, err);
         std::error_code existsEc;
         const bool learningExists = std::filesystem::exists(
             std::filesystem::path(dataRoot) / "learning", existsEc);
@@ -1235,7 +1290,8 @@ int selftest() {
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPull(exportFile, pairingCode, dataRoot, true, out, err);
+        const int rc =
+            runPull(exportFile, pairingCode, dataRoot, true, false, out, err);
         const std::string weights =
             readAll(dataRoot + "/learning/weights.tsv");
         const bool hasRows =
@@ -1256,8 +1312,8 @@ int selftest() {
         std::ostringstream pullOut;
         std::ostringstream pullErr;
         const int codeRc = runCode(badFile, codeOut, codeErr);
-        const int pullRc =
-            runPull(badFile, pairingCode, dataRoot, true, pullOut, pullErr);
+        const int pullRc = runPull(badFile, pairingCode, dataRoot, true, false,
+                                   pullOut, pullErr);
         const auto after = snapshotRoot(dataRoot);
         harness.check("坏头行拒绝且不写",
                       codeRc == kExitUsage && codeOut.str().empty() &&
@@ -1295,7 +1351,7 @@ int selftest() {
         int pullRc = kExitFail;
         if (packLine.size() > 5) {
             pullRc = runPull(packedFile, packLine.substr(5, 6), emptyRoot,
-                             true, pullOut, pullErr);
+                             true, false, pullOut, pullErr);
         }
         harness.check("pack 导出并匹配 code",
                       packRc == kExitOk && packErr.str().empty() &&
@@ -1384,7 +1440,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
-                                   out, err);
+                                   false, out, err);
         const std::string weights =
             readAll(unbundleRoot + "/learning/weights.tsv");
         const std::string userdict = readAll(unbundleRoot + "/userdict.txt");
@@ -1416,7 +1472,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
-                                   out, err);
+                                   false, out, err);
         const std::string line = out.str();
         const bool countsOk =
             line.rfind("weights_added=0 ", 0) == 0 &&
@@ -1442,7 +1498,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, wrongCode, unbundleRoot, true,
-                                   out, err);
+                                   false, out, err);
         const auto after = snapshotRoot(unbundleRoot);
         harness.check("错码 unbundle 零写入",
                       rc == kExitMismatch && out.str().empty() &&
@@ -1691,6 +1747,178 @@ int selftest() {
                 " existingErr=" + existingErr.str());
     }
 
+    // 18. pull --backup 备份原内容
+    const std::string pullBackupFile = work + "/pull-backup.txt";
+    std::string pullBackupCode = "000000";
+    {
+        const bool pullBackupFixtureOk = writeAll(
+            pullBackupFile,
+            std::string(kWeightsHeader) + "\n" +
+                "ceshi\t测试\t0.5000\t1\t0\t2026-01-01T00:00:00\t"
+                "2026-01-02T00:00:00\tselect\t0\n");
+        std::ostringstream fixtureCodeOut;
+        std::ostringstream fixtureCodeErr;
+        const int fixtureCodeRc =
+            pullBackupFixtureOk
+                ? runCode(pullBackupFile, fixtureCodeOut, fixtureCodeErr)
+                : kExitFail;
+        const std::string fixtureCodeLine = fixtureCodeOut.str();
+        if (fixtureCodeLine.size() >= 11) {
+            pullBackupCode = fixtureCodeLine.substr(5, 6);
+        }
+        const std::string oldWeights =
+            readAll(dataRoot + "/learning/weights.tsv");
+        const std::string oldUserdict = readAll(dataRoot + "/userdict.txt");
+        const std::string oldTypos =
+            readAll(dataRoot + "/learning/typos.tsv");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPull(pullBackupFile, pullBackupCode, dataRoot, true,
+                               true, out, err);
+        const std::string backupDir =
+            dataRoot + "/learning/backups/" + pullBackupCode;
+        const std::string outText = out.str();
+        const auto outLines = splitLines(outText);
+        const std::string backupWeights = readAll(backupDir + "/weights.tsv");
+        const std::string backupUserdict =
+            readAll(backupDir + "/userdict.txt");
+        const std::string backupTypos = readAll(backupDir + "/typos.tsv");
+        const auto backupsBefore = snapshotRoot(dataRoot + "/learning/backups");
+        std::ostringstream secondOut;
+        std::ostringstream secondErr;
+        const int secondRc = runPull(pullBackupFile, pullBackupCode, dataRoot,
+                                     true, false, secondOut, secondErr);
+        const auto backupsAfter = snapshotRoot(dataRoot + "/learning/backups");
+        const auto secondLines = splitLines(secondOut.str());
+        harness.check(
+            "pull --backup 备份原内容",
+            fixtureCodeRc == kExitOk && fixtureCodeErr.str().empty() &&
+                rc == kExitOk && err.str().empty() && outLines.size() == 2 &&
+                outLines[0].rfind("added=", 0) == 0 &&
+                outLines[1] ==
+                    "backup=learning/backups/" + pullBackupCode &&
+                outText.back() == '\n' && backupWeights == oldWeights &&
+                backupUserdict == oldUserdict && backupTypos == oldTypos &&
+                secondRc == kExitOk && secondErr.str().empty() &&
+                secondLines.size() == 1 &&
+                secondLines[0].rfind("added=", 0) == 0 &&
+                secondOut.str().find("backup=") == std::string::npos &&
+                backupsBefore == backupsAfter,
+            "rc=" + std::to_string(rc) + " out=" + outText + " err=" +
+                err.str() + " secondRc=" + std::to_string(secondRc) +
+                " secondOut=" + secondOut.str() + " secondErr=" +
+                secondErr.str());
+    }
+
+    // 19. unbundle --backup 备份三份表
+    {
+        const std::string oldWeights =
+            readAll(unbundleRoot + "/learning/weights.tsv");
+        const std::string oldUserdict =
+            readAll(unbundleRoot + "/userdict.txt");
+        const std::string oldTypos =
+            readAll(unbundleRoot + "/learning/typos.tsv");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
+                                   true, out, err);
+        const std::string outText = out.str();
+        const auto outLines = splitLines(outText);
+        const std::string backupDir =
+            unbundleRoot + "/learning/backups/" + bundleCode;
+        const bool tablesOk =
+            readAll(backupDir + "/weights.tsv") == oldWeights &&
+            readAll(backupDir + "/userdict.txt") == oldUserdict &&
+            readAll(backupDir + "/typos.tsv") == oldTypos;
+        harness.check(
+            "unbundle --backup 备份三份表",
+            rc == kExitOk && err.str().empty() && outLines.size() == 2 &&
+                outLines[0].rfind("weights_added=", 0) == 0 &&
+                outLines[1] == "backup=learning/backups/" + bundleCode &&
+                tablesOk,
+            "rc=" + std::to_string(rc) + " out=" + outText + " err=" +
+                err.str() + " tablesOk=" + (tablesOk ? "true" : "false"));
+    }
+
+    // 20. 不加 --backup 无 backups 目录
+    {
+        const std::string noBackupRoot = work + "/no-backup-root";
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        const int pullRc = runPull(exportFile, pairingCode, noBackupRoot, true,
+                                   false, pullOut, pullErr);
+        std::ostringstream unbundleOut;
+        std::ostringstream unbundleErr;
+        const int unbundleRc =
+            runUnbundle(bundleFile, bundleCode, noBackupRoot, true, false,
+                        unbundleOut, unbundleErr);
+        const auto pullLines = splitLines(pullOut.str());
+        const auto unbundleLines = splitLines(unbundleOut.str());
+        std::error_code existsEc;
+        const bool backupsExists = std::filesystem::exists(
+            std::filesystem::path(noBackupRoot) / "learning" / "backups",
+            existsEc);
+        harness.check(
+            "不加 --backup 无 backups 目录",
+            pullRc == kExitOk && pullErr.str().empty() &&
+                pullLines.size() == 1 &&
+                pullLines[0].rfind("added=", 0) == 0 &&
+                pullOut.str().find("backup=") == std::string::npos &&
+                unbundleRc == kExitOk && unbundleErr.str().empty() &&
+                unbundleLines.size() == 1 &&
+                unbundleLines[0].rfind("weights_added=", 0) == 0 &&
+                unbundleOut.str().find("backup=") == std::string::npos &&
+                !backupsExists && existsEc == std::error_code(),
+            "pullRc=" + std::to_string(pullRc) + " pullOut=" + pullOut.str() +
+                " pullErr=" + pullErr.str() +
+                " unbundleRc=" + std::to_string(unbundleRc) +
+                " unbundleOut=" + unbundleOut.str() +
+                " unbundleErr=" + unbundleErr.str() +
+                " backupsExists=" + (backupsExists ? "true" : "false"));
+    }
+
+    // 21. 错码 --backup 零写入
+    {
+        const auto before = snapshotRoot(dataRoot);
+        std::string wrongCode = "000000";
+        if (wrongCode == pairingCode || wrongCode == bundleCode) {
+            wrongCode = "000001";
+        }
+        if (wrongCode == pairingCode || wrongCode == bundleCode) {
+            wrongCode = "000002";
+        }
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        const int pullRc = runPull(pullBackupFile, wrongCode, dataRoot, true,
+                                   true, pullOut, pullErr);
+        std::ostringstream unbundleOut;
+        std::ostringstream unbundleErr;
+        const int unbundleRc =
+            runUnbundle(bundleFile, wrongCode, dataRoot, true, true,
+                        unbundleOut, unbundleErr);
+        const auto after = snapshotRoot(dataRoot);
+        std::error_code existsEc;
+        const bool backupDirExists = std::filesystem::exists(
+            std::filesystem::path(dataRoot) / "learning" / "backups" /
+                wrongCode,
+            existsEc);
+        harness.check(
+            "错码 --backup 零写入",
+            pullRc == kExitMismatch && pullOut.str().empty() &&
+                pullErr.str().find("配对码不匹配") != std::string::npos &&
+                unbundleRc == kExitMismatch && unbundleOut.str().empty() &&
+                unbundleErr.str().find("配对码不匹配") !=
+                    std::string::npos &&
+                before == after && !backupDirExists,
+            "pullRc=" + std::to_string(pullRc) + " pullOut=" + pullOut.str() +
+                " pullErr=" + pullErr.str() +
+                " unbundleRc=" + std::to_string(unbundleRc) +
+                " unbundleOut=" + unbundleOut.str() +
+                " unbundleErr=" + unbundleErr.str() +
+                " backupDirExists=" +
+                (backupDirExists ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -1732,6 +1960,7 @@ int main(int argc, char **argv) {
         std::string code;
         bool haveDataDir = false;
         std::string dataDir;
+        bool backup = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -1754,6 +1983,8 @@ int main(int argc, char **argv) {
             } else if (arg.rfind("--data-dir=", 0) == 0) {
                 dataDir = arg.substr(11);
                 haveDataDir = true;
+            } else if (arg == "--backup") {
+                backup = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -1769,7 +2000,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runPull(file, code, dataDir, haveDataDir, std::cout, std::cerr);
+        return runPull(file, code, dataDir, haveDataDir, backup, std::cout,
+                       std::cerr);
     }
     if (command == "pack") {
         std::string file;
@@ -1846,6 +2078,7 @@ int main(int argc, char **argv) {
         std::string code;
         bool haveDataDir = false;
         std::string dataDir;
+        bool backup = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -1868,6 +2101,8 @@ int main(int argc, char **argv) {
             } else if (arg.rfind("--data-dir=", 0) == 0) {
                 dataDir = arg.substr(11);
                 haveDataDir = true;
+            } else if (arg == "--backup") {
+                backup = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -1883,8 +2118,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runUnbundle(file, code, dataDir, haveDataDir, std::cout,
-                           std::cerr);
+        return runUnbundle(file, code, dataDir, haveDataDir, backup,
+                           std::cout, std::cerr);
     }
     if (command == "diff") {
         std::string file;
