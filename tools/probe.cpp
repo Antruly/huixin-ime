@@ -12,14 +12,19 @@
 #include <fcitx-utils/log.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace {
@@ -362,16 +367,363 @@ int runDictLookup(huixin::PinyinCore &core, const std::string &list) {
     return kExitOk;
 }
 
-void usage() {
-    std::cerr << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
-                 " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
-                 "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
-                 "复现插件的会话条件（只对 --keys 生效）\n"
-                 "  --weights-table <dir>  读 <dir>/learning/weights.tsv 作真权重表，"
-                 "替代 0 钩子（只对 --keys 生效；与 --global-lookup 同给时以本开关为准）\n"
-                 "  --data-dir <dir> 用 <dir> 作 PinyinCore 的数据根（缺省用默认数据目录）\n"
-                 "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
-                 "可组合（只对 --keys 生效）\n";
+struct Options {
+    bool run = false;
+    std::string mode;
+    std::string arg;
+    bool globalLookup = false;
+    std::string weightsDir;
+    std::string dataDir;
+    std::string prof;
+};
+
+struct Harness {
+    explicit Harness(std::ostream &stream) : out(stream) {}
+
+    std::ostream &out;
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+
+    void check(const std::string &name, bool ok,
+               const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            ++pass;
+            out << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        out << "FAIL\t" << name;
+        if (!detail.empty()) {
+            out << '\t' << detail;
+        }
+        out << '\n';
+    }
+};
+
+bool contains(const std::string &text, const std::string &needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+struct SavedEnv {
+    bool had = false;
+    std::string value;
+};
+
+SavedEnv saveEnv(const char *name) {
+    const char *value = std::getenv(name);
+    return {value != nullptr,
+            value != nullptr ? std::string(value) : std::string()};
+}
+
+void restoreEnv(const char *name, const SavedEnv &saved) {
+    if (saved.had) {
+        ::setenv(name, saved.value.c_str(), 1);
+    } else {
+        ::unsetenv(name);
+    }
+}
+
+int selftest(std::ostream &out);
+
+void printUsage(std::ostream &out) {
+    out << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
+           " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
+           "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
+           "复现插件的会话条件（只对 --keys 生效）\n"
+           "  --weights-table <dir>  读 <dir>/learning/weights.tsv 作真权重表，"
+           "替代 0 钩子（只对 --keys 生效；与 --global-lookup 同给时以本开关为准）\n"
+           "  --data-dir <dir> 用 <dir> 作 PinyinCore 的数据根（缺省用默认数据目录）\n"
+           "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
+           "可组合（只对 --keys 生效）\n"
+           "  --version          打版本号\n"
+           "  --selftest         在临时目录里跑内置自检\n";
+}
+
+int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
+           Options &opts) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            out << "huixin-probe " << HUIXIN_VERSION << '\n';
+            return kExitOk;
+        }
+    }
+    bool help = false;
+    bool wantSelftest = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            help = true;
+        } else if (arg == "--selftest") {
+            wantSelftest = true;
+        }
+    }
+    if (help) {
+        printUsage(out);
+        return kExitOk;
+    }
+    if (wantSelftest) {
+        if (argc == 2) {
+            return selftest(out);
+        }
+        err << "--selftest 不能和别的参数一起用\n";
+        return kExitFail;
+    }
+
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--global-lookup") {
+            opts.globalLookup = true;
+            continue;
+        }
+        if (arg == "--weights-table" && i + 1 < argc) {
+            opts.weightsDir = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--weights-table=", 0) == 0) {
+            opts.weightsDir = arg.substr(16);
+            continue;
+        }
+        if (arg == "--data-dir") {
+            if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
+                printUsage(err);
+                return kExitFail;
+            }
+            opts.dataDir = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--data-dir=", 0) == 0) {
+            opts.dataDir = arg.substr(11);
+            if (opts.dataDir.empty()) {
+                printUsage(err);
+                return kExitFail;
+            }
+            continue;
+        }
+        if (arg == "--prof" && i + 1 < argc) {
+            opts.prof = argv[++i];
+            continue;
+        }
+        args.push_back(arg);
+    }
+    if (args.size() != 2) {
+        printUsage(err);
+        return kExitFail;
+    }
+    const std::string mode = args[0];
+    if (mode != "--keys" && mode != "--segments" && mode != "--cases" &&
+        mode != "--dict-lookup") {
+        printUsage(err);
+        return kExitFail;
+    }
+
+    if (!opts.dataDir.empty()) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(opts.dataDir, ec);
+        const bool directory = !ec && std::filesystem::is_directory(opts.dataDir, ec);
+        if (ec || !exists || !directory) {
+            err << "数据目录不存在: " << opts.dataDir << '\n';
+            return kExitFail;
+        }
+    }
+    if (mode != "--keys") {
+        if (!opts.prof.empty()) {
+            err << "--prof 只对 --keys 生效\n";
+            return kExitFail;
+        }
+        if (!opts.weightsDir.empty()) {
+            err << "--weights-table 只对 --keys 生效\n";
+            return kExitFail;
+        }
+        if (opts.globalLookup) {
+            err << "--global-lookup 只对 --keys 生效\n";
+            return kExitFail;
+        }
+    }
+
+    opts.mode = mode;
+    opts.arg = args[1];
+    opts.run = true;
+    return kExitOk;
+}
+
+int runCliArgs(const std::vector<std::string> &args, std::ostream &out,
+               std::ostream &err, Options &opts) {
+    std::vector<std::string> storage = args;
+    std::vector<char *> argv;
+    argv.reserve(storage.size() + 2);
+    argv.push_back(const_cast<char *>("huixin-probe"));
+    for (auto &arg : storage) {
+        argv.push_back(arg.data());
+    }
+    argv.push_back(nullptr);
+    const int argc = static_cast<int>(storage.size()) + 1;
+    return runCli(argc, argv.data(), out, err, opts);
+}
+
+int selftest(std::ostream &out) {
+    std::error_code ec;
+    const std::string tempBase =
+        std::filesystem::temp_directory_path(ec).string();
+    if (ec) {
+        out << "FAIL\t建临时目录\t拿不到临时目录\n";
+        return kExitFail;
+    }
+    std::string tmpl = tempBase + "/huixin-probe-selftest-XXXXXX";
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        out << "FAIL\t建临时目录\t" << std::strerror(errno) << '\n';
+        return kExitFail;
+    }
+    const std::string tempRoot(buffer.data());
+    const std::string homeDir = tempRoot + "/home";
+    const std::string xdgData = tempRoot + "/xdg-data";
+    const std::string xdgConfig = tempRoot + "/xdg-config";
+    std::filesystem::create_directories(homeDir, ec);
+    std::filesystem::create_directories(xdgData, ec);
+    std::filesystem::create_directories(xdgConfig, ec);
+
+    const SavedEnv oldHome = saveEnv("HOME");
+    const SavedEnv oldXdgData = saveEnv("XDG_DATA_HOME");
+    const SavedEnv oldXdgConfig = saveEnv("XDG_CONFIG_HOME");
+    ::setenv("HOME", homeDir.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", xdgData.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", xdgConfig.c_str(), 1);
+
+    const std::string missingRoot = tempRoot + "/missing-root";
+    const std::string weightsArg = "--weights-table=" + tempRoot + "/w";
+    const std::string expectedVersion =
+        "huixin-probe " + std::string(HUIXIN_VERSION) + "\n";
+
+    Harness harness(out);
+
+    const auto run = [](const std::vector<std::string> &args,
+                        std::string &outText, std::string &errText) {
+        std::ostringstream outStream;
+        std::ostringstream errStream;
+        Options opts;
+        const int code = runCliArgs(args, outStream, errStream, opts);
+        outText = outStream.str();
+        errText = errStream.str();
+        return code;
+    };
+
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--version"}, outText, errText);
+        harness.check("--version 输出",
+                      code == kExitOk && errText.empty() &&
+                          outText == expectedVersion,
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--bogus", "--version"}, outText, errText);
+        harness.check("--version 优先于非法参数",
+                      code == kExitOk && outText == expectedVersion,
+                      outText + errText);
+    }
+    std::string helpOut;
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--help"}, outText, errText);
+        helpOut = outText;
+        harness.check("--help 退 0",
+                      code == kExitOk && errText.empty() &&
+                          contains(outText, "--version") &&
+                          contains(outText, "--selftest"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"-h"}, outText, errText);
+        harness.check("-h 退 0",
+                      code == kExitOk && errText.empty() && outText == helpOut,
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({}, outText, errText);
+        harness.check("无参数退 1",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "用法: huixin-probe"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--bogus", "x"}, outText, errText);
+        harness.check("未知模式退 1",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "用法: huixin-probe"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--selftest", "--keys", "a"}, outText, errText);
+        harness.check("--selftest 与别的参数互斥退 1",
+                      code == kExitFail &&
+                          contains(errText, "--selftest 不能和别的参数一起用"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--data-dir", missingRoot, "--keys", "a"}, outText, errText);
+        harness.check("--data-dir 不存在退 1",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "数据目录不存在: " + missingRoot),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--prof", "c", "--segments", "ab"}, outText, errText);
+        harness.check("--prof 仅对 --keys 生效退 1",
+                      code == kExitFail &&
+                          contains(errText, "--prof 只对 --keys 生效"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({weightsArg, "--segments", "ab"}, outText, errText);
+        harness.check("--weights-table 仅对 --keys 生效退 1",
+                      code == kExitFail &&
+                          contains(errText, "--weights-table 只对 --keys 生效"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--global-lookup", "--segments", "ab"}, outText, errText);
+        harness.check("--global-lookup 仅对 --keys 生效退 1",
+                      code == kExitFail &&
+                          contains(errText, "--global-lookup 只对 --keys 生效"),
+                      outText + errText);
+    }
+
+    std::error_code cleanupEc;
+    std::filesystem::remove_all(tempRoot, cleanupEc);
+    restoreEnv("HOME", oldHome);
+    restoreEnv("XDG_DATA_HOME", oldXdgData);
+    restoreEnv("XDG_CONFIG_HOME", oldXdgConfig);
+
+    out << "total=" << harness.total << " pass=" << harness.pass
+        << " fail=" << harness.fail << '\n';
+    return harness.fail == 0 ? kExitOk : kExitFail;
 }
 
 } // namespace
@@ -379,97 +731,29 @@ void usage() {
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
     fcitx::Log::setLogRule("default=3");
-    std::vector<std::string> args;
-    bool globalLookup = false;
-    std::string weightsDir;
-    std::string dataDir;
-    std::string prof;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--global-lookup") {
-            globalLookup = true;
-            continue;
-        }
-        if (arg == "--weights-table" && i + 1 < argc) {
-            weightsDir = argv[++i];
-            continue;
-        }
-        if (arg.rfind("--weights-table=", 0) == 0) {
-            weightsDir = arg.substr(16);
-            continue;
-        }
-        if (arg == "--data-dir") {
-            if (i + 1 >= argc || std::string(argv[i + 1]).empty()) {
-                usage();
-                return kExitFail;
-            }
-            dataDir = argv[++i];
-            continue;
-        }
-        if (arg.rfind("--data-dir=", 0) == 0) {
-            dataDir = arg.substr(11);
-            if (dataDir.empty()) {
-                usage();
-                return kExitFail;
-            }
-            continue;
-        }
-        if (arg == "--prof" && i + 1 < argc) {
-            prof = argv[++i];
-            continue;
-        }
-        args.push_back(arg);
-    }
-    if (args.size() != 2) {
-        usage();
-        return kExitFail;
-    }
-    const std::string mode = args[0];
-    if (mode != "--keys" && mode != "--segments" && mode != "--cases" &&
-        mode != "--dict-lookup") {
-        usage();
-        return kExitFail;
-    }
-
-    if (!dataDir.empty()) {
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(dataDir, ec);
-        const bool directory = !ec && std::filesystem::is_directory(dataDir, ec);
-        if (ec || !exists || !directory) {
-            std::cerr << "数据目录不存在: " << dataDir << '\n';
-            return kExitFail;
-        }
+    Options opts;
+    const int cliCode = runCli(argc, argv, std::cout, std::cerr, opts);
+    if (!opts.run) {
+        return cliCode;
     }
 
     // 词库/模型缺了什么都不用往下走。
-    huixin::PinyinCore core(dataDir);
+    huixin::PinyinCore core(opts.dataDir);
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return kExitUnavailable;
     }
     core.setupCorrection();
 
-    const std::string arg = args[1];
-    if (mode == "--keys") {
-        return runKeys(core, arg, globalLookup, weightsDir, prof);
+    if (opts.mode == "--keys") {
+        return runKeys(core, opts.arg, opts.globalLookup, opts.weightsDir,
+                       opts.prof);
     }
-    if (!prof.empty()) {
-        std::cerr << "--prof 只对 --keys 生效\n";
-        return kExitFail;
+    if (opts.mode == "--segments") {
+        return runSegments(core, opts.arg);
     }
-    if (!weightsDir.empty()) {
-        std::cerr << "--weights-table 只对 --keys 生效\n";
-        return kExitFail;
+    if (opts.mode == "--cases") {
+        return runCases(core, opts.arg);
     }
-    if (globalLookup) {
-        std::cerr << "--global-lookup 只对 --keys 生效\n";
-        return kExitFail;
-    }
-    if (mode == "--segments") {
-        return runSegments(core, arg);
-    }
-    if (mode == "--cases") {
-        return runCases(core, arg);
-    }
-    return runDictLookup(core, arg);
+    return runDictLookup(core, opts.arg);
 }

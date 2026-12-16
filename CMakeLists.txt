@@ -161,6 +161,7 @@ target_link_libraries(huixin-probe PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-probe PRIVATE -Wall -Wextra)
 # 构建树里直接跑 probe 时也能找到 data/typos.tsv，不依赖当前目录。
 target_compile_definitions(huixin-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}"
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
