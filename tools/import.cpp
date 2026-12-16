@@ -23,6 +23,7 @@ struct Options {
 
 void printUsage() {
     std::cerr << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace] [--json]\n"
+              << "  --version        打版本号\n"
               << "  --data-dir <dir> 与 --to 同义，--to 优先\n"
               << "  --json           汇总打成单行 JSON；不带则输出文本行\n";
 }
@@ -30,6 +31,12 @@ void printUsage() {
 } // namespace
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-import " << HUIXIN_VERSION << '\n';
+            return 0;
+        }
+    }
     Options options;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];

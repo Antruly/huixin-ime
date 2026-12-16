@@ -27,6 +27,7 @@ constexpr const char *kDictHeader = "# huixin-userdict v1";
 
 void usage(std::ostream &out) {
     out << "用法: huixin-dict <子命令> [参数]\n"
+           "  --version                  打版本号\n"
            "  add <词> <拼音> [--json]   追加一条；同词同拼音已存在则不动\n"
            "  list [--json]                  列全部条目，末尾 total=<n> bad=<m>\n"
            "  remove <词> [拼音] [--json]  删条目；不给拼音删该词全部读音\n"
@@ -462,6 +463,12 @@ int dictImport(const std::string &path, const std::string &file,
 } // namespace
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--version") {
+            std::cout << "huixin-dict " << HUIXIN_VERSION << '\n';
+            return kExitOk;
+        }
+    }
     if (argc < 2) {
         usage(std::cerr);
         return kExitUsage;

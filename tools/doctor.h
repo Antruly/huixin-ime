@@ -71,6 +71,7 @@ inline std::string helpText() {
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
            "  -h, --help        打这份帮助\n"
+           "  --version         打版本号\n"
            "退出码: 0 全 ok，2 用法错误，3 有 warn，4 有 fail\n";
 }
 
