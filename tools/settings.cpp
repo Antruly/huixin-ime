@@ -1014,7 +1014,7 @@ int learnUndo(const std::string &root, std::ostream &out, std::ostream &err) {
 
 /// 看撤销栈：先给总深度，再按回滚顺序列前 limit 条。只读，不写盘。
 int learnHistory(const std::string &root, std::size_t limit,
-                 std::ostream &out, std::ostream &err) {
+                 std::ostream &out, std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1023,10 +1023,31 @@ int learnHistory(const std::string &root, std::size_t limit,
         err << "学习数据打不开: " << root << '\n';
         return kExitFail;
     }
-    out << "depth=" << learner.historySize() << '\n';
     const auto rows = learner.undoHistory(limit);
     char number[32];
     char suppressNumber[32];
+    if (json) {
+        out << "{\"depth\":" << learner.historySize() << ",\"rows\":[";
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            std::snprintf(number, sizeof(number), "%.4f", rows[i].w);
+            std::snprintf(suppressNumber, sizeof(suppressNumber), "%.4f",
+                          rows[i].suppressW);
+            out << "{\"n\":" << (i + 1) << ",\"pattern\":";
+            writeJsonString(rows[i].pattern, out);
+            out << ",\"target\":";
+            writeJsonString(rows[i].target, out);
+            out << ",\"existed\":" << (rows[i].existed ? 1 : 0)
+                << ",\"w\":" << number
+                << ",\"suppress\":" << (rows[i].hadSuppress ? 1 : 0)
+                << ",\"s_w\":" << suppressNumber << '}';
+        }
+        out << "]}\n";
+        return kExitOk;
+    }
+    out << "depth=" << learner.historySize() << '\n';
     for (std::size_t i = 0; i < rows.size(); ++i) {
         std::snprintf(number, sizeof(number), "%.4f", rows[i].w);
         std::snprintf(suppressNumber, sizeof(suppressNumber), "%.4f",
@@ -1548,8 +1569,13 @@ int runLearn(int argc, char **argv) {
         // 缺省看 10 条；0 只给深度，最多 kUndoDepth 条。
         long limit = 10;
         bool haveLimit = false;
+        bool json = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
             if (arg != "--limit") {
                 std::cerr << "未知参数: " << arg << '\n';
                 usage(std::cerr);
@@ -1574,7 +1600,7 @@ int runLearn(int argc, char **argv) {
             haveLimit = true;
         }
         return learnHistory(root, static_cast<std::size_t>(limit),
-                            std::cout, std::cerr);
+                            std::cout, std::cerr, json);
     }
     if (command == "export") {
         if (argc != 4) {
@@ -3124,7 +3150,7 @@ void usage(std::ostream &out) {
            "  learn stats [--json]（只读总览）\n"
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
-           "  learn history [--limit N]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
+           "  learn history [--limit N] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
            "  learn export <文件>\n"
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
@@ -3137,6 +3163,7 @@ void usage(std::ostream &out) {
            "learn list --json 输出单行 JSON，含 entries、source、total；\n"
            "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
            "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
+           "learn history --json 输出单行 JSON，含 depth、rows；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
