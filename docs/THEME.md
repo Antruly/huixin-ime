@@ -84,6 +84,19 @@ huixin-theme off            # 回到切换前的那套
 huixin-theme install ink
 ```
 
+### JSON 输出
+
+`--json` 可放在子命令前后任意位置，五个入口输出单行 JSON（键序固定、字段间无空格）。
+出错时 stdout 为空，stderr 与退出码同文本模式。
+
+| 命令 | 一行输出样例 |
+|---|---|
+| `huixin-theme --json` | `{"theme":"huixin","use_dark_theme":false}` |
+| `huixin-theme list --json` | `{"count":4,"themes":[{"theme":"huixin","name":"Huixin","path":"/usr/share/fcitx5/themes/huixin/theme.conf","current":true},…]}` |
+| `huixin-theme install ink --json` | `{"ok":true,"themes":[{"theme":"huixin-ink","theme_dir":"/usr/share/fcitx5/themes/huixin-ink","theme_conf":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","conf_ok":true,"files":[{"name":"arrow.svg","ok":true},…]}]}` |
+| `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","prev":"default"}` |
+| `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default"}` |
+
 ## 3. 改颜色
 
 所有颜色都在 `theme.conf`。改之前先备份：
