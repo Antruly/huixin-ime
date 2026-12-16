@@ -2210,6 +2210,8 @@ bool makeExecutable(const std::string &path) {
     return ::chmod(path.c_str(), 0755) == 0;
 }
 
+int runPhrase(int argc, char **argv);
+
 int selftest() {
     std::error_code ec;
     const auto tempBase =
@@ -4293,6 +4295,172 @@ int selftest() {
                           dryTextOut.str() + applyJsonOut.str());
     }
 
+    // 56. phrase --path …
+    {
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "phrase"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code =
+                runPhrase(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+
+        const std::string dir = home + "/phrase-path";
+        std::error_code dirEc;
+        std::filesystem::create_directories(dir, dirEc);
+        const std::string table = dir + "/phrases.txt";
+        const std::string exported = dir + "/export.txt";
+        const std::string imported = dir + "/imported.txt";
+        const std::string defaultPath = huixin::defaultPhrasesPath();
+        std::error_code existsEc;
+        const bool defaultExistedBefore =
+            std::filesystem::exists(defaultPath, existsEc);
+        const std::string defaultBefore = readAll(defaultPath);
+
+        std::string addOut;
+        std::string addErr;
+        const int addCode =
+            invoke({"add", "waijian", "外检", "--path", table, "--json"},
+                   addOut, addErr);
+        const bool addOk =
+            addCode == kExitOk && addErr.empty() &&
+            addOut == "{\"key\":\"waijian\",\"text\":\"外检\",\"added\":1}\n" &&
+            addOut.find('\n') == addOut.size() - 1 &&
+            std::filesystem::exists(table);
+
+        std::string listTextOut;
+        std::string listTextErr;
+        const int listTextCode =
+            invoke({"list", "--path", table}, listTextOut, listTextErr);
+        std::string listEqOut;
+        std::string listEqErr;
+        const int listEqCode =
+            invoke({"list", "--path=" + table, "--json"}, listEqOut,
+                   listEqErr);
+        std::string listJsonOut;
+        std::string listJsonErr;
+        const int listJsonCode =
+            invoke({"list", "--json", "--path", table}, listJsonOut,
+                   listJsonErr);
+        const std::string listJsonExpected =
+            "{\"entries\":1,\"rows\":[{\"key\":\"waijian\",\"text\":\"外检\"}]}\n";
+        const bool listOk =
+            listTextCode == kExitOk && listTextErr.empty() &&
+            listTextOut == "waijian\t外检\n" && listEqCode == kExitOk &&
+            listEqErr.empty() && listEqOut == listJsonExpected &&
+            listJsonCode == kExitOk && listJsonErr.empty() &&
+            listJsonOut == listJsonExpected;
+
+        const char *previousHome = std::getenv("HOME");
+        const bool hadHome = previousHome != nullptr;
+        const std::string savedHome = hadHome ? previousHome : std::string();
+        const char *previousXdg = std::getenv("XDG_CONFIG_HOME");
+        const bool hadXdg = previousXdg != nullptr;
+        const std::string savedXdg = hadXdg ? previousXdg : std::string();
+        ::unsetenv("HOME");
+        ::unsetenv("XDG_CONFIG_HOME");
+        std::string envOut;
+        std::string envErr;
+        const int envCode = invoke({"list", "--path", table}, envOut, envErr);
+        if (hadHome) {
+            ::setenv("HOME", savedHome.c_str(), 1);
+        } else {
+            ::unsetenv("HOME");
+        }
+        if (hadXdg) {
+            ::setenv("XDG_CONFIG_HOME", savedXdg.c_str(), 1);
+        } else {
+            ::unsetenv("XDG_CONFIG_HOME");
+        }
+        const bool envOk = envCode == kExitOk && envErr.empty() &&
+                           envOut == "waijian\t外检\n";
+
+        std::string delOut;
+        std::string delErr;
+        const int delCode = invoke(
+            {"del", "waijian", "外检", "--path=" + table, "--json"}, delOut,
+            delErr);
+        const bool delOk =
+            delCode == kExitOk && delErr.empty() &&
+            delOut ==
+                "{\"key\":\"waijian\",\"text\":\"外检\",\"removed\":1}\n";
+
+        std::string readdOut;
+        std::string readdErr;
+        const int readdCode = invoke(
+            {"--path=" + table, "add", "waijian", "外检"}, readdOut, readdErr);
+        const bool readdOk = readdCode == kExitOk && readdErr.empty();
+
+        std::string exportOut;
+        std::string exportErr;
+        const int exportCode =
+            invoke({"export", exported, "--path", table, "--json"}, exportOut,
+                   exportErr);
+        const bool exportOk =
+            exportCode == kExitOk && exportErr.empty() &&
+            exportOut.find("\"entries\":1") != std::string::npos &&
+            std::filesystem::exists(exported);
+
+        std::string importOut;
+        std::string importErr;
+        const int importCode = invoke(
+            {"import", exported, "--path", imported, "--json"}, importOut,
+            importErr);
+        std::string importedOut;
+        std::string importedErr;
+        const int importedCode = invoke(
+            {"list", "--path=" + imported, "--json"}, importedOut,
+            importedErr);
+        const bool importOk =
+            importCode == kExitOk && importErr.empty() &&
+            importOut == "{\"added\":1,\"skipped\":0,\"bad\":0}\n" &&
+            importedCode == kExitOk && importedErr.empty() &&
+            importedOut == listJsonExpected;
+
+        std::string missingOut;
+        std::string missingErr;
+        const int missingCode =
+            invoke({"list", "--path"}, missingOut, missingErr);
+        std::string emptyOut;
+        std::string emptyErr;
+        const int emptyCode =
+            invoke({"list", "--path="}, emptyOut, emptyErr);
+        const bool badPathOk =
+            missingCode == kExitUsage && missingOut.empty() &&
+            missingErr.rfind("未知参数: --path\n", 0) == 0 &&
+            emptyCode == kExitUsage && emptyOut.empty() &&
+            emptyErr.rfind("未知参数: --path\n", 0) == 0;
+
+        std::error_code afterEc;
+        const bool defaultExistsAfter =
+            std::filesystem::exists(defaultPath, afterEc);
+        const bool defaultOk =
+            defaultExistsAfter == defaultExistedBefore &&
+            readAll(defaultPath) == defaultBefore;
+
+        harness.check("phrase --path",
+                      addOk && listOk && envOk && delOk && readdOk &&
+                          exportOk && importOk && badPathOk && defaultOk,
+                      addOut + listTextOut + listEqOut + listJsonOut + envOut +
+                          delOut + readdOut + exportOut + importOut +
+                          importedOut);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4306,11 +4474,11 @@ void usage(std::ostream &out) {
            "  set <名称> <值> [--json]\n"
            "  reload [--json]\n"
            "  migrate --from <目录> [--to <数据根>] [--apply] [--json]\n"
-           "  phrase list [--json]\n"
-           "  phrase add <缩写> <内容> [--json]\n"
-           "  phrase del <缩写> <内容> [--json]\n"
-           "  phrase export <文件> [--json]\n"
-           "  phrase import <文件> [--json]\n"
+           "  phrase list [--path <文件>] [--json]\n"
+           "  phrase add <缩写> <内容> [--path <文件>] [--json]\n"
+           "  phrase del <缩写> <内容> [--path <文件>] [--json]\n"
+           "  phrase export <文件> [--path <文件>] [--json]\n"
+           "  phrase import <文件> [--path <文件>] [--json]\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N] [--json]\n"
            "  learn stats [--json]（只读总览）\n"
@@ -4357,36 +4525,66 @@ void usage(std::ostream &out) {
            "set --json 输出单行 JSON，含 key、value（写入后回读的规范值）；\n"
            "reload --json 输出单行 JSON，含 command（argv 数组）、reloaded；\n"
            "migrate --json 输出单行 JSON，含 choices、ngram、words、apply；\n"
+           "phrase 各子命令可加 --path <文件>（缺省用配置目录下的 phrases.txt）；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
 }
 
 int runPhrase(int argc, char **argv) {
-    if (argc < 3) {
-        usage(std::cerr);
-        return kExitUsage;
+    std::string explicitPath;
+    bool hasPath = false;
+    std::vector<std::string> rest;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--path") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::cerr << "未知参数: --path\n";
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            explicitPath = argv[++i];
+            hasPath = true;
+            continue;
+        }
+        if (arg.rfind("--path=", 0) == 0) {
+            const std::string value = arg.substr(7);
+            if (value.empty()) {
+                std::cerr << "未知参数: --path\n";
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            explicitPath = value;
+            hasPath = true;
+            continue;
+        }
+        rest.push_back(arg);
     }
-    int cmdIndex = 2;
+    std::size_t cmdIndex = 0;
     bool leadingJson = false;
-    while (cmdIndex < argc && std::string(argv[cmdIndex]) == "--json") {
+    while (cmdIndex < rest.size() && rest[cmdIndex] == "--json") {
         leadingJson = true;
         ++cmdIndex;
     }
-    if (cmdIndex >= argc) {
+    if (cmdIndex >= rest.size()) {
         usage(std::cerr);
         return kExitUsage;
     }
-    const std::string command = argv[cmdIndex];
-    const std::string path = huixin::defaultPhrasesPath();
-    if (path.empty()) {
-        std::cerr << "找不到用户配置目录\n";
-        return kExitFail;
+    const std::string command = rest[cmdIndex];
+    std::string path;
+    if (hasPath) {
+        path = explicitPath;
+    } else {
+        path = huixin::defaultPhrasesPath();
+        if (path.empty()) {
+            std::cerr << "找不到用户配置目录\n";
+            return kExitFail;
+        }
     }
     if (command == "list") {
         bool json = leadingJson;
-        for (int i = cmdIndex + 1; i < argc; ++i) {
-            const std::string arg = argv[i];
+        for (std::size_t i = cmdIndex + 1; i < rest.size(); ++i) {
+            const std::string &arg = rest[i];
             if (arg == "--json") {
                 json = true;
                 continue;
@@ -4408,8 +4606,8 @@ int runPhrase(int argc, char **argv) {
         }
         bool json = false;
         std::vector<std::string> positional;
-        for (int i = cmdIndex + 1; i < argc; ++i) {
-            const std::string arg = argv[i];
+        for (std::size_t i = cmdIndex + 1; i < rest.size(); ++i) {
+            const std::string &arg = rest[i];
             if (arg == "--json") {
                 json = true;
                 continue;
@@ -4436,8 +4634,8 @@ int runPhrase(int argc, char **argv) {
         bool json = leadingJson;
         std::string file;
         int positional = 0;
-        for (int i = cmdIndex + 1; i < argc; ++i) {
-            const std::string arg = argv[i];
+        for (std::size_t i = cmdIndex + 1; i < rest.size(); ++i) {
+            const std::string &arg = rest[i];
             if (arg == "--json") {
                 json = true;
                 continue;
