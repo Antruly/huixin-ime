@@ -288,6 +288,15 @@ target_compile_definitions(huixin-dict PRIVATE
 
 install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 学习同步：读导出文件算配对码与 SHA-256，验码后合并进数据根；不碰网络。
+add_executable(huixin-sync tools/sync.cpp)
+target_link_libraries(huixin-sync PRIVATE huixin_core)
+target_compile_options(huixin-sync PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-sync PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+install(TARGETS huixin-sync RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 学习报告：只读列出被提权的词，条目走 GlobalLearner 的列表接口。
 add_executable(huixin-learn-report tools/learn_report.cpp)
 target_link_libraries(huixin-learn-report PRIVATE huixin_core)
