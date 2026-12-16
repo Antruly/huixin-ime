@@ -24,6 +24,37 @@
 
 set -u
 
+# 构建时由 CMake 替换成真实版本号；仓库里直接跑时还是 @...@，退回读上级目录 VERSION。
+built_version='@HUIXIN_VERSION@'
+
+theme_version() {
+    if [ -n "$built_version" ] && [[ "$built_version" != *@* ]]; then
+        printf '%s\n' "$built_version"
+        return 0
+    fi
+    local script_dir ver
+    script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    if [ -r "${script_dir}/../VERSION" ]; then
+        ver=$(sed -n '1{s/[[:space:]]//g;p;q;}' "${script_dir}/../VERSION")
+        if [ -n "$ver" ]; then
+            printf '%s\n' "$ver"
+            return 0
+        fi
+    fi
+    printf 'error=无法确定版本号\n' >&2
+    return 1
+}
+
+for arg in "$@"; do
+    if [ "$arg" = "--version" ]; then
+        if ! ver=$(theme_version); then
+            exit 1
+        fi
+        printf 'huixin-theme %s\n' "$ver"
+        exit 0
+    fi
+done
+
 theme_name=huixin
 packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast"
 if [ -n "${HUIXIN_THEME_ROOT:-}" ]; then
@@ -49,6 +80,7 @@ usage() {
   on [名字]       把全局主题切到指定主题（默认 huixin），原主题备份到 theme.prev
   off             从 theme.prev 恢复原主题
   --json          单行 JSON 输出，五个入口都认
+  --version       打版本号
   --selftest      在临时目录里跑内置自检
 
 名字可用 ink / ivory / contrast，即 huixin-ink / huixin-ivory / huixin-contrast。
@@ -634,6 +666,18 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     : >"$backup"
     st_run 1 cmd_off
     st_check "off 空备份 JSON 退 4" "$([ "$st_rc" -eq 4 ] && [ -z "$st_out" ] && [ "$st_err" = "error=备份文件为空 ${backup}" ] && printf 1 || printf 0)"
+
+    # --version：只在空临时目录里跑，不建配置、不写盘。
+    local ver_tmp ver_script ver_out ver_err ver_rc ver_expected
+    ver_tmp=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-ver-XXXXXX") || return 1
+    ver_script="${script_dir}/$(basename "${BASH_SOURCE[0]}")"
+    ver_expected=$(theme_version)
+    ver_out=$(XDG_CONFIG_HOME="${ver_tmp}/c" XDG_DATA_HOME="${ver_tmp}/d" \
+        "$ver_script" --version 2>"${ver_tmp}/st.err")
+    ver_rc=$?
+    ver_err=$(cat "${ver_tmp}/st.err")
+    st_check "--version 输出与不建目录" "$([ "$ver_rc" -eq 0 ] && [ "$ver_out" = "huixin-theme ${ver_expected}" ] && [ -z "$ver_err" ] && [ ! -e "${ver_tmp}/c" ] && [ ! -e "${ver_tmp}/d" ] && printf 1 || printf 0)"
+    rm -rf "$ver_tmp"
 
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
