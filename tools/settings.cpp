@@ -780,15 +780,29 @@ std::vector<std::string> reloadCommand(std::string_view pathEnv) {
     return {};
 }
 
-int reloadConfig(std::ostream &out, std::ostream &err) {
+/// reload 成功后的单行 JSON；元素逐个转义，键序固定。
+void writeReloadJson(const std::vector<std::string> &argv, std::ostream &out) {
+    out << "{\"command\":[";
+    for (std::size_t i = 0; i < argv.size(); ++i) {
+        if (i > 0) {
+            out << ',';
+        }
+        writeJsonString(argv[i], out);
+    }
+    out << "],\"reloaded\":true}\n";
+}
+
+int reloadConfig(std::ostream &out, std::ostream &err, bool json = false) {
     const char *pathEnv = std::getenv("PATH");
     const auto argv = reloadCommand(pathEnv ? pathEnv : "");
     if (argv.empty()) {
         err << "找不到 fcitx5-remote 或 dbus-send；请重启 fcitx5 使配置生效。\n";
         return kExitFail;
     }
-    out << "执行: " << joinArgs(argv) << '\n';
-    out.flush();
+    if (!json) {
+        out << "执行: " << joinArgs(argv) << '\n';
+        out.flush();
+    }
 
     std::vector<char *> raw;
     raw.reserve(argv.size() + 1);
@@ -817,6 +831,9 @@ int reloadConfig(std::ostream &out, std::ostream &err) {
         err << "reload 命令执行失败；请重启 fcitx5 使配置生效。\n";
         return kExitFail;
     }
+    if (json) {
+        writeReloadJson(argv, out);
+    }
     return kExitOk;
 }
 
@@ -838,6 +855,7 @@ struct MigrateOptions {
     std::string to;
     bool apply = false;
     bool help = false;
+    bool json = false;
 };
 
 int runMigrate(const MigrateOptions &options, std::ostream &out,
@@ -873,8 +891,14 @@ int runMigrate(const MigrateOptions &options, std::ostream &out,
         err << reason << '\n';
         return kExitUsage;
     }
-    out << "choices=" << result.choices << " ngram=" << result.ngram
-        << " words=" << result.words << '\n';
+    if (options.json) {
+        out << "{\"choices\":" << result.choices << ",\"ngram\":" << result.ngram
+            << ",\"words\":" << result.words << ",\"apply\":"
+            << (options.apply ? "true" : "false") << "}\n";
+    } else {
+        out << "choices=" << result.choices << " ngram=" << result.ngram
+            << " words=" << result.words << '\n';
+    }
     return kExitOk;
 }
 
@@ -905,6 +929,8 @@ int runMigrateArgs(int argc, char **argv) {
             options.to = arg.substr(5);
         } else if (arg == "--apply") {
             options.apply = true;
+        } else if (arg == "--json") {
+            options.json = true;
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
         } else {
@@ -4170,6 +4196,103 @@ int selftest() {
                           getAliasOut.str() + setOut.str() + boolOut.str());
     }
 
+    // 55. reload/migrate --json：单行、字段、转义与错误路径
+    {
+        const std::string dir = home + "/reload-migrate-json";
+        std::filesystem::create_directories(dir);
+
+        std::ostringstream reloadOut;
+        writeReloadJson({"fcitx5-remote", "-r"}, reloadOut);
+        const bool reloadOk =
+            reloadOut.str() ==
+            "{\"command\":[\"fcitx5-remote\",\"-r\"],\"reloaded\":true}\n";
+
+        std::ostringstream escOut;
+        writeReloadJson({"a\"b\\c"}, escOut);
+        const bool reloadEscOk =
+            escOut.str() ==
+            "{\"command\":[\"a\\\"b\\\\c\"],\"reloaded\":true}\n";
+
+        // 干跑 --json：目标根不创建。
+        const std::string dryRoot = dir + "/dry";
+        MigrateOptions dryJson;
+        dryJson.from = tinyImportDir();
+        dryJson.to = dryRoot;
+        dryJson.json = true;
+        std::ostringstream dryJsonOut;
+        std::ostringstream dryJsonErr;
+        const int dryJsonCode = runMigrate(dryJson, dryJsonOut, dryJsonErr);
+        const bool dryJsonOk =
+            dryJsonCode == kExitOk && dryJsonErr.str().empty() &&
+            dryJsonOut.str() ==
+                "{\"choices\":3,\"ngram\":2,\"words\":3,\"apply\":false}\n" &&
+            !std::filesystem::exists(dryRoot);
+
+        // 文本模式同夹具不变。
+        MigrateOptions dryText;
+        dryText.from = tinyImportDir();
+        dryText.to = dryRoot;
+        std::ostringstream dryTextOut;
+        std::ostringstream dryTextErr;
+        const int dryTextCode = runMigrate(dryText, dryTextOut, dryTextErr);
+        const bool dryTextOk =
+            dryTextCode == kExitOk && dryTextErr.str().empty() &&
+            dryTextOut.str() == "choices=3 ngram=2 words=3\n" &&
+            !std::filesystem::exists(dryRoot);
+
+        // --apply --json：开关开、落盘两个文件。
+        {
+            std::error_code removeEc;
+            std::filesystem::remove(conf, removeEc);
+        }
+        const bool enabled = setOk(conf, "Migration", "true");
+        const std::string applyRoot = dir + "/apply";
+        MigrateOptions applyJson;
+        applyJson.from = tinyImportDir();
+        applyJson.to = applyRoot;
+        applyJson.apply = true;
+        applyJson.json = true;
+        std::ostringstream applyJsonOut;
+        std::ostringstream applyJsonErr;
+        const int applyJsonCode =
+            runMigrate(applyJson, applyJsonOut, applyJsonErr);
+        const auto learning = std::filesystem::path(applyRoot) / "learning";
+        const bool applyWrote =
+            std::filesystem::exists(learning / "weights.tsv") &&
+            std::filesystem::exists(learning / "ngram.tsv");
+        const bool applyJsonOk =
+            enabled && applyJsonCode == kExitOk && applyJsonErr.str().empty() &&
+            applyJsonOut.str() ==
+                "{\"choices\":3,\"ngram\":2,\"words\":3,\"apply\":true}\n" &&
+            applyWrote;
+
+        // --apply --json 且开关关：stdout 为空、stderr 原句、不建目标根。
+        {
+            std::error_code removeEc;
+            std::filesystem::remove(conf, removeEc);
+        }
+        const std::string denyRoot = dir + "/deny";
+        MigrateOptions denyJson;
+        denyJson.from = tinyImportDir();
+        denyJson.to = denyRoot;
+        denyJson.apply = true;
+        denyJson.json = true;
+        std::ostringstream denyJsonOut;
+        std::ostringstream denyJsonErr;
+        const int denyJsonCode = runMigrate(denyJson, denyJsonOut, denyJsonErr);
+        const bool denyJsonOk =
+            denyJsonCode == kExitFail && denyJsonOut.str().empty() &&
+            denyJsonErr.str().find("set Migration true") !=
+                std::string::npos &&
+            !std::filesystem::exists(denyRoot);
+
+        harness.check("reload/migrate --json",
+                      reloadOk && reloadEscOk && dryJsonOk && dryTextOk &&
+                          applyJsonOk && denyJsonOk,
+                      reloadOut.str() + escOut.str() + dryJsonOut.str() +
+                          dryTextOut.str() + applyJsonOut.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4181,8 +4304,8 @@ void usage(std::ostream &out) {
            "  list [--json]\n"
            "  get <名称> [--json]\n"
            "  set <名称> <值> [--json]\n"
-           "  reload\n"
-           "  migrate --from <目录> [--to <数据根>] [--apply]\n"
+           "  reload [--json]\n"
+           "  migrate --from <目录> [--to <数据根>] [--apply] [--json]\n"
            "  phrase list [--json]\n"
            "  phrase add <缩写> <内容> [--json]\n"
            "  phrase del <缩写> <内容> [--json]\n"
@@ -4232,6 +4355,8 @@ void usage(std::ostream &out) {
            "list --json 输出单行 JSON，含 entries、rows（key、value、default、tip）；\n"
            "get --json 输出单行 JSON，含 key、value；\n"
            "set --json 输出单行 JSON，含 key、value（写入后回读的规范值）；\n"
+           "reload --json 输出单行 JSON，含 command（argv 数组）、reloaded；\n"
+           "migrate --json 输出单行 JSON，含 choices、ngram、words、apply；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
@@ -4393,11 +4518,12 @@ int main(int argc, char **argv) {
                          std::cerr, json);
     }
     if (command == "reload") {
-        if (argc != 2) {
+        const bool json = argc == 3 && std::string(argv[2]) == "--json";
+        if (argc != 2 && !json) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return reloadConfig(std::cout, std::cerr);
+        return reloadConfig(std::cout, std::cerr, json);
     }
     if (command == "phrase") {
         return runPhrase(argc, argv);
