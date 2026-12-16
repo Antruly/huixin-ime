@@ -254,6 +254,7 @@ inline std::string helpText() {
            "  --html=<文件>     同上，等号写法\n"
            "  -h, --help        打这份帮助\n"
            "  --version         打版本号\n"
+           "  --selftest        在临时目录里跑内置自检\n"
            "  输出开关分两组：--json 一组，--tsv / --html 一组，两组不能同用。\n"
            "退出码: 0 正常，2 用法错误，3 数据根读不了或写不了报告文件\n";
 }
