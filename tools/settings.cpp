@@ -1185,7 +1185,7 @@ std::size_t countDataLines(std::string_view text) {
 
 /// 把整份学习数据写到目标文件：头行 + dump() 原样。先写 .tmp 再 rename。
 int learnExport(const std::string &root, const std::string &file,
-                std::ostream &out, std::ostream &err) {
+                std::ostream &out, std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1224,14 +1224,20 @@ int learnExport(const std::string &root, const std::string &file,
     }
     std::error_code absEc;
     const auto absolute = std::filesystem::absolute(file, absEc);
-    out << "entries=" << entries << " file="
-        << (absEc ? file : absolute.string()) << '\n';
+    if (json) {
+        out << "{\"entries\":" << entries << ",\"file\":";
+        writeJsonString(absEc ? file : absolute.string(), out);
+        out << "}\n";
+    } else {
+        out << "entries=" << entries << " file="
+            << (absEc ? file : absolute.string()) << '\n';
+    }
     return kExitOk;
 }
 
 /// 读入导出文件。头行不对直接退 2，盘上一个字节都不动。
 int learnImport(const std::string &root, const std::string &file,
-                std::ostream &out, std::ostream &err) {
+                std::ostream &out, std::ostream &err, bool json = false) {
     std::error_code existsEc;
     if (!std::filesystem::exists(file, existsEc)) {
         err << "文件不存在: " << file << '\n';
@@ -1270,14 +1276,19 @@ int learnImport(const std::string &root, const std::string &file,
         return kExitFail;
     }
     const auto stats = learner.load(body);
-    out << "added=" << stats.added << " merged=" << stats.merged
-        << " bad=" << stats.bad << '\n';
+    if (json) {
+        out << "{\"added\":" << stats.added << ",\"merged\":" << stats.merged
+            << ",\"bad\":" << stats.bad << "}\n";
+    } else {
+        out << "added=" << stats.added << " merged=" << stats.merged
+            << " bad=" << stats.bad << '\n';
+    }
     return kExitOk;
 }
 
 /// 清空学习数据。不带 --yes 只报条数、不删；带 --yes 调 clear()。
 int learnReset(const std::string &root, bool confirmed, std::ostream &out,
-               std::ostream &err) {
+               std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1291,7 +1302,12 @@ int learnReset(const std::string &root, bool confirmed, std::ostream &out,
             << " 条学习数据，加 --yes 才执行\n";
         return kExitUsage;
     }
-    out << "removed=" << learner.clear() << '\n';
+    const auto removed = learner.clear();
+    if (json) {
+        out << "{\"removed\":" << removed << "}\n";
+    } else {
+        out << "removed=" << removed << '\n';
+    }
     return kExitOk;
 }
 
@@ -1781,19 +1797,30 @@ int runLearn(int argc, char **argv) {
         return learnHistory(root, static_cast<std::size_t>(limit),
                             std::cout, std::cerr, json);
     }
-    if (command == "export") {
-        if (argc != 4) {
+    if (command == "export" || command == "import") {
+        bool json = false;
+        std::vector<std::string> positional;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+            } else if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                positional.push_back(arg);
+            }
+        }
+        if (positional.size() != 1) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return learnExport(root, argv[3], std::cout, std::cerr);
-    }
-    if (command == "import") {
-        if (argc != 4) {
-            usage(std::cerr);
-            return kExitUsage;
+        if (command == "export") {
+            return learnExport(root, positional[0], std::cout, std::cerr,
+                               json);
         }
-        return learnImport(root, argv[3], std::cout, std::cerr);
+        return learnImport(root, positional[0], std::cout, std::cerr, json);
     }
     if (command == "prune") {
         bool confirmed = false;
@@ -1914,16 +1941,19 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "reset") {
         bool confirmed = false;
+        bool json = false;
         for (int i = 3; i < argc; ++i) {
             if (std::strcmp(argv[i], "--yes") == 0) {
                 confirmed = true;
+            } else if (std::strcmp(argv[i], "--json") == 0) {
+                json = true;
             } else {
                 std::cerr << "未知参数: " << argv[i] << '\n';
                 usage(std::cerr);
                 return kExitUsage;
             }
         }
-        return learnReset(root, confirmed, std::cout, std::cerr);
+        return learnReset(root, confirmed, std::cout, std::cerr, json);
     }
     usage(std::cerr);
     return kExitUsage;
@@ -3592,6 +3622,106 @@ int selftest() {
                       exportJson + exportText + importJson + importText);
     }
 
+    // 51. learn export/import/reset --json 单行、字段与文本一致、错误路径不变
+    {
+        const std::string root = home + "/learn-json";
+        const std::string weights =
+            "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "ni\t你\t0.3000\t2\t2\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tretract\t0\n";
+        writeAll(root + "/learning/weights.tsv", weights);
+        const std::string exportFile = root + "/out.tsv";
+        const std::string absolute =
+            std::filesystem::absolute(exportFile).string();
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int exportJsonCode =
+            learnExport(root, exportFile, jsonOut, jsonErr, true);
+        const std::string exportJson = jsonOut.str();
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int exportTextCode =
+            learnExport(root, exportFile, textOut, textErr);
+        const std::string exportText = textOut.str();
+        const bool exportOk =
+            exportJsonCode == kExitOk && jsonErr.str().empty() &&
+            exportJson ==
+                "{\"entries\":2,\"file\":\"" + absolute + "\"}\n" &&
+            exportTextCode == kExitOk && textErr.str().empty() &&
+            exportText == "entries=2 file=" + absolute + "\n";
+
+        const std::string importBody =
+            std::string(kWeightsHeader) + "\n"
+            "jian\t见\t0.0800\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "hao\t好\t0.4000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "badline\n";
+        const std::string importFile = root + "/in.tsv";
+        writeAll(importFile, importBody);
+        std::ostringstream importJsonOut;
+        std::ostringstream importJsonErr;
+        const int importJsonCode =
+            learnImport(root, importFile, importJsonOut, importJsonErr, true);
+        const std::string importJson = importJsonOut.str();
+
+        const std::string textRoot = home + "/learn-json-text";
+        writeAll(textRoot + "/learning/weights.tsv", weights);
+        std::ostringstream importTextOut;
+        std::ostringstream importTextErr;
+        const int importTextCode =
+            learnImport(textRoot, importFile, importTextOut, importTextErr);
+        const std::string importTextLine = importTextOut.str();
+        const bool importOk =
+            importJsonCode == kExitOk && importJsonErr.str().empty() &&
+            importJson == "{\"added\":1,\"merged\":1,\"bad\":1}\n" &&
+            importTextCode == kExitOk && importTextErr.str().empty() &&
+            importTextLine == "added=1 merged=1 bad=1\n";
+
+        std::ostringstream denyOut;
+        std::ostringstream denyErr;
+        const int denyCode = learnReset(root, false, denyOut, denyErr, true);
+        const bool denyOk =
+            denyCode == kExitUsage && denyOut.str().empty() &&
+            denyErr.str() == "要删 3 条学习数据，加 --yes 才执行\n";
+
+        std::ostringstream resetJsonOut;
+        std::ostringstream resetJsonErr;
+        const int resetJsonCode =
+            learnReset(root, true, resetJsonOut, resetJsonErr, true);
+        huixin::LearnConfig config;
+        config.dir = root;
+        config.enabled = true;
+        huixin::GlobalLearner probe(config);
+        std::ostringstream resetTextOut;
+        std::ostringstream resetTextErr;
+        const int resetTextCode =
+            learnReset(textRoot, true, resetTextOut, resetTextErr);
+        const bool resetOk =
+            resetJsonCode == kExitOk && resetJsonErr.str().empty() &&
+            resetJsonOut.str() == "{\"removed\":3}\n" &&
+            resetTextCode == kExitOk && resetTextErr.str().empty() &&
+            resetTextOut.str() == "removed=3\n" && probe.size() == 0;
+
+        const std::string badFile = root + "/bad.tsv";
+        writeAll(badFile, "nope\n");
+        writeAll(root + "/learning/weights.tsv", weights);
+        const std::string before = readAll(root + "/learning/weights.tsv");
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badCode =
+            learnImport(root, badFile, badOut, badErr, true);
+        const bool badOk = badCode == kExitUsage && badOut.str().empty() &&
+                           !badErr.str().empty() &&
+                           readAll(root + "/learning/weights.tsv") == before;
+
+        harness.check("learn export/import/reset --json",
+                      exportOk && importOk && denyOk && resetOk && badOk,
+                      exportJson + exportText + importJson + importTextLine +
+                          resetJsonOut.str());
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3616,9 +3746,9 @@ void usage(std::ostream &out) {
            "  learn drop <缩写> <词>（删不到时退出码 4）\n"
            "  learn undo（回滚最近一条学习，栈空退出码 4）\n"
            "  learn history [--limit N] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
-           "  learn export <文件>\n"
-           "  learn import <文件>\n"
-           "  learn reset [--yes]\n"
+           "  learn export <文件> [--json]\n"
+           "  learn import <文件> [--json]\n"
+           "  learn reset [--yes] [--json]\n"
            "  learn doctor [--fix] [--limit N] [--json]\n"
            "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
            "  learn prune [--yes] [--floor F] [--json]（默认干跑，--yes 才删）\n"
@@ -3641,6 +3771,9 @@ void usage(std::ostream &out) {
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
+           "learn export --json 输出单行 JSON，含 entries 与 file；\n"
+           "learn import --json 输出单行 JSON，含 added、merged、bad；\n"
+           "learn reset --json 输出单行 JSON，含 removed；\n"
            "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
            "phrase export --json 输出单行 JSON，含 entries 与 file；\n"
            "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
