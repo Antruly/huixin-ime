@@ -1,5 +1,6 @@
-// huixin-sync：学习权重导出文件的配对码与校验拉取。
+// huixin-sync：学习权重导出、配对码与校验拉取。
 // code <导出文件> 算整份文件原始字节的 SHA-256 与 6 位配对码；
+// pack <导出文件> [--data-dir <根>] 从数据根导出并给出配对码；
 // pull <导出文件> --code <6位> [--data-dir <根>] 验码后才导入。
 // 不建 socket、不调网络接口。
 // 退出码：0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配。
@@ -38,6 +39,8 @@ void usage(std::ostream &out) {
            "  --version                  打版本号\n"
            "  --selftest                 在临时目录里跑内置自检\n"
            "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
+           "  pack <导出文件> [--data-dir <根>]\n"
+           "                             从数据根导出权重并给出配对码与摘要\n"
            "  pull <导出文件> --code <6位> [--data-dir <根>]\n"
            "                             验配对码后把权重合并进数据根\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
@@ -316,6 +319,87 @@ int runPull(const std::string &file, const std::string &code,
     return kExitOk;
 }
 
+/// 数非空行，与 learn export 的 entries= 同口径。
+std::size_t countDataLines(std::string_view text) {
+    std::size_t count = 0;
+    std::string::size_type start = 0;
+    while (start < text.size()) {
+        const auto newline = text.find('\n', start);
+        const auto end = newline == std::string_view::npos ? text.size()
+                                                           : newline;
+        if (end > start) {
+            ++count;
+        }
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        start = newline + 1;
+    }
+    return count;
+}
+
+int runPack(const std::string &file, const std::string &dataDir,
+            bool hasDataDir, std::ostream &out, std::ostream &err) {
+    const std::string root = hasDataDir ? dataDir : huixin::platform::dataDir();
+    if (root.empty()) {
+        err << "找不到数据目录：给 --data-dir\n";
+        return kExitFail;
+    }
+    huixin::LearnConfig config;
+    config.dir = root;
+    config.enabled = true;
+    huixin::GlobalLearner learner(config);
+    if (!learner.enabled()) {
+        err << "学习数据打不开: " << root << '\n';
+        return kExitFail;
+    }
+    const std::string body = learner.dump();
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream stream(tmp, std::ios::out | std::ios::trunc |
+                                      std::ios::binary);
+        if (!stream) {
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+        stream << kWeightsHeader << '\n' << body;
+        stream.flush();
+        if (!stream) {
+            stream.close();
+            std::error_code removeEc;
+            std::filesystem::remove(tmp, removeEc);
+            err << "写不进: " << tmp << '\n';
+            return kExitFail;
+        }
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        err << "改名失败: " << file << ": " << ec.message() << '\n';
+        return kExitFail;
+    }
+    std::string raw;
+    std::string readBody;
+    std::string reason;
+    switch (loadExport(file, raw, readBody, reason)) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    out << "code=" << digest.code << " sha256=" << digest.sha256
+        << " bytes=" << raw.size()
+        << " entries=" << countDataLines(readBody) << '\n';
+    return kExitOk;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -516,6 +600,64 @@ int selftest() {
                           " pullRc=" + std::to_string(pullRc));
     }
 
+    // 6. pack 从 dataRoot 导出，摘要与 code 一致，再 pull 进空根
+    {
+        const std::string packedFile = work + "/packed.txt";
+        const std::string emptyRoot = work + "/empty-root";
+        std::ostringstream packOut;
+        std::ostringstream packErr;
+        const int packRc =
+            runPack(packedFile, dataRoot, true, packOut, packErr);
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(packedFile, codeOut, codeErr);
+        const std::string packLine = packOut.str();
+        const std::string codeLine = codeOut.str();
+        std::string codeText = codeLine;
+        if (!codeText.empty() && codeText.back() == '\n') {
+            codeText.pop_back();
+        }
+        const std::string expectedPack =
+            codeText + " entries=2\n";
+        const std::string packedRaw = readAll(packedFile);
+        const bool headerOk =
+            packedRaw.rfind(std::string(kWeightsHeader) + "\n", 0) == 0;
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        int pullRc = kExitFail;
+        if (packLine.size() > 5) {
+            pullRc = runPull(packedFile, packLine.substr(5, 6), emptyRoot,
+                             true, pullOut, pullErr);
+        }
+        harness.check("pack 导出并匹配 code",
+                      packRc == kExitOk && packErr.str().empty() &&
+                          codeRc == kExitOk && codeErr.str().empty() &&
+                          codeLine.rfind("code=", 0) == 0 &&
+                          packLine == expectedPack && headerOk &&
+                          pullRc == kExitOk && pullErr.str().empty() &&
+                          pullOut.str() == "added=2 merged=0 bad=0\n",
+                      "packRc=" + std::to_string(packRc) + " pack=" +
+                          packLine + " code=" + codeLine + " pullRc=" +
+                          std::to_string(pullRc) + " pull=" + pullOut.str() +
+                          pullErr.str());
+    }
+
+    // 7. pack 目标为已存在目录：退 1、stderr 非空、无 .tmp 残留
+    {
+        const std::string dirTarget = work + "/is-dir";
+        std::error_code mkEc;
+        std::filesystem::create_directories(dirTarget, mkEc);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPack(dirTarget, dataRoot, true, out, err);
+        const bool tmpLeft =
+            std::filesystem::exists(dirTarget + ".tmp", mkEc);
+        harness.check("pack 失败清 .tmp",
+                      mkEc == std::error_code() && rc == kExitFail &&
+                          out.str().empty() && !err.str().empty() && !tmpLeft,
+                      "rc=" + std::to_string(rc) + " " + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -595,6 +737,40 @@ int main(int argc, char **argv) {
             return kExitUsage;
         }
         return runPull(file, code, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "pack") {
+        std::string file;
+        bool haveFile = false;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runPack(file, dataDir, haveDataDir, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
