@@ -503,7 +503,9 @@ install(DIRECTORY data/themes/huixin
         FILES_MATCHING PATTERN "*.conf" PATTERN "*.svg" PATTERN "*.png")
 
 # 一键切换脚本。只改 ~/.config/fcitx5/conf/classicui.conf 的 Theme= 一行。
-install(PROGRAMS tools/huixin-theme
+# 构建目录里生成一份，版本号由 configure_file 填进去。
+configure_file(tools/huixin-theme "${CMAKE_CURRENT_BINARY_DIR}/huixin-theme" @ONLY)
+install(PROGRAMS "${CMAKE_CURRENT_BINARY_DIR}/huixin-theme"
         DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 foreach(size 16 22 24 48 128 256)

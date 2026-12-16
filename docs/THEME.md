@@ -32,6 +32,7 @@ huixin-theme install
 huixin-theme on     # 切到会心
 huixin-theme off    # 回到原来的主题
 huixin-theme        # 看当前用的是哪个主题
+huixin-theme --version  # 打版本号
 ```
 
 改完执行一次：
@@ -96,6 +97,7 @@ huixin-theme install ink
 | `huixin-theme install ink --json` | `{"ok":true,"themes":[{"theme":"huixin-ink","theme_dir":"/usr/share/fcitx5/themes/huixin-ink","theme_conf":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","conf_ok":true,"files":[{"name":"arrow.svg","ok":true},…]}]}` |
 | `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","prev":"default"}` |
 | `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default"}` |
+| `huixin-theme --version` | `huixin-theme 0.3.41` |
 
 ## 3. 改颜色
 
