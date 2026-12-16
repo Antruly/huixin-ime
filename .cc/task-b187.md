@@ -1,8 +1,8 @@
-# 任务：学习同步配对码与校验拉取（task-b187，Refs #933）
+# 任务：学习同步配对码与校验拉取（task-b187，Closes #933）
 
 约定见 `docs/DEVELOPMENT-PROCESS.md` 第 8 节。本模板的 `##` 七节不要增减。
 
-closes: no
+closes: yes
 
 ## 背景
 
