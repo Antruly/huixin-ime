@@ -27,14 +27,14 @@ constexpr const char *kDictHeader = "# huixin-userdict v1";
 
 void usage(std::ostream &out) {
     out << "用法: huixin-dict <子命令> [参数]\n"
-           "  add <词> <拼音>            追加一条；同词同拼音已存在则不动\n"
+           "  add <词> <拼音> [--json]   追加一条；同词同拼音已存在则不动\n"
            "  list [--json]                  列全部条目，末尾 total=<n> bad=<m>\n"
-           "  remove <词> [拼音]         删条目；不给拼音删该词全部读音\n"
-           "  export <文件>              导出为带版本头行的文本\n"
-           "  import <文件>              从导出文件合并，打印 added=/skipped=\n"
+           "  remove <词> [拼音] [--json]  删条目；不给拼音删该词全部读音\n"
+           "  export <文件> [--json]     导出为带版本头行的文本\n"
+           "  import <文件> [--json]     从导出文件合并，打印 added=/skipped=\n"
            "  --path <文件>              覆盖默认位置 <数据根>/userdict.txt\n"
            "  --data-dir <目录>          等价于 --path <目录>/userdict.txt（--path 优先）\n"
-           "  --json                     配合 list：单行 JSON 输出\n"
+           "  --json                     单行 JSON 输出（各子命令）\n"
            "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
 }
 
@@ -124,7 +124,7 @@ bool writeDocument(const std::string &path, const Document &doc,
 
 int dictAdd(const std::string &path, const std::string &word,
             const std::string &pinyin, std::ostream &out,
-            std::ostream &err) {
+            std::ostream &err, bool json) {
     std::string normalizedWord;
     std::string normalizedPinyin;
     const std::string line = word + '\t' + pinyin;
@@ -148,7 +148,7 @@ int dictAdd(const std::string &path, const std::string &word,
                 huixin::UserDictLine::Entry &&
             existingWord == normalizedWord &&
             existingPinyin == normalizedPinyin) {
-            out << "added=0\n";
+            out << (json ? "{\"added\":0}\n" : "added=0\n");
             return kExitOk;
         }
     }
@@ -158,7 +158,7 @@ int dictAdd(const std::string &path, const std::string &word,
         err << reason << '\n';
         return kExitFail;
     }
-    out << "added=1\n";
+    out << (json ? "{\"added\":1}\n" : "added=1\n");
     return kExitOk;
 }
 
@@ -247,7 +247,7 @@ int dictListJson(const std::string &path, std::ostream &out,
 
 int dictRemove(const std::string &path, const std::string &word,
                const std::string &pinyin, std::ostream &out,
-               std::ostream &err) {
+               std::ostream &err, bool json) {
     Document doc;
     std::string reason;
     if (!readDocument(path, doc, reason)) {
@@ -284,12 +284,16 @@ int dictRemove(const std::string &path, const std::string &word,
         err << reason << '\n';
         return kExitFail;
     }
-    out << "removed=" << removed << '\n';
+    if (json) {
+        out << "{\"removed\":" << removed << "}\n";
+    } else {
+        out << "removed=" << removed << '\n';
+    }
     return kExitOk;
 }
 
 int dictExport(const std::string &path, const std::string &file,
-               std::ostream &out, std::ostream &err) {
+               std::ostream &out, std::ostream &err, bool json) {
     Document doc;
     std::string reason;
     if (!readDocument(path, doc, reason)) {
@@ -342,13 +346,19 @@ int dictExport(const std::string &path, const std::string &file,
     }
     std::error_code absEc;
     const auto absolute = std::filesystem::absolute(file, absEc);
-    out << "entries=" << rows.size() << " file="
-        << (absEc ? file : absolute.string()) << '\n';
+    const std::string shown = absEc ? file : absolute.string();
+    if (json) {
+        out << "{\"entries\":" << rows.size() << ",\"file\":";
+        writeJsonString(shown, out);
+        out << "}\n";
+    } else {
+        out << "entries=" << rows.size() << " file=" << shown << '\n';
+    }
     return kExitOk;
 }
 
 int dictImport(const std::string &path, const std::string &file,
-               std::ostream &out, std::ostream &err) {
+               std::ostream &out, std::ostream &err, bool json) {
     std::error_code existsEc;
     if (!std::filesystem::exists(file, existsEc)) {
         err << "文件不存在: " << file << '\n';
@@ -439,8 +449,13 @@ int dictImport(const std::string &path, const std::string &file,
             return kExitFail;
         }
     }
-    out << "added=" << added << " skipped=" << skipped << " bad=" << bad
-        << '\n';
+    if (json) {
+        out << "{\"added\":" << added << ",\"skipped\":" << skipped
+            << ",\"bad\":" << bad << "}\n";
+    } else {
+        out << "added=" << added << " skipped=" << skipped << " bad=" << bad
+            << '\n';
+    }
     return kExitOk;
 }
 
@@ -456,13 +471,16 @@ int main(int argc, char **argv) {
         usage(std::cout);
         return kExitOk;
     }
-    // --path / --data-dir 可出现在任意位置；先摘掉它们和值。
+    // --path / --data-dir / --json 可出现在任意位置；先摘掉它们和值。
     std::string path;
     std::string dataDir;
+    bool json = false;
     std::vector<std::string> args;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--path") {
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--path") {
             if (i + 1 >= argc) {
                 usage(std::cerr);
                 return kExitUsage;
@@ -509,10 +527,7 @@ int main(int argc, char **argv) {
     }
 
     if (command == "list") {
-        bool json = false;
-        if (args.size() == 1 && args[0] == "--json") {
-            json = true;
-        } else if (!args.empty()) {
+        if (!args.empty()) {
             usage(std::cerr);
             return kExitUsage;
         }
@@ -521,19 +536,12 @@ int main(int argc, char **argv) {
         }
         return dictList(path, std::cout, std::cerr);
     }
-    if (command == "add" || command == "remove" || command == "export" ||
-        command == "import") {
-        if (std::find(args.begin(), args.end(), "--json") != args.end()) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-    }
     if (command == "add") {
         if (args.size() != 2) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return dictAdd(path, args[0], args[1], std::cout, std::cerr);
+        return dictAdd(path, args[0], args[1], std::cout, std::cerr, json);
     }
     if (command == "remove") {
         if (args.size() != 1 && args.size() != 2) {
@@ -541,21 +549,21 @@ int main(int argc, char **argv) {
             return kExitUsage;
         }
         return dictRemove(path, args[0], args.size() == 2 ? args[1] : "",
-                          std::cout, std::cerr);
+                          std::cout, std::cerr, json);
     }
     if (command == "export") {
         if (args.size() != 1) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return dictExport(path, args[0], std::cout, std::cerr);
+        return dictExport(path, args[0], std::cout, std::cerr, json);
     }
     if (command == "import") {
         if (args.size() != 1) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return dictImport(path, args[0], std::cout, std::cerr);
+        return dictImport(path, args[0], std::cout, std::cerr, json);
     }
     usage(std::cerr);
     return kExitUsage;
