@@ -5,11 +5,15 @@
 #include "core/user_dict.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -28,6 +32,7 @@ constexpr const char *kDictHeader = "# huixin-userdict v1";
 void usage(std::ostream &out) {
     out << "用法: huixin-dict <子命令> [参数]\n"
            "  --version                  打版本号\n"
+           "  --selftest      在临时目录里跑内置自检\n"
            "  add <词> <拼音> [--json]   追加一条；同词同拼音已存在则不动\n"
            "  list [--json]                  列全部条目，末尾 total=<n> bad=<m>\n"
            "  remove <词> [拼音] [--json]  删条目；不给拼音删该词全部读音\n"
@@ -460,6 +465,257 @@ int dictImport(const std::string &path, const std::string &file,
     return kExitOk;
 }
 
+/// 校验 --data-dir 并确定最终词库路径；--path 优先于 --data-dir。
+int resolvePath(std::string &path, const std::string &dataDir,
+                std::ostream &err) {
+    if (!dataDir.empty()) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(dataDir, ec);
+        const bool directory =
+            !ec && std::filesystem::is_directory(dataDir, ec);
+        if (ec || !exists || !directory) {
+            err << "数据目录不存在: " << dataDir << '\n';
+            return kExitFail;
+        }
+    }
+    if (path.empty()) {
+        if (!dataDir.empty()) {
+            path = (std::filesystem::path(dataDir) / "userdict.txt").string();
+        } else {
+            path = huixin::defaultUserDictPath();
+        }
+    }
+    if (path.empty()) {
+        err << "找不到用户数据目录：给 --path\n";
+        return kExitFail;
+    }
+    return kExitOk;
+}
+
+// ---- 自检 ----
+
+struct Harness {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+
+    void check(const std::string &name, bool ok,
+               const std::string &detail = std::string()) {
+        ++total;
+        if (ok) {
+            ++pass;
+            std::cout << "PASS\t" << name << '\n';
+            return;
+        }
+        ++fail;
+        std::cout << "FAIL\t" << name;
+        if (!detail.empty()) {
+            std::cout << '\t' << detail;
+        }
+        std::cout << '\n';
+    }
+};
+
+std::string readAll(const std::string &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+void writeAll(const std::string &path, const std::string &content) {
+    std::error_code ec;
+    const std::filesystem::path target(path);
+    if (!target.parent_path().empty()) {
+        std::filesystem::create_directories(target.parent_path(), ec);
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << content;
+}
+
+int selftest() {
+    std::error_code ec;
+    const auto tempBase = std::filesystem::temp_directory_path(ec).string();
+    if (ec) {
+        std::cerr << "拿不到临时目录\n";
+        return kExitFail;
+    }
+    std::string tmpl = tempBase + "/huixin-dict-selftest-XXXXXX";
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        std::cerr << "建不了临时目录: " << std::strerror(errno) << '\n';
+        return kExitFail;
+    }
+    const std::string home(buffer.data());
+    const std::string xdgData = home + "/xdg-data";
+    const std::string xdgConfig = home + "/xdg-config";
+    ::setenv("HOME", home.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", xdgData.c_str(), 1);
+    ::setenv("XDG_CONFIG_HOME", xdgConfig.c_str(), 1);
+
+    Harness harness;
+    const std::string work = home + "/work";
+    const std::string dict = work + "/userdict.txt";
+
+    // 1. add 新增
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = dictAdd(dict, "你好", "ni hao", out, err, false);
+        const std::string content = readAll(dict);
+        harness.check("add 新增",
+                      code == kExitOk && out.str() == "added=1\n" &&
+                          err.str().empty() &&
+                          content == "你好\tnihao\n",
+                      out.str() + err.str() + content);
+    }
+
+    // 2. add 重复
+    {
+        const std::string before = readAll(dict);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = dictAdd(dict, "你好", "ni hao", out, err, false);
+        harness.check("add 重复",
+                      code == kExitOk && out.str() == "added=0\n" &&
+                          err.str().empty() && readAll(dict) == before,
+                      out.str() + err.str());
+    }
+
+    // 3. list 文本与 JSON
+    {
+        const std::string fixture = work + "/list.txt";
+        writeAll(fixture, "你好\tnihao\n坏行无制表符\n");
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int textCode = dictList(fixture, textOut, textErr);
+        const int jsonCode = dictListJson(fixture, jsonOut, jsonErr);
+        const std::string wantText = "你好\tnihao\ntotal=1 bad=1\n";
+        const std::string wantJson =
+            "{\"entries\":[{\"word\":\"你好\",\"pinyin\":\"nihao\"}],"
+            "\"total\":1,\"bad\":1}\n";
+        harness.check("list 文本与 JSON",
+                      textCode == kExitOk && jsonCode == kExitOk &&
+                          textOut.str() == wantText &&
+                          jsonOut.str() == wantJson,
+                      textOut.str() + jsonOut.str());
+    }
+
+    // 4. export 与 import
+    {
+        const std::string source = work + "/export-source.txt";
+        writeAll(source, "你好\tnihao\n世界\tshijie\n");
+        const std::string exported = work + "/exported.txt";
+        std::ostringstream exportOut;
+        std::ostringstream exportErr;
+        const int exportCode =
+            dictExport(source, exported, exportOut, exportErr, false);
+        const std::string exportText = readAll(exported);
+        const std::size_t firstNewline = exportText.find('\n');
+        const std::string header =
+            firstNewline == std::string::npos
+                ? exportText
+                : exportText.substr(0, firstNewline);
+        const std::string importFixture = work + "/import.txt";
+        writeAll(importFixture, std::string(kDictHeader) +
+                                    "\n你好\tnihao\n世界\tshijie\n新词\txinci\n"
+                                    "坏行无制表符\n");
+        const std::string target = work + "/import-target.txt";
+        writeAll(target, "你好\tnihao\n");
+        std::ostringstream importOut;
+        std::ostringstream importErr;
+        const int importCode =
+            dictImport(target, importFixture, importOut, importErr, false);
+        harness.check("export 与 import",
+                      exportCode == kExitOk && exportOut.str().rfind(
+                                                   "entries=2 file=", 0) == 0 &&
+                          exportErr.str().empty() &&
+                          header == kDictHeader &&
+                          importCode == kExitOk && importErr.str().empty() &&
+                          importOut.str() ==
+                              "added=2 skipped=1 bad=1\n" &&
+                          readAll(target) ==
+                              "你好\tnihao\n世界\tshijie\n新词\txinci\n",
+                      exportOut.str() + importOut.str());
+    }
+
+    // 5. 坏拼音退 1 且不建文件
+    {
+        const std::string badFile = work + "/bad-pinyin.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = dictAdd(badFile, "你好", "ni'hao", out, err, false);
+        std::error_code existsEc;
+        const bool exists = std::filesystem::exists(badFile, existsEc);
+        harness.check("bad pinyin",
+                      code == kExitFail && out.str().empty() &&
+                          err.str().rfind("词或拼音不合法: ", 0) == 0 &&
+                          !exists,
+                      out.str() + err.str());
+    }
+
+    // 6. remove 命中与未命中
+    {
+        const std::string file = work + "/remove.txt";
+        writeAll(file, "你好\tnihao\n世界\tshijie\n");
+        std::ostringstream hitOut;
+        std::ostringstream hitErr;
+        const int hitCode =
+            dictRemove(file, "世界", "shijie", hitOut, hitErr, false);
+        std::ostringstream missOut;
+        std::ostringstream missErr;
+        const int missCode =
+            dictRemove(file, "不存在", "", missOut, missErr, false);
+        harness.check("remove 命中与未命中",
+                      hitCode == kExitOk && hitOut.str() == "removed=1\n" &&
+                          hitErr.str().empty() && missCode == kExitNotFound &&
+                          missOut.str().empty() &&
+                          readAll(file) == "你好\tnihao\n",
+                      hitOut.str() + hitErr.str() + missOut.str() + missErr.str());
+    }
+
+    // 7. --path 优先于 --data-dir
+    {
+        const std::string dataDir = home + "/priority-dir";
+        std::filesystem::create_directories(dataDir, ec);
+        const std::string explicitPath = work + "/priority-path.txt";
+        std::string chosen = explicitPath;
+        std::ostringstream resolveErr;
+        const int resolveCode = resolvePath(chosen, dataDir, resolveErr);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int addCode =
+            dictAdd(chosen, "优先", "youxian", out, err, false);
+        std::error_code dataEc;
+        const bool dataWritten =
+            std::filesystem::exists(dataDir + "/userdict.txt", dataEc);
+        harness.check("--path 优先于 --data-dir",
+                      resolveCode == kExitOk && chosen == explicitPath &&
+                          resolveErr.str().empty() && addCode == kExitOk &&
+                          readAll(explicitPath) == "优先\tyouxian\n" &&
+                          !dataWritten,
+                      resolveErr.str() + out.str() + err.str());
+    }
+
+    // 8. 默认路径落在临时 HOME 内
+    {
+        const std::string defaultPath = huixin::defaultUserDictPath();
+        const bool ok = defaultPath.rfind(home + "/", 0) == 0 &&
+                        defaultPath != home + "/work/userdict.txt";
+        harness.check("默认路径走临时目录", ok, defaultPath);
+    }
+
+    std::filesystem::remove_all(home, ec);
+    std::cout << "total=" << harness.total << " pass=" << harness.pass
+              << " fail=" << harness.fail << '\n';
+    return harness.fail == 0 ? kExitOk : kExitFail;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -477,6 +733,9 @@ int main(int argc, char **argv) {
     if (command == "--help" || command == "-h") {
         usage(std::cout);
         return kExitOk;
+    }
+    if (command == "--selftest") {
+        return selftest();
     }
     // --path / --data-dir / --json 可出现在任意位置；先摘掉它们和值。
     std::string path;
@@ -511,25 +770,7 @@ int main(int argc, char **argv) {
             args.push_back(arg);
         }
     }
-    if (!dataDir.empty()) {
-        std::error_code ec;
-        const bool exists = std::filesystem::exists(dataDir, ec);
-        const bool directory =
-            !ec && std::filesystem::is_directory(dataDir, ec);
-        if (ec || !exists || !directory) {
-            std::cerr << "数据目录不存在: " << dataDir << '\n';
-            return kExitFail;
-        }
-    }
-    if (path.empty()) {
-        if (!dataDir.empty()) {
-            path = (std::filesystem::path(dataDir) / "userdict.txt").string();
-        } else {
-            path = huixin::defaultUserDictPath();
-        }
-    }
-    if (path.empty()) {
-        std::cerr << "找不到用户数据目录：给 --path\n";
+    if (resolvePath(path, dataDir, std::cerr) != kExitOk) {
         return kExitFail;
     }
 
