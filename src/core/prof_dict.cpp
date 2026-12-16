@@ -1,6 +1,7 @@
 #include "prof_dict.h"
 
 #include "pinyin_core.h"
+#include "platform.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -167,8 +168,10 @@ void ProfDict::load(ProfPack pack, const std::string &path) {
     if (!readOk) {
         return;
     }
-    std::vector<Entry> &entries = packs_[packIndex(pack)].entries;
+    Pack &target = packs_[packIndex(pack)];
+    std::vector<Entry> &entries = target.entries;
     std::unordered_set<std::string> seen;
+    bool rejected = false;
     std::size_t start = 0;
     while (start <= content.size()) {
         const std::size_t newline = content.find('\n', start);
@@ -201,6 +204,10 @@ void ProfDict::load(ProfPack pack, const std::string &path) {
                 if (!seen.insert(std::move(key)).second) {
                     break;
                 }
+                if (entries.size() >= kMaxProfessionEntries) {
+                    rejected = true;
+                    break;
+                }
                 entries.push_back(Entry{std::move(word), std::move(pinyin),
                                         syllables});
                 break;
@@ -208,10 +215,22 @@ void ProfDict::load(ProfPack pack, const std::string &path) {
             case UserDictLine::Skip:
                 break;
         }
-        if (newline == std::string::npos) {
+        if (rejected || newline == std::string::npos) {
             break;
         }
         start = newline + 1;
+    }
+    if (rejected) {
+        entries.clear();
+        target.byPinyin.clear();
+        platform::appendLog(
+            "专业词库 " + path + " 超过上限 " +
+                std::to_string(kMaxProfessionEntries) + " 条，整包不加载",
+            platform::LogLevel::Warn);
+        return;
+    }
+    for (const auto &entry : entries) {
+        target.byPinyin[entry.pinyin].push_back(entry.word);
     }
 }
 
@@ -242,14 +261,16 @@ std::vector<std::string> ProfDict::match(std::string_view keys,
             continue;
         }
         // 同一包内文件靠前的先出；跨包时按 code → med → law 合并。
-        for (const auto &entry : packs_[packIndex(pack)].entries) {
-            if (entry.pinyin != normalized) {
+        const auto &byPinyin = packs_[packIndex(pack)].byPinyin;
+        const auto found = byPinyin.find(normalized);
+        if (found == byPinyin.end()) {
+            continue;
+        }
+        for (const std::string &word : found->second) {
+            if (std::find(out.begin(), out.end(), word) != out.end()) {
                 continue;
             }
-            if (std::find(out.begin(), out.end(), entry.word) != out.end()) {
-                continue;
-            }
-            out.push_back(entry.word);
+            out.push_back(word);
             if (out.size() >= kMaxMatches) {
                 return out;
             }

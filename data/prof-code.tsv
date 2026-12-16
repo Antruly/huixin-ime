@@ -50,3 +50,2053 @@
 数据结构	shu ju jie gou
 垃圾回收	la ji hui shou
 内存泄漏	nei cun xie lou
+程序	cheng xu
+代码	dai ma
+源码	yuan ma
+源代码	yuan dai ma
+软件	ruan jian
+硬件	ying jian
+固件	gu jian
+驱动程序	qu dong cheng xu
+操作系统	cao zuo xi tong
+系统软件	xi tong ruan jian
+应用软件	ying yong ruan jian
+中间件	zhong jian jian
+汇编器	hui bian qi
+链接器	lian jie qi
+加载器	jia zai qi
+调试器	tiao shi qi
+编辑器	bian ji qi
+模拟器	mo ni qi
+仿真器	fang zhen qi
+镜像	jing xiang
+仓库	cang ku
+分支	fen zhi
+标签	biao qian
+提交	ti jiao
+合并	he bing
+冲突	chong tu
+回滚	hui gun
+补丁	bu ding
+版本	ban ben
+发布	fa bu
+部署	bu shu
+运维	yun wei
+监控	jian kong
+日志	ri zhi
+告警	gao jing
+指标	zhi biao
+追踪	zhui zong
+链路	lian lu
+拓扑	tuo pu
+节点	jie dian
+集群	ji qun
+主节点	zhu jie dian
+从节点	cong jie dian
+副本	fu ben
+分片	fen pian
+分区	fen qu
+副本集	fu ben ji
+主从	zhu cong
+读写分离	du xie fen li
+负载均衡	fu zai jun heng
+反向代理	fan xiang dai li
+正向代理	zheng xiang dai li
+网关	wang guan
+路由	lu you
+交换机	jiao huan ji
+路由器	lu you qi
+网卡	wang ka
+网桥	wang qiao
+集线器	ji xian qi
+中继器	zhong ji qi
+防火墙	fang huo qiang
+入侵检测	ru qin jian ce
+入侵防御	ru qin fang yu
+漏洞	lou dong
+漏洞扫描	lou dong sao miao
+加密	jia mi
+解密	jie mi
+编码	bian ma
+解码	jie ma
+压缩	ya suo
+解压	jie ya
+序列化	xu lie hua
+反序列化	fan xu lie hua
+摘要	zhai yao
+签名	qian ming
+验签	yan qian
+证书	zheng shu
+公钥	gong yao
+私钥	si yao
+密钥	mi yao
+令牌	ling pai
+认证	ren zheng
+鉴权	jian quan
+权限	quan xian
+角色	jue se
+用户	yong hu
+会话	hui hua
+单点登录	dan dian deng lu
+多因素	duo yin su
+验证码	yan zheng ma
+口令	kou ling
+密码	mi ma
+随机数	sui ji shu
+盐值	yan zhi
+加盐	jia yan
+彩虹表	cai hong biao
+撞库	zhuang ku
+钓鱼	diao yu
+木马	mu ma
+蠕虫	ru chong
+勒索	le suo
+后门	hou men
+僵尸网络	jiang shi wang luo
+拒绝服务	ju jue fu wu
+中间人	zhong jian ren
+重放攻击	chong fang gong ji
+注入攻击	zhu ru gong ji
+跨站脚本	kua zhan jiao ben
+跨站请求	kua zhan qing qiu
+越权访问	yue quan fang wen
+路径遍历	lu jing bian li
+文件上传	wen jian shang chuan
+命令注入	ming ling zhu ru
+整数溢出	zheng shu yi chu
+空指针	kong zhi zhen
+野指针	ye zhi zhen
+悬垂指针	xuan chui zhi zhen
+内存越界	nei cun yue jie
+数组越界	shu zu yue jie
+双重释放	shuang chong shi fang
+类型混淆	lei xing hun xiao
+数据竞争	shu ju jing zheng
+竞态条件	jing tai tiao jian
+活锁	huo suo
+饥饿	ji e
+原子操作	yuan zi cao zuo
+原子性	yuan zi xing
+互斥锁	hu chi suo
+读写锁	du xie suo
+自旋锁	zi xuan suo
+条件变量	tiao jian bian liang
+信号量	xin hao liang
+屏障	ping zhang
+无锁	wu suo
+乐观锁	le guan suo
+悲观锁	bei guan suo
+事务	shi wu
+隔离级别	ge li ji bie
+脏读	zang du
+幻读	huan du
+一致性	yi zhi xing
+强一致	qiang yi zhi
+最终一致	zui zhong yi zhi
+幂等	mi deng
+重试	chong shi
+退避	tui bi
+超时	chao shi
+熔断	rong duan
+限流	xian liu
+降级	jiang ji
+令牌桶	ling pai tong
+漏桶	lou tong
+滑动窗口	hua dong chuang kou
+拥塞控制	yong se kong zhi
+流量控制	liu liang kong zhi
+心跳	xin tiao
+重连	chong lian
+短连接	duan lian jie
+长连接	chang lian jie
+连接池	lian jie chi
+线程池	xian cheng chi
+进程池	jin cheng chi
+对象池	dui xiang chi
+内存池	nei cun chi
+缓冲区池	huan chong qu chi
+协程	xie cheng
+纤程	xian cheng
+协程池	xie cheng chi
+调度	diao du
+时间片	shi jian pian
+上下文	shang xia wen
+系统调用	xi tong diao yong
+中断	zhong duan
+异常	yi chang
+信号	xin hao
+管道	guan dao
+命名管道	ming ming guan dao
+匿名管道	ni ming guan dao
+共享内存	gong xiang nei cun
+消息队列	xiao xi dui lie
+套接字	tao jie zi
+端口	duan kou
+端口复用	duan kou fu yong
+域名	yu ming
+解析	jie xi
+地址解析	di zhi jie xi
+域名解析	yu ming jie xi
+路由表	lu you biao
+转发表	zhuan fa biao
+协议	xie yi
+协议栈	xie yi zhan
+应用层	ying yong ceng
+传输层	chuan shu ceng
+网络层	wang luo ceng
+数据链路	shu ju lian lu
+物理层	wu li ceng
+以太网	yi tai wang
+无线网络	wu xian wang luo
+局域网	ju yu wang
+城域网	cheng yu wang
+广域网	guang yu wang
+互联网	hu lian wang
+物联网	wu lian wang
+区块链	qu kuai lian
+云计算	yun ji suan
+云存储	yun cun chu
+云服务	yun fu wu
+边缘计算	bian yuan ji suan
+网格计算	wang ge ji suan
+并行计算	bing xing ji suan
+分布式	fen bu shi
+分布式锁	fen bu shi suo
+共识算法	gong shi suan fa
+虚拟节点	xu ni jie dian
+租约	zu yue
+时钟同步	shi zhong tong bu
+逻辑时钟	luo ji shi zhong
+向量时钟	xiang liang shi zhong
+状态机	zhuang tai ji
+日志复制	ri zhi fu zhi
+选举	xuan ju
+回归	hui gui
+分类	fen lei
+聚类	ju lei
+降维	jiang wei
+特征	te zheng
+特征提取	te zheng ti qu
+特征工程	te zheng gong cheng
+特征选择	te zheng xuan ze
+数据挖掘	shu ju wa jue
+数据仓库	shu ju cang ku
+数据湖	shu ju hu
+数据清洗	shu ju qing xi
+数据采集	shu ju cai ji
+数据治理	shu ju zhi li
+数据血缘	shu ju xue yuan
+数据质量	shu ju zhi liang
+元数据	yuan shu ju
+数据字典	shu ju zi dian
+数据管道	shu ju guan dao
+数据集成	shu ju ji cheng
+数据迁移	shu ju qian yi
+数据同步	shu ju tong bu
+数据备份	shu ju bei fen
+数据恢复	shu ju hui fu
+数据脱敏	shu ju tuo min
+数据加密	shu ju jia mi
+大数据	da shu ju
+数据分析	shu ju fen xi
+机器学习	ji qi xue xi
+深度学习	shen du xue xi
+神经网络	shen jing wang luo
+卷积网络	juan ji wang luo
+循环网络	xun huan wang luo
+变换器	bian huan qi
+自编码器	zi bian ma qi
+生成对抗	sheng cheng dui kang
+强化学习	qiang hua xue xi
+迁移学习	qian yi xue xi
+监督学习	jian du xue xi
+联邦学习	lian bang xue xi
+元学习	yuan xue xi
+对比学习	dui bi xue xi
+多模态	duo mo tai
+预训练	yu xun lian
+微调	wei tiao
+提示工程	ti shi gong cheng
+思维链	si wei lian
+检索增强	jian suo zeng qiang
+嵌入	qian ru
+嵌入向量	qian ru xiang liang
+编码器	bian ma qi
+解码器	jie ma qi
+扩散模型	kuo san mo xing
+门控循环	men kong xun huan
+双向循环	shuang xiang xun huan
+词嵌入	ci qian ru
+字符嵌入	zi fu qian ru
+提示词	ti shi ci
+零样本	ling yang ben
+少样本	shao yang ben
+智能体	zhi neng ti
+多智能体	duo zhi neng ti
+语义分割	yu yi fen ge
+实例分割	shi li fen ge
+目标跟踪	mu biao gen zong
+姿态估计	zi tai gu ji
+三维重建	san wei chong jian
+点云处理	dian yun chu li
+立体视觉	li ti shi jue
+光流估计	guang liu gu ji
+图像配准	tu xiang pei zhun
+图像融合	tu xiang rong he
+图像超分	tu xiang chao fen
+图像去噪	tu xiang qu zao
+图像修复	tu xiang xiu fu
+风格迁移	feng ge qian yi
+图像生成	tu xiang sheng cheng
+文本生成	wen ben sheng cheng
+声纹识别	sheng wen shi bie
+语音唤醒	yu yin huan xing
+声学模型	sheng xue mo xing
+语言模型	yu yan mo xing
+声码器	sheng ma qi
+梅尔频谱	mei er pin pu
+语音增强	yu yin zeng qiang
+语音分离	yu yin fen li
+语音转换	yu yin zhuan huan
+端点检测	duan dian jian ce
+语音识别	yu yin shi bie
+机器翻译	ji qi fan yi
+文本纠错	wen ben jiu cuo
+语法纠错	yu fa jiu cuo
+拼写检查	pin xie jian cha
+文本摘要	wen ben zhai yao
+问答系统	wen da xi tong
+对话系统	dui hua xi tong
+意图识别	yi tu shi bie
+槽位填充	cao wei tian chong
+对话管理	dui hua guan li
+多轮对话	duo lun dui hua
+知识问答	zhi shi wen da
+阅读理解	yue du li jie
+文本蕴含	wen ben yun han
+指代消解	zhi dai xiao jie
+依存分析	yi cun fen xi
+成分分析	cheng fen fen xi
+分词器	fen ci qi
+子词切分	zi ci qie fen
+词表构建	ci biao gou jian
+序列标注	xu lie biao zhu
+序列生成	xu lie sheng cheng
+序列建模	xu lie jian mo
+语言建模	yu yan jian mo
+提示学习	ti shi xue xi
+指令微调	zhi ling wei tiao
+对齐训练	dui qi xun lian
+人类反馈	ren lei fan kui
+奖励模型	jiang li mo xing
+策略优化	ce lve you hua
+偏好优化	pian hao you hua
+直接偏好	zhi jie pian hao
+安全对齐	an quan dui qi
+红队测试	hong dui ce shi
+越狱攻击	yue yu gong ji
+提示注入	ti shi zhu ru
+数据污染	shu ju wu ran
+模型幻觉	mo xing huan jue
+可解释性	ke jie shi xing
+鲁棒性	lu bang xing
+隐私保护	yin si bao hu
+差分隐私	cha fen yin si
+同态加密	tong tai jia mi
+安全计算	an quan ji suan
+可信执行	ke xin zhi xing
+机密计算	ji mi ji suan
+安全多方	an quan duo fang
+安全协议	an quan xie yi
+密钥协商	mi yao xie shang
+数字水印	shu zi shui yin
+内容审核	nei rong shen he
+恶意软件	e yi ruan jian
+勒索软件	le suo ruan jian
+木马程序	mu ma cheng xu
+病毒程序	bing du cheng xu
+蠕虫病毒	ru chong bing du
+网络攻击	wang luo gong ji
+钓鱼攻击	diao yu gong ji
+社会工程	she hui gong cheng
+暴力破解	bao li po jie
+口令猜测	kou ling cai ce
+字典攻击	zi dian gong ji
+哈希加盐	ha xi jia yan
+二次验证	er ci yan zheng
+图形验证	tu xing yan zheng
+短信验证	duan xin yan zheng
+令牌验证	ling pai yan zheng
+联合登录	lian he deng lu
+权限提升	quan xian ti sheng
+越权漏洞	yue quan lou dong
+逻辑漏洞	luo ji lou dong
+注入漏洞	zhu ru lou dong
+远程执行	yuan cheng zhi xing
+文件包含	wen jian bao han
+目录遍历	mu lu bian li
+信息泄露	xin xi xie lou
+敏感信息	min gan xin xi
+脱敏处理	tuo min chu li
+加密传输	jia mi chuan shu
+安全传输	an quan chuan shu
+传输加密	chuan shu jia mi
+存储加密	cun chu jia mi
+端到端	duan dao duan
+哈希算法	ha xi suan fa
+消息认证	xiao xi ren zheng
+数字证书	shu zi zheng shu
+证书吊销	zheng shu diao xiao
+证书颁发	zheng shu ban fa
+吊销列表	diao xiao lie biao
+在线证书	zai xian zheng shu
+时间戳	shi jian chuo
+伪随机数	wei sui ji shu
+真随机数	zhen sui ji shu
+熵源	shang yuan
+密钥派生	mi yao pai sheng
+密钥轮换	mi yao lun huan
+硬件安全	ying jian an quan
+安全芯片	an quan xin pian
+可信平台	ke xin ping tai
+可信启动	ke xin qi dong
+安全启动	an quan qi dong
+根信任	gen xin ren
+安全边界	an quan bian jie
+零信任	ling xin ren
+最小权限	zui xiao quan xian
+纵深防御	zong shen fang yu
+安全审计	an quan shen ji
+流量清洗	liu liang qing xi
+态势感知	tai shi gan zhi
+威胁情报	wei xie qing bao
+漏洞管理	lou dong guan li
+补丁管理	bu ding guan li
+应急响应	ying ji xiang ying
+数字取证	shu zi qu zheng
+恶意代码	e yi dai ma
+样本分析	yang ben fen xi
+沙箱分析	sha xiang fen xi
+行为监测	xing wei jian ce
+终端检测	zhong duan jian ce
+安全运营	an quan yun ying
+安全事件	an quan shi jian
+事件响应	shi jian xiang ying
+合规审计	he gui shen ji
+隐私合规	yin si he gui
+数据合规	shu ju he gui
+等级保护	deng ji bao hu
+风险评估	feng xian ping gu
+安全评估	an quan ping gu
+红蓝对抗	hong lan dui kang
+漏洞赏金	lou dong shang jin
+代码审计	dai ma shen ji
+灰盒测试	hui he ce shi
+白盒测试	bai he ce shi
+黑盒测试	hei he ce shi
+模糊测试	mo hu ce shi
+变异测试	bian yi ce shi
+符号执行	fu hao zhi xing
+约束求解	yue shu qiu jie
+程序验证	cheng xu yan zheng
+形式验证	xing shi yan zheng
+模型检验	mo xing jian yan
+定理证明	ding li zheng ming
+静态检查	jing tai jian cha
+类型检查	lei xing jian cha
+内存检查	nei cun jian cha
+边界检查	bian jie jian cha
+别名分析	bie ming fen xi
+依赖分析	yi lai fen xi
+影响分析	ying xiang fen xi
+程序切片	cheng xu qie pian
+调试信息	tiao shi xin xi
+符号表	fu hao biao
+反汇编器	fan hui bian qi
+反编译器	fan bian yi qi
+动态插桩	dong tai cha zhuang
+沙箱隔离	sha xiang ge li
+权限隔离	quan xian ge li
+栈保护	zhan bao hu
+栈溢出	zhan yi chu
+堆溢出	dui yi chu
+未初始化	wei chu shi hua
+时序攻击	shi xu gong ji
+侧信道	ce xin dao
+幽灵漏洞	you ling lou dong
+熔断漏洞	rong duan lou dong
+内存隔离	nei cun ge li
+容器隔离	rong qi ge li
+控制组	kong zhi zu
+安全沙箱	an quan sha xiang
+应用沙箱	ying yong sha xiang
+沙箱逃逸	sha xiang tao yi
+权限沙箱	quan xian sha xiang
+安全容器	an quan rong qi
+可信容器	ke xin rong qi
+镜像签名	jing xiang qian ming
+镜像扫描	jing xiang sao miao
+软件物料	ruan jian wu liao
+依赖扫描	yi lai sao miao
+代码签名	dai ma qian ming
+构建溯源	gou jian su yuan
+制品管理	zhi pin guan li
+发布签名	fa bu qian ming
+哈希校验	ha xi jiao yan
+消息摘要	xiao xi zhai yao
+数字指纹	shu zi zhi wen
+证书透明	zheng shu tou ming
+域名安全	yu ming an quan
+邮件认证	you jian ren zheng
+传输安全	chuan shu an quan
+应用安全	ying yong an quan
+代码安全	dai ma an quan
+数据安全	shu ju an quan
+网络安全	wang luo an quan
+主机安全	zhu ji an quan
+终端安全	zhong duan an quan
+云安全	yun an quan
+移动安全	yi dong an quan
+工控安全	gong kong an quan
+安全架构	an quan jia gou
+安全设计	an quan she ji
+威胁建模	wei xie jian mo
+安全需求	an quan xu qiu
+安全编码	an quan bian ma
+安全运维	an quan yun wei
+安全开发	an quan kai fa
+日志审计	ri zhi shen ji
+监控审计	jian kong shen ji
+权限审计	quan xian shen ji
+合规检查	he gui jian cha
+基线检查	ji xian jian cha
+配置核查	pei zhi he cha
+安全编排	an quan bian pai
+威胁狩猎	wei xie shou lie
+蜜罐	mi guan
+诱饵	you er
+欺骗防御	qi pian fang yu
+移动目标	yi dong mu biao
+零日漏洞	ling ri lou dong
+公开漏洞	gong kai lou dong
+通用漏洞	tong yong lou dong
+漏洞评分	lou dong ping fen
+漏洞利用	lou dong li yong
+利用代码	li yong dai ma
+概念验证	gai nian yan zheng
+攻击链	gong ji lian
+攻击路径	gong ji lu jing
+攻击载荷	gong ji zai he
+恶意载荷	e yi zai he
+后门程序	hou men cheng xu
+远程控制	yuan cheng kong zhi
+反弹连接	fan tan lian jie
+隐蔽信道	yin bi xin dao
+流量伪装	liu liang wei zhuang
+协议伪装	xie yi wei zhuang
+加密隧道	jia mi sui dao
+虚拟专用	xu ni zhuan yong
+安全隧道	an quan sui dao
+代理链	dai li lian
+匿名网络	ni ming wang luo
+全局变量	quan ju bian liang
+局部变量	ju bu bian liang
+静态变量	jing tai bian liang
+成员变量	cheng yuan bian liang
+类型	lei xing
+数据类型	shu ju lei xing
+基本类型	ji ben lei xing
+复合类型	fu he lei xing
+引用类型	yin yong lei xing
+值类型	zhi lei xing
+指针类型	zhi zhen lei xing
+数组类型	shu zu lei xing
+枚举	mei ju
+结构体	jie gou ti
+联合体	lian he ti
+对象	dui xiang
+实例	shi li
+成员	cheng yuan
+方法	fang fa
+属性	shu xing
+拷贝构造	kao bei gou zao
+移动语义	yi dong yu yi
+虚函数	xu han shu
+纯虚函数	chun xu han shu
+抽象类	chou xiang lei
+基类	ji lei
+派生类	pai sheng lei
+子类	zi lei
+父类	fu lei
+多重继承	duo chong ji cheng
+组合	zu he
+聚合	ju he
+依赖	yi lai
+耦合	ou he
+内聚	nei ju
+抽象	chou xiang
+覆盖	fu gai
+重写	chong xie
+模板特化	mo ban te hua
+元编程	yuan bian cheng
+预处理	yu chu li
+机器码	ji qi ma
+指令	zhi ling
+指令集	zhi ling ji
+操作码	cao zuo ma
+寄存器	ji cun qi
+调用栈	diao yong zhan
+栈帧	zhan zhen
+缓冲区	huan chong qu
+内存	nei cun
+内存布局	nei cun bu ju
+内存对齐	nei cun dui qi
+内存碎片	nei cun sui pian
+虚拟内存	xu ni nei cun
+物理内存	wu li nei cun
+分页	fen ye
+分段	fen duan
+页表	ye biao
+缺页	que ye
+换页	huan ye
+地址空间	di zhi kong jian
+地址翻译	di zhi fan yi
+字节序	zi jie xu
+大端	da duan
+小端	xiao duan
+位运算	wei yun suan
+移位	yi wei
+掩码	yan ma
+补码	bu ma
+反码	fan ma
+原码	yuan ma
+溢出	yi chu
+浮点数	fu dian shu
+定点数	ding dian shu
+有符号	you fu hao
+无符号	wu fu hao
+整数	zheng shu
+字符	zi fu
+字符编码	zi fu bian ma
+字符集	zi fu ji
+目标代码	mu biao dai ma
+中间代码	zhong jian dai ma
+编译期	bian yi qi
+运行期	yun xing qi
+语法	yu fa
+语义	yu yi
+词法	ci fa
+语法分析	yu fa fen xi
+词法分析	ci fa fen xi
+语义分析	yu yi fen xi
+语法树	yu fa shu
+中间表示	zhong jian biao shi
+代码生成	dai ma sheng cheng
+指令选择	zhi ling xuan ze
+指令调度	zhi ling diao du
+循环展开	xun huan zhan kai
+死代码	si dai ma
+常量传播	chang liang chuan bo
+内联	nei lian
+尾调用	wei diao yong
+逃逸分析	tao yi fen xi
+优化	you hua
+编译优化	bian yi you hua
+引用计数	yin yong ji shu
+标记清除	biao ji qing chu
+复制算法	fu zhi suan fa
+分代回收	fen dai hui shou
+三色标记	san se biao ji
+写屏障	xie ping zhang
+读屏障	du ping zhang
+内存屏障	nei cun ping zhang
+分配器	fen pei qi
+动态数组	dong tai shu zu
+单向链表	dan xiang lian biao
+双向链表	shuang xiang lian biao
+循环链表	xun huan lian biao
+双端队列	shuang duan dui lie
+优先队列	you xian dui lie
+无锁队列	wu suo dui lie
+哈希表	ha xi biao
+哈希函数	ha xi han shu
+哈希冲突	ha xi chong tu
+开放寻址	kai fang xun zhi
+链地址法	lian di zhi fa
+跳表	tiao biao
+平衡树	ping heng shu
+红黑树	hong hei shu
+二叉堆	er cha dui
+字典树	zi dian shu
+前缀树	qian zhui shu
+后缀树	hou zhui shu
+线段树	xian duan shu
+树状数组	shu zhuang shu zu
+并查集	bing cha ji
+有向图	you xiang tu
+无向图	wu xiang tu
+加权图	jia quan tu
+二分图	er fen tu
+邻接矩阵	lin jie ju zhen
+邻接表	lin jie biao
+最短路径	zui duan lu jing
+拓扑排序	tuo pu pai xu
+关键路径	guan jian lu jing
+最大流	zui da liu
+最小割	zui xiao ge
+二分查找	er fen cha zhao
+快速排序	kuai su pai xu
+归并排序	gui bing pai xu
+堆排序	dui pai xu
+冒泡排序	mao pao pai xu
+插入排序	cha ru pai xu
+选择排序	xuan ze pai xu
+希尔排序	xi er pai xu
+计数排序	ji shu pai xu
+基数排序	ji shu pai xu
+桶排序	tong pai xu
+搜索算法	sou suo suan fa
+排序算法	pai xu suan fa
+查找算法	cha zhao suan fa
+图算法	tu suan fa
+动态规划	dong tai gui hua
+贪心算法	tan xin suan fa
+分治算法	fen zhi suan fa
+回溯算法	hui su suan fa
+分支限界	fen zhi xian jie
+深度优先	shen du you xian
+广度优先	guang du you xian
+复杂度	fu za du
+渐进分析	jian jin fen xi
+摊还分析	tan huan fen xi
+主定理	zhu ding li
+分治	fen zhi
+贪心	tan xin
+回溯	hui su
+线性规划	xian xing gui hua
+整数规划	zheng shu gui hua
+网络流	wang luo liu
+匹配算法	pi pei suan fa
+模式匹配	mo shi pi pei
+自动机	zi dong ji
+图灵机	tu ling ji
+编译原理	bian yi yuan li
+形式语言	xing shi yu yan
+子程序	zi cheng xu
+函数	han shu
+过程	guo cheng
+递归函数	di gui han shu
+回调函数	hui diao han shu
+匿名函数	ni ming han shu
+高阶函数	gao jie han shu
+纯函数	chun han shu
+副作用	fu zuo yong
+多线程	duo xian cheng
+多进程	duo jin cheng
+线程安全	xian cheng an quan
+原子指令	yuan zi zhi ling
+比较交换	bi jiao jiao huan
+并行	bing xing
+同步	tong bu
+阻塞	zu se
+非阻塞	fei zu se
+事件循环	shi jian xun huan
+事件驱动	shi jian qu dong
+反应堆	fan ying dui
+观察者	guan cha zhe
+发布订阅	fa bu ding yue
+生产者	sheng chan zhe
+消费者	xiao fei zhe
+任务队列	ren wu dui lie
+工作流	gong zuo liu
+任务调度	ren wu diao du
+调度算法	diao du suan fa
+优先级	you xian ji
+中断处理	zhong duan chu li
+标准输入	biao zhun shu ru
+标准输出	biao zhun shu chu
+标准错误	biao zhun cuo wu
+重定向	chong ding xiang
+进程组	jin cheng zu
+守护进程	shou hu jin cheng
+僵尸进程	jiang shi jin cheng
+孤儿进程	gu er jin cheng
+终端	zhong duan
+伪终端	wei zhong duan
+文件	wen jian
+目录	mu lu
+路径	lu jing
+文件系统	wen jian xi tong
+文件权限	wen jian quan xian
+软链接	ruan lian jie
+硬链接	ying lian jie
+索引节点	suo yin jie dian
+目录项	mu lu xiang
+挂载点	gua zai dian
+所有者	suo you zhe
+用户组	yong hu zu
+磁盘	ci pan
+磁盘分区	ci pan fen qu
+固态硬盘	gu tai ying pan
+机械硬盘	ji xie ying pan
+页缓存	ye huan cun
+日志文件	ri zhi wen jian
+临时文件	lin shi wen jian
+配置文件	pei zhi wen jian
+输入输出	shu ru shu chu
+直接内存	zhi jie nei cun
+内存映射	nei cun ying she
+虚拟地址	xu ni di zhi
+物理地址	wu li di zhi
+页表项	ye biao xiang
+页错误	ye cuo wu
+段错误	duan cuo wu
+内存保护	nei cun bao hu
+进程空间	jin cheng kong jian
+内核空间	nei he kong jian
+用户空间	yong hu kong jian
+内核	nei he
+微内核	wei nei he
+宏内核	hong nei he
+内核模块	nei he mo kuai
+设备驱动	she bei qu dong
+引导程序	yin dao cheng xu
+实时系统	shi shi xi tong
+嵌入式	qian ru shi
+裸机	luo ji
+交叉编译	jiao cha bian yi
+工具链	gong ju lian
+构建系统	gou jian xi tong
+依赖管理	yi lai guan li
+包管理	bao guan li
+版本管理	ban ben guan li
+代码仓库	dai ma cang ku
+远程仓库	yuan cheng cang ku
+本地仓库	ben di cang ku
+主分支	zhu fen zhi
+开发分支	kai fa fen zhi
+特性分支	te xing fen zhi
+发布分支	fa bu fen zhi
+修复分支	xiu fu fen zhi
+合并请求	he bing qing qiu
+代码评审	dai ma ping shen
+提交记录	ti jiao ji lu
+变更日志	bian geng ri zhi
+语义版本	yu yi ban ben
+依赖注入	yi lai zhu ru
+控制反转	kong zhi fan zhuan
+面向切面	mian xiang qie mian
+单一职责	dan yi zhi ze
+开闭原则	kai bi yuan ze
+里氏替换	li shi ti huan
+接口隔离	jie kou ge li
+依赖倒置	yi lai dao zhi
+高内聚	gao nei ju
+低耦合	di ou he
+代码规范	dai ma gui fan
+命名规范	ming ming gui fan
+单元测试	dan yuan ce shi
+集成测试	ji cheng ce shi
+回归测试	hui gui ce shi
+压力测试	ya li ce shi
+性能测试	xing neng ce shi
+冒烟测试	mao yan ce shi
+验收测试	yan shou ce shi
+功能测试	gong neng ce shi
+安全测试	an quan ce shi
+负载测试	fu zai ce shi
+测试驱动	ce shi qu dong
+行为驱动	xing wei qu dong
+测试用例	ce shi yong li
+测试计划	ce shi ji hua
+测试报告	ce shi bao gao
+覆盖率	fu gai lv
+断点	duan dian
+单步	dan bu
+缺陷管理	que xian guan li
+缺陷跟踪	que xian gen zong
+问题定位	wen ti ding wei
+日志分析	ri zhi fen xi
+链路追踪	lian lu zhui zong
+指标监控	zhi biao jian kong
+容量规划	rong liang gui hua
+故障恢复	gu zhang hui fu
+灾备	zai bei
+备份	bei fen
+恢复	hui fu
+高可用	gao ke yong
+容错	rong cuo
+容灾	rong zai
+伸缩性	shen suo xing
+可扩展性	ke kuo zhan xing
+可维护性	ke wei hu xing
+可测试性	ke ce shi xing
+可靠性	ke kao xing
+安全性	an quan xing
+性能	xing neng
+吞吐	tun tu
+吞吐量	tun tu liang
+延迟	yan chi
+时延	shi yan
+抖动	dou dong
+丢包	diu bao
+并发度	bing fa du
+响应时间	xiang ying shi jian
+资源占用	zi yuan zhan yong
+内存占用	nei cun zhan yong
+处理器	chu li qi
+多核	duo he
+超线程	chao xian cheng
+缓存行	huan cun hang
+伪共享	wei gong xiang
+分支预测	fen zhi yu ce
+流水线	liu shui xian
+超标量	chao biao liang
+乱序执行	luan xu zhi xing
+高速缓存	gao su huan cun
+主存	zhu cun
+外存	wai cun
+网络	wang luo
+客户端	ke hu duan
+服务器	fu wu qi
+数据库	shu ju ku
+查询	cha xun
+索引	suo yin
+视图	shi tu
+触发器	chu fa qi
+存储过程	cun chu guo cheng
+游标	you biao
+主键	zhu jian
+外键	wai jian
+候选键	hou xuan jian
+超键	chao jian
+范式	fan shi
+函数依赖	han shu yi lai
+实体关系	shi ti guan xi
+概念模型	gai nian mo xing
+逻辑模型	luo ji mo xing
+物理模型	wu li mo xing
+数据集市	shu ju ji shi
+数据流	shu ju liu
+控制流	kong zhi liu
+流程图	liu cheng tu
+伪代码	wei dai ma
+键值存储	jian zhi cun chu
+图数据库	tu shu ju ku
+列式存储	lie shi cun chu
+行式存储	hang shi cun chu
+全文检索	quan wen jian suo
+倒排索引	dao pai suo yin
+正向索引	zheng xiang suo yin
+联合索引	lian he suo yin
+唯一索引	wei yi suo yin
+主键索引	zhu jian suo yin
+覆盖索引	fu gai suo yin
+索引下推	suo yin xia tui
+查询优化	cha xun you hua
+执行计划	zhi xing ji hua
+慢查询	man cha xun
+连接查询	lian jie cha xun
+嵌套查询	qian tao cha xun
+联合查询	lian he cha xun
+分组查询	fen zu cha xun
+子查询	zi cha xun
+事务日志	shi wu ri zhi
+重做日志	chong zuo ri zhi
+回滚日志	hui gun ri zhi
+预写日志	yu xie ri zhi
+检查点	jian cha dian
+缓冲池	huan chong chi
+数据页	shu ju ye
+索引页	suo yin ye
+表空间	biao kong jian
+临时表	lin shi biao
+分区表	fen qu biao
+物化视图	wu hua shi tu
+分库分表	fen ku fen biao
+主从复制	zhu cong fu zhi
+缓存	huan cun
+缓存穿透	huan cun chuan tou
+缓存雪崩	huan cun xue beng
+缓存击穿	huan cun ji chuan
+本地缓存	ben di huan cun
+缓存失效	huan cun shi xiao
+过期时间	guo qi shi jian
+淘汰策略	tao tai ce lve
+服务发现	fu wu fa xian
+注册中心	zhu ce zhong xin
+配置中心	pei zhi zhong xin
+健康检查	jian kang jian cha
+就绪探针	jiu xu tan zhen
+存活探针	cun huo tan zhen
+滚动更新	gun dong geng xin
+蓝绿部署	lan lv bu shu
+灰度发布	hui du fa bu
+金丝雀	jin si que
+流量镜像	liu liang jing xiang
+自动扩缩	zi dong kuo suo
+弹性伸缩	tan xing shen suo
+水平扩展	shui ping kuo zhan
+垂直扩展	chui zhi kuo zhan
+无状态	wu zhuang tai
+有状态	you zhuang tai
+速率限制	su lv xian zhi
+超时控制	chao shi kong zhi
+重试策略	chong shi ce lve
+断路器	duan lu qi
+舱壁隔离	cang bi ge li
+日志聚合	ri zhi ju he
+指标采集	zhi biao cai ji
+告警规则	gao jing gui ze
+可观测性	ke guan ce xing
+监控系统	jian kong xi tong
+故障排查	gu zhang pai cha
+根因分析	gen yin fen xi
+事后复盘	shi hou fu pan
+变更管理	bian geng guan li
+发布管理	fa bu guan li
+配置管理	pei zhi guan li
+函数计算	han shu ji suan
+无服务器	wu fu wu qi
+边缘节点	bian yuan jie dian
+内容分发	nei rong fen fa
+四层代理	si ceng dai li
+七层代理	qi ceng dai li
+网关路由	wang guan lu you
+证书管理	zheng shu guan li
+密钥管理	mi yao guan li
+权限管理	quan xian guan li
+审计日志	shen ji ri zhi
+密码策略	mi ma ce lve
+会话管理	hui hua guan li
+令牌刷新	ling pai shua xin
+刷新令牌	shua xin ling pai
+授权码	shou quan ma
+隐式授权	yin shi shou quan
+依赖方	yi lai fang
+联合身份	lian he shen fen
+安全断言	an quan duan yan
+标记语言	biao ji yu yan
+断言标记	duan yan biao ji
+级联样式	ji lian yang shi
+脚本语言	jiao ben yu yan
+文档对象	wen dang dui xiang
+事件处理	shi jian chu li
+事件委托	shi jian wei tuo
+事件冒泡	shi jian mao pao
+事件捕获	shi jian bu huo
+虚拟文档	xu ni wen dang
+虚拟列表	xu ni lie biao
+响应式	xiang ying shi
+双向绑定	shuang xiang bang ding
+组件化	zu jian hua
+组件通信	zu jian tong xin
+状态管理	zhuang tai guan li
+路由管理	lu you guan li
+生命周期	sheng ming zhou qi
+虚拟环境	xu ni huan jing
+单页应用	dan ye ying yong
+多页应用	duo ye ying yong
+静态生成	jing tai sheng cheng
+增量生成	zeng liang sheng cheng
+预渲染	yu xuan ran
+按需加载	an xu jia zai
+懒加载	lan jia zai
+代码分割	dai ma fen ge
+摇树优化	yao shu you hua
+压缩混淆	ya suo hun xiao
+打包工具	da bao gong ju
+模块打包	mo kuai da bao
+代理配置	dai li pei zhi
+跨域请求	kua yu qing qiu
+同源策略	tong yuan ce lve
+接口迁移	jie kou qian yi
+前端框架	qian duan kuang jia
+后端框架	hou duan kuang jia
+全栈开发	quan zhan kai fa
+移动开发	yi dong kai fa
+桌面开发	zhuo mian kai fa
+原生开发	yuan sheng kai fa
+混合开发	hun he kai fa
+跨平台	kua ping tai
+应用程序	ying yong cheng xu
+小程序	xiao cheng xu
+移动应用	yi dong ying yong
+桌面应用	zhuo mian ying yong
+网页应用	wang ye ying yong
+命令行	ming ling hang
+图形界面	tu xing jie mian
+用户界面	yong hu jie mian
+用户体验	yong hu ti yan
+交互设计	jiao hu she ji
+无障碍	wu zhang ai
+国际化	guo ji hua
+本地化	ben di hua
+多语言	duo yu yan
+颜色空间	yan se kong jian
+像素	xiang su
+分辨率	fen bian lv
+帧率	zhen lv
+渲染	xuan ran
+渲染管线	xuan ran guan xian
+着色器	zhuo se qi
+纹理映射	wen li ying she
+光照模型	guang zhao mo xing
+碰撞检测	peng zhuang jian ce
+物理引擎	wu li yin qing
+游戏引擎	you xi yin qing
+场景图	chang jing tu
+资源加载	zi yuan jia zai
+音频解码	yin pin jie ma
+视频解码	shi pin jie ma
+音视频	yin shi pin
+流媒体	liu mei ti
+编解码器	bian jie ma qi
+容器格式	rong qi ge shi
+传输协议	chuan shu xie yi
+实时传输	shi shi chuan shu
+点对点	dian dui dian
+边缘缓存	bian yuan huan cun
+数据压缩	shu ju ya suo
+无损压缩	wu sun ya suo
+有损压缩	you sun ya suo
+图像压缩	tu xiang ya suo
+视频压缩	shi pin ya suo
+音频压缩	yin pin ya suo
+熵编码	shang bian ma
+算术编码	suan shu bian ma
+游程编码	you cheng bian ma
+字典编码	zi dian bian ma
+离散余弦	li san yu xian
+小波变换	xiao bo bian huan
+图像增强	tu xiang zeng qiang
+图像滤波	tu xiang lv bo
+边缘检测	bian yuan jian ce
+张量计算	zhang liang ji suan
+自动微分	zi dong wei fen
+梯度下降	ti du xia jiang
+反向传播	fan xiang chuan bo
+损失函数	sun shi han shu
+激活函数	ji huo han shu
+优化器	you hua qi
+正则化	zheng ze hua
+过拟合	guo ni he
+欠拟合	qian ni he
+交叉验证	jiao cha yan zheng
+训练集	xun lian ji
+验证集	yan zheng ji
+测试集	ce shi ji
+数据增强	shu ju zeng qiang
+模型评估	mo xing ping gu
+准确率	zhun que lv
+召回率	zhao hui lv
+精确率	jing que lv
+混淆矩阵	hun xiao ju zhen
+参数调优	can shu tiao you
+超参数	chao can shu
+推理引擎	tui li yin qing
+模型压缩	mo xing ya suo
+量化	liang hua
+剪枝	jian zhi
+蒸馏	zheng liu
+部署推理	bu shu tui li
+在线推理	zai xian tui li
+批量推理	pi liang tui li
+模型服务	mo xing fu wu
+数据标注	shu ju biao zhu
+语料库	yu liao ku
+分词	fen ci
+词性标注	ci xing biao zhu
+命名实体	ming ming shi ti
+句法分析	ju fa fen xi
+语义理解	yu yi li jie
+语音合成	yu yin he cheng
+图像识别	tu xiang shi bie
+目标检测	mu biao jian ce
+图像分割	tu xiang fen ge
+人脸识别	ren lian shi bie
+文字识别	wen zi shi bie
+推荐系统	tui jian xi tong
+搜索排序	sou suo pai xu
+点击率	dian ji lv
+转化率	zhuan hua lv
+用户画像	yong hu hua xiang
+召回策略	zhao hui ce lve
+排序模型	pai xu mo xing
+特征交叉	te zheng jiao cha
+协同过滤	xie tong guo lv
+关联规则	guan lian gui ze
+频繁项集	pin fan xiang ji
+决策树	jue ce shu
+随机森林	sui ji sen lin
+梯度提升	ti du ti sheng
+集成学习	ji cheng xue xi
+马尔可夫	ma er ke fu
+信息熵	xin xi shang
+交叉熵	jiao cha shang
+相对熵	xiang dui shang
+最大似然	zui da si ran
+极大后验	ji da hou yan
+矩阵分解	ju zhen fen jie
+线性回归	xian xing hui gui
+逻辑回归	luo ji hui gui
+时间序列	shi jian xu lie
+异常检测	yi chang jian ce
+推荐算法	tui jian suan fa
+数据	shu ju
+字节	zi jie
+互斥	hu chi
+消息	xiao xi
+订阅	ding yue
+组件	zu jian
+模块	mo kuai
+框架	kuang jia
+驱动	qu dong
+负载	fu zai
+均衡	jun heng
+注入	zhu ru
+攻击	gong ji
+交换	jiao huan
+请求	qing qiu
+响应	xiang ying
+状态码	zhuang tai ma
+集成	ji cheng
+交付	jiao fu
+架构	jia gou
+模式	mo shi
+编程	bian cheng
+语言	yu yan
+浮点	fu dian
+错误	cuo wu
+符号链接	fu hao lian jie
+汇编	hui bian
+面向对象	mian xiang dui xiang
+函数式	han shu shi
+声明式	sheng ming shi
+静态类型	jing tai lei xing
+动态类型	dong tai lei xing
+类型转换	lei xing zhuan huan
+运算符	yun suan fu
+操作符	cao zuo fu
+表达式	biao da shi
+语句	yu ju
+代码块	dai ma kuai
+智能指针	zhi neng zhi zhen
+右值	you zhi
+左值	zuo zhi
+析构	xi gou
+构造	gou zao
+动态链接	dong tai lian jie
+静态链接	jing tai lian jie
+共享库	gong xiang ku
+静态库	jing tai ku
+目标文件	mu biao wen jian
+反编译	fan bian yi
+反汇编	fan hui bian
+竞态	jing tai
+事务隔离	shi wu ge li
+偏移量	pian yi liang
+对称加密	dui chen jia mi
+数字签名	shu zi qian ming
+证书链	zheng shu lian
+跨站	kua zhan
+越权	yue quan
+访问控制	fang wen kong zhi
+身份认证	shen fen ren zheng
+密码学	mi ma xue
+椭圆曲线	tuo yuan qu xian
+分组密码	fen zu mi ma
+流密码	liu mi ma
+子网掩码	zi wang yan ma
+网际协议	wang ji xie yi
+传输控制	chuan shu kong zhi
+文件传输	wen jian chuan shu
+简单邮件	jian dan you jian
+域名系统	yu ming xi tong
+动态主机	dong tai zhu ji
+远程登录	yuan cheng deng lu
+安全外壳	an quan wai ke
+端口号	duan kou hao
+数据包	shu ju bao
+报文	bao wen
+带宽	dai kuan
+丢包率	diu bao lv
+人工智能	ren gong zhi neng
+自然语言	zi ran yu yan
+模式识别	mo shi shi bie
+对象存储	dui xiang cun chu
+块存储	kuai cun chu
+文件存储	wen jian cun chu
+容器编排	rong qi bian pai
+镜像仓库	jing xiang cang ku
+持续集成	chi xu ji cheng
+持续部署	chi xu bu shu
+代码托管	dai ma tuo guan
+版本控制	ban ben kong zhi
+代码审查	dai ma shen cha
+静态分析	jing tai fen xi
+动态分析	dong tai fen xi
+代码质量	dai ma zhi liang
+技术债务	ji shu zhai wu
+重构	chong gou
+设计模式	she ji mo shi
+单例模式	dan li mo shi
+工厂模式	gong chang mo shi
+策略模式	ce lve mo shi
+代理模式	dai li mo shi
+命令模式	ming ling mo shi
+状态模式	zhuang tai mo shi
+责任链	ze ren lian
+建造者	jian zao zhe
+抽象工厂	chou xiang gong chang
+简单工厂	jian dan gong chang
+外观模式	wai guan mo shi
+桥接模式	qiao jie mo shi
+组合模式	zu he mo shi
+享元模式	xiang yuan mo shi
+模板方法	mo ban fang fa
+领域驱动	ling yu qu dong
+分层架构	fen ceng jia gou
+整洁架构	zheng jie jia gou
+单体架构	dan ti jia gou
+对等网络	dui deng wang luo
+请求响应	qing qiu xiang ying
+模型视图	mo xing shi tu
+前后端	qian hou duan
+前端开发	qian duan kai fa
+后端开发	hou duan kai fa
+全栈	quan zhan
+软件开发	ruan jian kai fa
+软件工程	ruan jian gong cheng
+系统设计	xi tong she ji
+需求分析	xu qiu fen xi
+概要设计	gai yao she ji
+详细设计	xiang xi she ji
+版本发布	ban ben fa bu
+热更新	re geng xin
+持续交付	chi xu jiao fu
+实时调度	shi shi diao du
+多级反馈	duo ji fan kui
+信号处理	xin hao chu li
+守护线程	shou hu xian cheng
+磁盘配额	ci pan pei e
+中断向量	zhong duan xiang liang
+版本号	ban ben hao
+结对编程	jie dui bian cheng
+敏捷开发	min jie kai fa
+瀑布模型	pu bu mo xing
+迭代开发	die dai kai fa
+增量开发	zeng liang kai fa
+螺旋模型	luo xuan mo xing
+极限编程	ji xian bian cheng
+看板	kan ban
+站会	zhan hui
+冲刺	chong ci
+燃尽图	ran jin tu
+用户故事	yong hu gu shi
+需求评审	xu qiu ping shen
+技术评审	ji shu ping shen
+架构评审	jia gou ping shen
+动态检查	dong tai jian cha
+渗透测试	shen tou ce shi
+代码注入	dai ma zhu ru
+死锁检测	si suo jian ce
+锁竞争	suo jing zheng
+用户态	yong hu tai
+内核态	nei he tai
+特权级	te quan ji
+自旋等待	zi xuan deng dai
+钩子函数	gou zi han shu
+字节流	zi jie liu
+报文段	bao wen duan
+校验和	jiao yan he
+序列号	xu lie hao
+确认号	que ren hao
+三次握手	san ci wo shou
+四次挥手	si ci hui shou
+心跳包	xin tiao bao
+断线重连	duan xian chong lian
+超时重试	chao shi chong shi
+退避算法	tui bi suan fa
+熔断器	rong duan qi
+限流器	xian liu qi
+弱一致	ruo yi zhi
+隔离性	ge li xing
+持久性	chi jiu xing
+实时计算	shi shi ji suan
+流式计算	liu shi ji suan
+批处理	pi chu li
+离线计算	li xian ji suan
+事件流	shi jian liu
+流处理	liu chu li
+集群管理	ji qun guan li
+资源管理	zi yuan guan li
+服务网格	fu wu wang ge
+运维管理	yun wei guan li
+异步编程	yi bu bian cheng
+微任务	wei ren wu
+宏任务	hong ren wu
+跨域	kua yu
+递归关系	di gui guan xi
+分治法	fen zhi fa
+贪心法	tan xin fa
+回溯法	hui su fa
+内联函数	nei lian han shu
+读写屏障	du xie ping zhang
+并发标记	bing fa biao ji
+图结构	tu jie gou
+单源最短	dan yuan zui duan
+多源最短	duo yuan zui duan
+弗洛伊德	fu luo yi de
+普里姆	pu li mu
+拓扑序列	tuo pu xu lie
+前缀匹配	qian zhui pi pei
+后缀匹配	hou zhui pi pei
+子串匹配	zi chuan pi pei
+编辑距离	bian ji ju li
+汉明距离	han ming ju li
+词频统计	ci pin tong ji
+信息检索	xin xi jian suo
+布尔检索	bu er jian suo
+向量检索	xiang liang jian suo
+语义搜索	yu yi sou suo
+全文搜索	quan wen sou suo
+搜索引擎	sou suo yin qing
+索引构建	suo yin gou jian
+索引压缩	suo yin ya suo
+查询解析	cha xun jie xi
+查询改写	cha xun gai xie
+排序评分	pai xu ping fen
+倒排列表	dao pai lie biao
+词项词典	ci xiang ci dian
+文档频次	wen dang pin ci
+逆文档频	ni wen dang pin
+文本分类	wen ben fen lei
+文本聚类	wen ben ju lei
+情感分析	qing gan fen xi
+主题模型	zhu ti mo xing
+自动摘要	zi dong zhai yao
+关系抽取	guan xi chou qu
+事件抽取	shi jian chou qu
+知识图谱	zhi shi tu pu
+知识表示	zhi shi biao shi
+本体推理	ben ti tui li
+规则引擎	gui ze yin qing
+逻辑推理	luo ji tui li
+专家系统	zhuan jia xi tong
+规划算法	gui hua suan fa
+遗传算法	yi chuan suan fa
+模拟退火	mo ni tui huo
+粒子群	li zi qun
+蚁群算法	yi qun suan fa
+注意力头	zhu yi li tou
+位置编码	wei zhi bian ma
+前馈网络	qian kui wang luo
+残差连接	can cha lian jie
+层归一化	ceng gui yi hua
+梯度裁剪	ti du cai jian
+学习率	xue xi lv
+权重衰减	quan zhong shuai jian
+早停策略	zao ting ce lve
+模型集成	mo xing ji cheng
+模型蒸馏	mo xing zheng liu
+模型剪枝	mo xing jian zhi
+模型量化	mo xing liang hua
+网格搜索	wang ge sou suo
+随机搜索	sui ji sou suo
+留一验证	liu yi yan zheng
+自助采样	zi zhu cai yang
+偏差方差	pian cha fang cha
+泛化能力	fan hua neng li
+训练误差	xun lian wu cha
+测试误差	ce shi wu cha
+验证曲线	yan zheng qu xian
+学习曲线	xue xi qu xian
+错误率	cuo wu lv
+假阳性	jia yang xing
+假阴性	jia yin xing
+真阳性	zhen yang xing
+真阴性	zhen yin xing
+平均精度	ping jun jing du
+交并比	jiao bing bi
+困惑度	kun huo du
+评估指标	ping gu zhi biao
+距离度量	ju li du liang
+损失计算	sun shi ji suan
+链式法则	lian shi fa ze
+自动求导	zi dong qiu dao
+计算图	ji suan tu
+动态图	dong tai tu
+静态图	jing tai tu
+张量运算	zhang liang yun suan
+张量形状	zhang liang xing zhuang
+广播机制	guang bo ji zhi
+矩阵乘法	ju zhen cheng fa
+卷积运算	juan ji yun suan
+池化	chi hua
+归一化层	gui yi hua ceng
+注意力层	zhu yi li ceng
+全连接层	quan lian jie ceng
+嵌入层	qian ru ceng
+循环层	xun huan ceng
+残差块	can cha kuai
+自编码	zi bian ma
+思维树	si wei shu
+工具调用	gong ju diao yong
+函数调用	han shu diao yong
+记忆机制	ji yi ji zhi
+语义相似	yu yi xiang si
+对齐	dui qi
+事实性	shi shi xing
+公平性	gong ping xing
+零知识	ling zhi shi
+多方安全	duo fang an quan
+身份匿名	shen fen ni ming
+可追溯性	ke zhui su xing
+版权保护	ban quan bao hu
+虚假信息	xu jia xin xi
+撞库攻击	zhuang ku gong ji
+安全套接	an quan tao jie
+安全信息	an quan xin xi
+数据编码	shu ju bian ma
+数据接口	shu ju jie kou
+数据对象	shu ju dui xiang
+数据封装	shu ju feng zhuang
+数据缓存	shu ju huan cun
+网络数据	wang luo shu ju
+查询数据	cha xun shu ju
+数据驱动	shu ju qu dong
+数据文件	shu ju wen jian
+数据目录	shu ju mu lu
+数据架构	shu ju jia gou
+数据模式	shu ju mo shi
+数据报文	shu ju bao wen
+数据降维	shu ju jiang wei
+数据分类	shu ju fen lei
+递归算法	di gui suan fa
+加密算法	jia mi suan fa
+算法语言	suan fa yu yan
+压缩算法	ya suo suan fa
+聚类算法	ju lei suan fa
+分类算法	fen lei suan fa
+程序调试	cheng xu tiao shi
+调试程序	tiao shi cheng xu
+汇编程序	hui bian cheng xu
+程序性能	cheng xu xing neng
+函数指针	han shu zhi zhen
+散列函数	san lie han shu
+函数对象	han shu dui xiang
+内核函数	nei he han shu
+响应函数	xiang ying han shu
+函数重载	han shu chong zai
+变量类型	bian liang lei xing
+请求参数	qing qiu can shu
+编码解码	bian ma jie ma
+编译链接	bian yi lian jie
+编译错误	bian yi cuo wu
+线程调度	xian cheng diao du
+进程调度	jin cheng diao du
+并发编程	bing fa bian cheng
+异步请求	yi bu qing qiu
+网络接口	wang luo jie kou
+查询接口	cha xun jie kou
+消息接口	xiao xi jie kou
+接口模块	jie kou mo kuai
+编程接口	bian cheng jie kou
+接口类型	jie kou lei xing
+内核对象	nei he dui xiang
+对象类型	dui xiang lei xing
+泛型编程	fan xing bian cheng
+泛型类型	fan xing lei xing
+断点调试	duan dian tiao shi
+内存缓存	nei cun huan cun
+内存溢出	nei cun yi chu
+内存带宽	nei cun dai kuan
+查询缓存	cha xun huan cun
+缓存文件	huan cun wen jian
+字节对齐	zi jie dui qi
+网络协议	wang luo xie yi
+网络框架	wang luo kuang jia
+网络监控	wang luo jian kong
+网络日志	wang luo ri zhi
+网络请求	wang luo qing qiu
+网络架构	wang luo jia gou
+网络编程	wang luo bian cheng
+网络异常	wang luo yi chang
+网络错误	wang luo cuo wu
+网络带宽	wang luo dai kuan
+网络性能	wang luo xing neng
+网络延迟	wang luo yan chi
+框架协议	kuang jia xie yi
+加密协议	jia mi xie yi
+授权协议	shou quan xie yi
+代理协议	dai li xie yi
+路由协议	lu you xie yi
+域名查询	yu ming cha xun
+查询语言	cha xun yu yan
+分页查询	fen ye cha xun
+查询语句	cha xun yu ju
+索引文件	suo yin wen jian
+文件索引	wen jian suo yin
+目录索引	mu lu suo yin
+分类索引	fen lei suo yin
+提交事务	ti jiao shi wu
+事务回滚	shi wu hui gun
+回滚事务	hui gun shi wu
+消息驱动	xiao xi qu dong
+请求消息	qing qiu xiao xi
+响应消息	xiang ying xiao xi
+错误消息	cuo wu xiao xi
+驱动模块	qu dong mo kuai
+编程框架	bian cheng kuang jia
+内核驱动	nei he qu dong
+内核编程	nei he bian cheng
+网卡驱动	wang ka qu dong
+文件目录	wen jian mu lu
+文件路径	wen jian lu jing
+镜像文件	jing xiang wen jian
+文件加密	wen jian jia mi
+加密文件	jia mi wen jian
+授权文件	shou quan wen jian
+文件类型	wen jian lei xing
+文件压缩	wen jian ya suo
+压缩文件	ya suo wen jian
+文件备份	wen jian bei fen
+备份文件	bei fen wen jian
+文件恢复	wen jian hui fu
+恢复文件	hui fu wen jian
+目录路径	mu lu lu jing
+集群部署	ji qun bu shu
+运维监控	yun wei jian kong
+日志监控	ri zhi jian kong
+监控告警	jian kong gao jing
+性能监控	xing neng jian kong
+错误日志	cuo wu ri zhi
+加密解密	jia mi jie mi
+公钥加密	gong yao jia mi
+加密密钥	jia mi mi yao
+密钥加密	mi yao jia mi
+认证证书	ren zheng zheng shu
+授权证书	shou quan zheng shu
+授权代理	shou quan dai li
+代理权限	dai li quan xian
+密钥交换	mi yao jiao huan
+请求报文	qing qiu bao wen
+响应报文	xiang ying bao wen
+架构模式	jia gou mo shi
+模式分类	mo shi fen lei
+编程语言	bian cheng yu yan
+语言类型	yu yan lei xing
+汇编语言	hui bian yu yan
+错误类型	cuo wu lei xing
+中断信号	zhong duan xin hao
+缺页中断	que ye zhong duan
+备份恢复	bei fen hui fu
+友元函数	you yuan han shu
+移动构造	yi dong gou zao
+默认参数	mo ren can shu
+可变参数	ke bian can shu
+模板参数	mo ban can shu
+类型推导	lei xing tui dao
+类型别名	lei xing bie ming
+类型擦除	lei xing ca chu
+类型安全	lei xing an quan
+内存安全	nei cun an quan
+借用检查	jie yong jian cha
+共享指针	gong xiang zhi zhen
+唯一指针	wei yi zhi zhen
+弱引用	ruo yin yong
+强引用	qiang yin yong
+循环引用	xun huan yin yong
+垃圾收集	la ji shou ji
+标记清理	biao ji qing li
+标记整理	biao ji zheng li
+分代收集	fen dai shou ji
+增量收集	zeng liang shou ji
+并发收集	bing fa shou ji
+内存序	nei cun xu
+内存模型	nei cun mo xing
+忙等待	mang deng dai
+条件等待	tiao jian deng dai
+事件通知	shi jian tong zhi
+线程局部	xian cheng ju bu
+可重入	ke chong ru
+原子变量	yuan zi bian liang
+内存回收	nei cun hui shou
+位域	wei yu
+枚举类型	mei ju lei xing
+不可变性	bu ke bian xing
+代数类型	dai shu lei xing
+契约编程	qi yue bian cheng
+断言检查	duan yan jian cha
+模拟对象	mo ni dui xiang
+测试替身	ce shi ti shen
+分支覆盖	fen zhi fu gai
+语句覆盖	yu ju fu gai
+路径覆盖	lu jing fu gai
+属性测试	shu xing ce shi
+基准测试	ji zhun ce shi
+性能分析	xing neng fen xi
+火焰图	huo yan tu
+采样分析	cai yang fen xi
+插桩分析	cha zhuang fen xi
+内存剖析	nei cun pou xi
+性能剖析	xing neng pou xi
+调用图	diao yong tu
+依赖图	yi lai tu
+代码风格	dai ma feng ge
+调试符号	tiao shi fu hao
+核心转储	he xin zhuan chu
+崩溃转储	beng kui zhuan chu
+栈回溯	zhan hui su
+条件断点	tiao jian duan dian
+远程调试	yuan cheng tiao shi
+热重载	re chong zai
+动态加载	dong tai jia zai
+插件系统	cha jian xi tong
+事件溯源	shi jian su yuan
+命令查询	ming ling cha xun
+清洁架构	qing jie jia gou
+边车代理	bian che dai li
+服务编排	fu wu bian pai
+健康探针	jian kang tan zhen
+滚动发布	gun dong fa bu
+蓝绿发布	lan lv fa bu
+雾计算	wu ji suan
+量子计算	liang zi ji suan
+异构计算	yi gou ji suan
+云原生	yun yuan sheng
+软件定义	ruan jian ding yi
+基础设施	ji chu she shi
+平台服务	ping tai fu wu
+软件服务	ruan jian fu wu
+混沌工程	hun dun gong cheng
+故障注入	gu zhang zhu ru
+性能压测	xing neng ya ce
+探索测试	tan suo ce shi
+系统测试	xi tong ce shi
+三地址码	san di zhi ma
+控制流图	kong zhi liu tu
+数据流图	shu ju liu tu
+基本块	ji ben kuai
+活跃变量	huo yue bian liang
+到达定值	dao da ding zhi
+常量折叠	chang liang zhe die
+循环优化	xun huan you hua
+强度削减	qiang du xue jian
+内联展开	nei lian zhan kai
+即时编译	ji shi bian yi
+提前编译	ti qian bian yi
+解释执行	jie shi zhi xing
+反射机制	fan she ji zhi
+注解处理	zhu jie chu li
+宏展开	hong zhan kai
+预处理器	yu chu li qi
+头文件	tou wen jian
+源文件	yuan wen jian
+编译单元	bian yi dan yuan
+链接优化	lian jie you hua
+导入库	dao ru ku
+导出符号	dao chu fu hao
+符号解析	fu hao jie xi
+重定位	chong ding wei
+地址无关	di zhi wu guan
+位置无关	wei zhi wu guan
+调用约定	diao yong yue ding
+栈帧布局	zhan zhen bu ju
+图着色	tu zhuo se
+异常处理	yi chang chu li
+管道通信	guan dao tong xin
+消息传递	xiao xi chuan di
+信号机制	xin hao ji zhi
+缓冲输入	huan chong shu ru
+异步输入	yi bu shu ru
+零拷贝	ling kao bei
+分页机制	fen ye ji zhi
+分段机制	fen duan ji zhi
+页面置换	ye mian zhi huan
+地址转换	di zhi zhuan huan
+静态数组	jing tai shu zu
+循环队列	xun huan dui lie
+抽象解释	chou xiang jie shi
+霍尔逻辑	huo er luo ji
+最弱前置	zui ruo qian zhi
+归约证明	gui yue zheng ming
+近似算法	jin si suan fa
+随机算法	sui ji suan fa
+在线算法	zai xian suan fa
+离线算法	li xian suan fa
+租约机制	zu yue ji zhi
+选主算法	xuan zhu suan fa
+幂等设计	mi deng she ji
+指数退避	zhi shu tui bi
+死信队列	si xin dui lie
+延迟队列	yan chi dui lie
+事件总线	shi jian zong xian
+消息代理	xiao xi dai li
+服务总线	fu wu zong xian
+限流降级	xian liu jiang ji
+熔断隔离	rong duan ge li
+舱壁模式	cang bi mo shi
+心跳检测	xin tiao jian ce
+连接复用	lian jie fu yong
+连接泄漏	lian jie xie lou
+表示层	biao shi ceng
+会话层	hui hua ceng
+七层模型	qi ceng mo xing
+四层模型	si ceng mo xing
+简单网络	jian dan wang luo
+网络管理	wang luo guan li
+邮件传输	you jian chuan shu
+邮局协议	you ju xie yi
+轻量目录	qing liang mu lu
+目录访问	mu lu fang wen
+统一资源	tong yi zi yuan
+资源标识	zi yuan biao shi
+元素节点	yuan su jie dian
+事件模型	shi jian mo xing
+回调地狱	hui diao di yu
+承诺对象	cheng nuo dui xiang
+模块系统	mo kuai xi tong
+包管理器	bao guan li qi
+依赖解析	yi lai jie xi
+锁文件	suo wen jian
+单仓库	dan cang ku
+多仓库	duo cang ku
+微前端	wei qian duan
+水合渲染	shui he xuan ran
+增量静态	zeng liang jing tai
+动态导入	dong tai dao ru
+代码预取	dai ma yu qu
+骨架屏	gu jia ping
+首屏渲染	shou ping xuan ran
+虚拟滚动	xu ni gun dong
+状态订阅	zhuang tai ding yue
+插槽机制	cha cao ji zhi
+环境变量	huan jing bian liang
+构建产物	gou jian chan wu
+静态资源	jing tai zi yuan
+资源指纹	zi yuan zhi wen
+代码拆分	dai ma chai fen
+预加载	yu jia zai
+预获取	yu huo qu
+离线缓存	li xian huan cun
+渐进应用	jian jin ying yong
+混合应用	hun he ying yong
+原生渲染	yuan sheng xuan ran
+跨端框架	kua duan kuang jia
+界面框架	jie mian kuang jia
+命令解析	ming ling jie xi
+环境配置	huan jing pei zhi
+密钥配置	mi yao pei zhi
+特性开关	te xing kai guan
+日志级别	ri zhi ji bie
+链路采样	lian lu cai yang
+就绪检查	jiu xu jian cha
+存活检查	cun huo jian cha
+优雅关闭	you ya guan bi
+流量切换	liu liang qie huan
+故障转移	gu zhang zhuan yi
+主备切换	zhu bei qie huan
+双活部署	shuang huo bu shu
+异地多活	yi di duo huo
+容灾备份	rong zai bei fen
+数据复制	shu ju fu zhi
+关系模型	guan xi mo xing
+层次模型	ceng ci mo xing
+网状模型	wang zhuang mo xing
+正排索引	zheng pai suo yin
+分词算法	fen ci suan fa
+查询重写	cha xun chong xie
+查询计划	cha xun ji hua
+代价模型	dai jia mo xing
+统计信息	tong ji xin xi
+直方图	zhi fang tu
+绑定变量	bang ding bian liang
+游标复用	you biao fu yong
+行存储	hang cun chu
+列存储	lie cun chu
+列族	lie zu
+宽列	kuan lie
+稀疏列	xi shu lie
+块设备	kuai she bei
+存储卷	cun chu juan
+快照回滚	kuai zhao hui gun
+克隆卷	ke long juan
+持久化卷	chi jiu hua juan
+存储类	cun chu lei
+副本因子	fu ben yin zi
+仲裁写入	zhong cai xie ru
+读修复	du xiu fu
+反熵	fan shang
+布隆过滤	bu long guo lv
+撤销日志	che xiao ri zhi
+恢复日志	hui fu ri zhi
+逻辑日志	luo ji ri zhi
+物理日志	wu li ri zhi
+日志序列	ri zhi xu lie
+版本链	ban ben lian
+回滚段	hui gun duan
+长事务	chang shi wu
+短事务	duan shi wu
+自动提交	zi dong ti jiao
+显式事务	xian shi shi wu
+嵌套事务	qian tao shi wu
+保存点	bao cun dian
+锁超时	suo chao shi
+排他锁	pai ta suo
+共享锁	gong xiang suo
+谓词锁	wei ci suo
+死锁预防	si suo yu fang
+死锁回滚	si suo hui gun
+连接超时	lian jie chao shi
+会话保持	hui hua bao chi
+慢日志	man ri zhi
+结果缓存	jie guo huan cun
+缓存预热	huan cun yu re
+过期策略	guo qi ce lve
+对称密码	dui chen mi ma
+私钥解密	si yao jie mi
+感知机	gan zhi ji
+感知器	gan zhi qi
+近邻算法	jin lin suan fa
+特征映射	te zheng ying she
+核函数	he han shu
+核技巧	he ji qiao
+代价函数	dai jia han shu
+目标函数	mu biao han shu
+输出函数	shu chu han shu
+层叠网络	ceng die wang luo
+前馈神经	qian kui shen jing
+随机梯度	sui ji ti du
+批量梯度	pi liang ti du
+动量法	dong liang fa
+嵌入矩阵	qian ru ju zhen
+词向量	ci xiang liang
+句向量	ju xiang liang
+非结构化	fei jie gou hua
+半结构化	ban jie gou hua
+数据格式	shu ju ge shi
+文件格式	wen jian ge shi
+文本格式	wen ben ge shi
+压缩格式	ya suo ge shi
+编码格式	bian ma ge shi
+数据帧	shu ju zhen
+数据块	shu ju kuai
+数据区	shu ju qu
+数据段	shu ju duan
+代码段	dai ma duan
+只读段	zhi du duan
+读写段	du xie duan
+静态段	jing tai duan
+动态段	dong tai duan
+栈段	zhan duan
+堆段	dui duan
+段表	duan biao
+页目录	ye mu lu
+页帧	ye zhen
+帧地址	zhen di zhi
+逻辑地址	luo ji di zhi
+线性地址	xian xing di zhi
+地址映射	di zhi ying she
+地址对齐	di zhi dui qi
+内存页	nei cun ye
+大页内存	da ye nei cun
+透明大页	tou ming da ye
+内存延迟	nei cun yan chi
+内存容量	nei cun rong liang
+内存频率	nei cun pin lv
+内存通道	nei cun tong dao
+内存条	nei cun tiao
+显存	xian cun
+缓存命中	huan cun ming zhong
+缓存替换	huan cun ti huan
+写回策略	xie hui ce lve
+写直达	xie zhi da
+预取	yu qu
+指令缓存	zhi ling huan cun
+一级缓存	yi ji huan cun
+二级缓存	er ji huan cun
+三级缓存	san ji huan cun
+关联缓存	guan lian huan cun
+直接映射	zhi jie ying she
+组相联	zu xiang lian
+全相联	quan xiang lian
+分页管理	fen ye guan li
+分段管理	fen duan guan li
+缺页异常	que ye yi chang
+页面错误	ye mian cuo wu
+写时复制	xie shi fu zhi
+交换空间	jiao huan kong jian
+匿名页	ni ming ye
+文件页	wen jian ye
+内存压缩	nei cun ya suo
+内存去重	nei cun qu chong
+内存加密	nei cun jia mi
+安全内存	an quan nei cun
+隔离区	ge li qu
+飞地	fei di
+安全飞地	an quan fei di
+众核	zhong he
+异构核	yi gou he
+大小核	da xiao he
+指令流水	zhi ling liu shui
+超流水	chao liu shui
+顺序执行	shun xu zhi xing
+推测执行	tui ce zhi xing
+数据冒险	shu ju mao xian
+控制冒险	kong zhi mao xian
+结构冒险	jie gou mao xian
+总线协议	zong xian xie yi
+加载链接	jia zai lian jie
+存储条件	cun chu tiao jian
+获取释放	huo qu shi fang
+顺序一致	shun xu yi zhi
+宽松一致	kuan song yi zhi
+指令编码	zhi ling bian ma
+指令解码	zhi ling jie ma
+微指令	wei zhi ling
+微架构	wei jia gou
+微操作	wei cao zuo
+执行单元	zhi xing dan yuan
+加载存储	jia zai cun chu
+浮点单元	fu dian dan yuan
+向量单元	xiang liang dan yuan
+矩阵单元	ju zhen dan yuan
+张量单元	zhang liang dan yuan
+专用芯片	zhuan yong xin pian
+片上系统	pian shang xi tong
+微控制器	wei kong zhi qi
+数字信号	shu zi xin hao
+模拟信号	mo ni xin hao
+电源管理	dian yuan guan li
+时钟管理	shi zhong guan li
+直接访存	zhi jie fang cun
+总线仲裁	zong xian zhong cai
+总线带宽	zong xian dai kuan
+总线位宽	zong xian wei kuan
+地址总线	di zhi zong xian
+数据总线	shu ju zong xian
+控制总线	kong zhi zong xian
+外设接口	wai she jie kou
+串行接口	chuan xing jie kou
+并行接口	bing xing jie kou
+通用串行	tong yong chuan xing
+高速串行	gao su chuan xing
+存储接口	cun chu jie kou
+显示接口	xian shi jie kou
+音频接口	yin pin jie kou
+调试接口	tiao shi jie kou
+测试接口	ce shi jie kou
+边界扫描	bian jie sao miao
+硬件断点	ying jian duan dian
+硬件监视	ying jian jian shi
+硬件事件	ying jian shi jian
+功耗管理	gong hao guan li
+散热设计	san re she ji
+热设计	re she ji
+可用性	ke yong xing
+容错设计	rong cuo she ji
+冗余设计	rong yu she ji
+故障检测	gu zhang jian ce
+故障诊断	gu zhang zhen duan

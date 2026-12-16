@@ -178,7 +178,7 @@ void checkParsing(const huixin::ProfDict &dict,
     };
     for (const auto &[pack, path] : packs) {
         const std::size_t size = dict.size(pack);
-        check("包条目数", size >= 40,
+        check("包条目数", size >= 2000,
               "pack=" + std::to_string(static_cast<int>(pack)) +
                   " size=" + std::to_string(size));
         std::size_t lines = 0;
@@ -263,6 +263,40 @@ void checkMatch(const huixin::ProfDict &dict) {
 
     check("按键去撇号", dict.match("bi'bao", code).size() == 1,
           "keys=bi'bao");
+}
+
+/// 开编程包后的三条具体 keys→词 命中断言：词库层与候选层都核。
+void checkCodeHits(huixin::PinyinCore &core, const huixin::ProfDict &dict) {
+    huixin::ProfMask code;
+    code.code = true;
+    struct Hit {
+        const char *keys;
+        const char *word;
+    };
+    const Hit hits[] = {
+        {"bibao", "闭包"},
+        {"duotai", "多态"},
+        {"digui", "递归"},
+    };
+    for (const auto &hit : hits) {
+        const auto matched = dict.match(hit.keys, code);
+        const bool dictOk =
+            !matched.empty() && matched.front() == hit.word;
+        auto session = makeSession(core);
+        session->setProfDict(&dict, code);
+        const auto list = type(*session, hit.keys);
+        bool badgeOk = false;
+        for (const auto &candidate : list) {
+            if (candidate.text == hit.word) {
+                badgeOk = candidate.badge == "专" && candidate.phrase;
+                break;
+            }
+        }
+        check("编程命中", dictOk && badgeOk,
+              std::string("keys=") + hit.keys + " word=" + hit.word +
+                  " dict=" + boolText(dictOk) + " badge=" +
+                  boolText(badgeOk));
+    }
 }
 
 /// 同进程对照：不开包与开包全关的候选逐条相同（文本、标记、规则、来源）。
@@ -478,6 +512,43 @@ void checkFixtureQuota(huixin::PinyinCore &core) {
               std::to_string(offSize) + " on=" + std::to_string(onSize));
 
     std::filesystem::remove(path, ec);
+
+    // 超过单包上限：整包拒绝加载，不静默截断。
+    const std::filesystem::path overPath =
+        dir / "huixin-profdict-limit-over.tsv";
+    const std::filesystem::path edgePath =
+        dir / "huixin-profdict-limit-edge.tsv";
+    if (!writeFixture(overPath.string(),
+                      huixin::ProfDict::kMaxProfessionEntries + 1) ||
+        !writeFixture(edgePath.string(),
+                      huixin::ProfDict::kMaxProfessionEntries)) {
+        check("上限拒绝加载", false, "夹具写不进去");
+        return;
+    }
+    huixin::ProfDictPaths overPaths;
+    overPaths.code = overPath.string();
+    huixin::ProfDict overDict(overPaths);
+    check("上限拒绝加载",
+          overDict.size(huixin::ProfPack::code) == 0 &&
+              !overDict.enabled(huixin::ProfPack::code),
+          "limit=" +
+              std::to_string(huixin::ProfDict::kMaxProfessionEntries) +
+              " input=" +
+              std::to_string(huixin::ProfDict::kMaxProfessionEntries + 1) +
+              " size=" +
+              std::to_string(overDict.size(huixin::ProfPack::code)));
+    huixin::ProfDictPaths edgePaths;
+    edgePaths.code = edgePath.string();
+    huixin::ProfDict edgeDict(edgePaths);
+    check("上限内照常加载",
+          edgeDict.size(huixin::ProfPack::code) ==
+              huixin::ProfDict::kMaxProfessionEntries,
+          "limit=" +
+              std::to_string(huixin::ProfDict::kMaxProfessionEntries) +
+              " size=" +
+              std::to_string(edgeDict.size(huixin::ProfPack::code)));
+    std::filesystem::remove(overPath, ec);
+    std::filesystem::remove(edgePath, ec);
 }
 
 } // namespace
@@ -504,6 +575,7 @@ int main() {
     check("词库可用", core.available(), core.available() ? "ok" : "无词库");
     if (core.available()) {
         checkOffState(core, dict);
+        checkCodeHits(core, dict);
         checkPacks(core, dict);
         checkQuota(core, dict);
         checkFixtureQuota(core);

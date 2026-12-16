@@ -38,12 +38,13 @@ struct Options {
     std::uint64_t repeat = 1;
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
+    std::string prof; // c/m/l 任意组合；空表示三包全关。
     bool help = false;
 };
 
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS]\n";
+                 "[--gate-ms MS] [--prof <cml>]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -227,7 +228,9 @@ struct RoundResult {
 
 /// 跑一轮：每条 commit 新建会话，逐键计时。
 RoundResult runRound(const std::vector<std::string> &commits,
-                     huixin::PinyinCore &core) {
+                     huixin::PinyinCore &core,
+                     const huixin::ProfDict *prof,
+                     const huixin::ProfMask &profMask) {
     RoundResult result;
     result.commits = commits.size();
     std::vector<double> samples;
@@ -236,6 +239,9 @@ RoundResult runRound(const std::vector<std::string> &commits,
     for (const auto &keys : commits) {
         auto session = std::make_unique<huixin::PinyinSession>(
             core.ime(), &core.corrector());
+        if (prof != nullptr) {
+            session->setProfDict(prof, profMask);
+        }
         if (!session->available()) {
             // main 里已检查过 core；走到这里说明会话本身建不起来。
             result.commits = 0;
@@ -335,6 +341,12 @@ bool parseArgs(int argc, char **argv, Options &options) {
             if (!parseGateMs(arg.substr(10), options.gateMs)) {
                 return false;
             }
+        } else if (arg == "--prof") {
+            if (!value(options.prof)) {
+                return false;
+            }
+        } else if (arg.rfind("--prof=", 0) == 0) {
+            options.prof = arg.substr(7);
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -387,10 +399,25 @@ int main(int argc, char **argv) {
     }
     core.setupCorrection();
 
+    huixin::ProfMask profMask;
+    const huixin::ProfDict *prof = nullptr;
+    for (const char ch : options.prof) {
+        if (ch == 'c') {
+            profMask.code = true;
+        } else if (ch == 'm') {
+            profMask.med = true;
+        } else if (ch == 'l') {
+            profMask.law = true;
+        }
+    }
+    if (profMask.any()) {
+        prof = &core.profDict();
+    }
+
     std::vector<RoundResult> rounds;
     rounds.reserve(static_cast<std::size_t>(options.repeat));
     for (std::uint64_t r = 1; r <= options.repeat; ++r) {
-        RoundResult result = runRound(commits, core);
+        RoundResult result = runRound(commits, core, prof, profMask);
         if (result.commits == 0 && !commits.empty()) {
             std::cerr << "会话不可用\n";
             return kExitUnavailable;
