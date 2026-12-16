@@ -901,7 +901,7 @@ int learnList(const std::string &root, long limit, std::ostream &out,
 /// 串先按权重表的旧规则去掉音节分隔符，`ji'an` 与 `jian` 命中同一组。
 int learnExplain(const std::string &root, const std::string &pattern,
                  const std::string &target, std::ostream &out,
-                 std::ostream &err) {
+                 std::ostream &err, bool json = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -926,10 +926,53 @@ int learnExplain(const std::string &root, const std::string &pattern,
             }
         }
         const std::size_t cap = huixin::LearnConfig{}.maxTargetsPerPattern;
+        const bool truncated = positives.size() > cap;
+        if (json) {
+            out << "{\"pattern\":";
+            writeJsonString(pattern, out);
+            out << ",\"positive\":" << positives.size()
+                << ",\"suppress\":" << suppressions.size()
+                << ",\"truncated\":" << (truncated ? 1 : 0) << ",\"pos\":[";
+            for (std::size_t i = 0; i < positives.size(); ++i) {
+                const auto &row = positives[i];
+                if (i > 0) {
+                    out << ',';
+                }
+                std::snprintf(number, sizeof(number), "%.4f", row.w);
+                out << "{\"target\":";
+                writeJsonString(row.target, out);
+                out << ",\"w\":" << number << ",\"nEff\":" << row.nEff
+                    << ",\"sessions\":" << row.sessions << ",\"first\":";
+                writeJsonString(row.first, out);
+                out << ",\"last\":";
+                writeJsonString(row.last, out);
+                out << ",\"source\":";
+                writeJsonString(row.source, out);
+                out << '}';
+            }
+            out << "],\"sup\":[";
+            for (std::size_t i = 0; i < suppressions.size(); ++i) {
+                const auto &row = suppressions[i];
+                if (i > 0) {
+                    out << ',';
+                }
+                std::snprintf(number, sizeof(number), "%.4f", row.w);
+                out << "{\"target\":";
+                writeJsonString(row.target, out);
+                out << ",\"w\":" << number << ",\"first\":";
+                writeJsonString(row.first, out);
+                out << ",\"last\":";
+                writeJsonString(row.last, out);
+                out << '}';
+            }
+            out << "]}\n";
+            return positives.empty() && suppressions.empty() ? kExitNotFound
+                                                             : kExitOk;
+        }
         out << "pattern=" << pattern << '\n'
             << "positive=" << positives.size()
             << "\tsuppress=" << suppressions.size()
-            << "\ttruncated=" << (positives.size() > cap ? "yes" : "no")
+            << "\ttruncated=" << (truncated ? "yes" : "no")
             << '\n';
         // 两张表各按 w 降序，顺序沿用 listEntries / listSuppressions。
         for (const auto &row : positives) {
@@ -955,6 +998,27 @@ int learnExplain(const std::string &root, const std::string &pattern,
     const std::string first = record ? record->first : "-";
     const std::string last = record ? record->last : "-";
     const std::string source = record ? record->source : "-";
+    if (json) {
+        out << "{\"pattern\":";
+        writeJsonString(pattern, out);
+        out << ",\"target\":";
+        writeJsonString(target, out);
+        out << ",\"positive\":" << (record ? 1 : 0) << ",\"w\":" << number
+            << ",\"nEff\":" << (record ? record->nEff : 0)
+            << ",\"sessions\":" << (record ? record->sessions : 0)
+            << ",\"first\":";
+        writeJsonString(first, out);
+        out << ",\"last\":";
+        writeJsonString(last, out);
+        out << ",\"source\":";
+        writeJsonString(source, out);
+        out << ",\"suppress\":" << suppressText
+            << ",\"visible\":" << (record ? 1 : 0) << "}\n";
+        if (!record && suppress <= 0.0) {
+            return kExitNotFound;
+        }
+        return kExitOk;
+    }
     out << "pattern=" << pattern << "\ttarget=" << target << '\n'
         << "positive=" << (record ? 1 : 0) << "\tw=" << number
         << "\tnEff=" << (record ? record->nEff : 0)
@@ -1699,14 +1763,29 @@ int runLearn(int argc, char **argv) {
         return learnDoctor(root, fix, limit, std::cout, std::cerr);
     }
     if (command == "explain") {
-        // 4 只给串，5 串加词；其余都是用法错误。
-        if (argc != 4 && argc != 5) {
+        bool json = false;
+        std::vector<std::string> positional;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+            } else if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                positional.push_back(arg);
+            }
+        }
+        // 最多 1 个缩写、1 个词；0 个或超过 2 个都是用法错误。
+        if (positional.empty() || positional.size() > 2) {
             usage(std::cerr);
             return kExitUsage;
         }
-        const std::string pattern = argv[3];
-        const std::string target = argc == 5 ? argv[4] : std::string();
-        return learnExplain(root, pattern, target, std::cout, std::cerr);
+        const std::string target =
+            positional.size() == 2 ? positional[1] : std::string();
+        return learnExplain(root, positional[0], target, std::cout, std::cerr,
+                            json);
     }
     if (command == "reset") {
         bool confirmed = false;
@@ -3155,7 +3234,7 @@ void usage(std::ostream &out) {
            "  learn import <文件>\n"
            "  learn reset [--yes]\n"
            "  learn doctor [--fix] [--limit N]\n"
-           "  learn explain <缩写> [<词>]（查不到时退出码 4）\n"
+           "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
            "  learn prune [--yes] [--floor F]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
@@ -3165,6 +3244,7 @@ void usage(std::ostream &out) {
            "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
            "learn history --json 输出单行 JSON，含 depth、rows；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
+           "learn explain --json 输出单行 JSON，含 positive、pos、sup 或 target、visible；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
            "每档最多 N 条明细（默认 10），只读不写盘；\n"
