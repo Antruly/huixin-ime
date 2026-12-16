@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace huixin {
@@ -76,9 +77,14 @@ public:
     /// 一次按键最多展示几条专业词。
     static constexpr std::size_t kMaxMatches = UserDict::kMaxMatches;
 
+    /// 单包条目上限。超过就拒绝加载整包，不静默截断。
+    static constexpr std::size_t kMaxProfessionEntries = 5000;
+
 private:
     struct Pack {
         std::vector<Entry> entries;
+        /// 去空格拼音 → 词（按文件顺序）。按键路径只查这张表。
+        std::unordered_map<std::string, std::vector<std::string>> byPinyin;
     };
 
     void load(ProfPack pack, const std::string &path);
