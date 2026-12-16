@@ -436,7 +436,8 @@ int phraseList(const std::string &path, std::ostream &out, std::ostream &err,
 }
 
 int phraseAdd(const std::string &path, const std::string &key,
-              const std::string &text, std::ostream &err) {
+              const std::string &text, std::ostream &out, std::ostream &err,
+              bool json = false) {
     std::string reason;
     if (!validPhraseKey(key, reason) || !validPhraseText(text, reason)) {
         err << reason << '\n';
@@ -453,11 +454,19 @@ int phraseAdd(const std::string &path, const std::string &key,
         err << reason << '\n';
         return kExitFail;
     }
+    if (json) {
+        out << "{\"key\":";
+        writeJsonString(key, out);
+        out << ",\"text\":";
+        writeJsonString(text, out);
+        out << ",\"added\":1}\n";
+    }
     return kExitOk;
 }
 
 int phraseDel(const std::string &path, const std::string &key,
-              const std::string &text, std::ostream &err) {
+              const std::string &text, std::ostream &out, std::ostream &err,
+              bool json = false) {
     std::string reason;
     if (!validPhraseKey(key, reason) || !validPhraseText(text, reason)) {
         err << reason << '\n';
@@ -492,6 +501,13 @@ int phraseDel(const std::string &path, const std::string &key,
     if (!writePhraseDocument(path, doc, reason)) {
         err << reason << '\n';
         return kExitFail;
+    }
+    if (json) {
+        out << "{\"key\":";
+        writeJsonString(key, out);
+        out << ",\"text\":";
+        writeJsonString(text, out);
+        out << ",\"removed\":" << removed << "}\n";
     }
     return kExitOk;
 }
@@ -2262,13 +2278,13 @@ int selftest() {
         std::filesystem::remove(phrases, removeEc);
         std::ostringstream out;
         std::ostringstream err;
-        const bool added = phraseAdd(phrases, "waijian", "外检", err) == kExitOk;
+        const bool added = phraseAdd(phrases, "waijian", "外检", std::cout, err) == kExitOk;
         out.str("");
         out.clear();
         const bool listed = phraseList(phrases, out, err) == kExitOk &&
                             out.str() == "waijian\t外检\n";
         const bool deleted =
-            phraseDel(phrases, "waijian", "外检", err) == kExitOk;
+            phraseDel(phrases, "waijian", "外检", std::cout, err) == kExitOk;
         out.str("");
         out.clear();
         const bool empty = phraseList(phrases, out, err) == kExitOk &&
@@ -2283,13 +2299,13 @@ int selftest() {
             "# 注释一\nwaijian\t外检\n# 注释二\nbaobao\t宝宝";
         writeAll(phrases, original);
         std::ostringstream err;
-        const bool added = phraseAdd(phrases, "ceshi", "测试", err) == kExitOk;
+        const bool added = phraseAdd(phrases, "ceshi", "测试", std::cout, err) == kExitOk;
         const std::string afterAdd = readAll(phrases);
         const bool appended = afterAdd.rfind(original, 0) == 0 &&
                               afterAdd.find("ceshi\t测试") !=
                                   std::string::npos;
         const bool removed =
-            phraseDel(phrases, "baobao", "宝宝", err) == kExitOk;
+            phraseDel(phrases, "baobao", "宝宝", std::cout, err) == kExitOk;
         const std::string afterDel = readAll(phrases);
         const bool kept =
             afterDel.find("# 注释一") != std::string::npos &&
@@ -2732,9 +2748,9 @@ int selftest() {
         std::error_code removeEc;
         std::filesystem::remove(phrases, removeEc);
         std::ostringstream err;
-        const bool added = phraseAdd(phrases, "waijian", "外检", err) == kExitOk &&
+        const bool added = phraseAdd(phrases, "waijian", "外检", std::cout, err) == kExitOk &&
                            phraseAdd(phrases, "youxiang",
-                                     "a@example.com", err) == kExitOk;
+                                     "a@example.com", std::cout, err) == kExitOk;
         const std::string file = home + "/phrase-export/a.txt";
         std::filesystem::create_directories(home + "/phrase-export");
         std::ostringstream out;
@@ -3591,8 +3607,8 @@ int selftest() {
         std::filesystem::remove(phrases, removeEc);
         std::ostringstream seedErr;
         const bool seeded =
-            phraseAdd(phrases, "waijian", "外检", seedErr) == kExitOk &&
-            phraseAdd(phrases, "youxiang", "a@example.com", seedErr) ==
+            phraseAdd(phrases, "waijian", "外检", std::cout, seedErr) == kExitOk &&
+            phraseAdd(phrases, "youxiang", "a@example.com", std::cout, seedErr) ==
                 kExitOk;
         const std::string dir = home + "/phrase-json";
         std::filesystem::create_directories(dir);
@@ -3874,6 +3890,117 @@ int selftest() {
                           undoEmptyOut.str() + undoJson + undoText);
     }
 
+    // 53. phrase add/del --json 单行、字段与磁盘副作用一致、错误路径不变
+    {
+        const std::string dir = home + "/phrase-add-del-json";
+        std::filesystem::create_directories(dir);
+        const std::string path = dir + "/phrases";
+
+        // add --json：单行 JSON、退 0、多一行；文本模式 stdout 为空。
+        std::ostringstream addJsonOut;
+        std::ostringstream addJsonErr;
+        const int addJsonCode =
+            phraseAdd(path, "waijian", "外检", addJsonOut, addJsonErr, true);
+        const std::string addJson = addJsonOut.str();
+        const std::string addJsonWant =
+            "{\"key\":\"waijian\",\"text\":\"外检\",\"added\":1}\n";
+        const std::string afterJsonAdd = readAll(path);
+        const bool addJsonOk = addJsonCode == kExitOk &&
+                               addJsonErr.str().empty() &&
+                               addJson == addJsonWant &&
+                               afterJsonAdd == "waijian\t外检\n";
+
+        std::ostringstream addTextOut;
+        std::ostringstream addTextErr;
+        const int addTextCode =
+            phraseAdd(path, "ceshi", "测试", addTextOut, addTextErr);
+        const bool addTextOk = addTextCode == kExitOk &&
+                               addTextErr.str().empty() &&
+                               addTextOut.str().empty() &&
+                               readAll(path) == "waijian\t外检\nceshi\t测试\n";
+
+        // 引号与反斜杠转义。
+        std::ostringstream escOut;
+        std::ostringstream escErr;
+        const std::string escPath = dir + "/escape";
+        const int escCode =
+            phraseAdd(escPath, "esc", "a\"b\\c", escOut, escErr, true);
+        const std::string esc = escOut.str();
+        const bool escOk =
+            escCode == kExitOk && escErr.str().empty() &&
+            esc == "{\"key\":\"esc\",\"text\":\"a\\\"b\\\\c\",\"added\":1}\n";
+
+        // 非法 key 与空内容：stdout 为空、stderr 非空、退 1。
+        std::ostringstream badKeyOut;
+        std::ostringstream badKeyErr;
+        const int badKeyCode =
+            phraseAdd(path, "#bad", "内容", badKeyOut, badKeyErr, true);
+        std::ostringstream badTextOut;
+        std::ostringstream badTextErr;
+        const int badTextCode =
+            phraseAdd(path, "good", "", badTextOut, badTextErr, true);
+        const bool badAddOk =
+            badKeyCode == kExitFail && badKeyOut.str().empty() &&
+            !badKeyErr.str().empty() && badTextCode == kExitFail &&
+            badTextOut.str().empty() && !badTextErr.str().empty();
+
+        // del --json：命中删一行、退 0、其余行保留；再删落空退 1。
+        std::ostringstream delJsonOut;
+        std::ostringstream delJsonErr;
+        const int delJsonCode =
+            phraseDel(path, "waijian", "外检", delJsonOut, delJsonErr, true);
+        const std::string delJson = delJsonOut.str();
+        const bool delJsonOk =
+            delJsonCode == kExitOk && delJsonErr.str().empty() &&
+            delJson == "{\"key\":\"waijian\",\"text\":\"外检\",\"removed\":1}\n" &&
+            readAll(path) == "ceshi\t测试\n";
+
+        std::ostringstream delMissOut;
+        std::ostringstream delMissErr;
+        const int delMissCode =
+            phraseDel(path, "waijian", "外检", delMissOut, delMissErr, true);
+        const bool delMissOk =
+            delMissCode == kExitFail && delMissOut.str().empty() &&
+            delMissErr.str() == "没有匹配的短语: waijian\t外检\n";
+
+        // 重复行全删：removed 为 2，其余行保留。
+        const std::string dupPath = dir + "/dup";
+        writeAll(dupPath, "dup\t重复\nother\t留\n\ndup\t重复\n");
+        std::ostringstream dupOut;
+        std::ostringstream dupErr;
+        const int dupCode =
+            phraseDel(dupPath, "dup", "重复", dupOut, dupErr, true);
+        const std::string dup = dupOut.str();
+        const bool dupOk = dupCode == kExitOk && dupErr.str().empty() &&
+                           dup == "{\"key\":\"dup\",\"text\":\"重复\",\"removed\":2}\n" &&
+                           readAll(dupPath) == "other\t留\n\n";
+
+        // 表不存在：stderr 原句、stdout 为空、退 1。
+        const std::string missingPath = dir + "/missing";
+        std::ostringstream missingOut;
+        std::ostringstream missingErr;
+        const int missingCode =
+            phraseDel(missingPath, "kx", "内容", missingOut, missingErr, true);
+        const bool missingOk =
+            missingCode == kExitFail && missingOut.str().empty() &&
+            missingErr.str() == "短语表不存在: " + missingPath + "\n";
+
+        // 文本模式 del 成功：stdout 为空、退 0。
+        std::ostringstream delTextOut;
+        std::ostringstream delTextErr;
+        const int delTextCode =
+            phraseDel(path, "ceshi", "测试", delTextOut, delTextErr);
+        const bool delTextOk =
+            delTextCode == kExitOk && delTextErr.str().empty() &&
+            delTextOut.str().empty() && readAll(path).empty();
+
+        harness.check("phrase add/del --json",
+                      addJsonOk && addTextOk && escOk && badAddOk &&
+                          delJsonOk && delMissOk && dupOk && missingOk &&
+                          delTextOk,
+                      addJson + addTextOut.str() + esc + delJson + dup);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3888,8 +4015,8 @@ void usage(std::ostream &out) {
            "  reload\n"
            "  migrate --from <目录> [--to <数据根>] [--apply]\n"
            "  phrase list [--json]\n"
-           "  phrase add <缩写> <内容>\n"
-           "  phrase del <缩写> <内容>\n"
+           "  phrase add <缩写> <内容> [--json]\n"
+           "  phrase del <缩写> <内容> [--json]\n"
            "  phrase export <文件> [--json]\n"
            "  phrase import <文件> [--json]\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
@@ -3931,6 +4058,8 @@ void usage(std::ostream &out) {
            "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
            "phrase export --json 输出单行 JSON，含 entries 与 file；\n"
            "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
+           "phrase add --json 输出单行 JSON，含 key、text、added；\n"
+           "phrase del --json 输出单行 JSON，含 key、text、removed；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
            "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
@@ -3976,14 +4105,35 @@ int runPhrase(int argc, char **argv) {
         return phraseList(path, std::cout, std::cerr, json);
     }
     if (command == "add" || command == "del") {
-        if (argc != 5) {
+        if (leadingJson) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        bool json = false;
+        std::vector<std::string> positional;
+        for (int i = cmdIndex + 1; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+                continue;
+            }
+            if (arg.rfind("--", 0) == 0) {
+                std::cerr << "未知参数: " << arg << '\n';
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            positional.push_back(arg);
+        }
+        if (positional.size() != 2) {
             usage(std::cerr);
             return kExitUsage;
         }
         if (command == "add") {
-            return phraseAdd(path, argv[3], argv[4], std::cerr);
+            return phraseAdd(path, positional[0], positional[1], std::cout,
+                             std::cerr, json);
         }
-        return phraseDel(path, argv[3], argv[4], std::cerr);
+        return phraseDel(path, positional[0], positional[1], std::cout,
+                         std::cerr, json);
     }
     if (command == "export" || command == "import") {
         bool json = leadingJson;
