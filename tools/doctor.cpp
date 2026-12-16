@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -668,6 +669,102 @@ int selftest() {
         harness.check("默认数据根未建目录", xdgClean && homeClean,
                       std::string("xdg=") + (xdgClean ? "ok" : "dirty") +
                           " home=" + (homeClean ? "ok" : "dirty"));
+    }
+
+    // 11. 帮助含 --crash
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor({"--help"}, out, err);
+        harness.check("帮助含 --crash",
+                      code == 0 && err.empty() &&
+                          contains(out, "--crash <文件>"),
+                      out + err);
+    }
+
+    // 12. --crash 缺值或空串退 2
+    {
+        std::string out1;
+        std::string err1;
+        std::string out2;
+        std::string err2;
+        const int code1 = runDoctor({"--crash"}, out1, err1);
+        const int code2 = runDoctor({"--crash="}, out2, err2);
+        harness.check("--crash 缺值与空串退 2",
+                      code1 == 2 && out1.empty() &&
+                          contains(err1, "--crash 缺值") && code2 == 2 &&
+                          out2.empty() && contains(err2, "--crash 不能为空"),
+                      out1 + err1 + out2 + err2);
+    }
+
+    const std::string crashLog = tempRoot + "/crash.log";
+    const std::string cleanLog = tempRoot + "/clean.log";
+    {
+        std::ofstream crash(crashLog, std::ios::binary | std::ios::trunc);
+        crash << "2026-01-02T03:04:05 host fcitx5[42]: Segmentation fault\n"
+              << "2026-01-02T03:04:06 host kernel: SIGSEGV\n"
+              << "#0 0x0000000000012345 in huixin::foo() at foo.cpp:1\n"
+              << "#1 0x0000000000067890 in huixin::bar() at bar.cpp:2\n";
+        std::ofstream clean(cleanLog, std::ios::binary | std::ios::trunc);
+        clean << "2026-01-02T03:04:05 host fcitx5[42]: started\n";
+    }
+
+    // 13. 崩溃日志追加崩溃节与建议
+    {
+        std::string out;
+        std::string err;
+        const int code = runDoctor(
+            {"--dir", emptyRoot, "--tsv", "--crash", crashLog}, out, err);
+        const auto findLine = [](const std::string &text,
+                                 const std::string &needle) {
+            for (const auto &line : splitLines(text)) {
+                if (line.find(needle) != std::string::npos) {
+                    return line;
+                }
+            }
+            return std::string();
+        };
+        const std::string adviceRow = findLine(out, "建议/崩溃/崩溃行数");
+        harness.check("崩溃日志追加崩溃节与建议",
+                      code == 4 && err.empty() &&
+                          contains(out, "fail\t崩溃/崩溃行数\t") &&
+                          contains(out, "SIGSEGV") && contains(out, "huixin") &&
+                          !adviceRow.empty() &&
+                          !contains(adviceRow,
+                                    "按上面这一项的提示处理后再跑一次本工具"),
+                      out + err);
+    }
+
+    // 14. 干净日志不增加 fail
+    {
+        std::string crashOut;
+        std::string crashErr;
+        std::string plainOut;
+        std::string plainErr;
+        const int crashCode = runDoctor(
+            {"--dir", emptyRoot, "--tsv", "--crash", cleanLog}, crashOut,
+            crashErr);
+        const int plainCode =
+            runDoctor({"--dir", emptyRoot, "--tsv"}, plainOut, plainErr);
+        harness.check("干净日志不增加 fail",
+                      crashCode == plainCode && crashErr.empty() &&
+                          plainErr.empty() &&
+                          contains(crashOut, "崩溃/崩溃行数\t0") &&
+                          !contains(crashOut, "fail\t崩溃/"),
+                      crashOut + crashErr);
+    }
+
+    // 15. 崩溃日志不存在退 1
+    {
+        std::string out;
+        std::string err;
+        const std::string missingLog = tempRoot + "/no-such-crash.log";
+        const int code = runDoctor(
+            {"--dir", emptyRoot, "--tsv", "--crash", missingLog}, out, err);
+        harness.check("崩溃日志不存在退 1",
+                      code == 1 && out.empty() && !err.empty() &&
+                          contains(err, "崩溃日志读不了"),
+                      out + err);
     }
 
     std::error_code cleanupEc;

@@ -1,4 +1,4 @@
-// huixin-doctor 的共用部分：七节检查、建议、参数解析、两种输出。
+// huixin-doctor 的共用部分：各节检查、建议、参数解析、两种输出。
 // 头文件即实现：工具入口与探针都编进来，探针断言的就是线上那份代码。
 // 判「条数 / 抑制」只走 GlobalLearner 的列表接口，这里不打开、不解析
 // weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
@@ -13,8 +13,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <ostream>
 #include <string>
 #include <string_view>
@@ -22,11 +25,11 @@
 #include <vector>
 
 // huixin-doctor：安装与数据自助诊断，一条只读命令查完。
-// 七个小节：根、学习、词典、引擎、配置、建议、结论。
+// 小节：根、学习、词典、引擎、配置、（可选）崩溃、建议、结论。
 // 判「条数 / 抑制」只走 GlobalLearner 的列表接口，本工具不打开、不解析
 // weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
 // 建议节把每条 warn/fail 翻成一句做法，命令只打印、不执行。
-// 退出码：0 全 ok，2 用法错误，3 有 warn，4 有 fail。
+// 退出码：0 全 ok，1 崩溃日志读不了，2 用法错误，3 有 warn，4 有 fail。
 
 namespace huixin::doctor {
 
@@ -58,6 +61,8 @@ struct Options {
     bool tsv = false;
     /// 单行 JSON 输出，不能与 --tsv 同用。
     bool json = false;
+    /// 用户导出的日志文件；空表示未给 --crash。
+    std::string crashLog;
 };
 
 enum class ParseStatus { Ok, Help, Error };
@@ -70,10 +75,11 @@ inline std::string helpText() {
            "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
+           "  --crash <文件>    读一份日志找崩溃证据（segfault / SIGSEGV / terminate / 断言），不改文件\n"
            "  -h, --help        打这份帮助\n"
            "  --version         打版本号\n"
            "  --selftest        在临时目录里跑内置自检\n"
-           "退出码: 0 全 ok，2 用法错误，3 有 warn，4 有 fail\n";
+           "退出码: 0 全 ok，1 崩溃日志读不了，2 用法错误，3 有 warn，4 有 fail\n";
 }
 
 /// 逐项解析。未知选项、缺值都算错误，原因写 error。
@@ -125,6 +131,22 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
             if (!dirExplicit) {
                 options.dir = value;
+            }
+        } else if (arg == "--crash") {
+            if (i + 1 >= args.size()) {
+                error = "--crash 缺值";
+                return ParseStatus::Error;
+            }
+            options.crashLog = args[++i];
+            if (options.crashLog.empty()) {
+                error = "--crash 不能为空";
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--crash=", 0) == 0) {
+            options.crashLog = arg.substr(8);
+            if (options.crashLog.empty()) {
+                error = "--crash 不能为空";
+                return ParseStatus::Error;
             }
         } else if (arg == "--tsv") {
             options.tsv = true;
@@ -242,6 +264,154 @@ inline void writeJson(const std::vector<Row> &rows, std::size_t okCount,
             << escapeJson(row.value) << "\"}";
     }
     out << "]}\n";
+}
+
+/// 崩溃日志的判定结果；没有的字段统一写「无」。
+struct CrashStats {
+    std::size_t crashLines = 0;
+    std::string signals = "无";
+    std::string firstTime = "无";
+    std::string lastTime = "无";
+    std::string frames = "无";
+    bool hasFrames = false;
+};
+
+/// 一行是不是崩溃行：命中任一模式即算，同一行多命中只算一行。
+inline bool isCrashLine(std::string_view line) {
+    static constexpr std::string_view kPatterns[] = {
+        "Segmentation fault", "段错误", "Aborted", "core dumped",
+        "SIGSEGV", "SIGABRT", "SIGBUS", "SIGFPE", "SIGILL",
+        "terminate called after throwing",
+    };
+    for (const auto pattern : kPatterns) {
+        if (line.find(pattern) != std::string_view::npos) {
+            return true;
+        }
+    }
+    // Assertion <至少一个字符> failed。
+    std::size_t pos = 0;
+    while ((pos = line.find("Assertion", pos)) != std::string_view::npos) {
+        const std::size_t after = pos + 9;
+        if (after + 1 < line.size() &&
+            line.find(" failed", after + 1) != std::string_view::npos) {
+            return true;
+        }
+        pos = after;
+    }
+    return false;
+}
+
+/// 从一行里按出现顺序抽 SIG + 大写字母，去重后追加进 signals。
+inline void collectSignals(std::string_view line,
+                           std::vector<std::string> &signals) {
+    for (std::size_t i = 0; i + 3 < line.size();) {
+        if (line[i] == 'S' && line[i + 1] == 'I' && line[i + 2] == 'G') {
+            std::size_t end = i + 3;
+            while (end < line.size() && line[end] >= 'A' && line[end] <= 'Z') {
+                ++end;
+            }
+            if (end > i + 3) {
+                std::string signal(line.substr(i, end - i));
+                if (std::find(signals.begin(), signals.end(), signal) ==
+                    signals.end()) {
+                    signals.push_back(std::move(signal));
+                }
+                i = end;
+                continue;
+            }
+        }
+        ++i;
+    }
+}
+
+/// 崩溃行开头的 YYYY-MM-DDTHH:MM:SS；不匹配返回空。
+inline std::string crashTimestamp(std::string_view line) {
+    if (line.size() < 19) {
+        return {};
+    }
+    const auto digit = [](char ch) { return ch >= '0' && ch <= '9'; };
+    for (const std::size_t idx :
+         {0U, 1U, 2U, 3U, 5U, 6U, 8U, 9U, 11U, 12U, 14U, 15U, 17U, 18U}) {
+        if (!digit(line[idx])) {
+            return {};
+        }
+    }
+    if (line[4] != '-' || line[7] != '-' || line[10] != 'T' ||
+        line[13] != ':' || line[16] != ':') {
+        return {};
+    }
+    return std::string(line.substr(0, 19));
+}
+
+/// 去掉行首空白后的视图。
+inline std::string_view trimLeadingSpace(std::string_view line) {
+    std::size_t start = 0;
+    while (start < line.size() &&
+           std::isspace(static_cast<unsigned char>(line[start])) != 0) {
+        ++start;
+    }
+    return line.substr(start);
+}
+
+/// 行首是 #<数字> 空格，且行内含 huixin / fcitx5 / libime 的堆栈帧。
+inline bool isHitFrame(std::string_view line) {
+    const std::string_view trimmed = trimLeadingSpace(line);
+    if (trimmed.size() < 4 || trimmed[0] != '#') {
+        return false;
+    }
+    std::size_t pos = 1;
+    while (pos < trimmed.size() && trimmed[pos] >= '0' &&
+           trimmed[pos] <= '9') {
+        ++pos;
+    }
+    if (pos == 1 || pos >= trimmed.size() || trimmed[pos] != ' ') {
+        return false;
+    }
+    return line.find("huixin") != std::string_view::npos ||
+           line.find("fcitx5") != std::string_view::npos ||
+           line.find("libime") != std::string_view::npos;
+}
+
+/// 扫一遍整份日志：崩溃行数、信号、首末时间、前 3 条命中帧。
+inline CrashStats analyzeCrashLog(std::string_view text) {
+    CrashStats stats;
+    std::vector<std::string> signals;
+    std::vector<std::string> frames;
+    bool haveFirst = false;
+    std::size_t start = 0;
+    while (start < text.size()) {
+        const std::size_t newline = text.find('\n', start);
+        const std::size_t end =
+            newline == std::string_view::npos ? text.size() : newline;
+        const std::string_view line = text.substr(start, end - start);
+        if (isCrashLine(line)) {
+            ++stats.crashLines;
+            collectSignals(line, signals);
+            const std::string timestamp = crashTimestamp(line);
+            if (!timestamp.empty()) {
+                if (!haveFirst) {
+                    stats.firstTime = timestamp;
+                    haveFirst = true;
+                }
+                stats.lastTime = timestamp;
+            }
+        }
+        if (frames.size() < 3 && isHitFrame(line)) {
+            frames.emplace_back(trimLeadingSpace(line));
+        }
+        if (newline == std::string_view::npos) {
+            break;
+        }
+        start = newline + 1;
+    }
+    if (!signals.empty()) {
+        stats.signals = join(signals, ",");
+    }
+    if (!frames.empty()) {
+        stats.frames = join(frames, "; ");
+        stats.hasFrames = true;
+    }
+    return stats;
 }
 
 } // namespace detail
@@ -663,6 +833,28 @@ inline std::string adviceFor(const Row &row, const std::string &root) {
         return "配置文件读不了：看它的权限后重跑；需要重来就备份后删掉，"
                "在 fcitx5 里重新启用会心输入法会自动生成";
     }
+    if (row.section == "崩溃") {
+        const std::string rootLabel = root.empty() ? std::string("<根>") : root;
+        const std::filesystem::path learningDir =
+            std::filesystem::path(root.empty() ? "." : root) / "learning";
+        const std::string common =
+            "把日志连同 huixin-doctor --version 与 fcitx5 --version 的输出贴到 "
+            "issue；怀疑数据损坏就先跑 huixin-doctor --dir " +
+            rootLabel + "；仍崩就把 " + learningDir.string() +
+            " 改名后重试，看是否与学习数据有关";
+        if (row.item == "命中帧") {
+            return "先看命中帧里涉及的库/符号（huixin / fcitx5 / libime），判断"
+                   "是哪个组件崩的；" +
+                   common;
+        }
+        if (row.item == "崩溃行数" || row.item == "信号") {
+            return "日志里出现了崩溃证据，先看命中帧里涉及的库/符号；" + common;
+        }
+        if (row.item == "首次时间" || row.item == "末次时间") {
+            return "按崩溃时间回看那一刻前后的日志；" + common;
+        }
+        return "先看命中帧里涉及的库/符号；" + common;
+    }
     return "按上面这一项的提示处理后再跑一次本工具";
 }
 
@@ -711,6 +903,58 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
     checkDictionaries(rows);
     checkEngine(root, rows);
     checkConfig(rows);
+
+    if (!options.crashLog.empty()) {
+        const std::string &logPath = options.crashLog;
+        const auto readFail = [&](const std::string &reason) {
+            err << "huixin-doctor: 崩溃日志读不了: " << logPath;
+            if (!reason.empty()) {
+                err << ": " << reason;
+            }
+            err << '\n';
+            return 1;
+        };
+        std::error_code statusEc;
+        const auto logStatus = std::filesystem::status(logPath, statusEc);
+        if (statusEc) {
+            return readFail(statusEc == std::errc::no_such_file_or_directory
+                                ? "不存在"
+                                : statusEc.message());
+        }
+        if (!std::filesystem::exists(logStatus)) {
+            return readFail("不存在");
+        }
+        if (!std::filesystem::is_regular_file(logStatus)) {
+            return readFail("不是普通文件");
+        }
+        std::ifstream input(logPath, std::ios::binary);
+        if (!input) {
+            return readFail("打不开");
+        }
+        const std::string content(
+            (std::istreambuf_iterator<char>(input)),
+            std::istreambuf_iterator<char>());
+        if (input.bad()) {
+            return readFail("读到一半出错");
+        }
+        const auto stats = detail::analyzeCrashLog(content);
+        const std::string label = "崩溃";
+        rows.push_back({label, Status::Ok, "日志",
+                        logPath + " 存在 " + std::to_string(content.size()) +
+                            " 字节"});
+        const Status crashStatus =
+            stats.crashLines == 0 ? Status::Ok : Status::Fail;
+        rows.push_back({label, crashStatus, "崩溃行数",
+                        std::to_string(stats.crashLines)});
+        rows.push_back({label, crashStatus, "信号", stats.signals});
+        rows.push_back({label, crashStatus, "首次时间", stats.firstTime});
+        rows.push_back({label, crashStatus, "末次时间", stats.lastTime});
+        const Status frameStatus = stats.hasFrames
+                                       ? Status::Fail
+                                       : (stats.crashLines == 0 ? Status::Ok
+                                                                : Status::Warn);
+        rows.push_back({label, frameStatus, "命中帧", stats.frames});
+    }
 
     // 建议行与结论行一样不计入统计：先数完事实行，再追加建议节。
     std::size_t okCount = 0;
