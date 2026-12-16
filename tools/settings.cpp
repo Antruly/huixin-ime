@@ -4529,7 +4529,8 @@ void usage(std::ostream &out) {
            "phrase 各子命令可加 --path <文件>（缺省用配置目录下的 phrases.txt）；\n"
            "phrase export 写出头行 # huixin-phrases v1，phrase import\n"
            "按 (缩写, 内容) 合并导入，缺头行返回 2、不动短语表。\n"
-           "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n";
+           "学习数据根认 XDG_DATA_HOME 或 ~/.local/share，再拼 huixin。\n"
+           "退出码: 0 成功，1 读写失败，2 用法错误，4 找不到条目\n";
 }
 
 int runPhrase(int argc, char **argv) {

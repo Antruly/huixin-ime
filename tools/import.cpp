@@ -40,7 +40,8 @@ void printUsage(std::ostream &out) {
         << "  --version        打版本号\n"
         << "  --selftest      在临时目录里跑内置自检\n"
         << "  --data-dir <dir> 与 --to 同义，--to 优先\n"
-        << "  --json           汇总打成单行 JSON；不带则输出文本行\n";
+        << "  --json           汇总打成单行 JSON；不带则输出文本行\n"
+        << "退出码: 0 成功，2 用法错误或源目录不可读\n";
 }
 
 int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
