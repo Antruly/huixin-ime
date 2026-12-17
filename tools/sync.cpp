@@ -53,8 +53,8 @@ void usage(std::ostream &out) {
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
-           "  bundle <导出文件> [--from-backup <配对码>] [--json] [--data-dir <根>]\n"
-           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；--json 输出单行 JSON\n"
+           "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>]\n"
+           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
@@ -693,12 +693,22 @@ int runBundle(const std::string &file, const std::string &dataDir,
     return kExitOk;
 }
 
-/// 从 learning/backups/<码>/ 读快照三份表导出，不读也不改当前学习表。
+/// 快照目录：名字恰为 6 位数字的直接子目录。
+struct SnapshotEntry {
+    std::string code;
+    std::filesystem::file_time_type time;
+};
+
+/// 扫描 backupsDir，按修改时间降序、同时间码字典序升序排好。
+std::vector<SnapshotEntry> collectSnapshots(
+    const std::filesystem::path &backupsDir);
+
+/// 从 learning/backups/<码>/ 或最新快照读三份表导出，不读也不改当前学习表。
 int runBundleFromBackup(const std::string &file,
                         const std::string &backupCode,
                         const std::string &dataDir, bool hasDataDir, bool json,
-                        std::ostream &out, std::ostream &err) {
-    if (!isSixDigits(backupCode)) {
+                        bool latest, std::ostream &out, std::ostream &err) {
+    if (!latest && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
     }
@@ -706,9 +716,19 @@ int runBundleFromBackup(const std::string &file,
     if (root.empty()) {
         return kExitFail;
     }
+    std::string code = backupCode;
+    if (latest) {
+        const std::vector<SnapshotEntry> snapshots = collectSnapshots(
+            std::filesystem::path(root) / "learning" / "backups");
+        if (snapshots.empty()) {
+            err << "没有可导出的快照: learning/backups\n";
+            return kExitFail;
+        }
+        code = snapshots.front().code;
+    }
     const std::filesystem::path backupPath =
-        std::filesystem::path(root) / "learning" / "backups" / backupCode;
-    const std::string backupRel = "learning/backups/" + backupCode;
+        std::filesystem::path(root) / "learning" / "backups" / code;
+    const std::string backupRel = "learning/backups/" + code;
     std::error_code ec;
     if (!std::filesystem::is_directory(backupPath, ec) || ec) {
         err << "备份不存在: " << backupRel << '\n';
@@ -790,13 +810,13 @@ int runBundleFromBackup(const std::string &file,
             << ",\"weights\":" << weightsCount
             << ",\"userdict\":" << userdictCount
             << ",\"typos\":" << typosCount << ",\"from_backup\":\""
-            << backupCode << "\"}\n";
+            << code << "\"}\n";
     } else {
         out << "code=" << digest.code << " sha256=" << digest.sha256
             << " bytes=" << raw.size()
             << " entries=" << (weightsCount + userdictCount + typosCount)
             << " weights=" << weightsCount << " userdict=" << userdictCount
-            << " typos=" << typosCount << " from_backup=" << backupCode
+            << " typos=" << typosCount << " from_backup=" << code
             << '\n';
     }
     return kExitOk;
@@ -851,13 +871,14 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
         usage(err);
         return kExitUsage;
     }
-    if (haveFromBackup && !isSixDigits(fromBackup)) {
+    if (haveFromBackup && fromBackup != "latest" &&
+        !isSixDigits(fromBackup)) {
         usage(err);
         return kExitUsage;
     }
     if (haveFromBackup) {
         return runBundleFromBackup(file, fromBackup, dataDir, haveDataDir, json,
-                                   out, err);
+                                   fromBackup == "latest", out, err);
     }
     return runBundle(file, dataDir, haveDataDir, json, out, err);
 }
@@ -1409,12 +1430,6 @@ int runBackup(const std::string &dataDir, bool hasDataDir, bool json,
     }
     return kExitOk;
 }
-
-/// 快照目录：名字恰为 6 位数字的直接子目录。
-struct SnapshotEntry {
-    std::string code;
-    std::filesystem::file_time_type time;
-};
 
 /// 扫描 backupsDir，按修改时间降序、同时间码字典序升序排好。
 std::vector<SnapshotEntry> collectSnapshots(
@@ -5683,6 +5698,256 @@ int selftest() {
             !std::filesystem::exists(emptyRoot + "/learning/typos.tsv");
         harness.check(
             "bundle --from-backup 仅 weights 快照导出并 unbundle 进空根",
+            fixtureOk && outOk && sectionsOk && restoreOk,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " sectionsOk=" +
+                (sectionsOk ? "true" : "false") + " ubRc=" +
+                std::to_string(ubRc) + " files=" +
+                std::to_string(files.size()));
+    }
+
+    // 93. bundle --from-backup latest 文本导出取最新快照
+    const std::string ltRoot = work + "/bundle-latest-root";
+    const std::string ltOldDir = ltRoot + "/learning/backups/111111";
+    const std::string ltNewDir = ltRoot + "/learning/backups/222222";
+    const bool ltFixtureOk =
+        writeAll(ltOldDir + "/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "ltold\t旧\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n") &&
+        writeAll(ltOldDir + "/userdict.txt", "ltoldu\t旧词\n") &&
+        writeAll(ltOldDir + "/typos.tsv", "ltoldt\t旧错\n") &&
+        writeAll(ltNewDir + "/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "ltnew1\t新\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n"
+                 "ltnew2\t新二\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n") &&
+        writeAll(ltNewDir + "/userdict.txt", "ltnewu\t新词\n") &&
+        writeAll(ltNewDir + "/typos.tsv", "ltnewt\t新错\n") &&
+        writeAll(ltRoot + "/learning/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "livew\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n") &&
+        writeAll(ltRoot + "/userdict.txt", "liveu\t现行词\n") &&
+        writeAll(ltRoot + "/learning/typos.tsv", "livet\t现行错\n");
+    bool ltTimeOk = true;
+    {
+        std::error_code timeEc;
+        const auto baseTime = std::filesystem::last_write_time(ltRoot, timeEc);
+        if (timeEc) {
+            ltTimeOk = false;
+        } else {
+            std::filesystem::last_write_time(
+                ltOldDir, baseTime - std::chrono::hours(1), timeEc);
+            ltTimeOk = ltTimeOk && !timeEc;
+            std::filesystem::last_write_time(ltNewDir, baseTime, timeEc);
+            ltTimeOk = ltTimeOk && !timeEc;
+        }
+    }
+    {
+        const auto before = snapshotRoot(ltRoot);
+        const std::string ltFile = work + "/bundle-latest.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {ltFile, "--from-backup", "latest", "--data-dir", ltRoot}, out,
+            err);
+        const std::string text = out.str();
+        const std::string suffix = " from_backup=222222\n";
+        const bool endsOk =
+            text.size() >= suffix.size() &&
+            text.compare(text.size() - suffix.size(), suffix.size(), suffix) ==
+                0;
+        const bool countsOk =
+            text.find(" entries=4 weights=2 userdict=1 typos=1" + suffix) !=
+            std::string::npos;
+        const std::string raw = readAll(ltFile);
+        const bool rawOk =
+            raw.find("ltnew1\t新\t") != std::string::npos &&
+            raw.find("ltnew2\t新二\t") != std::string::npos &&
+            raw.find("ltnewu\t新词") != std::string::npos &&
+            raw.find("ltnewt\t新错") != std::string::npos &&
+            raw.find("ltold") == std::string::npos &&
+            raw.find("livew") == std::string::npos &&
+            raw.find("liveu") == std::string::npos &&
+            raw.find("livet") == std::string::npos;
+        const bool unchanged = before == snapshotRoot(ltRoot);
+        harness.check(
+            "bundle --from-backup latest 文本导出取最新快照",
+            ltFixtureOk && ltTimeOk && rc == kExitOk && err.str().empty() &&
+                endsOk && countsOk && rawOk && unchanged,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " rawOk=" + (rawOk ? "true" : "false") +
+                " unchanged=" + (unchanged ? "true" : "false"));
+    }
+
+    // 94. bundle --from-backup=latest --json 八键顺序正确
+    {
+        const std::string ltJsonFile = work + "/bundle-latest-json.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {ltJsonFile, "--from-backup=latest", "--json", "--data-dir",
+             ltRoot},
+            out, err);
+        const std::string raw = readAll(ltJsonFile);
+        const PackageDigest d = digestOf(raw);
+        const std::string expected =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) +
+            ",\"entries\":4,\"weights\":2,\"userdict\":1,\"typos\":1,"
+            "\"from_backup\":\"222222\"}\n";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(ltJsonFile, false, codeOut, codeErr);
+        const std::string codeExpected = "code=" + d.code + " sha256=" +
+                                         d.sha256 + " bytes=" +
+                                         std::to_string(raw.size()) + "\n";
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneLine =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "bundle --from-backup=latest --json 八键顺序正确",
+            ltFixtureOk && rc == kExitOk && err.str().empty() &&
+                text == expected && oneLine && codeRc == kExitOk &&
+                codeErr.str().empty() && codeOut.str() == codeExpected,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " code=" + codeOut.str());
+    }
+
+    // 95. bundle --from-backup latest 错误分支
+    {
+        const std::string noBackupRoot = work + "/bundle-latest-nobackup-root";
+        const std::string emptyBackupRoot =
+            work + "/bundle-latest-emptybackup-root";
+        std::error_code dirEc;
+        const bool dirsOk =
+            std::filesystem::create_directories(noBackupRoot, dirEc) && !dirEc &&
+            std::filesystem::create_directories(
+                emptyBackupRoot + "/learning/backups", dirEc) &&
+            !dirEc;
+        const std::string missFile1 =
+            work + "/bundle-latest-miss1.txt";
+        std::ostringstream missOut1;
+        std::ostringstream missErr1;
+        const int missRc1 = runBundleCommand(
+            {missFile1, "--from-backup", "latest", "--data-dir", noBackupRoot},
+            missOut1, missErr1);
+        const std::string noBackupErr =
+            "没有可导出的快照: learning/backups\n";
+        const bool missOk1 =
+            missRc1 == kExitFail && missOut1.str().empty() &&
+            missErr1.str() == noBackupErr &&
+            !std::filesystem::exists(missFile1);
+        const std::string missFile2 =
+            work + "/bundle-latest-miss2.txt";
+        std::ostringstream missOut2;
+        std::ostringstream missErr2;
+        const int missRc2 = runBundleCommand(
+            {missFile2, "--from-backup", "latest", "--data-dir",
+             emptyBackupRoot},
+            missOut2, missErr2);
+        const bool missOk2 =
+            missRc2 == kExitFail && missOut2.str().empty() &&
+            missErr2.str() == noBackupErr &&
+            !std::filesystem::exists(missFile2);
+        const std::string badFile = work + "/bundle-latest-bad.txt";
+        std::ostringstream upperOut;
+        std::ostringstream upperErr;
+        const int upperRc = runBundleCommand(
+            {badFile, "--from-backup", "LATEST", "--data-dir", ltRoot},
+            upperOut, upperErr);
+        std::ostringstream suffixOut;
+        std::ostringstream suffixErr;
+        const int suffixRc = runBundleCommand(
+            {badFile, "--from-backup", "latestx", "--data-dir", ltRoot},
+            suffixOut, suffixErr);
+        std::ostringstream eqOut;
+        std::ostringstream eqErr;
+        const int eqRc = runBundleCommand(
+            {badFile, "--from-backup=latestx", "--data-dir", ltRoot}, eqOut,
+            eqErr);
+        std::ostringstream noValOut;
+        std::ostringstream noValErr;
+        const int noValRc =
+            runBundleCommand({badFile, "--from-backup"}, noValOut, noValErr);
+        const bool badOk =
+            upperRc == kExitUsage && upperOut.str().empty() &&
+            !upperErr.str().empty() && suffixRc == kExitUsage &&
+            suffixOut.str().empty() && !suffixErr.str().empty() &&
+            eqRc == kExitUsage && eqOut.str().empty() &&
+            !eqErr.str().empty() && noValRc == kExitUsage &&
+            noValOut.str().empty() && !std::filesystem::exists(badFile);
+        harness.check(
+            "bundle --from-backup latest 错误分支",
+            dirsOk && missOk1 && missOk2 && badOk,
+            "missRc1=" + std::to_string(missRc1) + " missErr1=" +
+                missErr1.str() + " missRc2=" + std::to_string(missRc2) +
+                " missErr2=" + missErr2.str() + " upperRc=" +
+                std::to_string(upperRc) + " suffixRc=" +
+                std::to_string(suffixRc) + " eqRc=" + std::to_string(eqRc) +
+                " noValRc=" + std::to_string(noValRc));
+    }
+
+    // 96. bundle --from-backup latest 仅 weights 快照导出并 unbundle 进空根
+    {
+        const std::string root = work + "/bundle-latest-only-root";
+        const std::string code = "333333";
+        const std::string weightsRow =
+            "latonly\t单表\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool fixtureOk =
+            writeAll(root + "/learning/backups/" + code + "/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + weightsRow) &&
+            writeAll(root + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "livelo\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(root + "/userdict.txt", "livelo-u\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "livelo-t\t现行错\n");
+        const std::string pkgFile = work + "/bundle-latest-only.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {pkgFile, "--from-backup", "latest", "--data-dir", root}, out, err);
+        const std::string text = out.str();
+        const std::string suffix = " from_backup=" + code + "\n";
+        const bool outOk =
+            rc == kExitOk && err.str().empty() &&
+            text.find(" entries=1 weights=1 userdict=0 typos=0" + suffix) !=
+                std::string::npos;
+        std::string exportCode;
+        if (text.rfind("code=", 0) == 0 && text.size() >= 11) {
+            exportCode = text.substr(5, 6);
+        }
+        const std::string raw = readAll(pkgFile);
+        const BundleSections sections = parseBundleBody(raw);
+        const bool sectionsOk =
+            sections.weights.find("latonly\t单表\t") != std::string::npos &&
+            sections.userdict.empty() && sections.typos.empty() &&
+            raw.find("livelo") == std::string::npos;
+        const std::string emptyRoot = work + "/bundle-latest-only-empty";
+        std::ostringstream ubOut;
+        std::ostringstream ubErr;
+        const int ubRc =
+            exportCode.empty()
+                ? kExitFail
+                : runUnbundle(pkgFile, exportCode, emptyRoot, true, false,
+                              false, ubOut, ubErr);
+        const auto files = snapshotRoot(emptyRoot);
+        const bool restoreOk =
+            ubRc == kExitOk && ubErr.str().empty() && files.size() == 1 &&
+            files.count("learning/weights.tsv") == 1 &&
+            files.at("learning/weights.tsv").find("latonly\t单表\t") !=
+                std::string::npos &&
+            !std::filesystem::exists(emptyRoot + "/userdict.txt") &&
+            !std::filesystem::exists(emptyRoot + "/learning/typos.tsv");
+        harness.check(
+            "bundle --from-backup latest 仅 weights 快照导出并 unbundle 进空根",
             fixtureOk && outOk && sectionsOk && restoreOk,
             "rc=" + std::to_string(rc) + " out=" + text + " err=" +
                 err.str() + " sectionsOk=" +
