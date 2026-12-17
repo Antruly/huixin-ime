@@ -51,8 +51,8 @@ void usage(std::ostream &out) {
            "  --version                  打版本号\n"
            "  --selftest                 在临时目录里跑内置自检\n"
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
-           "  pack <导出文件> [--json] [--data-dir <根>]\n"
-           "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
+           "  pack <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
+           "                             从数据根导出权重并给出配对码与摘要；--from-backup 从指定快照或修改时间最新一份的 weights.tsv 导出权重；--verify 仅快照模式：写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
            "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
            "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
@@ -943,6 +943,161 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
         return kExitUsage;
     }
     return runPull(file, code, dataDir, haveDataDir, backup, json, out, err);
+}
+
+/// 从 learning/backups/<码>/ 或最新快照读 weights.tsv 导出权重文件。
+int runPackFromBackup(const std::string &file, const std::string &backupCode,
+                      const std::string &dataDir, bool hasDataDir, bool json,
+                      bool latest, bool verify, std::ostream &out,
+                      std::ostream &err) {
+    if (!latest && !isSixDigits(backupCode)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    std::string code = backupCode;
+    if (latest) {
+        const std::vector<SnapshotEntry> snapshots = collectSnapshots(
+            std::filesystem::path(root) / "learning" / "backups");
+        if (snapshots.empty()) {
+            err << "没有可导出的快照: learning/backups\n";
+            return kExitFail;
+        }
+        code = snapshots.front().code;
+    }
+    const std::filesystem::path backupPath =
+        std::filesystem::path(root) / "learning" / "backups" / code;
+    const std::string backupRel = "learning/backups/" + code;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupPath, ec) || ec) {
+        err << "备份不存在: " << backupRel << '\n';
+        return kExitFail;
+    }
+    const std::filesystem::path weightsPath = backupPath / "weights.tsv";
+    std::error_code existsEc;
+    const bool weightsExists = std::filesystem::exists(weightsPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << weightsPath.string() << '\n';
+        return kExitFail;
+    }
+    if (!weightsExists) {
+        err << "快照里没有 weights.tsv: " << backupRel << '\n';
+        return kExitFail;
+    }
+    std::string weightsRaw;
+    std::string reason;
+    if (!readOptionalFile(weightsPath.string(), weightsRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    if (verify) {
+        const int verifyRc = verifyBackupTables(backupPath, code, err);
+        if (verifyRc != kExitOk) {
+            return verifyRc;
+        }
+    }
+    std::size_t weightsCount = 0;
+    const std::string body = filterSectionLines(weightsRaw, weightsCount);
+    const std::string content = std::string(kWeightsHeader) + "\n" + body;
+    if (!writeFileAtomic(file, content, err)) {
+        return kExitFail;
+    }
+    std::string raw;
+    std::string readBody;
+    switch (loadExport(file, raw, readBody, reason, {kWeightsHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (json) {
+        out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
+            << digest.sha256 << "\",\"bytes\":" << raw.size()
+            << ",\"entries\":" << countDataLines(readBody)
+            << ",\"from_backup\":\"" << code << "\"}\n";
+    } else {
+        out << "code=" << digest.code << " sha256=" << digest.sha256
+            << " bytes=" << raw.size()
+            << " entries=" << countDataLines(readBody)
+            << " from_backup=" << code << '\n';
+    }
+    return kExitOk;
+}
+
+/// pack 命令行分派：解析参数后走当前数据根或指定快照。
+int runPackCommand(const std::vector<std::string> &args, std::ostream &out,
+                   std::ostream &err) {
+    std::string file;
+    bool haveFile = false;
+    bool haveDataDir = false;
+    std::string dataDir;
+    bool json = false;
+    bool verify = false;
+    bool haveFromBackup = false;
+    std::string fromBackup;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (arg == "--from-backup") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            fromBackup = args[++i];
+            haveFromBackup = true;
+        } else if (arg.rfind("--from-backup=", 0) == 0) {
+            fromBackup = arg.substr(14);
+            haveFromBackup = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg == "--verify") {
+            verify = true;
+        } else if (arg.empty() || arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveFile) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            file = arg;
+            haveFile = true;
+        }
+    }
+    if (!haveFile) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (haveFromBackup && fromBackup != "latest" &&
+        !isSixDigits(fromBackup)) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (haveFromBackup) {
+        return runPackFromBackup(file, fromBackup, dataDir, haveDataDir, json,
+                                 fromBackup == "latest", verify, out, err);
+    }
+    if (verify) {
+        usage(err);
+        return kExitUsage;
+    }
+    return runPack(file, dataDir, haveDataDir, json, out, err);
 }
 
 /// 从 learning/backups/<码>/ 或最新快照读三份表导出，不读也不改当前学习表。
@@ -8234,6 +8389,301 @@ int selftest() {
                 bundleFileErr.str());
     }
 
+    // 121. pack --from-backup 从快照导出权重，文本与 JSON 摘要正确
+    {
+        const std::string root = work + "/pack-backup-root";
+        const std::string outTextPath = work + "/pack-backup-out.txt";
+        const std::string outJsonPath = work + "/pack-backup-out.json";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "# 注释\n"
+            "pbw1\t快照权一\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "pbw2\t快照权二\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "pbu\t快照词\n";
+        const std::string snapTypos = "pbt\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pbl\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "pbul\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "pbtl\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPackCommand(
+            {outTextPath, "--from-backup", code, "--data-dir", root}, out, err);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runPackCommand(
+            {outJsonPath, "--from-backup=" + code, "--json", "--data-dir",
+             root},
+            jsonOut, jsonErr);
+        const std::string raw = readAll(outTextPath);
+        const PackageDigest d = digestOf(raw);
+        const std::string expectedText =
+            "code=" + d.code + " sha256=" + d.sha256 +
+            " bytes=" + std::to_string(raw.size()) +
+            " entries=2 from_backup=" + code + "\n";
+        const std::string expectedJson =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) +
+            ",\"entries\":2,\"from_backup\":\"" + code + "\"}\n";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(outTextPath, false, codeOut, codeErr);
+        const std::string expectedCodeLine = "code=" + d.code + " ";
+        const bool ok = fixtureOk && rc == kExitOk && err.str().empty() &&
+            out.str() == expectedText && codeRc == kExitOk &&
+            codeErr.str().empty() &&
+            codeOut.str().rfind(expectedCodeLine, 0) == 0 &&
+            raw.rfind(std::string(kWeightsHeader) + "\n", 0) == 0 &&
+            raw.find("pbw1") != std::string::npos &&
+            raw.find("pbl\t") == std::string::npos &&
+            jsonRc == kExitOk && jsonErr.str().empty() &&
+            jsonOut.str() == expectedJson;
+        harness.check(
+            "pack --from-backup 从快照导出权重并给出配对码与摘要",
+            ok,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " expected=" + expectedText + " jsonRc=" +
+                std::to_string(jsonRc) + " jsonOut=" + jsonOut.str() +
+                " errs=" + err.str() + jsonErr.str());
+    }
+
+    // 122. pack --from-backup --verify 改快照 weights.tsv 一字节退 3 且不动文件
+    {
+        const std::string root = work + "/pack-verify-mismatch-root";
+        const std::string outPath = work + "/pack-verify-mismatch-out.txt";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pvmm\t校验权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "pvmu\t校验词\n";
+        const std::string snapTypos = "pvmt\t校验错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "pvml\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights + "x\n") &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPackCommand(
+            {outPath, "--from-backup", code, "--verify", "--data-dir", root},
+            out, err);
+        const auto after = snapshotRoot(root);
+        std::error_code outEc;
+        const bool outExists = std::filesystem::exists(outPath, outEc);
+        harness.check(
+            "pack --from-backup --verify 快照被改时退 3 且不动文件",
+            fixtureOk && rc == kExitMismatch && out.str().empty() &&
+                err.str() == "配对码不匹配\n" && !outExists &&
+                before == after,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " err=" + err.str() +
+                " outExists=" + (outExists ? "true" : "false") +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 123. pack --from-backup latest --verify：一致输出相同，改 userdict 退 3
+    {
+        const std::string root = work + "/pack-latest-verify-root";
+        const std::string outPlain = work + "/pack-latest-plain.txt";
+        const std::string outVerify = work + "/pack-latest-verify.txt";
+        const std::string outTamper = work + "/pack-latest-tamper.txt";
+        const std::string oldWeights =
+            std::string(kWeightsHeader) + "\n"
+            "plo\t旧权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string oldUserdict = "plou\t旧词\n";
+        const std::string oldTypos = "plot\t旧错\n";
+        const std::string oldCode =
+            digestOf(oldWeights + oldUserdict + oldTypos).code;
+        const std::string newWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pln\t新权\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string newUserdict = "plnu\t新词\n";
+        const std::string newTypos = "plnt\t新错\n";
+        const std::string newCode =
+            digestOf(newWeights + newUserdict + newTypos).code;
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string oldDir = backupsDir + "/" + oldCode;
+        const std::string newDir = backupsDir + "/" + newCode;
+        bool fixtureOk =
+            oldCode != newCode &&
+            writeAll(root + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "pll\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(oldDir + "/weights.tsv", oldWeights) &&
+            writeAll(oldDir + "/userdict.txt", oldUserdict) &&
+            writeAll(oldDir + "/typos.tsv", oldTypos) &&
+            writeAll(newDir + "/weights.tsv", newWeights) &&
+            writeAll(newDir + "/userdict.txt", newUserdict) &&
+            writeAll(newDir + "/typos.tsv", newTypos);
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(oldDir, base, timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(newDir, base + std::chrono::hours(1),
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::error_code removeEc;
+        std::filesystem::remove(outPlain, removeEc);
+        std::filesystem::remove(outVerify, removeEc);
+        std::filesystem::remove(outTamper, removeEc);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runPackCommand(
+            {outPlain, "--from-backup", "latest", "--json", "--data-dir", root},
+            plainOut, plainErr);
+        std::ostringstream verifyOut;
+        std::ostringstream verifyErr;
+        const int verifyRc = runPackCommand(
+            {outVerify, "--from-backup", "latest", "--verify", "--json",
+             "--data-dir", root},
+            verifyOut, verifyErr);
+        const std::string plainBytes = readAll(outPlain);
+        const std::string verifyBytes = readAll(outVerify);
+        const bool sameOk = fixtureOk && plainRc == kExitOk &&
+            verifyRc == kExitOk && plainErr.str().empty() &&
+            verifyErr.str().empty() && plainOut.str() == verifyOut.str() &&
+            !plainBytes.empty() && plainBytes == verifyBytes &&
+            plainOut.str().find("\"from_backup\":\"" + newCode + "\"") !=
+                std::string::npos;
+        const bool tamperWriteOk = writeAll(newDir + "/userdict.txt",
+                                            newUserdict + "x\n");
+        std::ostringstream tamperOut;
+        std::ostringstream tamperErr;
+        const int tamperRc = runPackCommand(
+            {outTamper, "--from-backup", "latest", "--verify", "--json",
+             "--data-dir", root},
+            tamperOut, tamperErr);
+        std::error_code outEc;
+        const bool outExists = std::filesystem::exists(outTamper, outEc);
+        const bool tamperOk = tamperWriteOk && tamperRc == kExitMismatch &&
+            tamperOut.str().empty() &&
+            tamperErr.str() == "配对码不匹配\n" && !outExists;
+        harness.check(
+            "pack --from-backup latest --verify 一致相同、改 userdict 退 3",
+            sameOk && tamperOk,
+            "newCode=" + newCode + " plainRc=" + std::to_string(plainRc) +
+                " verifyRc=" + std::to_string(verifyRc) +
+                " plainOut=" + plainOut.str() + " verifyOut=" +
+                verifyOut.str() +
+                " bytesSame=" + (plainBytes == verifyBytes ? "true" : "false") +
+                " tamperRc=" + std::to_string(tamperRc) +
+                " tamperOut=" + tamperOut.str() +
+                " tamperErr=" + tamperErr.str() +
+                " outExists=" + (outExists ? "true" : "false") + " errs=" +
+                plainErr.str() + verifyErr.str());
+    }
+
+    // 124. pack 错误分支：缺 weights.tsv、非法码、缺值、文件模式 --verify
+    {
+        const std::string root = work + "/pack-error-root";
+        const std::string outPath = work + "/pack-error-out.txt";
+        const std::string missingCode = "654321";
+        const std::string snapDir = root + "/learning/backups/" + missingCode;
+        const bool fixtureOk =
+            writeAll(snapDir + "/userdict.txt", "pek\t缺表\n") &&
+            writeAll(root + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "pek\t文件模式权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(root + "/userdict.txt", "peku\t文件模式词\n") &&
+            writeAll(root + "/learning/typos.tsv", "pekt\t文件模式错\n");
+        std::error_code removeEc;
+        std::filesystem::remove(outPath, removeEc);
+        std::ostringstream missingOut;
+        std::ostringstream missingErr;
+        const int missingRc = runPackCommand(
+            {outPath, "--from-backup", missingCode, "--data-dir", root},
+            missingOut, missingErr);
+        std::error_code outEc;
+        const bool missingOutExists =
+            std::filesystem::exists(outPath, outEc);
+        const bool missingOk = fixtureOk && missingRc == kExitFail &&
+            missingOut.str().empty() && !missingErr.str().empty() &&
+            !missingOutExists;
+
+        std::ostringstream badCodeOut;
+        std::ostringstream badCodeErr;
+        const int badCodeRc = runPackCommand(
+            {outPath, "--from-backup", "12345", "--data-dir", root},
+            badCodeOut, badCodeErr);
+        std::ostringstream missingValOut;
+        std::ostringstream missingValErr;
+        const int missingValRc =
+            runPackCommand({outPath, "--from-backup"}, missingValOut,
+                           missingValErr);
+        std::ostringstream fileVerifyOut;
+        std::ostringstream fileVerifyErr;
+        const int fileVerifyRc =
+            runPackCommand({outPath, "--verify", "--data-dir", root},
+                           fileVerifyOut, fileVerifyErr);
+        std::ostringstream fileJsonVerifyOut;
+        std::ostringstream fileJsonVerifyErr;
+        const int fileJsonVerifyRc = runPackCommand(
+            {outPath, "--json", "--verify", "--data-dir", root},
+            fileJsonVerifyOut, fileJsonVerifyErr);
+        const bool usageOk = badCodeRc == kExitUsage &&
+            badCodeOut.str().empty() && !badCodeErr.str().empty() &&
+            missingValRc == kExitUsage && missingValOut.str().empty() &&
+            !missingValErr.str().empty() &&
+            fileVerifyRc == kExitUsage && fileVerifyOut.str().empty() &&
+            !fileVerifyErr.str().empty() &&
+            fileJsonVerifyRc == kExitUsage &&
+            fileJsonVerifyOut.str().empty() &&
+            !fileJsonVerifyErr.str().empty();
+
+        const std::string fileOutPath = work + "/pack-file-mode-out.txt";
+        std::ostringstream fileOut;
+        std::ostringstream fileErr;
+        const int fileRc =
+            runPackCommand({fileOutPath, "--data-dir", root}, fileOut, fileErr);
+        const bool fileOk = fileRc == kExitOk && fileErr.str().empty() &&
+            fileOut.str().find("from_backup=") == std::string::npos &&
+            fileOut.str().find("entries=1") != std::string::npos &&
+            readAll(fileOutPath).rfind(std::string(kWeightsHeader) + "\n", 0) ==
+                0;
+        harness.check(
+            "pack 缺 weights.tsv/非法码/缺值/文件模式 --verify 错误分支",
+            missingOk && usageOk && fileOk,
+            "missingRc=" + std::to_string(missingRc) + " missingErr=" +
+                missingErr.str() +
+                " missingOutExists=" + (missingOutExists ? "true" : "false") +
+                " badCodeRc=" + std::to_string(badCodeRc) +
+                " missingValRc=" + std::to_string(missingValRc) +
+                " fileVerifyRc=" + std::to_string(fileVerifyRc) +
+                " fileJsonVerifyRc=" + std::to_string(fileJsonVerifyRc) +
+                " fileRc=" + std::to_string(fileRc) + " fileOut=" +
+                fileOut.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -8299,42 +8749,11 @@ int main(int argc, char **argv) {
         return runPullCommand(args, std::cout, std::cerr);
     }
     if (command == "pack") {
-        std::string file;
-        bool haveFile = false;
-        bool haveDataDir = false;
-        std::string dataDir;
-        bool json = false;
+        std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg.empty() || arg[0] == '-') {
-                usage(std::cerr);
-                return kExitUsage;
-            } else if (haveFile) {
-                usage(std::cerr);
-                return kExitUsage;
-            } else {
-                file = arg;
-                haveFile = true;
-            }
+            args.emplace_back(argv[i]);
         }
-        if (!haveFile) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        return runPack(file, dataDir, haveDataDir, json, std::cout,
-                       std::cerr);
+        return runPackCommand(args, std::cout, std::cerr);
     }
     if (command == "bundle") {
         std::vector<std::string> args;
