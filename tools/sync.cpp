@@ -50,7 +50,7 @@ void usage(std::ostream &out) {
     out << "用法: huixin-sync <子命令> [参数]\n"
            "  --version                  打版本号\n"
            "  --selftest                 在临时目录里跑内置自检\n"
-           "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
+           "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
            "  bundle <导出文件> [--json] [--data-dir <根>]\n"
@@ -298,7 +298,8 @@ bool isSixDigits(std::string_view text) {
     return true;
 }
 
-int runCode(const std::string &file, std::ostream &out, std::ostream &err) {
+int runCode(const std::string &file, bool json, std::ostream &out,
+            std::ostream &err) {
     std::string raw;
     std::string body;
     std::string reason;
@@ -314,8 +315,13 @@ int runCode(const std::string &file, std::ostream &out, std::ostream &err) {
             break;
     }
     const PackageDigest digest = digestOf(raw);
-    out << "code=" << digest.code << " sha256=" << digest.sha256
-        << " bytes=" << raw.size() << '\n';
+    if (json) {
+        out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
+            << digest.sha256 << "\",\"bytes\":" << raw.size() << "}\n";
+    } else {
+        out << "code=" << digest.code << " sha256=" << digest.sha256
+            << " bytes=" << raw.size() << '\n';
+    }
     return kExitOk;
 }
 
@@ -1573,8 +1579,8 @@ int selftest() {
     std::ostringstream firstErr;
     std::ostringstream secondOut;
     std::ostringstream secondErr;
-    const int codeRc1 = runCode(exportFile, firstOut, firstErr);
-    const int codeRc2 = runCode(exportFile, secondOut, secondErr);
+    const int codeRc1 = runCode(exportFile, false, firstOut, firstErr);
+    const int codeRc2 = runCode(exportFile, false, secondOut, secondErr);
     const std::string codeLine = firstOut.str();
     const bool codeShape = codeLine.rfind("code=", 0) == 0 &&
                            codeLine.size() > 11 &&
@@ -1635,7 +1641,7 @@ int selftest() {
         std::ostringstream codeErr;
         std::ostringstream pullOut;
         std::ostringstream pullErr;
-        const int codeRc = runCode(badFile, codeOut, codeErr);
+        const int codeRc = runCode(badFile, false, codeOut, codeErr);
         const int pullRc = runPull(badFile, pairingCode, dataRoot, true, false,
                                    false, pullOut, pullErr);
         const auto after = snapshotRoot(dataRoot);
@@ -1658,7 +1664,7 @@ int selftest() {
             runPack(packedFile, dataRoot, true, false, packOut, packErr);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        const int codeRc = runCode(packedFile, codeOut, codeErr);
+        const int codeRc = runCode(packedFile, false, codeOut, codeErr);
         const std::string packLine = packOut.str();
         const std::string codeLine = codeOut.str();
         std::string codeText = codeLine;
@@ -1724,7 +1730,7 @@ int selftest() {
         const int rc = runBundle(bundleFile, dataRoot, true, false, out, err);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        const int codeRc = runCode(bundleFile, codeOut, codeErr);
+        const int codeRc = runCode(bundleFile, false, codeOut, codeErr);
         const std::string bundleLine = out.str();
         std::string codeText = codeOut.str();
         if (!codeText.empty() && codeText.back() == '\n') {
@@ -1841,7 +1847,7 @@ int selftest() {
             runPack(diffPackFile, dataRoot, true, false, packOut, packErr);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        const int codeRc = runCode(diffPackFile, codeOut, codeErr);
+        const int codeRc = runCode(diffPackFile, false, codeOut, codeErr);
         const std::string packLine = packOut.str();
         std::string diffCode = "000000";
         if (packLine.size() > 5) {
@@ -1882,7 +1888,7 @@ int selftest() {
         const std::string diffPackFile = work + "/diff-pack.txt";
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        runCode(diffPackFile, codeOut, codeErr);
+        runCode(diffPackFile, false, codeOut, codeErr);
         const std::string codeLine = codeOut.str();
         const std::string rightCode =
             codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
@@ -1945,7 +1951,7 @@ int selftest() {
         const std::string diffRoot = work + "/diff-root";
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        runCode(diffPackFile, codeOut, codeErr);
+        runCode(diffPackFile, false, codeOut, codeErr);
         const std::string codeLine = codeOut.str();
         const std::string diffCode =
             codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
@@ -1995,7 +2001,7 @@ int selftest() {
         const std::string diffPackFile = work + "/diff-pack.txt";
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        runCode(diffPackFile, codeOut, codeErr);
+        runCode(diffPackFile, false, codeOut, codeErr);
         const std::string codeLine = codeOut.str();
         const std::string rightCode =
             codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
@@ -2085,7 +2091,7 @@ int selftest() {
         std::ostringstream fixtureCodeErr;
         const int fixtureCodeRc =
             pullBackupFixtureOk
-                ? runCode(pullBackupFile, fixtureCodeOut, fixtureCodeErr)
+                ? runCode(pullBackupFile, false, fixtureCodeOut, fixtureCodeErr)
                 : kExitFail;
         const std::string fixtureCodeLine = fixtureCodeOut.str();
         if (fixtureCodeLine.size() >= 11) {
@@ -2975,7 +2981,7 @@ int selftest() {
         const std::string diffJsonRoot = work + "/diff-json-root";
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        runCode(exportFile, codeOut, codeErr);
+        runCode(exportFile, false, codeOut, codeErr);
         const std::string codeLine = codeOut.str();
         const std::string diffJsonCode =
             codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
@@ -3002,7 +3008,7 @@ int selftest() {
         const std::string diffJsonRoot = work + "/diff-json-root";
         std::ostringstream codeOut;
         std::ostringstream codeErr;
-        runCode(exportFile, codeOut, codeErr);
+        runCode(exportFile, false, codeOut, codeErr);
         const std::string codeLine = codeOut.str();
         const std::string diffJsonCode =
             codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
@@ -3215,6 +3221,43 @@ int selftest() {
                           " err=" + err.str());
     }
 
+    // 55. code json 列出三项摘要
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runCode(exportFile, true, out, err);
+        const std::string raw = readAll(exportFile);
+        const PackageDigest d = digestOf(raw);
+        const std::string expected =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) + "}\n";
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneTrailingNewline =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "code json 列出三项摘要",
+            rc == kExitOk && err.str().empty() && text == expected &&
+                oneTrailingNewline &&
+                raw.rfind(std::string(kWeightsHeader) + "\n", 0) == 0,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " raw.size=" + std::to_string(raw.size()));
+    }
+
+    // 56. code json 坏头行零字节
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runCode(badFile, true, out, err);
+        harness.check("code json 坏头行零字节",
+                      rc == kExitUsage && out.str().empty() &&
+                          !err.str().empty(),
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3243,11 +3286,29 @@ int main(int argc, char **argv) {
         return selftest();
     }
     if (command == "code") {
-        if (argc != 3 || argv[2][0] == '-' || argv[2][0] == '\0') {
+        std::string file;
+        bool haveFile = false;
+        bool json = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+            } else if (arg.empty() || arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveFile) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                file = arg;
+                haveFile = true;
+            }
+        }
+        if (!haveFile) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runCode(argv[2], std::cout, std::cerr);
+        return runCode(file, json, std::cout, std::cerr);
     }
     if (command == "pull") {
         std::string file;
