@@ -72,7 +72,7 @@ void usage(std::ostream &out) {
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--data-dir <根>]\n"
-           "                             只读汇总权重条数、抑制条数与快照数（不写盘）；--json 输出单行 JSON\n"
+           "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -2882,31 +2882,76 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
     return kExitOk;
 }
 
-/// 只读汇总权重条数、抑制条数与快照；不建目录、不写盘。
+/// 只读汇总权重、抑制、用户词库、敲错表条数与快照；校验最新快照配对码。不建目录、不写盘。
 int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
               std::ostream &out, std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
     }
+    std::string userdictRaw;
+    std::string typosRaw;
+    std::string reason;
+    if (!readOptionalFile(
+            (std::filesystem::path(root) / "userdict.txt").string(),
+            userdictRaw, reason) ||
+        !readOptionalFile(
+            (std::filesystem::path(root) / "learning" / "typos.tsv").string(),
+            typosRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
     LocalWeightTable entries;
     LocalWeightTable suppressions;
     loadLocalWeightTables(root, entries, suppressions);
+    std::size_t userdictCount = 0;
+    std::size_t typosCount = 0;
+    filterSectionLines(userdictRaw, userdictCount);
+    filterSectionLines(typosRaw, typosCount);
     const std::filesystem::path backupsDir =
         std::filesystem::path(root) / "learning" / "backups";
     const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
     const std::string latest =
         snapshots.empty() ? std::string("-") : snapshots.front().code;
+    bool latestOk = false;
+    if (!snapshots.empty()) {
+        const std::filesystem::path backupDir = backupsDir / latest;
+        const std::filesystem::path tables[] = {
+            backupDir / "weights.tsv",
+            backupDir / "userdict.txt",
+            backupDir / "typos.tsv",
+        };
+        std::string material;
+        std::size_t files = 0;
+        for (const auto &table : tables) {
+            std::error_code existsEc;
+            const bool exists = std::filesystem::exists(table, existsEc);
+            if (existsEc || !exists) {
+                continue;
+            }
+            material += readAll(table.string());
+            ++files;
+        }
+        if (files > 0) {
+            latestOk = digestOf(material).code == latest;
+        }
+    }
     if (json) {
         out << "{\"weights\":" << entries.size()
             << ",\"suppressions\":" << suppressions.size()
-            << ",\"backups\":" << snapshots.size() << ",\"latest\":\""
-            << latest << "\"}\n";
+            << ",\"userdict\":" << userdictCount
+            << ",\"typos\":" << typosCount
+            << ",\"backups\":" << snapshots.size()
+            << ",\"latest\":\"" << latest << "\",\"latest_ok\":"
+            << (latestOk ? "true" : "false") << "}\n";
     } else {
         out << "weights=" << entries.size() << '\n';
         out << "suppressions=" << suppressions.size() << '\n';
+        out << "userdict=" << userdictCount << '\n';
+        out << "typos=" << typosCount << '\n';
         out << "backups=" << snapshots.size() << '\n';
         out << "latest=" << latest << '\n';
+        out << "latest_ok=" << (latestOk ? 1 : 0) << '\n';
     }
     return kExitOk;
 }
@@ -3994,7 +4039,8 @@ int selftest() {
         const bool learningExists =
             std::filesystem::exists(statusEmptyRoot + "/learning", checkEc);
         const std::string expectedOut =
-            "weights=0\nsuppressions=0\nbackups=0\nlatest=-\n";
+            "weights=0\nsuppressions=0\nuserdict=0\ntypos=0\nbackups=0\n"
+            "latest=-\nlatest_ok=0\n";
         harness.check(
             "status 空根计数为零",
             rc == kExitOk && err.str().empty() && out.str() == expectedOut &&
@@ -4045,7 +4091,8 @@ int selftest() {
         const int rc = runStatus(statusRoot, true, false, out, err);
         const auto after = snapshotRoot(statusRoot);
         const std::string expectedOut =
-            "weights=2\nsuppressions=1\nbackups=3\nlatest=222222\n";
+            "weights=2\nsuppressions=1\nuserdict=0\ntypos=0\nbackups=3\n"
+            "latest=222222\nlatest_ok=0\n";
         harness.check(
             "status 权重与快照计数",
             fixtureOk && rc == kExitOk && err.str().empty() &&
@@ -4079,8 +4126,8 @@ int selftest() {
         const bool learningExists = std::filesystem::exists(
             statusJsonEmptyRoot + "/learning", checkEc);
         const std::string expectedOut =
-            "{\"weights\":0,\"suppressions\":0,\"backups\":0,"
-            "\"latest\":\"-\"}\n";
+            "{\"weights\":0,\"suppressions\":0,\"userdict\":0,\"typos\":0,"
+            "\"backups\":0,\"latest\":\"-\",\"latest_ok\":false}\n";
         harness.check(
             "status --json 空根计数为零",
             rc == kExitOk && err.str().empty() && out.str() == expectedOut &&
@@ -4111,8 +4158,8 @@ int selftest() {
         const int rc = runStatus(statusJsonRoot, true, true, out, err);
         const auto after = snapshotRoot(statusJsonRoot);
         const std::string expectedOut =
-            "{\"weights\":1,\"suppressions\":1,\"backups\":1,"
-            "\"latest\":\"444444\"}\n";
+            "{\"weights\":1,\"suppressions\":1,\"userdict\":0,\"typos\":0,"
+            "\"backups\":1,\"latest\":\"444444\",\"latest_ok\":false}\n";
         harness.check(
             "status --json 权重与快照计数",
             fixtureOk && rc == kExitOk && err.str().empty() &&
@@ -9003,6 +9050,191 @@ int selftest() {
                     oldJsonOut.str() + " expectedJson=" + jfOldJson +
                     " textRc=" + std::to_string(oldTextRc) + " text=" +
                     oldTextOut.str() + " expectedText=" + jfListText);
+        }
+    }
+
+    // 129-132. status 新字段、latest_ok 与缺表计 0
+    {
+        const std::string root = work + "/status-new-fields-root";
+        const std::string weightsBody =
+            std::string(kWeightsHeader) + "\n" +
+            "nihao\t你好\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "shijie\t世界\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "nihao\t你号\t0.0500\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tsuppress\t0\n";
+        const std::string userdict =
+            "# 注释\n\n会心\thuixin\n世界\tshijie\n";
+        const std::string typos = "huixn\t会心\n";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" +
+            "kuaizhao\t快照\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "# 注释\n快照词\tkuaizhao\n";
+        const std::string snapTypos = "\nsnap\t快照\n";
+        const std::string newCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string oldCode = digestOf("old snapshot\n").code;
+        const std::string backups = root + "/learning/backups";
+        const std::string newDir = backups + "/" + newCode;
+        bool fixtureOk = newCode != oldCode &&
+            writeAll(root + "/learning/weights.tsv", weightsBody) &&
+            writeAll(root + "/userdict.txt", userdict) &&
+            writeAll(root + "/learning/typos.tsv", typos) &&
+            writeAll(newDir + "/weights.tsv", snapWeights) &&
+            writeAll(newDir + "/userdict.txt", snapUserdict) &&
+            writeAll(newDir + "/typos.tsv", snapTypos) &&
+            writeAll(backups + "/" + oldCode + "/weights.tsv", "# old\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backups + "/" + oldCode, base,
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(newDir, base + std::chrono::hours(1),
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+
+        // 129. status 文本新字段与 latest_ok
+        {
+            const auto before = snapshotRoot(root);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runStatus(root, true, false, out, err);
+            const auto after = snapshotRoot(root);
+            const std::string expectedOut =
+                "weights=2\nsuppressions=1\nuserdict=2\ntypos=1\n"
+                "backups=2\nlatest=" + newCode + "\nlatest_ok=1\n";
+            harness.check(
+                "status 文本新字段与 latest_ok 校验",
+                fixtureOk && rc == kExitOk && err.str().empty() &&
+                    out.str() == expectedOut && before == after,
+                "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                    err.str() + " fixtureOk=" +
+                    (fixtureOk ? "true" : "false") +
+                    " same=" + (before == after ? "true" : "false"));
+        }
+
+        // 130. status --json 新字段键顺序与布尔字面量
+        {
+            const auto before = snapshotRoot(root);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runStatus(root, true, true, out, err);
+            const auto after = snapshotRoot(root);
+            const std::string expectedOut =
+                "{\"weights\":2,\"suppressions\":1,\"userdict\":2,"
+                "\"typos\":1,\"backups\":2,\"latest\":\"" + newCode +
+                "\",\"latest_ok\":true}\n";
+            harness.check(
+                "status --json 新字段键顺序与布尔字面量",
+                fixtureOk && rc == kExitOk && err.str().empty() &&
+                    out.str() == expectedOut && before == after,
+                "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                    err.str() + " fixtureOk=" +
+                    (fixtureOk ? "true" : "false") +
+                    " same=" + (before == after ? "true" : "false"));
+        }
+
+        // 131. status 篡改快照与无表快照 latest_ok 为 0
+        {
+            std::string tamperedTypos = snapTypos;
+            if (!tamperedTypos.empty()) {
+                tamperedTypos[0] = tamperedTypos[0] == '\n' ? '!' : '\n';
+            }
+            const bool tampered =
+                writeAll(newDir + "/typos.tsv", tamperedTypos);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runStatus(root, true, false, out, err);
+            const std::string expectedText =
+                "weights=2\nsuppressions=1\nuserdict=2\ntypos=1\n"
+                "backups=2\nlatest=" + newCode + "\nlatest_ok=0\n";
+            std::ostringstream jsonOut;
+            std::ostringstream jsonErr;
+            const int jsonRc = runStatus(root, true, true, jsonOut, jsonErr);
+            const std::string expectedJson =
+                "{\"weights\":2,\"suppressions\":1,\"userdict\":2,"
+                "\"typos\":1,\"backups\":2,\"latest\":\"" + newCode +
+                "\",\"latest_ok\":false}\n";
+            const std::string noTableRoot = work + "/status-notable-root";
+            const std::string noTableCode = "654321";
+            std::error_code mkEc;
+            std::filesystem::create_directories(
+                noTableRoot + "/learning/backups/" + noTableCode, mkEc);
+            std::ostringstream noTableOut;
+            std::ostringstream noTableErr;
+            const int noTableRc =
+                runStatus(noTableRoot, true, false, noTableOut, noTableErr);
+            const std::string expectedNoTable =
+                "weights=0\nsuppressions=0\nuserdict=0\ntypos=0\n"
+                "backups=1\nlatest=" + noTableCode + "\nlatest_ok=0\n";
+            std::ostringstream noTableJsonOut;
+            std::ostringstream noTableJsonErr;
+            const int noTableJsonRc = runStatus(
+                noTableRoot, true, true, noTableJsonOut, noTableJsonErr);
+            const std::string expectedNoTableJson =
+                "{\"weights\":0,\"suppressions\":0,\"userdict\":0,"
+                "\"typos\":0,\"backups\":1,\"latest\":\"" + noTableCode +
+                "\",\"latest_ok\":false}\n";
+            harness.check(
+                "status 篡改快照与无表快照 latest_ok 为 0",
+                fixtureOk && tampered && rc == kExitOk && err.str().empty() &&
+                    out.str() == expectedText && jsonRc == kExitOk &&
+                    jsonErr.str().empty() &&
+                    jsonOut.str() == expectedJson && !mkEc &&
+                    noTableRc == kExitOk && noTableErr.str().empty() &&
+                    noTableOut.str() == expectedNoTable &&
+                    noTableJsonRc == kExitOk &&
+                    noTableJsonErr.str().empty() &&
+                    noTableJsonOut.str() == expectedNoTableJson,
+                "rc=" + std::to_string(rc) + " out=" + out.str() +
+                    " jsonRc=" + std::to_string(jsonRc) + " jsonOut=" +
+                    jsonOut.str() + " noTableRc=" +
+                    std::to_string(noTableRc) + " noTableOut=" +
+                    noTableOut.str() + " noTableJsonOut=" +
+                    noTableJsonOut.str());
+        }
+
+        // 132. status 缺表计 0
+        {
+            const std::string zeroRoot = work + "/status-missing-tables-root";
+            const bool wrote =
+                writeAll(zeroRoot + "/learning/weights.tsv", weightsBody);
+            const auto before = snapshotRoot(zeroRoot);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runStatus(zeroRoot, true, false, out, err);
+            const auto after = snapshotRoot(zeroRoot);
+            const std::string expectedText =
+                "weights=2\nsuppressions=1\nuserdict=0\ntypos=0\n"
+                "backups=0\nlatest=-\nlatest_ok=0\n";
+            std::ostringstream jsonOut;
+            std::ostringstream jsonErr;
+            const int jsonRc = runStatus(zeroRoot, true, true, jsonOut, jsonErr);
+            const auto afterJson = snapshotRoot(zeroRoot);
+            const std::string expectedJson =
+                "{\"weights\":2,\"suppressions\":1,\"userdict\":0,"
+                "\"typos\":0,\"backups\":0,\"latest\":\"-\","
+                "\"latest_ok\":false}\n";
+            harness.check(
+                "status 缺表计零且不建目录",
+                wrote && rc == kExitOk && err.str().empty() &&
+                    out.str() == expectedText && jsonRc == kExitOk &&
+                    jsonErr.str().empty() && jsonOut.str() == expectedJson &&
+                    before == after && before == afterJson,
+                "rc=" + std::to_string(rc) + " out=" + out.str() +
+                    " jsonRc=" + std::to_string(jsonRc) + " jsonOut=" +
+                    jsonOut.str() + " wrote=" +
+                    (wrote ? "true" : "false") +
+                    " same=" + (before == after ? "true" : "false"));
         }
     }
 
