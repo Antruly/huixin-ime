@@ -64,8 +64,8 @@ void usage(std::ostream &out) {
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）\n"
            "  backup [--json] [--dry-run] [--keep <N>] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--keep 打完快照后只留最近 N 份（含新快照）；--json 输出单行 JSON\n"
-           "  backups [--json] [--data-dir <根>]\n"
-           "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
+           "  backups [--detail] [--json] [--data-dir <根>]\n"
+           "                             列出 learning/backups/ 下的快照配对码（字典序）；--detail 逐份列出快照内 weights.tsv / userdict.txt / typos.tsv 的存在份数与总字节；--json 输出单行 JSON\n"
            "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--keep <N>] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--keep 仅与 --backup 同用：还原前打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
            "  verify [<配对码> | --latest | --all] [--json] [--data-dir <根>]\n"
@@ -2564,9 +2564,37 @@ int pruneBackups(const std::filesystem::path &backupsDir, int keep,
     return kExitOk;
 }
 
+struct SnapshotStats {
+    int files = 0;
+    std::uintmax_t bytes = 0;
+};
+
+/// 统计一份快照里三份学习表的存在份数与总字节。
+SnapshotStats measureSnapshotStats(const std::filesystem::path &dir) {
+    static const char *const kTables[] = {"weights.tsv", "userdict.txt",
+                                          "typos.tsv"};
+    SnapshotStats stats;
+    for (const char *name : kTables) {
+        const std::filesystem::path tablePath = dir / name;
+        std::error_code typeEc;
+        if (!std::filesystem::is_regular_file(tablePath, typeEc) || typeEc) {
+            continue;
+        }
+        std::error_code sizeEc;
+        const std::uintmax_t size =
+            std::filesystem::file_size(tablePath, sizeEc);
+        if (sizeEc) {
+            continue;
+        }
+        ++stats.files;
+        stats.bytes += size;
+    }
+    return stats;
+}
+
 /// 列出 learning/backups/ 下名字恰为 6 位数字的快照目录。
 int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
-               std::ostream &out, std::ostream &err) {
+               std::ostream &out, std::ostream &err, bool detail = false) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -2591,7 +2619,21 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
             }
             out << '"' << codes[i] << '"';
         }
-        out << "]}\n";
+        out << "]";
+        if (detail) {
+            out << ",\"items\":[";
+            for (size_t i = 0; i < codes.size(); ++i) {
+                if (i > 0) {
+                    out << ',';
+                }
+                const SnapshotStats stats =
+                    measureSnapshotStats(backupsDir / codes[i]);
+                out << "{\"code\":\"" << codes[i] << "\",\"files\":"
+                    << stats.files << ",\"bytes\":" << stats.bytes << '}';
+            }
+            out << "]";
+        }
+        out << "}\n";
         return kExitOk;
     }
     if (snapshots.empty()) {
@@ -2604,9 +2646,46 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
     }
     std::sort(codes.begin(), codes.end());
     for (const auto &code : codes) {
-        out << code << '\n';
+        if (detail) {
+            const SnapshotStats stats = measureSnapshotStats(backupsDir / code);
+            out << code << " files=" << stats.files << " bytes=" << stats.bytes
+                << '\n';
+        } else {
+            out << code << '\n';
+        }
     }
     return kExitOk;
+}
+
+/// 解析 backups 子命令参数。
+int runBackupsCommand(const std::vector<std::string> &args,
+                      std::ostream &out, std::ostream &err) {
+    bool haveDataDir = false;
+    bool json = false;
+    bool detail = false;
+    std::string dataDir;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--detail") {
+            detail = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else {
+            usage(err);
+            return kExitUsage;
+        }
+    }
+    return runBackups(dataDir, haveDataDir, json, out, err, detail);
 }
 
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
@@ -11087,6 +11166,166 @@ int selftest() {
                 " jsonOk=" + (jsonOk ? "true" : "false"));
     }
 
+    // 153. backups --detail 文本统计三表份数与字节
+    {
+        const std::string root = work + "/backups-detail-text-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string w1 = "w-one\n";
+        const std::string w2 = "w-two\n";
+        const std::string u2 = "u-two\n";
+        const std::string t2 = "t-two\n";
+        bool fixtureOk =
+            writeAll(backupsDir + "/800001/weights.tsv", w1) &&
+            writeAll(backupsDir + "/800001/notes.txt", "notes\n") &&
+            writeAll(backupsDir + "/800002/weights.tsv", w2) &&
+            writeAll(backupsDir + "/800002/userdict.txt", u2) &&
+            writeAll(backupsDir + "/800002/typos.tsv", t2) &&
+            writeAll(backupsDir + "/abcde1/weights.tsv", "bad\n");
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/800002", base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/800001", base + std::chrono::hours(3), timeEc);
+        const bool timeOk = !timeEc;
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackups(root, true, false, out, err, true);
+        const std::string expected =
+            "800001 files=1 bytes=" + std::to_string(w1.size()) + "\n" +
+            "800002 files=3 bytes=" +
+            std::to_string(w2.size() + u2.size() + t2.size()) + "\n";
+        harness.check(
+            "backups --detail 文本统计三表份数与字节",
+            fixtureOk && timeOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expected,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " expected=" + expected + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " timeOk=" +
+                (timeOk ? "true" : "false"));
+    }
+
+    // 154. backups --json --detail 追加 items 且不带 detail 格式不变
+    {
+        const std::string root = work + "/backups-detail-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string w1 = "j-one\n";
+        const std::string w2 = "j-two\n";
+        const std::string u2 = "ju-two\n";
+        const std::string t2 = "jt-two\n";
+        bool fixtureOk =
+            writeAll(backupsDir + "/800001/weights.tsv", w1) &&
+            writeAll(backupsDir + "/800001/notes.txt", "notes\n") &&
+            writeAll(backupsDir + "/800002/weights.tsv", w2) &&
+            writeAll(backupsDir + "/800002/userdict.txt", u2) &&
+            writeAll(backupsDir + "/800002/typos.tsv", t2) &&
+            writeAll(backupsDir + "/abcde1/weights.tsv", "bad\n");
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/800002", base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/800001", base + std::chrono::hours(3), timeEc);
+        const bool timeOk = !timeEc;
+        std::ostringstream detailOut;
+        std::ostringstream detailErr;
+        const int detailRc =
+            runBackups(root, true, true, detailOut, detailErr, true);
+        const std::string expectedDetail =
+            "{\"backups\":2,\"latest\":\"800001\",\"codes\":"
+            "[\"800001\",\"800002\"],\"items\":[{\"code\":\"800001\","
+            "\"files\":1,\"bytes\":" +
+            std::to_string(w1.size()) +
+            "},{\"code\":\"800002\",\"files\":3,\"bytes\":" +
+            std::to_string(w2.size() + u2.size() + t2.size()) + "}]}\n";
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc =
+            runBackups(root, true, true, plainOut, plainErr, false);
+        const std::string expectedPlain =
+            "{\"backups\":2,\"latest\":\"800001\",\"codes\":"
+            "[\"800001\",\"800002\"]}\n";
+        const std::string plain = plainOut.str();
+        const bool plainClean = plain.find("files") == std::string::npos &&
+            plain.find("bytes") == std::string::npos &&
+            plain.find("items") == std::string::npos;
+        harness.check(
+            "backups --json --detail 追加 items 且不带 detail 格式不变",
+            fixtureOk && timeOk && detailRc == kExitOk &&
+                detailErr.str().empty() &&
+                detailOut.str() == expectedDetail &&
+                plainRc == kExitOk && plainErr.str().empty() &&
+                plain == expectedPlain && plainClean,
+            "detailRc=" + std::to_string(detailRc) +
+                " detailOut=" + detailOut.str() + " detailErr=" +
+                detailErr.str() + " plainRc=" + std::to_string(plainRc) +
+                " plain=" + plain + " plainErr=" + plainErr.str() +
+                " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " timeOk=" + (timeOk ? "true" : "false") +
+                " plainClean=" + (plainClean ? "true" : "false"));
+    }
+
+    // 155. backups --detail 空根零行，JSON 追加空 items
+    {
+        const std::string emptyRoot = work + "/backups-detail-empty-root";
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc =
+            runBackups(emptyRoot, true, false, textOut, textErr, true);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc =
+            runBackups(emptyRoot, true, true, jsonOut, jsonErr, true);
+        harness.check(
+            "backups --detail 空根零行与 JSON 空 items",
+            textRc == kExitOk && textOut.str().empty() &&
+                textErr.str().empty() && jsonRc == kExitOk &&
+                jsonErr.str().empty() &&
+                jsonOut.str() ==
+                    "{\"backups\":0,\"latest\":\"-\",\"codes\":[],"
+                    "\"items\":[]}\n",
+            "textRc=" + std::to_string(textRc) + " textOut=" +
+                textOut.str() + " textErr=" + textErr.str() +
+                " jsonRc=" + std::to_string(jsonRc) + " jsonOut=" +
+                jsonOut.str() + " jsonErr=" + jsonErr.str());
+    }
+
+    // 156. backups 参数面：--detail=1 退 2 零字节，重复 --detail 幂等
+    {
+        const std::string root = work + "/backups-detail-args-root";
+        const bool fixtureOk =
+            writeAll(root + "/learning/backups/800001/weights.tsv", "arg\n");
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badRc =
+            runBackupsCommand({"--detail=1"}, badOut, badErr);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc = runBackupsCommand(
+            {"--detail", "--detail", "--json", "--data-dir=" + root}, okOut,
+            okErr);
+        const std::string okText = okOut.str();
+        const bool okJson =
+            okRc == kExitOk && okErr.str().empty() &&
+            okText.find("\"items\":[") != std::string::npos &&
+            okText.find("\"code\":\"800001\"") != std::string::npos;
+        harness.check(
+            "backups 参数面 --detail=1 退 2 且重复 --detail 幂等",
+            fixtureOk && badRc == kExitUsage && badOut.str().empty() &&
+                !badErr.str().empty() && okJson,
+            "badRc=" + std::to_string(badRc) + " badOut=" + badOut.str() +
+                " badErr=" + badErr.str() + " okRc=" +
+                std::to_string(okRc) + " okOut=" + okText + " okErr=" +
+                okErr.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -11250,29 +11489,12 @@ int main(int argc, char **argv) {
                          std::cout, std::cerr);
     }
     if (command == "backups") {
-        bool haveDataDir = false;
-        bool json = false;
-        std::string dataDir;
+        std::vector<std::string> args;
+        args.reserve(static_cast<std::size_t>(argc - 2));
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--json") {
-                json = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else {
-                usage(std::cerr);
-                return kExitUsage;
-            }
+            args.emplace_back(argv[i]);
         }
-        return runBackups(dataDir, haveDataDir, json, std::cout, std::cerr);
+        return runBackupsCommand(args, std::cout, std::cerr);
     }
     if (command == "restore") {
         std::string code;
