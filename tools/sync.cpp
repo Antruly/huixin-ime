@@ -55,10 +55,10 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
            "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--json 输出单行 JSON\n"
-           "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup]\n"
-           "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、不校验快照码；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
-           "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup]\n"
-           "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、不校验快照码；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
+           "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
+           "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
+           "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
+           "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
            "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backup [--json] [--dry-run] [--data-dir <根>]\n"
@@ -438,6 +438,38 @@ int backupCurrentTables(const std::string &root, bool backup,
     return backupLearningTables(root, backupCode, err);
 }
 
+/// 快照模式 --verify：按快照内三份表原始字节重算配对码。
+int verifyBackupTables(const std::filesystem::path &backupPath,
+                       const std::string &code, std::ostream &err) {
+    const std::filesystem::path tables[] = {
+        backupPath / "weights.tsv",
+        backupPath / "userdict.txt",
+        backupPath / "typos.tsv",
+    };
+    std::string material;
+    std::size_t files = 0;
+    for (const auto &table : tables) {
+        std::error_code existsEc;
+        const bool exists = std::filesystem::exists(table, existsEc);
+        if (existsEc) {
+            err << "校验失败: " << table.string() << '\n';
+            return kExitFail;
+        }
+        if (exists) {
+            material += readAll(table.string());
+            ++files;
+        }
+    }
+    if (files == 0) {
+        return kExitOk;
+    }
+    if (digestOf(material).code != code) {
+        err << "配对码不匹配\n";
+        return kExitMismatch;
+    }
+    return kExitOk;
+}
+
 int runPull(const std::string &file, const std::string &code,
             const std::string &dataDir, bool hasDataDir, bool backup,
             bool json, std::ostream &out, std::ostream &err) {
@@ -748,7 +780,8 @@ std::vector<SnapshotEntry> collectSnapshots(
 /// 从快照的 weights.tsv 读权重并合并进当前数据根，不写快照目录。
 int runPullFromBackup(const std::string &backupCode,
                       const std::string &dataDir, bool hasDataDir, bool backup,
-                      bool json, std::ostream &out, std::ostream &err) {
+                      bool verify, bool json, std::ostream &out,
+                      std::ostream &err) {
     if (backupCode != "latest" && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -792,6 +825,12 @@ int runPullFromBackup(const std::string &backupCode,
         err << reason << '\n';
         return kExitFail;
     }
+    if (verify) {
+        const int verifyRc = verifyBackupTables(backupPath, code, err);
+        if (verifyRc != kExitOk) {
+            return verifyRc;
+        }
+    }
     std::string newBackupCode;
     if (backupCurrentTables(root, backup, code, newBackupCode, err) !=
         kExitOk) {
@@ -830,6 +869,7 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
     bool haveDataDir = false;
     std::string dataDir;
     bool backup = false;
+    bool verify = false;
     bool json = false;
     bool haveFromBackup = false;
     std::string fromBackup;
@@ -867,6 +907,8 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
             haveDataDir = true;
         } else if (arg == "--backup") {
             backup = true;
+        } else if (arg == "--verify") {
+            verify = true;
         } else if (arg == "--json") {
             json = true;
         } else if (arg.empty() || arg[0] == '-') {
@@ -889,8 +931,12 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
             usage(err);
             return kExitUsage;
         }
-        return runPullFromBackup(fromBackup, dataDir, haveDataDir, backup, json,
-                                 out, err);
+        return runPullFromBackup(fromBackup, dataDir, haveDataDir, backup,
+                                 verify, json, out, err);
+    }
+    if (verify) {
+        usage(err);
+        return kExitUsage;
     }
     if (!haveFile || !haveCode || !isSixDigits(code)) {
         usage(err);
@@ -1250,8 +1296,8 @@ int runUnbundle(const std::string &file, const std::string &code,
 /// 从 learning/backups/<码>/ 或最新快照整份导入三份表，不写快照目录。
 int runUnbundleFromBackup(const std::string &backupCode,
                           const std::string &dataDir, bool hasDataDir,
-                          bool backup, bool json, std::ostream &out,
-                          std::ostream &err) {
+                          bool backup, bool verify, bool json,
+                          std::ostream &out, std::ostream &err) {
     if (backupCode != "latest" && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -1311,6 +1357,12 @@ int runUnbundleFromBackup(const std::string &backupCode,
         !readOptionalFile(typosPath.string(), typosRaw, reason)) {
         err << reason << '\n';
         return kExitFail;
+    }
+    if (verify) {
+        const int verifyRc = verifyBackupTables(backupPath, code, err);
+        if (verifyRc != kExitOk) {
+            return verifyRc;
+        }
     }
     std::string newBackupCode;
     if (backupCurrentTables(root, backup, code, newBackupCode, err) !=
@@ -1374,6 +1426,7 @@ int runUnbundleCommand(const std::vector<std::string> &args,
     bool haveDataDir = false;
     std::string dataDir;
     bool backup = false;
+    bool verify = false;
     bool json = false;
     bool haveFromBackup = false;
     std::string fromBackup;
@@ -1411,6 +1464,8 @@ int runUnbundleCommand(const std::vector<std::string> &args,
             haveDataDir = true;
         } else if (arg == "--backup") {
             backup = true;
+        } else if (arg == "--verify") {
+            verify = true;
         } else if (arg == "--json") {
             json = true;
         } else if (arg.empty() || arg[0] == '-') {
@@ -1434,7 +1489,11 @@ int runUnbundleCommand(const std::vector<std::string> &args,
             return kExitUsage;
         }
         return runUnbundleFromBackup(fromBackup, dataDir, haveDataDir, backup,
-                                     json, out, err);
+                                     verify, json, out, err);
+    }
+    if (verify) {
+        usage(err);
+        return kExitUsage;
     }
     if (!haveFile || !haveCode || !isSixDigits(code)) {
         usage(err);
@@ -7691,6 +7750,232 @@ int selftest() {
                 pullOut.str() + " pullErr=" + pullErr.str() + " unbundleRc=" +
                 std::to_string(unbundleRc) + " unbundleOut=" +
                 unbundleOut.str() + " unbundleErr=" + unbundleErr.str());
+    }
+
+    // 113. pull --from-backup --verify 一致快照输出与不带 --verify 相同
+    {
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pvsw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "pvsu\t快照词\n";
+        const std::string snapTypos = "pvst\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string rootPlain = work + "/pull-verify-same-plain-root";
+        const std::string rootVerify = work + "/pull-verify-same-verify-root";
+        const std::string rootJsonPlain =
+            work + "/pull-verify-same-json-plain-root";
+        const std::string rootJsonVerify =
+            work + "/pull-verify-same-json-verify-root";
+        bool fixtureOk = true;
+        for (const std::string &root :
+             {rootPlain, rootVerify, rootJsonPlain, rootJsonVerify}) {
+            fixtureOk = fixtureOk &&
+                writeAll(root + "/learning/backups/" + code + "/weights.tsv",
+                         snapWeights) &&
+                writeAll(root + "/learning/backups/" + code + "/userdict.txt",
+                         snapUserdict) &&
+                writeAll(root + "/learning/backups/" + code + "/typos.tsv",
+                         snapTypos);
+        }
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runPullCommand(
+            {"--from-backup", code, "--data-dir", rootPlain}, plainOut,
+            plainErr);
+        std::ostringstream verifyOut;
+        std::ostringstream verifyErr;
+        const int verifyRc = runPullCommand(
+            {"--from-backup", code, "--verify", "--data-dir", rootVerify},
+            verifyOut, verifyErr);
+        std::ostringstream jsonPlainOut;
+        std::ostringstream jsonPlainErr;
+        const int jsonPlainRc = runPullCommand(
+            {"--from-backup", code, "--json", "--data-dir", rootJsonPlain},
+            jsonPlainOut, jsonPlainErr);
+        std::ostringstream jsonVerifyOut;
+        std::ostringstream jsonVerifyErr;
+        const int jsonVerifyRc = runPullCommand(
+            {"--from-backup", code, "--verify", "--json", "--data-dir",
+             rootJsonVerify},
+            jsonVerifyOut, jsonVerifyErr);
+        const bool textOk = plainRc == kExitOk && verifyRc == kExitOk &&
+            plainErr.str().empty() && verifyErr.str().empty() &&
+            plainOut.str() == verifyOut.str();
+        const bool jsonOk =
+            jsonPlainRc == kExitOk && jsonVerifyRc == kExitOk &&
+            jsonPlainErr.str().empty() && jsonVerifyErr.str().empty() &&
+            jsonPlainOut.str() == jsonVerifyOut.str();
+        harness.check(
+            "pull --from-backup --verify 一致快照与不带 --verify 输出相同",
+            fixtureOk && textOk && jsonOk,
+            "code=" + code + " plainRc=" + std::to_string(plainRc) +
+                " verifyRc=" + std::to_string(verifyRc) + " plainOut=" +
+                plainOut.str() + " verifyOut=" + verifyOut.str() +
+                " jsonPlainRc=" + std::to_string(jsonPlainRc) +
+                " jsonVerifyRc=" + std::to_string(jsonVerifyRc) +
+                " jsonPlainOut=" + jsonPlainOut.str() + " jsonVerifyOut=" +
+                jsonVerifyOut.str() + " errs=" + plainErr.str() +
+                verifyErr.str() + jsonPlainErr.str() + jsonVerifyErr.str());
+    }
+
+    // 114. pull --from-backup --verify --backup 快照被改时退 3 且不写盘
+    {
+        const std::string root = work + "/pull-verify-mismatch-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pvmw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "pvmu\t快照词\n";
+        const std::string snapTypos = "pvmt\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pvml\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir =
+            root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "pvmu0\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "pvmt0\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos) &&
+            writeAll(snapDir + "/weights.tsv", snapWeights + "x\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPullCommand(
+            {"--from-backup", code, "--verify", "--backup", "--data-dir",
+             root},
+            out, err);
+        const auto after = snapshotRoot(root);
+        const bool ok = fixtureOk && rc == kExitMismatch &&
+            out.str().empty() && err.str() == "配对码不匹配\n" &&
+            before == after;
+        harness.check(
+            "pull --from-backup --verify 快照被改时退 3 且不写盘",
+            ok,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " err=" + err.str() +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 115. unbundle --from-backup latest --verify 快照被改时退 3 且不写盘
+    {
+        const std::string root = work + "/unbundle-verify-mismatch-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "uvmw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "uvmu\t快照词\n";
+        const std::string snapTypos = "uvmt\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "uvml\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir =
+            root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "uvmu0\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "uvmt0\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict + "x\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundleCommand(
+            {"--from-backup", "latest", "--verify", "--json", "--data-dir",
+             root},
+            out, err);
+        const auto after = snapshotRoot(root);
+        const bool ok = fixtureOk && rc == kExitMismatch &&
+            out.str().empty() && err.str() == "配对码不匹配\n" &&
+            before == after;
+        harness.check(
+            "unbundle --from-backup latest --verify 快照被改时退 3 且不写盘",
+            ok,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " err=" + err.str() +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 116. unbundle --from-backup --verify --backup --json 与文件模式拒收
+    {
+        const std::string root = work + "/unbundle-verify-same-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "uvsw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "uvsu\t快照词\n";
+        const std::string snapTypos = "uvst\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "uvlw\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string liveUserdict = "uvlu\t现行词\n";
+        const std::string liveTypos = "uvlt\t现行错\n";
+        const std::string newCode =
+            digestOf(liveWeights + liveUserdict + liveTypos).code;
+        const std::string snapDir =
+            root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", liveUserdict) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos) &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundleCommand(
+            {"--from-backup", code, "--verify", "--backup", "--json",
+             "--data-dir", root},
+            out, err);
+        const std::string expected =
+            "{\"weights_added\":1,\"weights_merged\":0,\"weights_bad\":0,"
+            "\"userdict_added\":1,\"typos_added\":1,\"backup\":"
+            "\"learning/backups/" + newCode + "\"}\n";
+        const std::string backupDir = "/learning/backups/" + newCode;
+        const bool snapshotOk = fixtureOk && newCode != code &&
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+            readAll(root + backupDir + "/weights.tsv") == liveWeights &&
+            readAll(root + backupDir + "/userdict.txt") == liveUserdict &&
+            readAll(root + backupDir + "/typos.tsv") == liveTypos;
+        std::ostringstream pullFileOut;
+        std::ostringstream pullFileErr;
+        const int pullFileRc = runPullCommand(
+            {work + "/verify-file-export.txt", "--code", code, "--verify"},
+            pullFileOut, pullFileErr);
+        std::ostringstream unbundleFileOut;
+        std::ostringstream unbundleFileErr;
+        const int unbundleFileRc = runUnbundleCommand(
+            {work + "/verify-file-export.txt", "--code", code, "--verify"},
+            unbundleFileOut, unbundleFileErr);
+        const bool fileOk = pullFileRc == kExitUsage &&
+            pullFileOut.str().empty() && !pullFileErr.str().empty() &&
+            unbundleFileRc == kExitUsage &&
+            unbundleFileOut.str().empty() &&
+            !unbundleFileErr.str().empty();
+        harness.check(
+            "unbundle --from-backup --verify --backup 一致快照与文件模式拒收",
+            snapshotOk && fileOk,
+            "code=" + code + " newCode=" + newCode + " rc=" +
+                std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " pullFileRc=" + std::to_string(pullFileRc) +
+                " pullFileOut=" + pullFileOut.str() +
+                " unbundleFileRc=" + std::to_string(unbundleFileRc) +
+                " unbundleFileOut=" + unbundleFileOut.str());
     }
 
     std::filesystem::remove_all(work, ec);
