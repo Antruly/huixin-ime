@@ -67,6 +67,8 @@ void usage(std::ostream &out) {
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
            "  restore [<配对码> | --latest] [--json] [--dry-run] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
+           "  verify [<配对码> | --latest] [--json] [--data-dir <根>]\n"
+           "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--data-dir <根>]\n"
@@ -1408,6 +1410,125 @@ int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
                       json, out, err);
 }
 
+
+/// 只读校验快照内容与配对码是否一致。
+int runVerify(const std::string &code, bool latest,
+              const std::string &dataDir, bool hasDataDir, bool json,
+              std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    std::string dirCode = code;
+    if (latest) {
+        const std::vector<SnapshotEntry> snapshots =
+            collectSnapshots(backupsDir);
+        if (snapshots.empty()) {
+            err << "没有可检验的快照: learning/backups\n";
+            return kExitFail;
+        }
+        dirCode = snapshots.front().code;
+    } else {
+        if (!isSixDigits(code)) {
+            usage(err);
+            return kExitUsage;
+        }
+        std::error_code dirEc;
+        const bool backupExists =
+            std::filesystem::is_directory(backupsDir / code, dirEc);
+        if (!backupExists || dirEc) {
+            err << "备份不存在: learning/backups/" << code << '\n';
+            return kExitFail;
+        }
+    }
+    const std::filesystem::path backupDir = backupsDir / dirCode;
+    const std::filesystem::path tables[] = {
+        backupDir / "weights.tsv",
+        backupDir / "userdict.txt",
+        backupDir / "typos.tsv",
+    };
+    std::string material;
+    std::size_t files = 0;
+    for (const auto &table : tables) {
+        std::error_code existsEc;
+        const bool exists = std::filesystem::exists(table, existsEc);
+        if (existsEc) {
+            err << "校验失败: " << table.string() << '\n';
+            return kExitFail;
+        }
+        if (exists) {
+            material += readAll(table.string());
+            ++files;
+        }
+    }
+    if (files == 0) {
+        err << "备份里没有学习表: learning/backups/" << dirCode << '\n';
+        return kExitFail;
+    }
+    const std::string recomputed = digestOf(material).code;
+    const bool match = (recomputed == dirCode);
+    if (json) {
+        out << "{\"backup\":\"" << dirCode << "\",\"code\":\""
+            << recomputed << "\",\"files\":" << files
+            << ",\"bytes\":" << material.size()
+            << ",\"match\":" << (match ? "true" : "false") << "}\n";
+    } else {
+        out << "backup=" << dirCode << " code=" << recomputed
+            << " files=" << files << " bytes=" << material.size()
+            << " match=" << (match ? 1 : 0) << '\n';
+    }
+    return match ? kExitOk : kExitMismatch;
+}
+
+/// 解析 verify 子命令参数并分派。
+int dispatchVerify(int argc, char **argv, std::ostream &out,
+                   std::ostream &err) {
+    std::string code;
+    bool haveCode = false;
+    bool latest = false;
+    bool haveDataDir = false;
+    bool json = false;
+    std::string dataDir;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--latest") {
+            latest = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= argc) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = argv[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveCode) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            code = arg;
+            haveCode = true;
+        }
+    }
+    if ((latest && haveCode) || (!latest && !haveCode) ||
+        (!latest && !isSixDigits(code))) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (latest) {
+        return runVerify(std::string(), true, dataDir, haveDataDir, json, out,
+                         err);
+    }
+    return runVerify(code, false, dataDir, haveDataDir, json, out, err);
+}
 
 /// 按快照目录修改时间只留最近 keep 份，其余删掉。
 int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
@@ -3739,6 +3860,252 @@ int selftest() {
                 " copiedOk=" + (copiedOk ? "true" : "false"));
     }
 
+    // 69. verify 正常快照匹配且只读
+    {
+        const std::string root = work + "/verify-basic-root";
+        const std::string weights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const bool wrote =
+            writeAll(root + "/learning/weights.tsv", weights) &&
+            writeAll(root + "/userdict.txt", userdict) &&
+            writeAll(root + "/learning/typos.tsv", typos);
+        const std::string material =
+            readAll(root + "/learning/weights.tsv") +
+            readAll(root + "/userdict.txt") +
+            readAll(root + "/learning/typos.tsv");
+        const std::string code = digestOf(material).code;
+        std::ostringstream backupOut;
+        std::ostringstream backupErr;
+        const int backupRc =
+            runBackup(root, true, false, false, backupOut, backupErr);
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runVerify(code, false, root, true, false, out, err);
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        const std::string expected =
+            "backup=" + code + " code=" + code + " files=3 bytes=" +
+            std::to_string(material.size()) + " match=1\n";
+        harness.check(
+            "verify 正常快照匹配且只读",
+            wrote && backupRc == kExitOk && backupErr.str().empty() &&
+                rc == kExitOk && err.str().empty() &&
+                out.str() == expected && same,
+            "wrote=" + std::string(wrote ? "true" : "false") +
+                " backupRc=" + std::to_string(backupRc) +
+                " rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str() +
+                " same=" + (same ? "true" : "false"));
+    }
+
+    // 70. verify --json 与篡改检测
+    {
+        const std::string root = work + "/verify-json-root";
+        const std::string weights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const bool wrote =
+            writeAll(root + "/learning/weights.tsv", weights) &&
+            writeAll(root + "/userdict.txt", userdict) &&
+            writeAll(root + "/learning/typos.tsv", typos);
+        const std::string material =
+            readAll(root + "/learning/weights.tsv") +
+            readAll(root + "/userdict.txt") +
+            readAll(root + "/learning/typos.tsv");
+        const std::string code = digestOf(material).code;
+        std::ostringstream backupOut;
+        std::ostringstream backupErr;
+        const int backupRc =
+            runBackup(root, true, false, false, backupOut, backupErr);
+        const auto before = snapshotRoot(root);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc =
+            runVerify(code, false, root, true, true, jsonOut, jsonErr);
+        const auto afterJson = snapshotRoot(root);
+        const std::string expectedJson =
+            "{\"backup\":\"" + code + "\",\"code\":\"" + code +
+            "\",\"files\":3,\"bytes\":" +
+            std::to_string(material.size()) + ",\"match\":true}\n";
+        const std::string jsonText = jsonOut.str();
+        const std::size_t jsonLines = static_cast<std::size_t>(
+            std::count(jsonText.begin(), jsonText.end(), '\n'));
+        const std::string backupDir = root + "/learning/backups/" + code;
+        std::string tamperedWeights = weights;
+        if (!tamperedWeights.empty()) {
+            tamperedWeights[0] = tamperedWeights[0] == '#' ? '!' : '#';
+        }
+        const std::string tamperedCode =
+            digestOf(tamperedWeights + userdict + typos).code;
+        const bool tampered =
+            writeAll(backupDir + "/weights.tsv", tamperedWeights);
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badRc =
+            runVerify(code, false, root, true, false, badOut, badErr);
+        const bool badOk = badRc == kExitMismatch && badErr.str().empty() &&
+            badOut.str().find("match=0") != std::string::npos &&
+            badOut.str().find("files=3") != std::string::npos &&
+            badOut.str().find("code=" + tamperedCode) != std::string::npos &&
+            tamperedCode != code;
+        const bool restored = writeAll(backupDir + "/weights.tsv", weights);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc =
+            runVerify(code, false, root, true, false, okOut, okErr);
+        const std::string expectedText =
+            "backup=" + code + " code=" + code + " files=3 bytes=" +
+            std::to_string(material.size()) + " match=1\n";
+        harness.check(
+            "verify --json 与篡改检测",
+            wrote && backupRc == kExitOk && backupErr.str().empty() &&
+                jsonRc == kExitOk && jsonErr.str().empty() &&
+                jsonText == expectedJson && jsonLines == 1 &&
+                before == afterJson && tampered && badOk && restored &&
+                okRc == kExitOk && okErr.str().empty() &&
+                okOut.str() == expectedText,
+            "jsonRc=" + std::to_string(jsonRc) + " jsonOut=" + jsonText +
+                " badRc=" + std::to_string(badRc) + " badOut=" +
+                badOut.str() + " okRc=" + std::to_string(okRc) +
+                " okOut=" + okOut.str() + " badErr=" + badErr.str() +
+                " okErr=" + okErr.str());
+    }
+
+    // 71. verify --latest 与错误分支
+    {
+        const std::string root = work + "/verify-latest-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string oldContent = "# old\n";
+        const std::string newContent = "# newest\n";
+        const std::string oldCode = digestOf(oldContent).code;
+        const std::string newCode = digestOf(newContent).code;
+        bool fixtureOk =
+            writeAll(backupsDir + "/" + oldCode + "/weights.tsv",
+                     oldContent) &&
+            writeAll(backupsDir + "/" + newCode + "/weights.tsv",
+                     newContent) &&
+            oldCode != newCode;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + oldCode, base,
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(
+            backupsDir + "/" + newCode, base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        const auto before = snapshotRoot(root);
+        std::ostringstream latestOut;
+        std::ostringstream latestErr;
+        const int latestRc =
+            runVerify(std::string(), true, root, true, false, latestOut,
+                      latestErr);
+        const auto after = snapshotRoot(root);
+        const std::string expectedLatest =
+            "backup=" + newCode + " code=" + newCode + " files=1 bytes=" +
+            std::to_string(newContent.size()) + " match=1\n";
+        const bool latestOk = latestRc == kExitOk &&
+            latestErr.str().empty() &&
+            latestOut.str() == expectedLatest && before == after;
+        auto runVerifyCli = [](std::vector<std::string> args,
+                               std::ostream &out, std::ostream &err) {
+            args.insert(args.begin(), "verify");
+            args.insert(args.begin(), "huixin-sync");
+            std::vector<char *> argv;
+            argv.reserve(args.size());
+            for (auto &arg : args) {
+                argv.push_back(arg.data());
+            }
+            return dispatchVerify(static_cast<int>(argv.size()), argv.data(),
+                                  out, err);
+        };
+        std::ostringstream noArgsOut;
+        std::ostringstream noArgsErr;
+        const int noArgsRc = runVerifyCli({}, noArgsOut, noArgsErr);
+        std::ostringstream bothOut;
+        std::ostringstream bothErr;
+        const int bothRc =
+            runVerifyCli({newCode, "--latest"}, bothOut, bothErr);
+        std::ostringstream abcOut;
+        std::ostringstream abcErr;
+        const int abcRc = runVerifyCli({"abc"}, abcOut, abcErr);
+        const bool usageOk = noArgsRc == kExitUsage &&
+            noArgsOut.str().empty() && bothRc == kExitUsage &&
+            bothOut.str().empty() && abcRc == kExitUsage &&
+            abcOut.str().empty();
+        std::ostringstream missingOut;
+        std::ostringstream missingErr;
+        const int missingRc =
+            runVerify("999999", false, root, true, false, missingOut,
+                      missingErr);
+        const bool missingOk = missingRc == kExitFail &&
+            missingOut.str().empty() &&
+            missingErr.str().find("备份不存在: learning/backups/") !=
+                std::string::npos;
+        const std::string emptyRoot = work + "/verify-empty-root";
+        std::error_code mkEc;
+        std::filesystem::create_directories(emptyRoot, mkEc);
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc =
+            runVerify(std::string(), true, emptyRoot, true, false, emptyOut,
+                      emptyErr);
+        const bool emptyOk = !mkEc && emptyRc == kExitFail &&
+            emptyOut.str().empty() &&
+            emptyErr.str().find("没有可检验的快照") != std::string::npos;
+        harness.check(
+            "verify --latest 选最新且错误分支",
+            fixtureOk && latestOk && usageOk && missingOk && emptyOk,
+            "fixtureOk=" + std::string(fixtureOk ? "true" : "false") +
+                " latestRc=" + std::to_string(latestRc) +
+                " latestOut=" + latestOut.str() +
+                " noArgsRc=" + std::to_string(noArgsRc) +
+                " bothRc=" + std::to_string(bothRc) +
+                " abcRc=" + std::to_string(abcRc) +
+                " missingRc=" + std::to_string(missingRc) +
+                " missingErr=" + missingErr.str() +
+                " emptyRc=" + std::to_string(emptyRc) +
+                " emptyErr=" + emptyErr.str());
+    }
+
+    // 72. verify 空快照目录失败零字节不写盘
+    {
+        const std::string root = work + "/verify-empty-snapshot-root";
+        const std::string backupsDir = root + "/learning/backups";
+        std::error_code mkEc;
+        std::filesystem::create_directories(backupsDir + "/123456", mkEc);
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runVerify("123456", false, root, true, false, out, err);
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        std::error_code dirEc;
+        const bool dirStill =
+            std::filesystem::is_directory(backupsDir + "/123456", dirEc);
+        harness.check(
+            "verify 空快照目录失败零字节且只读",
+            !mkEc && rc == kExitFail && out.str().empty() &&
+                err.str().find(
+                    "备份里没有学习表: learning/backups/123456") !=
+                    std::string::npos &&
+                same && dirStill,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false") +
+                " dirStill=" + (dirStill ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4132,6 +4499,9 @@ int main(int argc, char **argv) {
         }
         return runRestore(code, dataDir, haveDataDir, dryRun, json, std::cout,
                           std::cerr);
+    }
+    if (command == "verify") {
+        return dispatchVerify(argc, argv, std::cout, std::cerr);
     }
     if (command == "prune") {
         int keep = 3;
