@@ -57,8 +57,8 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重、用户词库与敲错表\n"
            "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
-           "  unbundle <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
-           "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
+           "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
+           "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  diff <导出文件> --code <6位> [--json] [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
@@ -764,7 +764,7 @@ int appendUniqueLines(const std::string &path, std::string_view segment,
 
 int runUnbundle(const std::string &file, const std::string &code,
                 const std::string &dataDir, bool hasDataDir, bool backup,
-                std::ostream &out, std::ostream &err) {
+                bool json, std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -810,6 +810,18 @@ int runUnbundle(const std::string &file, const std::string &code,
             (std::filesystem::path(root) / "learning" / "typos.tsv").string(),
             sections.typos, typosAdded, err) != kExitOk) {
         return kExitFail;
+    }
+    if (json) {
+        out << "{\"weights_added\":" << stats.added
+            << ",\"weights_merged\":" << stats.merged
+            << ",\"weights_bad\":" << stats.bad
+            << ",\"userdict_added\":" << userdictAdded
+            << ",\"typos_added\":" << typosAdded;
+        if (backup) {
+            out << ",\"backup\":\"learning/backups/" << code << "\"";
+        }
+        out << "}\n";
+        return kExitOk;
     }
     out << "weights_added=" << stats.added
         << " weights_merged=" << stats.merged
@@ -1735,7 +1747,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
-                                   false, out, err);
+                                   false, false, out, err);
         const std::string weights =
             readAll(unbundleRoot + "/learning/weights.tsv");
         const std::string userdict = readAll(unbundleRoot + "/userdict.txt");
@@ -1767,7 +1779,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
-                                   false, out, err);
+                                   false, false, out, err);
         const std::string line = out.str();
         const bool countsOk =
             line.rfind("weights_added=0 ", 0) == 0 &&
@@ -1793,7 +1805,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, wrongCode, unbundleRoot, true,
-                                   false, out, err);
+                                   false, false, out, err);
         const auto after = snapshotRoot(unbundleRoot);
         harness.check("错码 unbundle 零写入",
                       rc == kExitMismatch && out.str().empty() &&
@@ -2117,7 +2129,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runUnbundle(bundleFile, bundleCode, unbundleRoot, true,
-                                   true, out, err);
+                                   true, false, out, err);
         const std::string outText = out.str();
         const auto outLines = splitLines(outText);
         const std::string backupDir =
@@ -2147,7 +2159,7 @@ int selftest() {
         std::ostringstream unbundleErr;
         const int unbundleRc =
             runUnbundle(bundleFile, bundleCode, noBackupRoot, true, false,
-                        unbundleOut, unbundleErr);
+                        false, unbundleOut, unbundleErr);
         const auto pullLines = splitLines(pullOut.str());
         const auto unbundleLines = splitLines(unbundleOut.str());
         std::error_code existsEc;
@@ -2191,7 +2203,7 @@ int selftest() {
         std::ostringstream unbundleErr;
         const int unbundleRc =
             runUnbundle(bundleFile, wrongCode, dataRoot, true, true,
-                        unbundleOut, unbundleErr);
+                        false, unbundleOut, unbundleErr);
         const auto after = snapshotRoot(dataRoot);
         std::error_code existsEc;
         const bool backupDirExists = std::filesystem::exists(
@@ -3034,6 +3046,59 @@ int selftest() {
                 err.str() + " exists=" + (exists ? "true" : "false"));
     }
 
+    // 49. unbundle json 列出五项计数
+    {
+        const std::string unbundleJsonRoot =
+            work + "/unbundle-json-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, bundleCode, unbundleJsonRoot,
+                                   true, false, true, out, err);
+        const std::string weights =
+            readAll(unbundleJsonRoot + "/learning/weights.tsv");
+        const std::string userdict =
+            readAll(unbundleJsonRoot + "/userdict.txt");
+        const std::string typos =
+            readAll(unbundleJsonRoot + "/learning/typos.tsv");
+        const bool hasRows =
+            weights.find("nihao\t你好\t") != std::string::npos &&
+            userdict.find("会心\thuixin") != std::string::npos &&
+            typos.find("huixn\t会心") != std::string::npos;
+        const std::string expected =
+            "{\"weights_added\":2,\"weights_merged\":0,\"weights_bad\":0,"
+            "\"userdict_added\":1,\"typos_added\":1}\n";
+        harness.check(
+            "unbundle json 列出五项计数",
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+                hasRows,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str());
+    }
+
+    // 50. unbundle json 备份列出快照码
+    {
+        const std::string unbundleJsonBackupRoot =
+            work + "/unbundle-json-backup-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runUnbundle(bundleFile, bundleCode,
+                                   unbundleJsonBackupRoot, true, true, true,
+                                   out, err);
+        const bool exists = std::filesystem::exists(
+            unbundleJsonBackupRoot + "/learning/backups/" + bundleCode);
+        const std::string expected =
+            "{\"weights_added\":2,\"weights_merged\":0,\"weights_bad\":0,"
+            "\"userdict_added\":1,\"typos_added\":1,\"backup\":\"learning/"
+            "backups/" +
+            bundleCode + "\"}\n";
+        harness.check(
+            "unbundle json 备份列出快照码",
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+                exists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " exists=" + (exists ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3197,6 +3262,7 @@ int main(int argc, char **argv) {
         bool haveDataDir = false;
         std::string dataDir;
         bool backup = false;
+        bool json = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -3221,6 +3287,8 @@ int main(int argc, char **argv) {
                 haveDataDir = true;
             } else if (arg == "--backup") {
                 backup = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -3236,7 +3304,7 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runUnbundle(file, code, dataDir, haveDataDir, backup,
+        return runUnbundle(file, code, dataDir, haveDataDir, backup, json,
                            std::cout, std::cerr);
     }
     if (command == "diff") {
