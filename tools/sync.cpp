@@ -63,8 +63,8 @@ void usage(std::ostream &out) {
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
            "  backups [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）\n"
-           "  restore <配对码> [--data-dir <根>]\n"
-           "                             把该快照里的学习表原样复制回数据根\n"
+           "  restore <配对码> [--dry-run] [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根；--dry-run 只预览不写盘\n"
            "  prune [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删\n"
            "  status [--json] [--data-dir <根>]\n"
@@ -1166,7 +1166,8 @@ int runBackups(const std::string &dataDir, bool hasDataDir,
 
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
 int runRestore(const std::string &code, const std::string &dataDir,
-               bool hasDataDir, std::ostream &out, std::ostream &err) {
+               bool hasDataDir, bool dryRun, std::ostream &out,
+               std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -1199,19 +1200,21 @@ int runRestore(const std::string &code, const std::string &dataDir,
         if (existsEc || !srcExists) {
             continue;
         }
-        std::error_code parentEc;
-        std::filesystem::create_directories(dst.parent_path(), parentEc);
-        if (parentEc) {
-            err << "恢复失败: " << dst.string() << '\n';
-            return kExitFail;
-        }
-        std::error_code copyEc;
-        std::filesystem::copy_file(
-            src, dst, std::filesystem::copy_options::overwrite_existing,
-            copyEc);
-        if (copyEc) {
-            err << "恢复失败: " << dst.string() << '\n';
-            return kExitFail;
+        if (!dryRun) {
+            std::error_code parentEc;
+            std::filesystem::create_directories(dst.parent_path(), parentEc);
+            if (parentEc) {
+                err << "恢复失败: " << dst.string() << '\n';
+                return kExitFail;
+            }
+            std::error_code copyEc;
+            std::filesystem::copy_file(
+                src, dst, std::filesystem::copy_options::overwrite_existing,
+                copyEc);
+            if (copyEc) {
+                err << "恢复失败: " << dst.string() << '\n';
+                return kExitFail;
+            }
         }
         ++copied;
     }
@@ -2225,7 +2228,8 @@ int selftest() {
                      "changed-typos\n");
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore(bundleCode, unbundleRoot, true, out, err);
+        const int rc = runRestore(bundleCode, unbundleRoot, true, false, out,
+                                    err);
         const bool restoredOk =
             readAll(unbundleRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -2247,7 +2251,7 @@ int selftest() {
         const auto before = snapshotRoot(dataRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore("999999", dataRoot, true, out, err);
+        const int rc = runRestore("999999", dataRoot, true, false, out, err);
         const auto after = snapshotRoot(dataRoot);
         harness.check(
             "restore 未知码退 1",
@@ -2287,8 +2291,8 @@ int selftest() {
                      "# broken weights\n");
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore(pairingCode, restorePartialRoot, true, out,
-                                  err);
+        const int rc = runRestore(pairingCode, restorePartialRoot, true,
+                                  false, out, err);
         const bool filesOk =
             readAll(restorePartialRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -2627,6 +2631,63 @@ int selftest() {
                 " exists222222=" + (has222222 ? "true" : "false"));
     }
 
+    // 37. restore dry-run 只预览不写盘
+    const std::string restoreDryRoot = work + "/restore-dry-root";
+    {
+        const bool fixtureOk =
+            writeAll(restoreDryRoot + "/learning/backups/123456/weights.tsv",
+                     "# snapshot weights\n") &&
+            writeAll(restoreDryRoot + "/learning/backups/123456/userdict.txt",
+                     "snapshot-userdict\n") &&
+            writeAll(restoreDryRoot + "/learning/weights.tsv",
+                     "# current weights\n") &&
+            writeAll(restoreDryRoot + "/userdict.txt", "current-userdict\n") &&
+            writeAll(restoreDryRoot + "/learning/typos.tsv",
+                     "current-typos\n");
+        const auto before = snapshotRoot(restoreDryRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore("123456", restoreDryRoot, true, true, out,
+                                  err);
+        const auto after = snapshotRoot(restoreDryRoot);
+        const bool same = before == after;
+        harness.check(
+            "restore dry-run 只预览不写盘",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/123456 files=2\n" &&
+                same,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false"));
+    }
+
+    // 38. restore dry-run 结果与真还原一致
+    {
+        std::ostringstream realOut;
+        std::ostringstream realErr;
+        const int rc = runRestore("123456", restoreDryRoot, true, false,
+                                  realOut, realErr);
+        const bool weightsOk =
+            readAll(restoreDryRoot + "/learning/weights.tsv") ==
+            "# snapshot weights\n";
+        const bool userdictOk =
+            readAll(restoreDryRoot + "/userdict.txt") ==
+            "snapshot-userdict\n";
+        const bool typosOk =
+            readAll(restoreDryRoot + "/learning/typos.tsv") ==
+            "current-typos\n";
+        harness.check(
+            "restore dry-run 结果与真还原一致",
+            rc == kExitOk && realErr.str().empty() &&
+                realOut.str() ==
+                    "restored=learning/backups/123456 files=2\n" &&
+                weightsOk && userdictOk && typosOk,
+            "rc=" + std::to_string(rc) + " realOut=" + realOut.str() +
+                " realErr=" + realErr.str() +
+                " weightsOk=" + (weightsOk ? "true" : "false") +
+                " userdictOk=" + (userdictOk ? "true" : "false") +
+                " typosOk=" + (typosOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2905,10 +2966,13 @@ int main(int argc, char **argv) {
         std::string code;
         bool haveCode = false;
         bool haveDataDir = false;
+        bool dryRun = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--data-dir") {
+            if (arg == "--dry-run") {
+                dryRun = true;
+            } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
                     return kExitUsage;
@@ -2933,7 +2997,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runRestore(code, dataDir, haveDataDir, std::cout, std::cerr);
+        return runRestore(code, dataDir, haveDataDir, dryRun, std::cout,
+                          std::cerr);
     }
     if (command == "prune") {
         int keep = 3;
