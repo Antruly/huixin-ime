@@ -10,6 +10,7 @@
 #include "core/global_learner.h"
 #include "core/platform.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -59,6 +60,10 @@ void usage(std::ostream &out) {
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
            "  diff <导出文件> --code <6位> [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
+           "  backups [--data-dir <根>]\n"
+           "                             列出 learning/backups/ 下的快照配对码（字典序）\n"
+           "  restore <配对码> [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -1122,6 +1127,94 @@ int runDiff(const std::string &file, const std::string &code,
     return kExitOk;
 }
 
+/// 列出 learning/backups/ 下名字恰为 6 位数字的快照目录。
+int runBackups(const std::string &dataDir, bool hasDataDir,
+               std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    std::error_code dirEc;
+    if (!std::filesystem::is_directory(backupsDir, dirEc) || dirEc) {
+        return kExitOk;
+    }
+    std::vector<std::string> codes;
+    std::error_code iterEc;
+    std::filesystem::directory_iterator iter(backupsDir, iterEc);
+    const std::filesystem::directory_iterator end;
+    while (!iterEc && iter != end) {
+        const std::string name = iter->path().filename().string();
+        std::error_code typeEc;
+        if (iter->is_directory(typeEc) && !typeEc && isSixDigits(name)) {
+            codes.push_back(name);
+        }
+        iter.increment(iterEc);
+    }
+    std::sort(codes.begin(), codes.end());
+    for (const auto &code : codes) {
+        out << code << '\n';
+    }
+    return kExitOk;
+}
+
+/// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
+int runRestore(const std::string &code, const std::string &dataDir,
+               bool hasDataDir, std::ostream &out, std::ostream &err) {
+    if (!isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path rootPath(root);
+    const std::filesystem::path backupDir =
+        rootPath / "learning" / "backups" / code;
+    std::error_code dirEc;
+    const bool backupExists =
+        std::filesystem::is_directory(backupDir, dirEc);
+    if (!backupExists || dirEc) {
+        err << "备份不存在: learning/backups/" << code << '\n';
+        return kExitFail;
+    }
+    const std::pair<std::filesystem::path, std::filesystem::path> tables[] = {
+        {backupDir / "weights.tsv", rootPath / "learning" / "weights.tsv"},
+        {backupDir / "userdict.txt", rootPath / "userdict.txt"},
+        {backupDir / "typos.tsv", rootPath / "learning" / "typos.tsv"},
+    };
+    int copied = 0;
+    for (const auto &table : tables) {
+        const auto &src = table.first;
+        const auto &dst = table.second;
+        std::error_code existsEc;
+        const bool srcExists = std::filesystem::exists(src, existsEc);
+        if (existsEc || !srcExists) {
+            continue;
+        }
+        std::error_code parentEc;
+        std::filesystem::create_directories(dst.parent_path(), parentEc);
+        if (parentEc) {
+            err << "恢复失败: " << dst.string() << '\n';
+            return kExitFail;
+        }
+        std::error_code copyEc;
+        std::filesystem::copy_file(
+            src, dst, std::filesystem::copy_options::overwrite_existing,
+            copyEc);
+        if (copyEc) {
+            err << "恢复失败: " << dst.string() << '\n';
+            return kExitFail;
+        }
+        ++copied;
+    }
+    out << "restored=learning/backups/" << code << " files=" << copied
+        << '\n';
+    return kExitOk;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -1919,6 +2012,161 @@ int selftest() {
                 (backupDirExists ? "true" : "false"));
     }
 
+    // 22. backups 列出快照
+    {
+        const std::string backupListRoot = work + "/backup-list-root";
+        std::ostringstream firstOut;
+        std::ostringstream firstErr;
+        const int firstRc = runPull(exportFile, pairingCode, backupListRoot,
+                                    true, true, firstOut, firstErr);
+        const std::string backupsPath =
+            backupListRoot + "/learning/backups";
+        const bool junkOk =
+            writeAll(backupsPath + "/not-a-code.txt", "junk\n") &&
+            std::filesystem::create_directories(backupsPath + "/123", ec);
+        std::ostringstream secondOut;
+        std::ostringstream secondErr;
+        const int secondRc = runPull(pullBackupFile, pullBackupCode,
+                                     backupListRoot, true, true, secondOut,
+                                     secondErr);
+        std::ostringstream listOut;
+        std::ostringstream listErr;
+        const int listRc =
+            runBackups(backupListRoot, true, listOut, listErr);
+        std::vector<std::string> expectedCodes = {pairingCode,
+                                                   pullBackupCode};
+        std::sort(expectedCodes.begin(), expectedCodes.end());
+        std::string expectedList;
+        for (const auto &code : expectedCodes) {
+            expectedList += code + "\n";
+        }
+        const std::string cleanRoot = work + "/backup-list-clean-root";
+        std::ostringstream cleanOut;
+        std::ostringstream cleanErr;
+        const int cleanRc = runBackups(cleanRoot, true, cleanOut, cleanErr);
+        std::error_code cleanEc;
+        const bool cleanBackupsExists = std::filesystem::exists(
+            std::filesystem::path(cleanRoot) / "learning" / "backups",
+            cleanEc);
+        harness.check(
+            "backups 列出快照",
+            firstRc == kExitOk && firstErr.str().empty() && junkOk &&
+                secondRc == kExitOk && secondErr.str().empty() &&
+                listRc == kExitOk && listErr.str().empty() &&
+                listOut.str() == expectedList && cleanRc == kExitOk &&
+                cleanErr.str().empty() && cleanOut.str().empty() &&
+                !cleanBackupsExists,
+            "firstRc=" + std::to_string(firstRc) +
+                " secondRc=" + std::to_string(secondRc) +
+                " listRc=" + std::to_string(listRc) +
+                " list=" + listOut.str() + " listErr=" + listErr.str() +
+                " expected=" + expectedList +
+                " cleanRc=" + std::to_string(cleanRc) +
+                " cleanOut=" + cleanOut.str() +
+                " cleanErr=" + cleanErr.str() +
+                " cleanBackupsExists=" +
+                (cleanBackupsExists ? "true" : "false"));
+    }
+
+    // 23. restore 还原三份表
+    {
+        const std::string backupDir =
+            unbundleRoot + "/learning/backups/" + bundleCode;
+        const std::string backupWeights = readAll(backupDir + "/weights.tsv");
+        const std::string backupUserdict =
+            readAll(backupDir + "/userdict.txt");
+        const std::string backupTypos = readAll(backupDir + "/typos.tsv");
+        const bool changedOk =
+            writeAll(unbundleRoot + "/learning/weights.tsv",
+                     "# changed weights\n") &&
+            writeAll(unbundleRoot + "/userdict.txt", "changed-userdict\n") &&
+            writeAll(unbundleRoot + "/learning/typos.tsv",
+                     "changed-typos\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(bundleCode, unbundleRoot, true, out, err);
+        const bool restoredOk =
+            readAll(unbundleRoot + "/learning/weights.tsv") ==
+                backupWeights &&
+            readAll(unbundleRoot + "/userdict.txt") == backupUserdict &&
+            readAll(unbundleRoot + "/learning/typos.tsv") == backupTypos;
+        harness.check(
+            "restore 还原三份表",
+            changedOk && rc == kExitOk && err.str().empty() &&
+                out.str() ==
+                    "restored=learning/backups/" + bundleCode + " files=3\n" &&
+                restoredOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " changedOk=" + (changedOk ? "true" : "false") +
+                " restoredOk=" + (restoredOk ? "true" : "false"));
+    }
+
+    // 24. restore 未知码退 1
+    {
+        const auto before = snapshotRoot(dataRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore("999999", dataRoot, true, out, err);
+        const auto after = snapshotRoot(dataRoot);
+        harness.check(
+            "restore 未知码退 1",
+            rc == kExitFail && out.str().empty() &&
+                err.str() == "备份不存在: learning/backups/999999\n" &&
+                before == after,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str());
+    }
+
+    // 25. restore 只还原快照里的文件
+    {
+        const std::string restorePartialRoot = work + "/restore-partial-root";
+        const std::string partialWeights = std::string(kWeightsHeader) +
+                                           "\npartial\t部分\t0.1000\t1\t0\t"
+                                           "2026-01-01T00:00:00\t"
+                                           "2026-01-02T00:00:00\tselect\t0\n";
+        const bool partialFixtureOk =
+            writeAll(restorePartialRoot + "/learning/weights.tsv",
+                     partialWeights);
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        const int pullRc = runPull(exportFile, pairingCode,
+                                   restorePartialRoot, true, true, pullOut,
+                                   pullErr);
+        const std::string backupDir =
+            restorePartialRoot + "/learning/backups/" + pairingCode;
+        const std::string backupWeights = readAll(backupDir + "/weights.tsv");
+        const std::string userdictSentinel = "sentinel-userdict\n";
+        const std::string typosSentinel = "sentinel-typos\n";
+        const bool sentinelsOk =
+            writeAll(restorePartialRoot + "/userdict.txt",
+                     userdictSentinel) &&
+            writeAll(restorePartialRoot + "/learning/typos.tsv",
+                     typosSentinel) &&
+            writeAll(restorePartialRoot + "/learning/weights.tsv",
+                     "# broken weights\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(pairingCode, restorePartialRoot, true, out,
+                                  err);
+        const bool filesOk =
+            readAll(restorePartialRoot + "/learning/weights.tsv") ==
+                backupWeights &&
+            readAll(restorePartialRoot + "/userdict.txt") ==
+                userdictSentinel &&
+            readAll(restorePartialRoot + "/learning/typos.tsv") ==
+                typosSentinel;
+        harness.check(
+            "restore 只还原快照里的文件",
+            partialFixtureOk && pullRc == kExitOk && pullErr.str().empty() &&
+                sentinelsOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/" + pairingCode +
+                                 " files=1\n" &&
+                backupWeights == partialWeights && filesOk,
+            "pullRc=" + std::to_string(pullRc) + " rc=" +
+                std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " filesOk=" + (filesOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2170,6 +2418,62 @@ int main(int argc, char **argv) {
         }
         return runDiff(file, code, dataDir, haveDataDir, list, std::cout,
                        std::cerr);
+    }
+    if (command == "backups") {
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+        }
+        return runBackups(dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "restore") {
+        std::string code;
+        bool haveCode = false;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else if (!arg.empty() && arg[0] == '-') {
+                usage(std::cerr);
+                return kExitUsage;
+            } else if (haveCode) {
+                usage(std::cerr);
+                return kExitUsage;
+            } else {
+                code = arg;
+                haveCode = true;
+            }
+        }
+        if (!haveCode || !isSixDigits(code)) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return runRestore(code, dataDir, haveDataDir, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
