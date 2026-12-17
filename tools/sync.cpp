@@ -59,8 +59,8 @@ void usage(std::ostream &out) {
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表\n"
            "  unbundle <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
-           "  diff <导出文件> --code <6位> [--data-dir <根>] [--list]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
+           "  diff <导出文件> --code <6位> [--json] [--data-dir <根>] [--list]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
            "  restore <配对码> [--json] [--dry-run] [--data-dir <根>]\n"
@@ -1004,7 +1004,7 @@ int countSegmentAdded(const std::string &path, std::string_view segment,
 }
 
 int runDiff(const std::string &file, const std::string &code,
-            const std::string &dataDir, bool hasDataDir, bool list,
+            const std::string &dataDir, bool hasDataDir, bool list, bool json,
             std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
@@ -1113,20 +1113,29 @@ int runDiff(const std::string &file, const std::string &code,
             return kExitFail;
         }
     }
-    out << "weights_added=" << weightsAdded
-        << " weights_changed=" << weightsChanged
-        << " weights_same=" << weightsSame << " weights_bad=" << weightsBad
-        << " userdict_added=" << userdictAdded
-        << " typos_added=" << typosAdded << '\n';
-    if (list) {
-        for (const auto &line : weightLines) {
-            out << line << '\n';
-        }
-        for (const auto &line : userdictLines) {
-            out << "+userdict " << line << '\n';
-        }
-        for (const auto &line : typosLines) {
-            out << "+typos " << line << '\n';
+    if (json) {
+        out << "{\"weights_added\":" << weightsAdded
+            << ",\"weights_changed\":" << weightsChanged
+            << ",\"weights_same\":" << weightsSame
+            << ",\"weights_bad\":" << weightsBad
+            << ",\"userdict_added\":" << userdictAdded
+            << ",\"typos_added\":" << typosAdded << "}\n";
+    } else {
+        out << "weights_added=" << weightsAdded
+            << " weights_changed=" << weightsChanged
+            << " weights_same=" << weightsSame << " weights_bad=" << weightsBad
+            << " userdict_added=" << userdictAdded
+            << " typos_added=" << typosAdded << '\n';
+        if (list) {
+            for (const auto &line : weightLines) {
+                out << line << '\n';
+            }
+            for (const auto &line : userdictLines) {
+                out << "+userdict " << line << '\n';
+            }
+            for (const auto &line : typosLines) {
+                out << "+typos " << line << '\n';
+            }
         }
     }
     return kExitOk;
@@ -1809,8 +1818,8 @@ int selftest() {
         const auto before = snapshotRoot(diffRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc =
-            runDiff(diffPackFile, diffCode, diffRoot, true, false, out, err);
+        const int rc = runDiff(diffPackFile, diffCode, diffRoot, true, false,
+                               false, out, err);
         const auto after = snapshotRoot(diffRoot);
         std::error_code existsEc;
         const bool rootExists = std::filesystem::exists(diffRoot, existsEc);
@@ -1842,8 +1851,8 @@ int selftest() {
         const auto before = snapshotRoot(dataRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc =
-            runDiff(diffPackFile, wrongCode, dataRoot, true, false, out, err);
+        const int rc = runDiff(diffPackFile, wrongCode, dataRoot, true, false,
+                               false, out, err);
         const auto after = snapshotRoot(dataRoot);
         harness.check("diff 错码退 3 且零写入",
                       rc == kExitMismatch && out.str().empty() &&
@@ -1857,8 +1866,9 @@ int selftest() {
     {
         std::ostringstream existingOut;
         std::ostringstream existingErr;
-        const int existingRc = runDiff(bundleFile, bundleCode, dataRoot, true,
-                                       false, existingOut, existingErr);
+        const int existingRc =
+            runDiff(bundleFile, bundleCode, dataRoot, true, false, false,
+                    existingOut, existingErr);
         const std::string existingExpected =
             "weights_added=0 weights_changed=0 weights_same=2 weights_bad=0 "
             "userdict_added=0 typos_added=0\n";
@@ -1867,7 +1877,7 @@ int selftest() {
         std::ostringstream freshOut;
         std::ostringstream freshErr;
         const int freshRc = runDiff(bundleFile, bundleCode, diffBundleRoot,
-                                    true, false, freshOut, freshErr);
+                                    true, false, false, freshOut, freshErr);
         const auto after = snapshotRoot(diffBundleRoot);
         std::error_code existsEc;
         const bool rootExists =
@@ -1904,11 +1914,10 @@ int selftest() {
         std::ostringstream plainErr;
         std::ostringstream listOut;
         std::ostringstream listErr;
-        const int plainRc =
-            runDiff(diffPackFile, diffCode, diffRoot, true, false, plainOut,
-                    plainErr);
+        const int plainRc = runDiff(diffPackFile, diffCode, diffRoot, true,
+                                    false, false, plainOut, plainErr);
         const int listRc = runDiff(diffPackFile, diffCode, diffRoot, true,
-                                   true, listOut, listErr);
+                                   true, false, listOut, listErr);
         const auto after = snapshotRoot(diffRoot);
         std::error_code existsEc;
         const bool rootExists = std::filesystem::exists(diffRoot, existsEc);
@@ -1956,7 +1965,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runDiff(diffPackFile, wrongCode, dataRoot, true, true,
-                               out, err);
+                               false, out, err);
         const auto after = snapshotRoot(dataRoot);
         harness.check("diff --list 错码无输出",
                       rc == kExitMismatch && out.str().empty() &&
@@ -1973,7 +1982,7 @@ int selftest() {
         std::ostringstream freshOut;
         std::ostringstream freshErr;
         const int freshRc = runDiff(bundleFile, bundleCode, diffBundleRoot,
-                                    true, true, freshOut, freshErr);
+                                    true, true, false, freshOut, freshErr);
         const auto freshAfter = snapshotRoot(diffBundleRoot);
         const std::string fresh = freshOut.str();
         std::size_t weightLines = 0;
@@ -1998,8 +2007,9 @@ int selftest() {
         const auto existingBefore = snapshotRoot(dataRoot);
         std::ostringstream existingOut;
         std::ostringstream existingErr;
-        const int existingRc = runDiff(bundleFile, bundleCode, dataRoot, true,
-                                       true, existingOut, existingErr);
+        const int existingRc =
+            runDiff(bundleFile, bundleCode, dataRoot, true, true, false,
+                    existingOut, existingErr);
         const auto existingAfter = snapshotRoot(dataRoot);
         const std::string existing = existingOut.str();
         const auto existingLines = splitLines(existing);
@@ -2920,6 +2930,56 @@ int selftest() {
                 " unchanged=" + (unchanged ? "true" : "false"));
     }
 
+    // 45. diff json 列出六项计数
+    {
+        const std::string diffJsonRoot = work + "/diff-json-root";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        runCode(exportFile, codeOut, codeErr);
+        const std::string codeLine = codeOut.str();
+        const std::string diffJsonCode =
+            codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runDiff(exportFile, diffJsonCode, diffJsonRoot, true,
+                               false, true, out, err);
+        std::error_code existsEc;
+        const bool rootExists =
+            std::filesystem::exists(diffJsonRoot, existsEc);
+        const std::string expected =
+            "{\"weights_added\":2,\"weights_changed\":0,\"weights_same\":0,"
+            "\"weights_bad\":1,\"userdict_added\":0,\"typos_added\":0}\n";
+        harness.check(
+            "diff json 列出六项计数",
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+                !rootExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " rootExists=" + (rootExists ? "true" : "false"));
+    }
+
+    // 46. diff json 错码零字节
+    {
+        const std::string diffJsonRoot = work + "/diff-json-root";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        runCode(exportFile, codeOut, codeErr);
+        const std::string codeLine = codeOut.str();
+        const std::string diffJsonCode =
+            codeLine.size() >= 11 ? codeLine.substr(5, 6) : "000000";
+        const std::string wrongCode =
+            diffJsonCode == "000000" ? "000001" : "000000";
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int rc = runDiff(exportFile, wrongCode, diffJsonRoot, true,
+                               false, true, badOut, badErr);
+        harness.check(
+            "diff json 错码零字节",
+            rc == kExitMismatch && badOut.str().empty() &&
+                badErr.str().find("配对码不匹配") != std::string::npos,
+            "rc=" + std::to_string(rc) + " badOut=" + badOut.str() +
+                " badErr=" + badErr.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3130,6 +3190,7 @@ int main(int argc, char **argv) {
         bool haveDataDir = false;
         std::string dataDir;
         bool list = false;
+        bool json = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -3154,6 +3215,8 @@ int main(int argc, char **argv) {
                 haveDataDir = true;
             } else if (arg == "--list") {
                 list = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -3165,11 +3228,15 @@ int main(int argc, char **argv) {
                 haveFile = true;
             }
         }
+        if (json && list) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
         if (!haveFile || !haveCode || !isSixDigits(code)) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runDiff(file, code, dataDir, haveDataDir, list, std::cout,
+        return runDiff(file, code, dataDir, haveDataDir, list, json, std::cout,
                        std::cerr);
     }
     if (command == "backups") {
