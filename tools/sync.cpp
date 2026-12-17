@@ -61,6 +61,8 @@ void usage(std::ostream &out) {
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  diff <导出文件> --code <6位> [--json] [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
+           "  backup [--json] [--data-dir <根>]\n"
+           "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
            "  restore <配对码> [--json] [--dry-run] [--data-dir <根>]\n"
@@ -1181,6 +1183,54 @@ int runDiff(const std::string &file, const std::string &code,
                 out << "+typos " << line << '\n';
             }
         }
+    }
+    return kExitOk;
+}
+
+std::string readAll(const std::string &path);
+
+/// 给当前三份学习表打一份快照，码取三份原始字节按固定顺序拼接后的摘要。
+int runBackup(const std::string &dataDir, bool hasDataDir, bool json,
+              std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path rootPath(root);
+    const std::filesystem::path tables[] = {
+        rootPath / "learning" / "weights.tsv",
+        rootPath / "userdict.txt",
+        rootPath / "learning" / "typos.tsv",
+    };
+    std::string material;
+    std::size_t files = 0;
+    for (const auto &table : tables) {
+        std::error_code existsEc;
+        const bool exists = std::filesystem::exists(table, existsEc);
+        if (existsEc) {
+            err << "备份失败: " << table.string() << '\n';
+            return kExitFail;
+        }
+        if (exists) {
+            ++files;
+        }
+        material += readAll(table.string());
+    }
+    if (files == 0) {
+        err << "没有可备份的学习表: " << root << '\n';
+        return kExitFail;
+    }
+    const std::string code = digestOf(material).code;
+    if (backupLearningTables(root, code, err) != kExitOk) {
+        return kExitFail;
+    }
+    if (json) {
+        out << "{\"code\":\"" << code << "\",\"files\":" << files
+            << ",\"bytes\":" << material.size()
+            << ",\"path\":\"learning/backups/" << code << "\"}\n";
+    } else {
+        out << "code=" << code << " files=" << files
+            << " bytes=" << material.size() << '\n';
     }
     return kExitOk;
 }
@@ -3258,6 +3308,86 @@ int selftest() {
                           " err=" + err.str());
     }
 
+    // 57. backup 文本打快照并打印码
+    const std::string backupRoot = work + "/backup-root";
+    const std::string backupWeights =
+        std::string(kWeightsHeader) + "\n" + fixtureBody;
+    const std::string backupUserdict = "# 注释\n会心\thuixin\n";
+    const std::string backupTypos = "\nhuixn\t会心\n";
+    {
+        const bool wrote =
+            writeAll(backupRoot + "/learning/weights.tsv", backupWeights) &&
+            writeAll(backupRoot + "/userdict.txt", backupUserdict) &&
+            writeAll(backupRoot + "/learning/typos.tsv", backupTypos);
+        const std::string material =
+            readAll(backupRoot + "/learning/weights.tsv") +
+            readAll(backupRoot + "/userdict.txt") +
+            readAll(backupRoot + "/learning/typos.tsv");
+        const std::string code = digestOf(material).code;
+        const std::string expected = "code=" + code +
+                                     " files=3 bytes=" +
+                                     std::to_string(material.size()) + "\n";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackup(backupRoot, true, false, out, err);
+        const std::string copied =
+            readAll(backupRoot + "/learning/backups/" + code +
+                    "/weights.tsv");
+        harness.check(
+            "backup 文本打快照并打印码",
+            wrote && rc == kExitOk && err.str().empty() &&
+                out.str() == expected && copied == backupWeights,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " copied=" + std::to_string(copied.size()));
+    }
+
+    // 58. backup json 列出四项摘要
+    {
+        const std::string material =
+            readAll(backupRoot + "/learning/weights.tsv") +
+            readAll(backupRoot + "/userdict.txt") +
+            readAll(backupRoot + "/learning/typos.tsv");
+        const std::string code = digestOf(material).code;
+        const std::string expected =
+            "{\"code\":\"" + code + "\",\"files\":3,\"bytes\":" +
+            std::to_string(material.size()) + ",\"path\":\"learning/backups/" +
+            code + "\"}\n";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackup(backupRoot, true, true, out, err);
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneTrailingNewline =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "backup json 列出四项摘要",
+            rc == kExitOk && err.str().empty() && text == expected &&
+                oneTrailingNewline,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str());
+    }
+
+    // 59. backup 空根失败零字节
+    {
+        const std::string emptyRoot = work + "/backup-empty-root";
+        std::error_code emptyEc;
+        std::filesystem::create_directories(emptyRoot, emptyEc);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackup(emptyRoot, true, true, out, err);
+        std::error_code existsEc;
+        const bool learningExists =
+            std::filesystem::exists(emptyRoot + "/learning", existsEc);
+        harness.check(
+            "backup 空根失败零字节",
+            !emptyEc && rc == kExitFail && out.str().empty() &&
+                !err.str().empty() && !learningExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3548,6 +3678,31 @@ int main(int argc, char **argv) {
         }
         return runDiff(file, code, dataDir, haveDataDir, list, json, std::cout,
                        std::cerr);
+    }
+    if (command == "backup") {
+        bool haveDataDir = false;
+        bool json = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--json") {
+                json = true;
+            } else if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+        }
+        return runBackup(dataDir, haveDataDir, json, std::cout, std::cerr);
     }
     if (command == "backups") {
         bool haveDataDir = false;
