@@ -55,8 +55,8 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
            "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--json 输出单行 JSON\n"
-           "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
-           "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
+           "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup]\n"
+           "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、不校验快照码、不能与 --backup 同用；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list]\n"
@@ -702,6 +702,148 @@ struct SnapshotEntry {
 /// 扫描 backupsDir，按修改时间降序、同时间码字典序升序排好。
 std::vector<SnapshotEntry> collectSnapshots(
     const std::filesystem::path &backupsDir);
+
+/// 从快照的 weights.tsv 读权重并合并进当前数据根，不写快照目录。
+int runPullFromBackup(const std::string &backupCode,
+                      const std::string &dataDir, bool hasDataDir, bool json,
+                      std::ostream &out, std::ostream &err) {
+    if (backupCode != "latest" && !isSixDigits(backupCode)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    std::string code = backupCode;
+    if (backupCode == "latest") {
+        const std::vector<SnapshotEntry> snapshots = collectSnapshots(
+            std::filesystem::path(root) / "learning" / "backups");
+        if (snapshots.empty()) {
+            err << "没有可合并的快照: learning/backups\n";
+            return kExitFail;
+        }
+        code = snapshots.front().code;
+    }
+    const std::filesystem::path backupPath =
+        std::filesystem::path(root) / "learning" / "backups" / code;
+    const std::string backupRel = "learning/backups/" + code;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupPath, ec) || ec) {
+        err << "备份不存在: " << backupRel << '\n';
+        return kExitFail;
+    }
+    const std::filesystem::path weightsPath = backupPath / "weights.tsv";
+    std::error_code existsEc;
+    const bool weightsExists = std::filesystem::exists(weightsPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << weightsPath.string() << '\n';
+        return kExitFail;
+    }
+    if (!weightsExists) {
+        err << "备份里没有权重表: " << backupRel << '\n';
+        return kExitFail;
+    }
+    std::string weightsRaw;
+    std::string reason;
+    if (!readOptionalFile(weightsPath.string(), weightsRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t weightsCount = 0;
+    const std::string body = filterSectionLines(weightsRaw, weightsCount);
+    huixin::GlobalLearner::ImportStats stats;
+    if (importWeights(root, body, stats, err) != kExitOk) {
+        return kExitFail;
+    }
+    if (json) {
+        out << "{\"added\":" << stats.added << ",\"merged\":" << stats.merged
+            << ",\"bad\":" << stats.bad << "}\n";
+    } else {
+        out << "added=" << stats.added << " merged=" << stats.merged
+            << " bad=" << stats.bad << '\n';
+    }
+    return kExitOk;
+}
+
+/// pull 命令行分派：文件模式或 --from-backup 快照模式。
+int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
+                   std::ostream &err) {
+    std::string file;
+    bool haveFile = false;
+    bool haveCode = false;
+    std::string code;
+    bool haveDataDir = false;
+    std::string dataDir;
+    bool backup = false;
+    bool json = false;
+    bool haveFromBackup = false;
+    std::string fromBackup;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--code") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            code = args[++i];
+            haveCode = true;
+        } else if (arg.rfind("--code=", 0) == 0) {
+            code = arg.substr(7);
+            haveCode = true;
+        } else if (arg == "--from-backup") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            fromBackup = args[++i];
+            haveFromBackup = true;
+        } else if (arg.rfind("--from-backup=", 0) == 0) {
+            fromBackup = arg.substr(14);
+            haveFromBackup = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (arg == "--backup") {
+            backup = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg.empty() || arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveFile) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            file = arg;
+            haveFile = true;
+        }
+    }
+    if (haveFromBackup) {
+        if (haveFile || haveCode || backup) {
+            usage(err);
+            return kExitUsage;
+        }
+        if (fromBackup != "latest" && !isSixDigits(fromBackup)) {
+            usage(err);
+            return kExitUsage;
+        }
+        return runPullFromBackup(fromBackup, dataDir, haveDataDir, json, out,
+                                 err);
+    }
+    if (!haveFile || !haveCode || !isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    return runPull(file, code, dataDir, haveDataDir, backup, json, out, err);
+}
 
 /// 从 learning/backups/<码>/ 或最新快照读三份表导出，不读也不改当前学习表。
 int runBundleFromBackup(const std::string &file,
@@ -6458,6 +6600,268 @@ int selftest() {
                 listBundleErr.str() + listRefErr.str());
     }
 
+    // 101. pull --from-backup 文本模式与文件模式输出、结果一致
+    {
+        const std::string rootA = work + "/pull-backup-text-a-root";
+        const std::string rootB = work + "/pull-backup-text-b-root";
+        const std::string snapRows =
+            "pbw1\t快照一\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "pbw2\t快照二\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "pbw3\t快照三\t0.4000\t4\t3\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapshotWeights =
+            std::string(kWeightsHeader) + "\n# 注释行\n\n" + snapRows;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pblive\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string exportFile = work + "/pull-backup-text-export.txt";
+        const std::string exportContent =
+            std::string(kWeightsHeader) + "\n" + snapRows;
+        const std::string exportCode = digestOf(exportContent).code;
+        const bool fixtureOk =
+            writeAll(rootA + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootB + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootB + "/learning/backups/111111/weights.tsv",
+                     snapshotWeights) &&
+            writeAll(exportFile, exportContent);
+        const auto snapBefore = snapshotRoot(rootB + "/learning/backups");
+        std::ostringstream fileOut;
+        std::ostringstream fileErr;
+        const int fileRc = runPull(exportFile, exportCode, rootA, true, false,
+                                   false, fileOut, fileErr);
+        std::ostringstream cmdOut;
+        std::ostringstream cmdErr;
+        const int cmdRc = runPullCommand(
+            {"--from-backup", "111111", "--data-dir", rootB}, cmdOut, cmdErr);
+        const std::string weightsA = readAll(rootA + "/learning/weights.tsv");
+        const std::string weightsB = readAll(rootB + "/learning/weights.tsv");
+        const auto snapAfter = snapshotRoot(rootB + "/learning/backups");
+        harness.check(
+            "pull --from-backup 文本与文件模式一致且快照不变",
+            fixtureOk && fileRc == kExitOk && cmdRc == kExitOk &&
+                fileErr.str().empty() && cmdErr.str().empty() &&
+                fileOut.str() == "added=3 merged=0 bad=0\n" &&
+                fileOut.str() == cmdOut.str() && !weightsA.empty() &&
+                weightsA == weightsB && snapBefore == snapAfter,
+            "fileRc=" + std::to_string(fileRc) + " cmdRc=" +
+                std::to_string(cmdRc) + " fileOut=" + fileOut.str() +
+                " cmdOut=" + cmdOut.str() + " errs=" + fileErr.str() +
+                cmdErr.str() + " snapSame=" +
+                (snapBefore == snapAfter ? "true" : "false") +
+                " weightsSame=" + (weightsA == weightsB ? "true" : "false"));
+    }
+
+    // 102. pull --from-backup latest --json 单行三键且等号写法可用
+    {
+        const std::string rootText = work + "/pull-backup-json-text-root";
+        const std::string rootJson = work + "/pull-backup-json-root";
+        const std::string rootEq = work + "/pull-backup-json-eq-root";
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "pjl\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n# 注释\n\n"
+            "pjl\t现行\t0.5000\t5\t4\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "pjn\t新增\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "broken-line\n";
+        const std::string userdict = "pju\t现行词\n";
+        const std::string typos = "pjt\t现行错\n";
+        const bool fixtureOk =
+            writeAll(rootText + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootText + "/learning/backups/555555/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootJson + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootJson + "/userdict.txt", userdict) &&
+            writeAll(rootJson + "/learning/typos.tsv", typos) &&
+            writeAll(rootJson + "/learning/backups/555555/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootEq + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootEq + "/learning/backups/555555/weights.tsv",
+                     snapWeights);
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc = runPullCommand(
+            {"--from-backup", "latest", "--data-dir", rootText}, textOut,
+            textErr);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runPullCommand(
+            {"--from-backup", "latest", "--data-dir", rootJson, "--json"},
+            jsonOut, jsonErr);
+        const std::string json = jsonOut.str();
+        const std::size_t nl = json.find('\n');
+        const bool oneLine =
+            nl != std::string::npos && nl == json.size() - 1 &&
+            json.find('\n', nl + 1) == std::string::npos;
+        std::ostringstream eqOut;
+        std::ostringstream eqErr;
+        const int eqRc = runPullCommand(
+            {"--from-backup=555555", "--data-dir", rootEq}, eqOut, eqErr);
+        const std::string text = textOut.str();
+        harness.check(
+            "pull --from-backup latest --json 单行三键且等号写法可用",
+            fixtureOk && textRc == kExitOk && textErr.str().empty() &&
+                text == "added=1 merged=1 bad=1\n" &&
+                text.find("backup=") == std::string::npos &&
+                jsonRc == kExitOk && jsonErr.str().empty() && oneLine &&
+                json == "{\"added\":1,\"merged\":1,\"bad\":1}\n" &&
+                json.find("backup") == std::string::npos &&
+                readAll(rootJson + "/userdict.txt") == userdict &&
+                readAll(rootJson + "/learning/typos.tsv") == typos &&
+                eqRc == kExitOk && eqErr.str().empty() &&
+                eqOut.str() == text,
+            "textRc=" + std::to_string(textRc) + " text=" + text +
+                " jsonRc=" + std::to_string(jsonRc) + " json=" + json +
+                " eqRc=" + std::to_string(eqRc) + " eq=" + eqOut.str() +
+                " errs=" + textErr.str() + jsonErr.str() + eqErr.str());
+    }
+
+    // 103. pull --from-backup 错误分支
+    {
+        const std::string noBackupRoot = work + "/pull-backup-nobackup-root";
+        const std::string errRoot = work + "/pull-backup-err-root";
+        std::error_code dirEc;
+        const bool dirsOk =
+            std::filesystem::create_directories(noBackupRoot, dirEc) &&
+            !dirEc &&
+            writeAll(errRoot + "/learning/backups/888888/userdict.txt",
+                     "u\t词\n");
+        std::ostringstream missOut;
+        std::ostringstream missErr;
+        const int missRc = runPullCommand(
+            {"--from-backup", "latest", "--data-dir", noBackupRoot}, missOut,
+            missErr);
+        const bool missOk = missRc == kExitFail && missOut.str().empty() &&
+                            missErr.str() ==
+                                "没有可合并的快照: learning/backups\n";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runPullCommand(
+            {"--from-backup", "999999", "--data-dir", errRoot}, codeOut,
+            codeErr);
+        const bool codeOk =
+            codeRc == kExitFail && codeOut.str().empty() &&
+            codeErr.str() == "备份不存在: learning/backups/999999\n";
+        std::ostringstream nwOut;
+        std::ostringstream nwErr;
+        const int nwRc = runPullCommand(
+            {"--from-backup", "888888", "--data-dir", errRoot}, nwOut, nwErr);
+        const bool nwOk =
+            nwRc == kExitFail && nwOut.str().empty() &&
+            nwErr.str() == "备份里没有权重表: learning/backups/888888\n";
+        const std::vector<std::vector<std::string>> badArgSets = {
+            {"--from-backup", "LATEST", "--data-dir", errRoot},
+            {"--from-backup", "latestx", "--data-dir", errRoot},
+            {"--from-backup"},
+            {"some-file.txt", "--from-backup", "latest", "--data-dir",
+             errRoot},
+            {"--from-backup", "latest", "--code", "111111", "--data-dir",
+             errRoot},
+            {"--from-backup=latest", "--code=111111", "--data-dir", errRoot},
+            {"--from-backup", "latest", "--backup", "--data-dir", errRoot},
+        };
+        bool badOk = true;
+        std::string badDetail;
+        for (const auto &badArgs : badArgSets) {
+            std::ostringstream badOut;
+            std::ostringstream badErr;
+            const int badRc = runPullCommand(badArgs, badOut, badErr);
+            if (badRc != kExitUsage || !badOut.str().empty() ||
+                badErr.str().empty()) {
+                badOk = false;
+                badDetail += " rc=" + std::to_string(badRc) + "out=" +
+                             badOut.str();
+            }
+        }
+        harness.check(
+            "pull --from-backup 错误分支",
+            dirsOk && missOk && codeOk && nwOk && badOk,
+            "missRc=" + std::to_string(missRc) + " err1=" + missErr.str() +
+                " codeRc=" + std::to_string(codeRc) + " err2=" +
+                codeErr.str() + " nwRc=" + std::to_string(nwRc) + " err3=" +
+                nwErr.str() + " badOk=" + (badOk ? "true" : "false") +
+                badDetail);
+    }
+
+    // 104. pull --from-backup 仅权重快照不造旁表且按码取旧快照
+    {
+        const std::string onlyRoot = work + "/pull-backup-only-root";
+        const std::string oldRoot = work + "/pull-backup-old-root";
+        const std::string oldRow =
+            "pbo\t旧快照\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string newRow1 =
+            "pbn1\t新快照一\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string newRow2 =
+            "pbn2\t新快照二\t0.4000\t4\t3\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool fixtureOk =
+            writeAll(onlyRoot + "/learning/backups/666666/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + oldRow) &&
+            writeAll(oldRoot + "/learning/backups/111112/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + oldRow) &&
+            writeAll(oldRoot + "/learning/backups/222223/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + newRow1 + newRow2);
+        bool timeOk = true;
+        {
+            std::error_code timeEc;
+            const auto baseTime = std::filesystem::last_write_time(
+                oldRoot + "/learning/backups", timeEc);
+            if (timeEc) {
+                timeOk = false;
+            } else {
+                std::filesystem::last_write_time(
+                    oldRoot + "/learning/backups/111112",
+                    baseTime - std::chrono::hours(1), timeEc);
+                timeOk = timeOk && !timeEc;
+                std::filesystem::last_write_time(
+                    oldRoot + "/learning/backups/222223", baseTime, timeEc);
+                timeOk = timeOk && !timeEc;
+            }
+        }
+        std::ostringstream onlyOut;
+        std::ostringstream onlyErr;
+        const int onlyRc = runPullCommand(
+            {"--from-backup", "latest", "--data-dir", onlyRoot}, onlyOut,
+            onlyErr);
+        std::error_code existsEc;
+        const bool onlyOk =
+            onlyRc == kExitOk && onlyErr.str().empty() &&
+            onlyOut.str() == "added=1 merged=0 bad=0\n" &&
+            !std::filesystem::exists(onlyRoot + "/userdict.txt", existsEc) &&
+            !existsEc &&
+            !std::filesystem::exists(onlyRoot + "/learning/typos.tsv",
+                                     existsEc) &&
+            !existsEc;
+        std::ostringstream oldOut;
+        std::ostringstream oldErr;
+        const int oldRc = runPullCommand(
+            {"--from-backup", "111112", "--data-dir", oldRoot}, oldOut,
+            oldErr);
+        const std::string oldWeights =
+            readAll(oldRoot + "/learning/weights.tsv");
+        const bool oldOk =
+            oldRc == kExitOk && oldErr.str().empty() &&
+            oldOut.str() == "added=1 merged=0 bad=0\n" &&
+            oldWeights.find("pbo\t旧快照\t") != std::string::npos &&
+            oldWeights.find("pbn1") == std::string::npos &&
+            oldWeights.find("pbn2") == std::string::npos;
+        harness.check(
+            "pull --from-backup 仅权重快照不造旁表且按码取旧快照",
+            fixtureOk && timeOk && onlyOk && oldOk,
+            "onlyRc=" + std::to_string(onlyRc) + " onlyOut=" + onlyOut.str() +
+                " oldRc=" + std::to_string(oldRc) + " oldOut=" +
+                oldOut.str() + " oldWeights=" + oldWeights + " errs=" +
+                onlyErr.str() + oldErr.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -6511,57 +6915,16 @@ int main(int argc, char **argv) {
         return runCode(file, json, std::cout, std::cerr);
     }
     if (command == "pull") {
-        std::string file;
-        bool haveFile = false;
-        bool haveCode = false;
-        std::string code;
-        bool haveDataDir = false;
-        std::string dataDir;
-        bool backup = false;
-        bool json = false;
-        for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--code") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                code = argv[++i];
-                haveCode = true;
-            } else if (arg.rfind("--code=", 0) == 0) {
-                code = arg.substr(7);
-                haveCode = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else if (arg == "--backup") {
-                backup = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg.empty() || arg[0] == '-') {
-                usage(std::cerr);
-                return kExitUsage;
-            } else if (haveFile) {
-                usage(std::cerr);
-                return kExitUsage;
-            } else {
-                file = arg;
-                haveFile = true;
-            }
-        }
-        if (!haveFile || !haveCode || !isSixDigits(code)) {
+        if (argc < 3) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runPull(file, code, dataDir, haveDataDir, backup, json,
-                       std::cout, std::cerr);
+        std::vector<std::string> args;
+        args.reserve(static_cast<std::size_t>(argc - 2));
+        for (int i = 2; i < argc; ++i) {
+            args.emplace_back(argv[i]);
+        }
+        return runPullCommand(args, std::cout, std::cerr);
     }
     if (command == "pack") {
         std::string file;
