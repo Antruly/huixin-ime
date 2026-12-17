@@ -27,6 +27,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <sys/wait.h>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -71,8 +72,8 @@ void usage(std::ostream &out) {
            "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
-           "  status [--json] [--data-dir <根>]\n"
-           "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON\n"
+           "  status [--json] [--strict] [--data-dir <根>]\n"
+           "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON；--strict 在 latest_ok 为假时退 3（输出照常不变）\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -2884,7 +2885,7 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
 
 /// 只读汇总权重、抑制、用户词库、敲错表条数与快照；校验最新快照配对码。不建目录、不写盘。
 int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
-              std::ostream &out, std::ostream &err) {
+              bool strict, std::ostream &out, std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -2952,6 +2953,9 @@ int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
         out << "backups=" << snapshots.size() << '\n';
         out << "latest=" << latest << '\n';
         out << "latest_ok=" << (latestOk ? 1 : 0) << '\n';
+    }
+    if (strict && !latestOk) {
+        return kExitMismatch;
     }
     return kExitOk;
 }
@@ -4034,7 +4038,7 @@ int selftest() {
         const std::string statusEmptyRoot = work + "/status-empty-root";
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusEmptyRoot, true, false, out, err);
+        const int rc = runStatus(statusEmptyRoot, true, false, false, out, err);
         std::error_code checkEc;
         const bool learningExists =
             std::filesystem::exists(statusEmptyRoot + "/learning", checkEc);
@@ -4088,7 +4092,7 @@ int selftest() {
         const auto before = snapshotRoot(statusRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusRoot, true, false, out, err);
+        const int rc = runStatus(statusRoot, true, false, false, out, err);
         const auto after = snapshotRoot(statusRoot);
         const std::string expectedOut =
             "weights=2\nsuppressions=1\nuserdict=0\ntypos=0\nbackups=3\n"
@@ -4106,7 +4110,7 @@ int selftest() {
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus("", true, false, out, err);
+        const int rc = runStatus("", true, false, false, out, err);
         harness.check(
             "status 根为空退 1",
             rc == kExitFail && out.str().empty() &&
@@ -4121,7 +4125,7 @@ int selftest() {
             work + "/status-json-empty-root";
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusJsonEmptyRoot, true, true, out, err);
+        const int rc = runStatus(statusJsonEmptyRoot, true, true, false, out, err);
         std::error_code checkEc;
         const bool learningExists = std::filesystem::exists(
             statusJsonEmptyRoot + "/learning", checkEc);
@@ -4155,7 +4159,7 @@ int selftest() {
         const auto before = snapshotRoot(statusJsonRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusJsonRoot, true, true, out, err);
+        const int rc = runStatus(statusJsonRoot, true, true, false, out, err);
         const auto after = snapshotRoot(statusJsonRoot);
         const std::string expectedOut =
             "{\"weights\":1,\"suppressions\":1,\"userdict\":0,\"typos\":0,"
@@ -5020,7 +5024,7 @@ int selftest() {
             runBackups(root, true, true, backupsOut, backupsErr);
         std::ostringstream statusOut;
         std::ostringstream statusErr;
-        const int statusRc = runStatus(root, true, true, statusOut, statusErr);
+        const int statusRc = runStatus(root, true, true, false, statusOut, statusErr);
         harness.check(
             "backups json 的 latest 与 status json 一致",
             fixtureOk && backupsRc == kExitOk && statusRc == kExitOk &&
@@ -9107,7 +9111,7 @@ int selftest() {
             const auto before = snapshotRoot(root);
             std::ostringstream out;
             std::ostringstream err;
-            const int rc = runStatus(root, true, false, out, err);
+            const int rc = runStatus(root, true, false, false, out, err);
             const auto after = snapshotRoot(root);
             const std::string expectedOut =
                 "weights=2\nsuppressions=1\nuserdict=2\ntypos=1\n"
@@ -9127,7 +9131,7 @@ int selftest() {
             const auto before = snapshotRoot(root);
             std::ostringstream out;
             std::ostringstream err;
-            const int rc = runStatus(root, true, true, out, err);
+            const int rc = runStatus(root, true, true, false, out, err);
             const auto after = snapshotRoot(root);
             const std::string expectedOut =
                 "{\"weights\":2,\"suppressions\":1,\"userdict\":2,"
@@ -9153,13 +9157,13 @@ int selftest() {
                 writeAll(newDir + "/typos.tsv", tamperedTypos);
             std::ostringstream out;
             std::ostringstream err;
-            const int rc = runStatus(root, true, false, out, err);
+            const int rc = runStatus(root, true, false, false, out, err);
             const std::string expectedText =
                 "weights=2\nsuppressions=1\nuserdict=2\ntypos=1\n"
                 "backups=2\nlatest=" + newCode + "\nlatest_ok=0\n";
             std::ostringstream jsonOut;
             std::ostringstream jsonErr;
-            const int jsonRc = runStatus(root, true, true, jsonOut, jsonErr);
+            const int jsonRc = runStatus(root, true, true, false, jsonOut, jsonErr);
             const std::string expectedJson =
                 "{\"weights\":2,\"suppressions\":1,\"userdict\":2,"
                 "\"typos\":1,\"backups\":2,\"latest\":\"" + newCode +
@@ -9172,14 +9176,15 @@ int selftest() {
             std::ostringstream noTableOut;
             std::ostringstream noTableErr;
             const int noTableRc =
-                runStatus(noTableRoot, true, false, noTableOut, noTableErr);
+                runStatus(noTableRoot, true, false, false, noTableOut, noTableErr);
             const std::string expectedNoTable =
                 "weights=0\nsuppressions=0\nuserdict=0\ntypos=0\n"
                 "backups=1\nlatest=" + noTableCode + "\nlatest_ok=0\n";
             std::ostringstream noTableJsonOut;
             std::ostringstream noTableJsonErr;
             const int noTableJsonRc = runStatus(
-                noTableRoot, true, true, noTableJsonOut, noTableJsonErr);
+                noTableRoot, true, true, false, noTableJsonOut,
+                noTableJsonErr);
             const std::string expectedNoTableJson =
                 "{\"weights\":0,\"suppressions\":0,\"userdict\":0,"
                 "\"typos\":0,\"backups\":1,\"latest\":\"" + noTableCode +
@@ -9211,14 +9216,14 @@ int selftest() {
             const auto before = snapshotRoot(zeroRoot);
             std::ostringstream out;
             std::ostringstream err;
-            const int rc = runStatus(zeroRoot, true, false, out, err);
+            const int rc = runStatus(zeroRoot, true, false, false, out, err);
             const auto after = snapshotRoot(zeroRoot);
             const std::string expectedText =
                 "weights=2\nsuppressions=1\nuserdict=0\ntypos=0\n"
                 "backups=0\nlatest=-\nlatest_ok=0\n";
             std::ostringstream jsonOut;
             std::ostringstream jsonErr;
-            const int jsonRc = runStatus(zeroRoot, true, true, jsonOut, jsonErr);
+            const int jsonRc = runStatus(zeroRoot, true, true, false, jsonOut, jsonErr);
             const auto afterJson = snapshotRoot(zeroRoot);
             const std::string expectedJson =
                 "{\"weights\":2,\"suppressions\":1,\"userdict\":0,"
@@ -9235,6 +9240,184 @@ int selftest() {
                     jsonOut.str() + " wrote=" +
                     (wrote ? "true" : "false") +
                     " same=" + (before == after ? "true" : "false"));
+        }
+    }
+
+    // 133-136. status --strict 与参数分派
+    {
+        const std::string root = work + "/status-strict-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" +
+            "strict\t严格\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "# 注释\n严格词\tstrict\n";
+        const std::string snapTypos = "strct\t严格\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", snapWeights) &&
+            writeAll(root + "/userdict.txt", snapUserdict) &&
+            writeAll(root + "/learning/typos.tsv", snapTypos) &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        const std::string expectedText =
+            "weights=1\nsuppressions=0\nuserdict=1\ntypos=1\n"
+            "backups=1\nlatest=" + code + "\nlatest_ok=1\n";
+
+        // 133. strict 有效快照退 0 且输出与不带 --strict 逐字节相同
+        {
+            const auto before = snapshotRoot(root);
+            std::ostringstream looseOut;
+            std::ostringstream looseErr;
+            const int looseRc =
+                runStatus(root, true, false, false, looseOut, looseErr);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runStatus(root, true, false, true, out, err);
+            const auto after = snapshotRoot(root);
+            harness.check(
+                "status --strict 有效快照退 0 且输出不变",
+                fixtureOk && looseRc == kExitOk && looseErr.str().empty() &&
+                    rc == kExitOk && err.str().empty() &&
+                    out.str() == expectedText &&
+                    out.str() == looseOut.str() && before == after,
+                "rc=" + std::to_string(rc) + " out=" + out.str() +
+                    " looseRc=" + std::to_string(looseRc) +
+                    " same=" + (before == after ? "true" : "false") +
+                    " fixtureOk=" + (fixtureOk ? "true" : "false"));
+        }
+
+        // 134. 篡改后 --strict 退 3，输出不变且只读
+        {
+            std::string tamperedTypos = snapTypos;
+            if (!tamperedTypos.empty()) {
+                tamperedTypos[0] = tamperedTypos[0] == '\n' ? '!' : '\n';
+            }
+            const bool tampered =
+                writeAll(snapDir + "/typos.tsv", tamperedTypos);
+            const auto before = snapshotRoot(root);
+            std::ostringstream strictOut;
+            std::ostringstream strictErr;
+            const int strictRc =
+                runStatus(root, true, false, true, strictOut, strictErr);
+            std::ostringstream looseOut;
+            std::ostringstream looseErr;
+            const int looseRc =
+                runStatus(root, true, false, false, looseOut, looseErr);
+            const std::string expectedTamperedText =
+                "weights=1\nsuppressions=0\nuserdict=1\ntypos=1\n"
+                "backups=1\nlatest=" + code + "\nlatest_ok=0\n";
+            std::ostringstream strictJsonOut;
+            std::ostringstream strictJsonErr;
+            const int strictJsonRc = runStatus(
+                root, true, true, true, strictJsonOut, strictJsonErr);
+            std::ostringstream looseJsonOut;
+            std::ostringstream looseJsonErr;
+            const int looseJsonRc = runStatus(
+                root, true, true, false, looseJsonOut, looseJsonErr);
+            const std::string expectedTamperedJson =
+                "{\"weights\":1,\"suppressions\":0,\"userdict\":1,"
+                "\"typos\":1,\"backups\":1,\"latest\":\"" + code +
+                "\",\"latest_ok\":false}\n";
+            const auto after = snapshotRoot(root);
+            harness.check(
+                "status --strict 篡改快照退 3 且输出与只读不变",
+                fixtureOk && tampered && strictRc == kExitMismatch &&
+                    strictErr.str().empty() &&
+                    strictOut.str() == expectedTamperedText &&
+                    looseRc == kExitOk && looseErr.str().empty() &&
+                    looseOut.str() == expectedTamperedText &&
+                    strictJsonRc == kExitMismatch &&
+                    strictJsonErr.str().empty() &&
+                    strictJsonOut.str() == expectedTamperedJson &&
+                    looseJsonRc == kExitOk && looseJsonErr.str().empty() &&
+                    looseJsonOut.str() == expectedTamperedJson &&
+                    before == after,
+                "strictRc=" + std::to_string(strictRc) +
+                    " strictOut=" + strictOut.str() +
+                    " strictJsonRc=" + std::to_string(strictJsonRc) +
+                    " strictJsonOut=" + strictJsonOut.str() +
+                    " looseRc=" + std::to_string(looseRc) +
+                    " same=" + (before == after ? "true" : "false"));
+        }
+
+        // 135. 无快照根 --strict 退 3 且不建 backups
+        {
+            const std::string zeroRoot = work + "/status-strict-root-empty";
+            const bool wrote =
+                writeAll(zeroRoot + "/learning/weights.tsv", snapWeights);
+            const auto before = snapshotRoot(zeroRoot);
+            std::ostringstream strictOut;
+            std::ostringstream strictErr;
+            const int strictRc =
+                runStatus(zeroRoot, true, false, true, strictOut, strictErr);
+            std::ostringstream looseOut;
+            std::ostringstream looseErr;
+            const int looseRc =
+                runStatus(zeroRoot, true, false, false, looseOut, looseErr);
+            const std::string expectedZero =
+                "weights=1\nsuppressions=0\nuserdict=0\ntypos=0\n"
+                "backups=0\nlatest=-\nlatest_ok=0\n";
+            std::error_code backupEc;
+            const bool backupsExists = std::filesystem::exists(
+                zeroRoot + "/learning/backups", backupEc);
+            const auto after = snapshotRoot(zeroRoot);
+            harness.check(
+                "status --strict 无快照退 3 且不建 backups",
+                wrote && strictRc == kExitMismatch &&
+                    strictErr.str().empty() &&
+                    strictOut.str() == expectedZero && looseRc == kExitOk &&
+                    looseErr.str().empty() && looseOut.str() == expectedZero &&
+                    !backupsExists && before == after,
+                "strictRc=" + std::to_string(strictRc) +
+                    " strictOut=" + strictOut.str() +
+                    " looseRc=" + std::to_string(looseRc) +
+                    " backupsExists=" +
+                    (backupsExists ? "true" : "false") +
+                    " same=" + (before == after ? "true" : "false"));
+        }
+
+        // 136. --strict=1 不识别：退 2 且 stdout 零字节
+        {
+            std::string exe;
+            std::error_code exeEc;
+            exe = std::filesystem::read_symlink("/proc/self/exe", exeEc)
+                      .string();
+            if (exeEc) {
+                exe.clear();
+            }
+            const std::string outPath =
+                work + "/status-strict-arg-out.txt";
+            const std::string errPath =
+                work + "/status-strict-arg-err.txt";
+            int sysRc = -1;
+            bool sawOut = false;
+            std::string capturedOut;
+            if (!exe.empty()) {
+                const std::string cmd = "'" + exe +
+                    "' status --strict=1 --data-dir '" + root + "' > '" +
+                    outPath + "' 2> '" + errPath + "'";
+                sysRc = std::system(cmd.c_str());
+                std::error_code outEc;
+                sawOut = std::filesystem::exists(outPath, outEc);
+                if (sawOut) {
+                    std::ifstream in(outPath, std::ios::binary);
+                    capturedOut.assign(
+                        std::istreambuf_iterator<char>(in),
+                        std::istreambuf_iterator<char>());
+                }
+            }
+            const bool exitOk = sysRc != -1 && WIFEXITED(sysRc) &&
+                WEXITSTATUS(sysRc) == kExitUsage;
+            harness.check(
+                "status --strict=1 退 2 且 stdout 零字节",
+                fixtureOk && exitOk && sawOut && capturedOut.empty(),
+                "sysRc=" + std::to_string(sysRc) +
+                    " sawOut=" + (sawOut ? "true" : "false") +
+                    " out=" + capturedOut +
+                    " fixtureOk=" + (fixtureOk ? "true" : "false"));
         }
     }
 
@@ -9515,11 +9698,14 @@ int main(int argc, char **argv) {
     if (command == "status") {
         bool haveDataDir = false;
         bool json = false;
+        bool strict = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+            } else if (arg == "--strict") {
+                strict = true;
             } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
@@ -9535,7 +9721,8 @@ int main(int argc, char **argv) {
                 return kExitUsage;
             }
         }
-        return runStatus(dataDir, haveDataDir, json, std::cout, std::cerr);
+        return runStatus(dataDir, haveDataDir, json, strict, std::cout,
+                         std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
