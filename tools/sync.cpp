@@ -53,8 +53,8 @@ void usage(std::ostream &out) {
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
-           "  bundle <导出文件> [--json] [--data-dir <根>]\n"
-           "                             从数据根导出权重、用户词库与敲错表；--json 输出单行 JSON\n"
+           "  bundle <导出文件> [--from-backup <配对码>] [--json] [--data-dir <根>]\n"
+           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
@@ -691,6 +691,175 @@ int runBundle(const std::string &file, const std::string &dataDir,
             << " typos=" << typosCount << '\n';
     }
     return kExitOk;
+}
+
+/// 从 learning/backups/<码>/ 读快照三份表导出，不读也不改当前学习表。
+int runBundleFromBackup(const std::string &file,
+                        const std::string &backupCode,
+                        const std::string &dataDir, bool hasDataDir, bool json,
+                        std::ostream &out, std::ostream &err) {
+    if (!isSixDigits(backupCode)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupPath =
+        std::filesystem::path(root) / "learning" / "backups" / backupCode;
+    const std::string backupRel = "learning/backups/" + backupCode;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupPath, ec) || ec) {
+        err << "备份不存在: " << backupRel << '\n';
+        return kExitFail;
+    }
+    const std::filesystem::path weightsPath = backupPath / "weights.tsv";
+    const std::filesystem::path userdictPath = backupPath / "userdict.txt";
+    const std::filesystem::path typosPath = backupPath / "typos.tsv";
+    std::error_code existsEc;
+    const bool weightsExists = std::filesystem::exists(weightsPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << weightsPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool userdictExists = std::filesystem::exists(userdictPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << userdictPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool typosExists = std::filesystem::exists(typosPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << typosPath.string() << '\n';
+        return kExitFail;
+    }
+    if (!weightsExists && !userdictExists && !typosExists) {
+        err << "没有可导出的学习表: " << backupRel << '\n';
+        return kExitFail;
+    }
+    std::string weightsRaw;
+    std::string userdictRaw;
+    std::string typosRaw;
+    std::string reason;
+    if (!readOptionalFile(weightsPath.string(), weightsRaw, reason) ||
+        !readOptionalFile(userdictPath.string(), userdictRaw, reason) ||
+        !readOptionalFile(typosPath.string(), typosRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t weightsCount = 0;
+    std::size_t userdictCount = 0;
+    std::size_t typosCount = 0;
+    const std::string weightsBody =
+        filterSectionLines(weightsRaw, weightsCount);
+    const std::string userdictBody =
+        filterSectionLines(userdictRaw, userdictCount);
+    const std::string typosBody = filterSectionLines(typosRaw, typosCount);
+    std::string content;
+    content += kBundleHeader;
+    content += '\n';
+    content += kWeightsSection;
+    content += '\n';
+    content += weightsBody;
+    content += kUserdictSection;
+    content += '\n';
+    content += userdictBody;
+    content += kTyposSection;
+    content += '\n';
+    content += typosBody;
+    if (!writeFileAtomic(file, content, err)) {
+        return kExitFail;
+    }
+    std::string raw;
+    std::string readBody;
+    switch (loadExport(file, raw, readBody, reason, {kBundleHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (json) {
+        out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
+            << digest.sha256 << "\",\"bytes\":" << raw.size()
+            << ",\"entries\":" << (weightsCount + userdictCount + typosCount)
+            << ",\"weights\":" << weightsCount
+            << ",\"userdict\":" << userdictCount
+            << ",\"typos\":" << typosCount << ",\"from_backup\":\""
+            << backupCode << "\"}\n";
+    } else {
+        out << "code=" << digest.code << " sha256=" << digest.sha256
+            << " bytes=" << raw.size()
+            << " entries=" << (weightsCount + userdictCount + typosCount)
+            << " weights=" << weightsCount << " userdict=" << userdictCount
+            << " typos=" << typosCount << " from_backup=" << backupCode
+            << '\n';
+    }
+    return kExitOk;
+}
+
+/// bundle 命令行分派：解析参数后走当前表或指定快照。
+int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
+                     std::ostream &err) {
+    std::string file;
+    bool haveFile = false;
+    bool haveDataDir = false;
+    std::string dataDir;
+    bool json = false;
+    bool haveFromBackup = false;
+    std::string fromBackup;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (arg == "--from-backup") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            fromBackup = args[++i];
+            haveFromBackup = true;
+        } else if (arg.rfind("--from-backup=", 0) == 0) {
+            fromBackup = arg.substr(14);
+            haveFromBackup = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg.empty() || arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveFile) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            file = arg;
+            haveFile = true;
+        }
+    }
+    if (!haveFile) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (haveFromBackup && !isSixDigits(fromBackup)) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (haveFromBackup) {
+        return runBundleFromBackup(file, fromBackup, dataDir, haveDataDir, json,
+                                   out, err);
+    }
+    return runBundle(file, dataDir, haveDataDir, json, out, err);
 }
 
 struct BundleSections {
@@ -5326,6 +5495,202 @@ int selftest() {
                 " unchanged=" + (unchanged ? "true" : "false"));
     }
 
+    // 89. bundle --from-backup 从快照导出且不读当前表
+    const std::string fbRoot = work + "/bundle-fb-root";
+    const std::string fbCode = "246810";
+    const std::string fbSnapBase = fbRoot + "/learning/backups/" + fbCode;
+    const bool fbFixtureOk =
+        writeAll(fbSnapBase + "/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "fbsnap\t快照\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n"
+                 "fbsnap2\t快照二\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n") &&
+        writeAll(fbSnapBase + "/userdict.txt", "# 注释\nfbsnap-u\t快照词\n") &&
+        writeAll(fbSnapBase + "/typos.tsv", "\nfbsnapt\t快照错\n") &&
+        writeAll(fbRoot + "/learning/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "livew\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                 "2026-01-02T00:00:00\tselect\t0\n") &&
+        writeAll(fbRoot + "/userdict.txt", "liveu\t现行词\n") &&
+        writeAll(fbRoot + "/learning/typos.tsv", "livet\t现行错\n");
+    {
+        const auto before = snapshotRoot(fbRoot);
+        const std::string fbFile = work + "/bundle-fb.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {fbFile, "--from-backup", fbCode, "--data-dir", fbRoot}, out, err);
+        const std::string text = out.str();
+        const std::string suffix = " from_backup=" + fbCode + "\n";
+        const bool endsOk =
+            text.size() >= suffix.size() &&
+            text.compare(text.size() - suffix.size(), suffix.size(), suffix) ==
+                0;
+        const std::string raw = readAll(fbFile);
+        const bool countsOk =
+            text.find(" entries=4 weights=2 userdict=1 typos=1" + suffix) !=
+            std::string::npos;
+        const bool rawOk =
+            raw.find("fbsnap\t快照\t") != std::string::npos &&
+            raw.find("fbsnap2\t快照二\t") != std::string::npos &&
+            raw.find("fbsnap-u\t快照词") != std::string::npos &&
+            raw.find("fbsnapt\t快照错") != std::string::npos &&
+            raw.find("livew") == std::string::npos &&
+            raw.find("liveu") == std::string::npos &&
+            raw.find("livet") == std::string::npos &&
+            raw.find(kWeightsHeader) == std::string::npos;
+        const bool unchanged = before == snapshotRoot(fbRoot);
+        harness.check(
+            "bundle --from-backup 从快照导出且不读当前表",
+            fbFixtureOk && rc == kExitOk && err.str().empty() && endsOk &&
+                countsOk && rawOk && unchanged,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " rawOk=" + (rawOk ? "true" : "false") +
+                " unchanged=" + (unchanged ? "true" : "false"));
+    }
+
+    // 90. bundle --from-backup= --json 八键顺序正确
+    {
+        const std::string fbJsonFile = work + "/bundle-fb-json.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {fbJsonFile, "--from-backup=" + fbCode, "--json", "--data-dir",
+             fbRoot},
+            out, err);
+        const std::string raw = readAll(fbJsonFile);
+        const PackageDigest d = digestOf(raw);
+        const std::string expected =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) +
+            ",\"entries\":4,\"weights\":2,\"userdict\":1,\"typos\":1,"
+            "\"from_backup\":\"" +
+            fbCode + "\"}\n";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runCode(fbJsonFile, false, codeOut, codeErr);
+        const std::string codeExpected = "code=" + d.code + " sha256=" +
+                                         d.sha256 + " bytes=" +
+                                         std::to_string(raw.size()) + "\n";
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneLine =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "bundle --from-backup= --json 八键顺序正确",
+            rc == kExitOk && err.str().empty() && text == expected &&
+                oneLine && codeRc == kExitOk && codeErr.str().empty() &&
+                codeOut.str() == codeExpected,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " code=" + codeOut.str());
+    }
+
+    // 91. bundle --from-backup 错误分支
+    {
+        const std::string missingFile = work + "/bundle-fb-missing.txt";
+        std::ostringstream missOut;
+        std::ostringstream missErr;
+        const int missRc = runBundleCommand(
+            {missingFile, "--from-backup", "999999", "--data-dir", fbRoot},
+            missOut, missErr);
+        const bool missingOk =
+            missRc == kExitFail && missOut.str().empty() &&
+            missErr.str() == "备份不存在: learning/backups/999999\n" &&
+            !std::filesystem::exists(missingFile);
+        const std::string badFile = work + "/bundle-fb-bad.txt";
+        std::ostringstream shortOut;
+        std::ostringstream shortErr;
+        const int shortRc =
+            runBundleCommand({badFile, "--from-backup", "12345"}, shortOut,
+                             shortErr);
+        std::ostringstream noValOut;
+        std::ostringstream noValErr;
+        const int noValRc =
+            runBundleCommand({badFile, "--from-backup"}, noValOut, noValErr);
+        std::ostringstream alphaOut;
+        std::ostringstream alphaErr;
+        const int alphaRc = runBundleCommand(
+            {badFile, "--from-backup", "abcdef"}, alphaOut, alphaErr);
+        const bool badCodesOk =
+            shortRc == kExitUsage && shortOut.str().empty() &&
+            noValRc == kExitUsage && noValOut.str().empty() &&
+            alphaRc == kExitUsage && alphaOut.str().empty() &&
+            !std::filesystem::exists(badFile);
+        harness.check(
+            "bundle --from-backup 错误分支",
+            fbFixtureOk && missingOk && badCodesOk,
+            "missRc=" + std::to_string(missRc) + " missErr=" +
+                missErr.str() + " shortRc=" + std::to_string(shortRc) +
+                " noValRc=" + std::to_string(noValRc) +
+                " alphaRc=" + std::to_string(alphaRc));
+    }
+
+    // 92. bundle --from-backup 仅 weights 快照导出并 unbundle 进空根
+    {
+        const std::string root = work + "/bundle-fb-only-root";
+        const std::string code = "135790";
+        const std::string weightsRow =
+            "fbonly\t单表\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool fixtureOk =
+            writeAll(root + "/learning/backups/" + code + "/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + weightsRow) &&
+            writeAll(root + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "liveonly\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(root + "/userdict.txt", "liveonly-u\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "liveonly-t\t现行错\n");
+        const std::string pkgFile = work + "/bundle-fb-only.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {pkgFile, "--from-backup=" + code, "--data-dir", root}, out, err);
+        const std::string text = out.str();
+        const std::string suffix = " from_backup=" + code + "\n";
+        const bool outOk =
+            rc == kExitOk && err.str().empty() &&
+            text.find(" entries=1 weights=1 userdict=0 typos=0" + suffix) !=
+                std::string::npos;
+        std::string exportCode;
+        if (text.rfind("code=", 0) == 0 && text.size() >= 11) {
+            exportCode = text.substr(5, 6);
+        }
+        const std::string raw = readAll(pkgFile);
+        const BundleSections sections = parseBundleBody(raw);
+        const bool sectionsOk =
+            sections.weights.find("fbonly\t单表\t") != std::string::npos &&
+            sections.userdict.empty() && sections.typos.empty() &&
+            raw.find("liveonly") == std::string::npos;
+        const std::string emptyRoot = work + "/bundle-fb-only-empty";
+        std::ostringstream ubOut;
+        std::ostringstream ubErr;
+        const int ubRc =
+            exportCode.empty()
+                ? kExitFail
+                : runUnbundle(pkgFile, exportCode, emptyRoot, true, false,
+                              false, ubOut, ubErr);
+        const auto files = snapshotRoot(emptyRoot);
+        const bool restoreOk =
+            ubRc == kExitOk && ubErr.str().empty() && files.size() == 1 &&
+            files.count("learning/weights.tsv") == 1 &&
+            files.at("learning/weights.tsv").find("fbonly\t单表\t") !=
+                std::string::npos &&
+            !std::filesystem::exists(emptyRoot + "/userdict.txt") &&
+            !std::filesystem::exists(emptyRoot + "/learning/typos.tsv");
+        harness.check(
+            "bundle --from-backup 仅 weights 快照导出并 unbundle 进空根",
+            fixtureOk && outOk && sectionsOk && restoreOk,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " sectionsOk=" +
+                (sectionsOk ? "true" : "false") + " ubRc=" +
+                std::to_string(ubRc) + " files=" +
+                std::to_string(files.size()));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -5470,42 +5835,11 @@ int main(int argc, char **argv) {
                        std::cerr);
     }
     if (command == "bundle") {
-        std::string file;
-        bool haveFile = false;
-        bool haveDataDir = false;
-        std::string dataDir;
-        bool json = false;
+        std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg.empty() || arg[0] == '-') {
-                usage(std::cerr);
-                return kExitUsage;
-            } else if (haveFile) {
-                usage(std::cerr);
-                return kExitUsage;
-            } else {
-                file = arg;
-                haveFile = true;
-            }
+            args.emplace_back(argv[i]);
         }
-        if (!haveFile) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        return runBundle(file, dataDir, haveDataDir, json, std::cout,
-                         std::cerr);
+        return runBundleCommand(args, std::cout, std::cerr);
     }
     if (command == "unbundle") {
         std::string file;
