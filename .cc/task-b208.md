@@ -24,11 +24,11 @@
 - `runPack` 现有调用点 **3 处**，都在 `selftest()`：
   - `:1650-1651`：`const int packRc = runPack(packedFile, dataRoot, true, packOut, packErr);`（断言 6）；
   - `:1693`：`const int rc = runPack(dirTarget, dataRoot, true, out, err);`（断言 7）；
-  - `:1834-1835`：`const int packRc = runPack(diffPackFile, dataRoot, true, packOut, packErr);`（断言 12）。
+  - `:1833-1834`：`const int packRc = runPack(diffPackFile, dataRoot, true, packOut, packErr);`（断言 12）。
 - `main()` 的 `pack` 分派在 `:3251-:3284`：只认 `--data-dir`/`--data-dir=`；其他以 `-` 开头或空参走 `usage(std::cerr)` 退 `kExitUsage`（`:3268-:3270`）；缺文件 `usage` 退 `kExitUsage`（`:3279-:3282`）；调用在 `:3283`：
   `return runPack(file, dataDir, haveDataDir, std::cout, std::cerr);`。
-- `selftest()` 现有 **52** 条断言（`harness.check(` 共 52 处），末行 `total=52 pass=52 fail=0`；最后一块断言 52（`bundle json 目录目标零字节`）结束于 `:3158`，`:3160` 是 `std::filesystem::remove_all(work, ec);`。新断言追加在 `:3158` 之后、`:3160` 之前。
-- 夹具：`dataRoot` 的权重表有 2 条有效行（`fixtureBody`），`bundleFile = work + "/bundle.txt"`、`packedFile = work + "/packed.txt"` 均已存在；断言 6 已锁定非 JSON 输出为 `code=… sha256=… bytes=… entries=2\n`（`:1662`）。
+- `selftest()` 现有 **52** 条断言（`harness.check(` 共 52 处），末行 `total=52 pass=52 fail=0`；最后一块断言 52（`bundle json 目录目标零字节`）结束于 `:3162`，`:3164` 是 `std::filesystem::remove_all(work, ec);`。新断言追加在 `:3162` 之后、`:3164` 之前。
+- 夹具：`fixtureBody` 含 2 条有效权重行；但到断言 53 时 `dataRoot` 已被断言 18（`pull --backup` 的 `pullBackupFile`，含 `ceshi` 行）合并进第 3 条有效行，`dataRoot` 权重表实际为 3 条。**断言 53 不能复用 `dataRoot` 期望 `entries:2`，必须在 `work` 下新建根现场写 2 条权重（仿断言 51 的 `bundle-json-root`）**（已实测：用 `dataRoot` 时 selftest 输出 `"entries":3`，末行 `total=54 pass=53 fail=1`）。`bundleFile = work + "/bundle.txt"`、`packedFile = work + "/packed.txt"` 均已存在；断言 6 已锁定非 JSON 输出为 `code=… sha256=… bytes=… entries=2\n`（`:1661-1662`）。
 - `docs/verification/b207.md` 记录：`./build/huixin-sync --selftest` 末行 `total=52 pass=52 fail=0`；`scripts/check-cli-selftest.sh` 整份 `total=36 pass=36 fail=0`；`scripts/check-deb.sh` 末行 `total=39 pass=39 fail=0`。
 - 新增断言后 sync 自检总数应为 52 → 54，`check-cli-selftest.sh` 的整份计数仍是 36，`check-deb.sh` 仍是 39。
 - 仓库惯例每个进 main 的 PR 第三位 +1（开工时 `cat VERSION` 现读，本轮为 `0.3.73` → `0.3.74`）。
@@ -48,9 +48,9 @@
    `else if (arg == "--json") { json = true; }`（任意位置、重复出现照常接受）；其他任何参数（含 `--json=1`）仍走原有 `usage(std::cerr)` 退 `kExitUsage`、stdout 零字节；其余解析与校验照旧。
    最后调用 `runPack(file, dataDir, haveDataDir, json, std::cout, std::cerr)`。别的子命令分派一律不动。
 4. `selftest()`：
-   - 现有 3 个 `runPack` 调用点（`:1651`、`:1693`、`:1834-:1835`）在 `hasDataDir` 实参（都是 `true`）之后补一个 `false`，断言名与期望文本一字不改。
-   - 在 `:3158`（断言 52 的块结束）之后、`:3160` `std::filesystem::remove_all(work, ec);` 之前追加 2 条断言（总数 52 → 54，末行应为 `total=54 pass=54 fail=0`）：
-     - 第 53 条 `pack json 列出四项摘要`：新文件 `packJsonFile = work + "/pack-json.txt"`；调 `runPack(packJsonFile, dataRoot, true, true, out, err)`；读 `raw = readAll(packJsonFile)`，算 `const PackageDigest d = digestOf(raw);`，期望
+   - 现有 3 个 `runPack` 调用点（`:1651`、`:1693`、`:1834`）在 `hasDataDir` 实参（都是 `true`）之后补一个 `false`，断言名与期望文本一字不改。
+   - 在 `:3162`（断言 52 的块结束）之后、`:3164` `std::filesystem::remove_all(work, ec);` 之前追加 2 条断言（总数 52 → 54，末行应为 `total=54 pass=54 fail=0`）：
+     - 第 53 条 `pack json 列出四项摘要`：在 `work` 下新建 `packJsonRoot = work + "/pack-json-root"`，写 `packJsonRoot + "/learning/weights.tsv"` 为 `std::string(kWeightsHeader) + "\n" + fixtureBody`（两条有效行）并检查写入成功；新文件 `packJsonFile = work + "/pack-json.txt"`；调 `runPack(packJsonFile, packJsonRoot, true, true, out, err)`；读 `raw = readAll(packJsonFile)`，算 `const PackageDigest d = digestOf(raw);`，期望
        `"{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 + "\",\"bytes\":" + std::to_string(raw.size()) + ",\"entries\":2}\n"`；
        断言 `rc == kExitOk`、`err` 为空、`out.str() == expected`、`out.str()` 恰有 1 个换行且在末尾、`raw.rfind(std::string(kWeightsHeader) + "\n", 0) == 0`。detail 贴 rc/out/err/raw.size()。
      - 第 54 条 `pack json 目录目标零字节`：复用已有 `dirTarget`（`work + "/is-dir"`，已存在目录）；调 `runPack(dirTarget, dataRoot, true, true, out, err)`；
