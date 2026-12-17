@@ -57,8 +57,8 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、不校验快照码、不能与 --backup 同用；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
-           "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
-           "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
+           "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup]\n"
+           "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、不校验快照码、不能与 --backup 同用；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backup [--json] [--dry-run] [--data-dir <根>]\n"
@@ -1191,6 +1191,190 @@ int runUnbundle(const std::string &file, const std::string &code,
         out << "backup=learning/backups/" << code << '\n';
     }
     return kExitOk;
+}
+
+/// 从 learning/backups/<码>/ 或最新快照整份导入三份表，不写快照目录。
+int runUnbundleFromBackup(const std::string &backupCode,
+                          const std::string &dataDir, bool hasDataDir,
+                          bool json, std::ostream &out, std::ostream &err) {
+    if (backupCode != "latest" && !isSixDigits(backupCode)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    std::string code = backupCode;
+    if (backupCode == "latest") {
+        const std::vector<SnapshotEntry> snapshots = collectSnapshots(
+            std::filesystem::path(root) / "learning" / "backups");
+        if (snapshots.empty()) {
+            err << "没有可导入的快照: learning/backups\n";
+            return kExitFail;
+        }
+        code = snapshots.front().code;
+    }
+    const std::filesystem::path backupPath =
+        std::filesystem::path(root) / "learning" / "backups" / code;
+    const std::string backupRel = "learning/backups/" + code;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupPath, ec) || ec) {
+        err << "备份不存在: " << backupRel << '\n';
+        return kExitFail;
+    }
+    const std::filesystem::path weightsPath = backupPath / "weights.tsv";
+    const std::filesystem::path userdictPath = backupPath / "userdict.txt";
+    const std::filesystem::path typosPath = backupPath / "typos.tsv";
+    std::error_code existsEc;
+    const bool weightsExists = std::filesystem::exists(weightsPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << weightsPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool userdictExists =
+        std::filesystem::exists(userdictPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << userdictPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool typosExists = std::filesystem::exists(typosPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << typosPath.string() << '\n';
+        return kExitFail;
+    }
+    if (!weightsExists && !userdictExists && !typosExists) {
+        err << "没有可导入的学习表: " << backupRel << '\n';
+        return kExitFail;
+    }
+    std::string weightsRaw;
+    std::string userdictRaw;
+    std::string typosRaw;
+    std::string reason;
+    if (!readOptionalFile(weightsPath.string(), weightsRaw, reason) ||
+        !readOptionalFile(userdictPath.string(), userdictRaw, reason) ||
+        !readOptionalFile(typosPath.string(), typosRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t weightsCount = 0;
+    std::size_t userdictCount = 0;
+    std::size_t typosCount = 0;
+    const std::string weightsBody =
+        filterSectionLines(weightsRaw, weightsCount);
+    const std::string userdictBody =
+        filterSectionLines(userdictRaw, userdictCount);
+    const std::string typosBody = filterSectionLines(typosRaw, typosCount);
+    huixin::GlobalLearner::ImportStats stats;
+    if (importWeights(root, weightsBody, stats, err) != kExitOk) {
+        return kExitFail;
+    }
+    std::size_t userdictAdded = 0;
+    std::size_t typosAdded = 0;
+    if (appendUniqueLines(
+            (std::filesystem::path(root) / "userdict.txt").string(),
+            userdictBody, userdictAdded, err) != kExitOk) {
+        return kExitFail;
+    }
+    if (appendUniqueLines(
+            (std::filesystem::path(root) / "learning" / "typos.tsv").string(),
+            typosBody, typosAdded, err) != kExitOk) {
+        return kExitFail;
+    }
+    if (json) {
+        out << "{\"weights_added\":" << stats.added
+            << ",\"weights_merged\":" << stats.merged
+            << ",\"weights_bad\":" << stats.bad
+            << ",\"userdict_added\":" << userdictAdded
+            << ",\"typos_added\":" << typosAdded << "}\n";
+        return kExitOk;
+    }
+    out << "weights_added=" << stats.added
+        << " weights_merged=" << stats.merged
+        << " weights_bad=" << stats.bad
+        << " userdict_added=" << userdictAdded
+        << " typos_added=" << typosAdded << '\n';
+    return kExitOk;
+}
+
+/// unbundle 命令行分派：文件模式或 --from-backup 快照模式。
+int runUnbundleCommand(const std::vector<std::string> &args,
+                       std::ostream &out, std::ostream &err) {
+    std::string file;
+    bool haveFile = false;
+    bool haveCode = false;
+    std::string code;
+    bool haveDataDir = false;
+    std::string dataDir;
+    bool backup = false;
+    bool json = false;
+    bool haveFromBackup = false;
+    std::string fromBackup;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--code") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            code = args[++i];
+            haveCode = true;
+        } else if (arg.rfind("--code=", 0) == 0) {
+            code = arg.substr(7);
+            haveCode = true;
+        } else if (arg == "--from-backup") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            fromBackup = args[++i];
+            haveFromBackup = true;
+        } else if (arg.rfind("--from-backup=", 0) == 0) {
+            fromBackup = arg.substr(14);
+            haveFromBackup = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (arg == "--backup") {
+            backup = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg.empty() || arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveFile) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            file = arg;
+            haveFile = true;
+        }
+    }
+    if (haveFromBackup) {
+        if (haveFile || haveCode || backup) {
+            usage(err);
+            return kExitUsage;
+        }
+        if (fromBackup != "latest" && !isSixDigits(fromBackup)) {
+            usage(err);
+            return kExitUsage;
+        }
+        return runUnbundleFromBackup(fromBackup, dataDir, haveDataDir, json,
+                                     out, err);
+    }
+    if (!haveFile || !haveCode || !isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    return runUnbundle(file, code, dataDir, haveDataDir, backup, json, out,
+                       err);
 }
 
 /// 权重行按 tab 切列，保留空列。
@@ -6862,6 +7046,351 @@ int selftest() {
                 onlyErr.str() + oldErr.str());
     }
 
+    // 105. unbundle --from-backup 文本模式与文件模式输出、结果一致
+    {
+        const std::string rootA = work + "/unbundle-backup-text-a-root";
+        const std::string rootB = work + "/unbundle-backup-text-b-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n# 注释行\n\n"
+            "ubt1\t快照一\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "ubt2\t快照二\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "ubt3\t快照三\t0.4000\t4\t3\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict =
+            "# 注释\n\nubtu1\t新词一\nubtu2\t新词二\n";
+        const std::string snapTypos = "\n# 注释\nubtt1\t新错一\n";
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "ubl\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string liveUserdict = "ublu\t现行词\n";
+        const std::string liveTypos = "ublt\t现行错\n";
+        const std::string exportFile =
+            work + "/unbundle-backup-text-export.txt";
+        const bool fixtureOk =
+            writeAll(rootA + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootA + "/userdict.txt", liveUserdict) &&
+            writeAll(rootA + "/learning/typos.tsv", liveTypos) &&
+            writeAll(rootB + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootB + "/userdict.txt", liveUserdict) &&
+            writeAll(rootB + "/learning/typos.tsv", liveTypos) &&
+            writeAll(rootB + "/learning/backups/111111/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootB + "/learning/backups/111111/userdict.txt",
+                     snapUserdict) &&
+            writeAll(rootB + "/learning/backups/111111/typos.tsv",
+                     snapTypos);
+        std::ostringstream bundleOut;
+        std::ostringstream bundleErr;
+        const int bundleRc = runBundleFromBackup(
+            exportFile, "111111", rootB, true, false, false, bundleOut,
+            bundleErr);
+        const std::string exportCode = digestOf(readAll(exportFile)).code;
+        const auto snapBefore = snapshotRoot(rootB + "/learning/backups");
+        std::ostringstream fileOut;
+        std::ostringstream fileErr;
+        const int fileRc = runUnbundle(exportFile, exportCode, rootA, true,
+                                       false, false, fileOut, fileErr);
+        std::ostringstream cmdOut;
+        std::ostringstream cmdErr;
+        const int cmdRc = runUnbundleCommand(
+            {"--from-backup", "111111", "--data-dir", rootB}, cmdOut, cmdErr);
+        const auto snapAfter = snapshotRoot(rootB + "/learning/backups");
+        const std::string expected =
+            "weights_added=3 weights_merged=0 weights_bad=0 "
+            "userdict_added=2 typos_added=1\n";
+        const bool tablesOk =
+            readAll(rootA + "/learning/weights.tsv") ==
+                readAll(rootB + "/learning/weights.tsv") &&
+            readAll(rootA + "/userdict.txt") ==
+                readAll(rootB + "/userdict.txt") &&
+            readAll(rootA + "/learning/typos.tsv") ==
+                readAll(rootB + "/learning/typos.tsv") &&
+            !readAll(rootA + "/learning/weights.tsv").empty();
+        harness.check(
+            "unbundle --from-backup 文本与文件模式一致且快照不变",
+            fixtureOk && bundleRc == kExitOk && bundleErr.str().empty() &&
+                fileRc == kExitOk && cmdRc == kExitOk &&
+                fileErr.str().empty() && cmdErr.str().empty() &&
+                fileOut.str() == expected && fileOut.str() == cmdOut.str() &&
+                tablesOk && snapBefore == snapAfter,
+            "bundleRc=" + std::to_string(bundleRc) + " fileRc=" +
+                std::to_string(fileRc) + " cmdRc=" + std::to_string(cmdRc) +
+                " fileOut=" + fileOut.str() + " cmdOut=" + cmdOut.str() +
+                " errs=" + bundleErr.str() + fileErr.str() + cmdErr.str() +
+                " tablesOk=" + (tablesOk ? "true" : "false") +
+                " snapSame=" + (snapBefore == snapAfter ? "true" : "false"));
+    }
+
+    // 106. unbundle --from-backup latest --json 单行五键且等号写法可用
+    {
+        const std::string rootText = work + "/unbundle-backup-json-text-root";
+        const std::string rootJson = work + "/unbundle-backup-json-root";
+        const std::string rootEq = work + "/unbundle-backup-json-eq-root";
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "ujw\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n# 注释\n\n"
+            "ujw\t现行\t0.5000\t5\t4\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "ujn\t新增\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "broken-line\n";
+        const std::string liveUserdict = "uju\t现行词\n";
+        const std::string liveTypos = "ujt\t现行错\n";
+        const std::string snapUserdict =
+            "# 注释\n\nuju\t现行词\nujnu\t新词\n";
+        const std::string snapTypos = "\n# 注释\nujt\t现行错\nujnt\t新错\n";
+        const bool fixtureOk =
+            writeAll(rootText + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootText + "/userdict.txt", liveUserdict) &&
+            writeAll(rootText + "/learning/typos.tsv", liveTypos) &&
+            writeAll(rootText + "/learning/backups/555555/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootText + "/learning/backups/555555/userdict.txt",
+                     snapUserdict) &&
+            writeAll(rootText + "/learning/backups/555555/typos.tsv",
+                     snapTypos) &&
+            writeAll(rootJson + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootJson + "/userdict.txt", liveUserdict) &&
+            writeAll(rootJson + "/learning/typos.tsv", liveTypos) &&
+            writeAll(rootJson + "/learning/backups/555555/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootJson + "/learning/backups/555555/userdict.txt",
+                     snapUserdict) &&
+            writeAll(rootJson + "/learning/backups/555555/typos.tsv",
+                     snapTypos) &&
+            writeAll(rootEq + "/learning/weights.tsv", liveWeights) &&
+            writeAll(rootEq + "/userdict.txt", liveUserdict) &&
+            writeAll(rootEq + "/learning/typos.tsv", liveTypos) &&
+            writeAll(rootEq + "/learning/backups/555555/weights.tsv",
+                     snapWeights) &&
+            writeAll(rootEq + "/learning/backups/555555/userdict.txt",
+                     snapUserdict) &&
+            writeAll(rootEq + "/learning/backups/555555/typos.tsv",
+                     snapTypos);
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc = runUnbundleCommand(
+            {"--from-backup", "latest", "--data-dir", rootText}, textOut,
+            textErr);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runUnbundleCommand(
+            {"--from-backup", "latest", "--data-dir", rootJson, "--json"},
+            jsonOut, jsonErr);
+        std::ostringstream eqOut;
+        std::ostringstream eqErr;
+        const int eqRc = runUnbundleCommand(
+            {"--from-backup=555555", "--data-dir", rootEq}, eqOut, eqErr);
+        const std::string text = textOut.str();
+        const std::string json = jsonOut.str();
+        const std::string expectedText =
+            "weights_added=1 weights_merged=1 weights_bad=1 "
+            "userdict_added=1 typos_added=1\n";
+        const std::string expectedJson =
+            "{\"weights_added\":1,\"weights_merged\":1,\"weights_bad\":1,"
+            "\"userdict_added\":1,\"typos_added\":1}\n";
+        harness.check(
+            "unbundle --from-backup latest --json 单行五键且等号写法可用",
+            fixtureOk && textRc == kExitOk && textErr.str().empty() &&
+                jsonRc == kExitOk && jsonErr.str().empty() &&
+                eqRc == kExitOk && eqErr.str().empty() &&
+                text == expectedText && json == expectedJson &&
+                json.find('\n') == json.size() - 1 &&
+                json.find("backup") == std::string::npos &&
+                text.find("backup") == std::string::npos &&
+                eqOut.str() == expectedText,
+            "textRc=" + std::to_string(textRc) + " jsonRc=" +
+                std::to_string(jsonRc) + " eqRc=" + std::to_string(eqRc) +
+                " text=" + text + " json=" + json + " eq=" + eqOut.str() +
+                " errs=" + textErr.str() + jsonErr.str() + eqErr.str());
+    }
+
+    // 107. unbundle --from-backup 错误分支
+    {
+        const std::string noBackupRoot = work + "/unbundle-backup-err-none";
+        const std::string errRoot = work + "/unbundle-backup-err-root";
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "uew\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool fixtureOk =
+            writeAll(noBackupRoot + "/learning/weights.tsv", liveWeights) &&
+            writeAll(errRoot + "/learning/weights.tsv", liveWeights) &&
+            writeAll(errRoot + "/learning/backups/444444/note.txt",
+                     "unrelated\n");
+        std::error_code emptyEc;
+        std::filesystem::create_directories(
+            errRoot + "/learning/backups/333333", emptyEc);
+        const bool emptyDirOk = !emptyEc;
+        std::ostringstream missOut;
+        std::ostringstream missErr;
+        const int missRc = runUnbundleCommand(
+            {"--from-backup", "latest", "--data-dir", noBackupRoot}, missOut,
+            missErr);
+        const bool missOk =
+            missRc == kExitFail && missOut.str().empty() &&
+            missErr.str() == "没有可导入的快照: learning/backups\n";
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runUnbundleCommand(
+            {"--from-backup", "999999", "--data-dir", errRoot}, codeOut,
+            codeErr);
+        const bool codeOk =
+            codeRc == kExitFail && codeOut.str().empty() &&
+            codeErr.str() == "备份不存在: learning/backups/999999\n";
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = runUnbundleCommand(
+            {"--from-backup", "444444", "--data-dir", errRoot}, emptyOut,
+            emptyErr);
+        const bool emptyOk =
+            emptyRc == kExitFail && emptyOut.str().empty() &&
+            emptyErr.str() == "没有可导入的学习表: learning/backups/444444\n";
+        std::ostringstream dirOut;
+        std::ostringstream dirErr;
+        const int dirRc = runUnbundleCommand(
+            {"--from-backup", "333333", "--data-dir", errRoot}, dirOut,
+            dirErr);
+        const bool dirOk =
+            dirRc == kExitFail && dirOut.str().empty() &&
+            dirErr.str() == "没有可导入的学习表: learning/backups/333333\n";
+        const std::vector<std::vector<std::string>> badArgSets = {
+            {"--from-backup", "LATEST", "--data-dir", errRoot},
+            {"--from-backup", "latestx", "--data-dir", errRoot},
+            {"--from-backup"},
+            {"some-file.txt", "--from-backup", "latest", "--data-dir",
+             errRoot},
+            {"--from-backup", "latest", "--code", "111111", "--data-dir",
+             errRoot},
+            {"--from-backup=latest", "--code=111111", "--data-dir", errRoot},
+            {"--from-backup", "latest", "--backup", "--data-dir", errRoot},
+        };
+        bool badOk = true;
+        std::string badDetail;
+        for (const auto &badArgs : badArgSets) {
+            std::ostringstream badOut;
+            std::ostringstream badErr;
+            const int badRc = runUnbundleCommand(badArgs, badOut, badErr);
+            if (badRc != kExitUsage || !badOut.str().empty() ||
+                badErr.str().empty()) {
+                badOk = false;
+                badDetail += " rc=" + std::to_string(badRc) +
+                             "out=" + badOut.str();
+            }
+        }
+        harness.check(
+            "unbundle --from-backup 错误分支",
+            fixtureOk && emptyDirOk && missOk && codeOk && emptyOk &&
+                dirOk && badOk,
+            "missRc=" + std::to_string(missRc) + " err1=" + missErr.str() +
+                " codeRc=" + std::to_string(codeRc) + " err2=" +
+                codeErr.str() + " emptyRc=" + std::to_string(emptyRc) +
+                " err3=" + emptyErr.str() + " dirRc=" +
+                std::to_string(dirRc) + " err4=" + dirErr.str() +
+                " badOk=" + (badOk ? "true" : "false") + badDetail);
+    }
+
+    // 108. unbundle --from-backup 仅权重快照不造旁表且按码取旧快照
+    {
+        const std::string onlyRoot = work + "/unbundle-backup-only-root";
+        const std::string oldRoot = work + "/unbundle-backup-old-root";
+        const std::string oldRow =
+            "uboldw\t旧快照\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string newRow1 =
+            "ubnew1\t新快照一\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string newRow2 =
+            "ubnew2\t新快照二\t0.4000\t4\t3\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool fixtureOk =
+            writeAll(onlyRoot + "/learning/backups/666666/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + oldRow) &&
+            writeAll(oldRoot + "/learning/backups/111112/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + oldRow) &&
+            writeAll(oldRoot + "/learning/backups/111112/userdict.txt",
+                     "uboldu\t旧词\n") &&
+            writeAll(oldRoot + "/learning/backups/111112/typos.tsv",
+                     "uboldt\t旧错\n") &&
+            writeAll(oldRoot + "/learning/backups/222223/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + newRow1 + newRow2) &&
+            writeAll(oldRoot + "/learning/backups/222223/userdict.txt",
+                     "ubnewu\t新词\n") &&
+            writeAll(oldRoot + "/learning/backups/222223/typos.tsv",
+                     "ubnewt\t新错\n");
+        bool timeOk = true;
+        {
+            std::error_code timeEc;
+            const auto baseTime = std::filesystem::last_write_time(
+                oldRoot + "/learning/backups", timeEc);
+            if (timeEc) {
+                timeOk = false;
+            } else {
+                std::filesystem::last_write_time(
+                    oldRoot + "/learning/backups/111112",
+                    baseTime - std::chrono::hours(1), timeEc);
+                timeOk = timeOk && !timeEc;
+                std::filesystem::last_write_time(
+                    oldRoot + "/learning/backups/222223", baseTime, timeEc);
+                timeOk = timeOk && !timeEc;
+            }
+        }
+        std::ostringstream onlyOut;
+        std::ostringstream onlyErr;
+        const int onlyRc = runUnbundleCommand(
+            {"--from-backup", "latest", "--data-dir", onlyRoot}, onlyOut,
+            onlyErr);
+        std::error_code existsEc;
+        const bool onlyOk =
+            onlyRc == kExitOk && onlyErr.str().empty() &&
+            onlyOut.str() ==
+                "weights_added=1 weights_merged=0 weights_bad=0 "
+                "userdict_added=0 typos_added=0\n" &&
+            !std::filesystem::exists(onlyRoot + "/userdict.txt", existsEc) &&
+            !existsEc &&
+            !std::filesystem::exists(onlyRoot + "/learning/typos.tsv",
+                                     existsEc) &&
+            !existsEc;
+        std::ostringstream oldOut;
+        std::ostringstream oldErr;
+        const int oldRc = runUnbundleCommand(
+            {"--from-backup", "111112", "--data-dir", oldRoot}, oldOut,
+            oldErr);
+        const std::string oldWeights =
+            readAll(oldRoot + "/learning/weights.tsv");
+        const std::string oldUserdict = readAll(oldRoot + "/userdict.txt");
+        const std::string oldTypos =
+            readAll(oldRoot + "/learning/typos.tsv");
+        const bool oldOk =
+            oldRc == kExitOk && oldErr.str().empty() &&
+            oldOut.str() ==
+                "weights_added=1 weights_merged=0 weights_bad=0 "
+                "userdict_added=1 typos_added=1\n" &&
+            oldWeights.find("uboldw\t旧快照\t") != std::string::npos &&
+            oldWeights.find("ubnew1") == std::string::npos &&
+            oldWeights.find("ubnew2") == std::string::npos &&
+            oldUserdict.find("uboldu\t旧词") != std::string::npos &&
+            oldUserdict.find("ubnewu") == std::string::npos &&
+            oldTypos.find("uboldt\t旧错") != std::string::npos &&
+            oldTypos.find("ubnewt") == std::string::npos;
+        harness.check(
+            "unbundle --from-backup 仅权重快照不造旁表且按码取旧快照",
+            fixtureOk && timeOk && onlyOk && oldOk,
+            "onlyRc=" + std::to_string(onlyRc) + " onlyOut=" +
+                onlyOut.str() + " onlyErr=" + onlyErr.str() +
+                " oldRc=" + std::to_string(oldRc) + " oldOut=" +
+                oldOut.str() + " oldWeights=" + oldWeights +
+                " oldUserdict=" + oldUserdict + " oldTypos=" + oldTypos +
+                " oldErr=" + oldErr.str() + " timeOk=" +
+                (timeOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -6972,57 +7501,11 @@ int main(int argc, char **argv) {
         return runBundleCommand(args, std::cout, std::cerr);
     }
     if (command == "unbundle") {
-        std::string file;
-        bool haveFile = false;
-        bool haveCode = false;
-        std::string code;
-        bool haveDataDir = false;
-        std::string dataDir;
-        bool backup = false;
-        bool json = false;
+        std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--code") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                code = argv[++i];
-                haveCode = true;
-            } else if (arg.rfind("--code=", 0) == 0) {
-                code = arg.substr(7);
-                haveCode = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else if (arg == "--backup") {
-                backup = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg.empty() || arg[0] == '-') {
-                usage(std::cerr);
-                return kExitUsage;
-            } else if (haveFile) {
-                usage(std::cerr);
-                return kExitUsage;
-            } else {
-                file = arg;
-                haveFile = true;
-            }
+            args.emplace_back(argv[i]);
         }
-        if (!haveFile || !haveCode || !isSixDigits(code)) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        return runUnbundle(file, code, dataDir, haveDataDir, backup, json,
-                           std::cout, std::cerr);
+        return runUnbundleCommand(args, std::cout, std::cerr);
     }
     if (command == "diff") {
         std::vector<std::string> args;
