@@ -53,8 +53,8 @@ void usage(std::ostream &out) {
            "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
            "  pack <导出文件> [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要\n"
-           "  bundle <导出文件> [--data-dir <根>]\n"
-           "                             从数据根导出权重、用户词库与敲错表\n"
+           "  bundle <导出文件> [--json] [--data-dir <根>]\n"
+           "                             从数据根导出权重、用户词库与敲错表；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
@@ -596,7 +596,8 @@ int runPack(const std::string &file, const std::string &dataDir,
 }
 
 int runBundle(const std::string &file, const std::string &dataDir,
-              bool hasDataDir, std::ostream &out, std::ostream &err) {
+              bool hasDataDir, bool json, std::ostream &out,
+              std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -658,11 +659,20 @@ int runBundle(const std::string &file, const std::string &dataDir,
             break;
     }
     const PackageDigest digest = digestOf(raw);
-    out << "code=" << digest.code << " sha256=" << digest.sha256
-        << " bytes=" << raw.size()
-        << " entries=" << (weightsCount + userdictCount + typosCount)
-        << " weights=" << weightsCount << " userdict=" << userdictCount
-        << " typos=" << typosCount << '\n';
+    if (json) {
+        out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
+            << digest.sha256 << "\",\"bytes\":" << raw.size()
+            << ",\"entries\":" << (weightsCount + userdictCount + typosCount)
+            << ",\"weights\":" << weightsCount
+            << ",\"userdict\":" << userdictCount
+            << ",\"typos\":" << typosCount << "}\n";
+    } else {
+        out << "code=" << digest.code << " sha256=" << digest.sha256
+            << " bytes=" << raw.size()
+            << " entries=" << (weightsCount + userdictCount + typosCount)
+            << " weights=" << weightsCount << " userdict=" << userdictCount
+            << " typos=" << typosCount << '\n';
+    }
     return kExitOk;
 }
 
@@ -1704,7 +1714,7 @@ int selftest() {
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runBundle(bundleFile, dataRoot, true, out, err);
+        const int rc = runBundle(bundleFile, dataRoot, true, false, out, err);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
         const int codeRc = runCode(bundleFile, codeOut, codeErr);
@@ -3099,6 +3109,58 @@ int selftest() {
                 err.str() + " exists=" + (exists ? "true" : "false"));
     }
 
+    // 51. bundle json 列出七项摘要
+    {
+        const std::string bundleJsonRoot = work + "/bundle-json-root";
+        const bool jsonFixturesOk =
+            writeAll(bundleJsonRoot + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + fixtureBody) &&
+            writeAll(bundleJsonRoot + "/userdict.txt",
+                     "# 注释\n会心\thuixin\n") &&
+            writeAll(bundleJsonRoot + "/learning/typos.tsv",
+                     "\nhuixn\t会心\n");
+        const std::string bundleJsonFile = work + "/bundle-json.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            jsonFixturesOk
+                ? runBundle(bundleJsonFile, bundleJsonRoot, true, true, out,
+                            err)
+                : kExitFail;
+        const std::string raw = readAll(bundleJsonFile);
+        const PackageDigest d = digestOf(raw);
+        const std::string expected =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) +
+            ",\"entries\":4,\"weights\":2,\"userdict\":1,\"typos\":1}\n";
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneTrailingNewline =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "bundle json 列出七项摘要",
+            jsonFixturesOk && rc == kExitOk && err.str().empty() &&
+                text == expected && oneTrailingNewline &&
+                raw.rfind(std::string(kBundleHeader) + "\n", 0) == 0,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " raw.size=" + std::to_string(raw.size()));
+    }
+
+    // 52. bundle json 目录目标零字节
+    {
+        const std::string dirTarget = work + "/is-dir";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundle(dirTarget, dataRoot, true, true, out, err);
+        harness.check("bundle json 目录目标零字节",
+                      rc == kExitFail && out.str().empty() &&
+                          !err.str().empty(),
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3225,6 +3287,7 @@ int main(int argc, char **argv) {
         bool haveFile = false;
         bool haveDataDir = false;
         std::string dataDir;
+        bool json = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--data-dir") {
@@ -3237,6 +3300,8 @@ int main(int argc, char **argv) {
             } else if (arg.rfind("--data-dir=", 0) == 0) {
                 dataDir = arg.substr(11);
                 haveDataDir = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -3252,7 +3317,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runBundle(file, dataDir, haveDataDir, std::cout, std::cerr);
+        return runBundle(file, dataDir, haveDataDir, json, std::cout,
+                         std::cerr);
     }
     if (command == "unbundle") {
         std::string file;
