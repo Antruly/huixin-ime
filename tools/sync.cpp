@@ -67,8 +67,8 @@ void usage(std::ostream &out) {
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
            "  restore [<配对码> | --latest] [--json] [--dry-run] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
-           "  verify [<配对码> | --latest] [--json] [--data-dir <根>]\n"
-           "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--json 输出单行 JSON\n"
+           "  verify [<配对码> | --latest | --all] [--json] [--data-dir <根>]\n"
+           "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--data-dir <根>]\n"
@@ -1482,12 +1482,103 @@ int runVerify(const std::string &code, bool latest,
     return match ? kExitOk : kExitMismatch;
 }
 
+/// 只读校验全部快照并汇总。
+int runVerifyAll(const std::string &dataDir, bool hasDataDir, bool json,
+                 std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
+    if (snapshots.empty()) {
+        err << "没有可检验的快照: learning/backups\n";
+        return kExitFail;
+    }
+    struct VerifyAllResult {
+        std::string backup;
+        std::string code;
+        std::size_t files = 0;
+        std::size_t bytes = 0;
+        bool match = false;
+    };
+    std::vector<VerifyAllResult> results;
+    results.reserve(snapshots.size());
+    std::size_t ok = 0;
+    std::size_t bad = 0;
+    for (const auto &snapshot : snapshots) {
+        const std::filesystem::path backupDir = backupsDir / snapshot.code;
+        const std::filesystem::path tables[] = {
+            backupDir / "weights.tsv",
+            backupDir / "userdict.txt",
+            backupDir / "typos.tsv",
+        };
+        std::string material;
+        std::size_t files = 0;
+        for (const auto &table : tables) {
+            std::error_code existsEc;
+            const bool exists = std::filesystem::exists(table, existsEc);
+            if (existsEc) {
+                err << "校验失败: " << table.string() << '\n';
+                return kExitFail;
+            }
+            if (exists) {
+                material += readAll(table.string());
+                ++files;
+            }
+        }
+        VerifyAllResult result;
+        result.backup = snapshot.code;
+        result.files = files;
+        result.bytes = material.size();
+        if (files == 0) {
+            result.code = "-";
+            result.bytes = 0;
+            result.match = false;
+        } else {
+            result.code = digestOf(material).code;
+            result.match = (result.code == snapshot.code);
+        }
+        if (result.match) {
+            ++ok;
+        } else {
+            ++bad;
+        }
+        results.push_back(std::move(result));
+    }
+    if (json) {
+        out << "{\"snapshots\":" << results.size() << ",\"ok\":" << ok
+            << ",\"bad\":" << bad << ",\"results\":[";
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            if (i != 0) {
+                out << ',';
+            }
+            out << "{\"backup\":\"" << results[i].backup << "\",\"code\":\""
+                << results[i].code << "\",\"files\":" << results[i].files
+                << ",\"bytes\":" << results[i].bytes << ",\"match\":"
+                << (results[i].match ? "true" : "false") << '}';
+        }
+        out << "]}\n";
+    } else {
+        for (const auto &result : results) {
+            out << "backup=" << result.backup << " code=" << result.code
+                << " files=" << result.files << " bytes=" << result.bytes
+                << " match=" << (result.match ? 1 : 0) << '\n';
+        }
+        out << "snapshots=" << results.size() << " ok=" << ok
+            << " bad=" << bad << '\n';
+    }
+    return bad == 0 ? kExitOk : kExitMismatch;
+}
+
 /// 解析 verify 子命令参数并分派。
 int dispatchVerify(int argc, char **argv, std::ostream &out,
                    std::ostream &err) {
     std::string code;
     bool haveCode = false;
     bool latest = false;
+    bool all = false;
     bool haveDataDir = false;
     bool json = false;
     std::string dataDir;
@@ -1497,6 +1588,8 @@ int dispatchVerify(int argc, char **argv, std::ostream &out,
             json = true;
         } else if (arg == "--latest") {
             latest = true;
+        } else if (arg == "--all") {
+            all = true;
         } else if (arg == "--data-dir") {
             if (i + 1 >= argc) {
                 usage(err);
@@ -1518,10 +1611,13 @@ int dispatchVerify(int argc, char **argv, std::ostream &out,
             haveCode = true;
         }
     }
-    if ((latest && haveCode) || (!latest && !haveCode) ||
-        (!latest && !isSixDigits(code))) {
+    const int modeCount = int(all) + int(latest) + int(haveCode);
+    if (modeCount != 1 || (!all && !latest && !isSixDigits(code))) {
         usage(err);
         return kExitUsage;
+    }
+    if (all) {
+        return runVerifyAll(dataDir, haveDataDir, json, out, err);
     }
     if (latest) {
         return runVerify(std::string(), true, dataDir, haveDataDir, json, out,
@@ -4104,6 +4200,293 @@ int selftest() {
             "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
                 err.str() + " same=" + (same ? "true" : "false") +
                 " dirStill=" + (dirStill ? "true" : "false"));
+    }
+
+    // 73. verify --all 两份正常快照逐份输出且只读
+    {
+        const std::string root = work + "/verify-all-basic-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string materialA = weightsA + userdict + typos;
+        const std::string materialB = weightsB + userdict + typos;
+        const std::string codeA = digestOf(materialA).code;
+        const std::string codeB = digestOf(materialB).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + codeA, base,
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(backupsDir + "/" + codeB,
+                                         base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runVerifyAll(root, true, false, out, err);
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        const std::string expected =
+            "backup=" + codeB + " code=" + codeB + " files=3 bytes=" +
+            std::to_string(materialB.size()) + " match=1\n" +
+            "backup=" + codeA + " code=" + codeA + " files=3 bytes=" +
+            std::to_string(materialA.size()) + " match=1\n" +
+            "snapshots=2 ok=2 bad=0\n";
+        harness.check(
+            "verify --all 两份正常快照且只读",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expected && same,
+            "rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str() + " same=" + (same ? "true" : "false"));
+    }
+
+    // 74. verify --all 篡改一份后 match=0 且恢复复验
+    {
+        const std::string root = work + "/verify-all-tamper-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string materialA = weightsA + userdict + typos;
+        const std::string materialB = weightsB + userdict + typos;
+        const std::string codeA = digestOf(materialA).code;
+        const std::string codeB = digestOf(materialB).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + codeA, base,
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(backupsDir + "/" + codeB,
+                                         base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::string tamperedWeights = weightsA;
+        if (!tamperedWeights.empty()) {
+            tamperedWeights[0] = tamperedWeights[0] == '#' ? '!' : '#';
+        }
+        const std::string tamperedCode =
+            digestOf(tamperedWeights + userdict + typos).code;
+        const bool tampered = tamperedCode != codeA &&
+            writeAll(backupsDir + "/" + codeA + "/weights.tsv",
+                     tamperedWeights);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runVerifyAll(root, true, false, out, err);
+        const std::string expected =
+            "backup=" + codeB + " code=" + codeB + " files=3 bytes=" +
+            std::to_string(materialB.size()) + " match=1\n" +
+            "backup=" + codeA + " code=" + tamperedCode + " files=3 bytes=" +
+            std::to_string(materialA.size()) + " match=0\n" +
+            "snapshots=2 ok=1 bad=1\n";
+        const bool badOk = rc == kExitMismatch && err.str().empty() &&
+            out.str() == expected && tamperedCode != codeA;
+        const bool restored =
+            writeAll(backupsDir + "/" + codeA + "/weights.tsv", weightsA);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc = runVerifyAll(root, true, false, okOut, okErr);
+        const bool okOk = okRc == kExitOk && okErr.str().empty() &&
+            okOut.str().find("snapshots=2 ok=2 bad=0\n") !=
+                std::string::npos;
+        harness.check(
+            "verify --all 篡改一份退 3 恢复后复验",
+            fixtureOk && tampered && badOk && restored && okOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str() + " okRc=" + std::to_string(okRc) +
+                " okOut=" + okOut.str());
+    }
+
+    // 75. verify --all --json 与空快照目录
+    {
+        const std::string root = work + "/verify-all-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string materialA = weightsA + userdict + typos;
+        const std::string materialB = weightsB + userdict + typos;
+        const std::string codeA = digestOf(materialA).code;
+        const std::string codeB = digestOf(materialB).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        std::error_code mkEc;
+        std::filesystem::create_directories(backupsDir + "/123456", mkEc);
+        bool fixtureOk = !mkEc && codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        const std::vector<SnapshotEntry> order =
+            collectSnapshots(backupsDir);
+        if (order.size() != 3) {
+            fixtureOk = false;
+        }
+        std::string expectedJson =
+            "{\"snapshots\":3,\"ok\":2,\"bad\":1,\"results\":[";
+        for (std::size_t i = 0; i < order.size(); ++i) {
+            if (i != 0) {
+                expectedJson += ',';
+            }
+            if (order[i].code == "123456") {
+                expectedJson +=
+                    "{\"backup\":\"123456\",\"code\":\"-\",\"files\":0,"
+                    "\"bytes\":0,\"match\":false}";
+            } else if (order[i].code == codeA) {
+                expectedJson += "{\"backup\":\"" + codeA + "\",\"code\":\"" +
+                    codeA + "\",\"files\":3,\"bytes\":" +
+                    std::to_string(materialA.size()) +
+                    ",\"match\":true}";
+            } else if (order[i].code == codeB) {
+                expectedJson += "{\"backup\":\"" + codeB + "\",\"code\":\"" +
+                    codeB + "\",\"files\":3,\"bytes\":" +
+                    std::to_string(materialB.size()) +
+                    ",\"match\":true}";
+            } else {
+                fixtureOk = false;
+            }
+        }
+        expectedJson += "]}\n";
+        const auto before = snapshotRoot(root);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runVerifyAll(root, true, true, jsonOut, jsonErr);
+        const auto after = snapshotRoot(root);
+        const std::string jsonText = jsonOut.str();
+        const std::size_t jsonLines = static_cast<std::size_t>(
+            std::count(jsonText.begin(), jsonText.end(), '\n'));
+        const bool jsonOk = jsonRc == kExitMismatch && jsonErr.str().empty() &&
+            jsonLines == 1 && jsonText == expectedJson &&
+            jsonText.find("\"snapshots\":3,\"ok\":2,\"bad\":1") !=
+                std::string::npos &&
+            jsonText.find(
+                "{\"backup\":\"123456\",\"code\":\"-\",\"files\":0,"
+                "\"bytes\":0,\"match\":false}") != std::string::npos;
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc = runVerifyAll(root, true, false, textOut, textErr);
+        const bool textOk = textRc == kExitMismatch &&
+            textErr.str().empty() &&
+            textOut.str().find(
+                "backup=123456 code=- files=0 bytes=0 match=0\n") !=
+                std::string::npos &&
+            textOut.str().find("snapshots=3 ok=2 bad=1\n") !=
+                std::string::npos;
+        harness.check(
+            "verify --all --json 顺序与空快照目录",
+            fixtureOk && jsonOk && textOk && before == after,
+            "jsonRc=" + std::to_string(jsonRc) + " jsonOut=" + jsonText +
+                " expected=" + expectedJson +
+                " textRc=" + std::to_string(textRc) +
+                " textOut=" + textOut.str() + " err=" + jsonErr.str() +
+                textErr.str());
+    }
+
+    // 76. verify --all 参数互斥与空根
+    {
+        const std::string root = work + "/verify-all-args-root";
+        std::error_code mkEc;
+        std::filesystem::create_directories(root, mkEc);
+        auto runVerifyCli = [](std::vector<std::string> args,
+                               std::ostream &out, std::ostream &err) {
+            args.insert(args.begin(), "verify");
+            args.insert(args.begin(), "huixin-sync");
+            std::vector<char *> argv;
+            argv.reserve(args.size());
+            for (auto &arg : args) {
+                argv.push_back(arg.data());
+            }
+            return dispatchVerify(static_cast<int>(argv.size()), argv.data(),
+                                  out, err);
+        };
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runVerifyCli(
+            {"--all", "123456", "--data-dir", root}, codeOut, codeErr);
+        std::ostringstream latestOut;
+        std::ostringstream latestErr;
+        const int latestRc = runVerifyCli(
+            {"--all", "--latest", "--data-dir", root}, latestOut, latestErr);
+        const bool usageOk = codeRc == kExitUsage && codeOut.str().empty() &&
+            latestRc == kExitUsage && latestOut.str().empty();
+        const auto before = snapshotRoot(root);
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = runVerifyAll(root, true, false, emptyOut,
+                                         emptyErr);
+        const auto after = snapshotRoot(root);
+        const bool emptyOk = !mkEc && emptyRc == kExitFail &&
+            emptyOut.str().empty() &&
+            emptyErr.str().find(
+                "没有可检验的快照: learning/backups") != std::string::npos &&
+            before == after;
+        harness.check(
+            "verify --all 参数互斥与空根",
+            usageOk && emptyOk,
+            "codeRc=" + std::to_string(codeRc) +
+                " latestRc=" + std::to_string(latestRc) +
+                " emptyRc=" + std::to_string(emptyRc) +
+                " emptyOut=" + emptyOut.str() + " emptyErr=" + emptyErr.str());
     }
 
     std::filesystem::remove_all(work, ec);
