@@ -66,8 +66,8 @@ void usage(std::ostream &out) {
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--keep 打完快照后只留最近 N 份（含新快照）；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
-           "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--data-dir <根>]\n"
-           "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--json 输出单行 JSON\n"
+           "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--keep <N>] [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--keep 仅与 --backup 同用：还原前打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
            "  verify [<配对码> | --latest | --all] [--json] [--data-dir <根>]\n"
            "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
@@ -2450,7 +2450,8 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
 int runRestore(const std::string &code, const std::string &dataDir,
                bool hasDataDir, bool dryRun, bool verify, bool backup,
-               bool exact, bool json, std::ostream &out, std::ostream &err) {
+               bool exact, bool json, std::ostream &out, std::ostream &err,
+               int keep = 0) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -2592,6 +2593,16 @@ int runRestore(const std::string &code, const std::string &dataDir,
             ++removed;
         }
     }
+    std::size_t kept = 0;
+    std::vector<std::string> pruned;
+    if (backup && keep > 0 && !dryRun && backupCode != "-") {
+        const std::filesystem::path backupsDir =
+            rootPath / "learning" / "backups";
+        if (pruneBackups(backupsDir, keep, false, kept, pruned, err) !=
+            kExitOk) {
+            return kExitFail;
+        }
+    }
     if (json) {
         out << "{\"code\":\"" << code << "\",\"files\":" << copied
             << ",\"dry_run\":" << (dryRun ? "true" : "false");
@@ -2600,6 +2611,10 @@ int runRestore(const std::string &code, const std::string &dataDir,
         }
         if (exact) {
             out << ",\"removed\":" << removed;
+        }
+        if (backup && keep > 0) {
+            out << ",\"keep\":" << keep << ",\"kept\":" << kept
+                << ",\"pruned\":" << pruned.size();
         }
         out << "}\n";
     } else {
@@ -2610,6 +2625,9 @@ int runRestore(const std::string &code, const std::string &dataDir,
         if (exact) {
             out << " removed=" << removed;
         }
+        if (backup && keep > 0) {
+            out << " kept=" << kept << " pruned=" << pruned.size();
+        }
         out << '\n';
     }
     return kExitOk;
@@ -2618,7 +2636,7 @@ int runRestore(const std::string &code, const std::string &dataDir,
 /// 取修改时间最新的快照还原。
 int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
                      bool verify, bool backup, bool exact, bool json,
-                     std::ostream &out, std::ostream &err) {
+                     std::ostream &out, std::ostream &err, int keep = 0) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -2631,7 +2649,7 @@ int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
         return kExitFail;
     }
     return runRestore(snapshots.front().code, dataDir, hasDataDir, dryRun,
-                      verify, backup, exact, json, out, err);
+                      verify, backup, exact, json, out, err, keep);
 }
 
 
@@ -9706,6 +9724,426 @@ int selftest() {
                 (backupsExists ? "true" : "false"));
     }
 
+    // 141. restore --backup --keep 文本裁剪只留最近 N 份
+    {
+        const std::string root = work + "/restore-keep-text-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string snapUserdict = "# 注释\n会心\thuixin\n";
+        const std::string snapTypos = "\nhuixn\t会心\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights = "# live keep w\n";
+        const std::string liveUserdict = "live-keep-u\n";
+        const std::string liveTypos = "live-keep-t\n";
+        const std::string backupCode =
+            digestOf(liveWeights + liveUserdict + liveTypos).code;
+        auto pickOld = [&](const std::string &cand) {
+            std::string c = cand;
+            if (c == snapCode || c == backupCode) {
+                c = "9" + c.substr(1);
+            }
+            return c;
+        };
+        const std::string old1 = pickOld("100001");
+        const std::string old2 = pickOld("100002");
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(backupsDir + "/" + snapCode + "/userdict.txt",
+                     snapUserdict) &&
+            writeAll(backupsDir + "/" + snapCode + "/typos.tsv", snapTypos) &&
+            writeAll(backupsDir + "/" + old1 + "/weights.tsv", "# old1\n") &&
+            writeAll(backupsDir + "/" + old2 + "/weights.tsv", "# old2\n") &&
+            writeAll(backupsDir + "/notes/keep.txt", "keep me\n") &&
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", liveUserdict) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos);
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + old1, base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + old2, base + std::chrono::hours(1), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + snapCode, base + std::chrono::hours(2), timeEc);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(snapCode, root, true, false, false, true,
+                                  false, false, out, err, 2);
+        const std::string expected = "restored=learning/backups/" + snapCode +
+            " files=3 backup=" + backupCode + " kept=2 pruned=2\n";
+        std::error_code existsEc;
+        const bool haveNew =
+            std::filesystem::exists(backupsDir + "/" + backupCode, existsEc);
+        const bool haveTarget =
+            std::filesystem::exists(backupsDir + "/" + snapCode, existsEc);
+        const bool old1Gone =
+            !std::filesystem::exists(backupsDir + "/" + old1, existsEc);
+        const bool old2Gone =
+            !std::filesystem::exists(backupsDir + "/" + old2, existsEc);
+        const bool notesKept =
+            readAll(backupsDir + "/notes/keep.txt") == "keep me\n";
+        std::set<std::string> backupNames;
+        std::error_code iterEc;
+        std::filesystem::directory_iterator bit(backupsDir, iterEc);
+        const std::filesystem::directory_iterator bend;
+        while (!iterEc && bit != bend) {
+            backupNames.insert(bit->path().filename().string());
+            bit.increment(iterEc);
+        }
+        const std::set<std::string> expectedNames = {backupCode, snapCode,
+                                                     "notes"};
+        const bool tablesSame =
+            readAll(root + "/learning/weights.tsv") == snapWeights &&
+            readAll(root + "/userdict.txt") == snapUserdict &&
+            readAll(root + "/learning/typos.tsv") == snapTypos;
+        harness.check(
+            "restore --backup --keep 文本裁剪只留最近 N 份",
+            fixtureOk && !timeEc && rc == kExitOk && err.str().empty() &&
+                out.str() == expected && haveNew && haveTarget && old1Gone &&
+                old2Gone && notesKept && !iterEc &&
+                backupNames == expectedNames && tablesSame,
+            "rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str() +
+                " haveNew=" + (haveNew ? "true" : "false") +
+                " haveTarget=" + (haveTarget ? "true" : "false") +
+                " oldGone=" +
+                std::string(old1Gone && old2Gone ? "true" : "false") +
+                " notesKept=" + (notesKept ? "true" : "false") +
+                " tablesSame=" + (tablesSame ? "true" : "false"));
+    }
+
+    // 142. restore --backup --keep json 追加键且 keep=0 输出不变
+    {
+        const std::string root = work + "/restore-keep-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string snapUserdict = "# 注释\n会心\thuixin\n";
+        const std::string snapTypos = "\nhuixn\t会心\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights = "# live json w\n";
+        const std::string liveUserdict = "live-json-u\n";
+        const std::string liveTypos = "live-json-t\n";
+        const std::string backupCode =
+            digestOf(liveWeights + liveUserdict + liveTypos).code;
+        auto pickOld = [&](const std::string &cand) {
+            std::string c = cand;
+            if (c == snapCode || c == backupCode) {
+                c = "9" + c.substr(1);
+            }
+            return c;
+        };
+        const std::string old1 = pickOld("200001");
+        const std::string old2 = pickOld("200002");
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(backupsDir + "/" + snapCode + "/userdict.txt",
+                     snapUserdict) &&
+            writeAll(backupsDir + "/" + snapCode + "/typos.tsv", snapTypos) &&
+            writeAll(backupsDir + "/" + old1 + "/weights.tsv", "# old1\n") &&
+            writeAll(backupsDir + "/" + old2 + "/weights.tsv", "# old2\n") &&
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", liveUserdict) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos);
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + old1, base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + old2, base + std::chrono::hours(1), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + snapCode, base + std::chrono::hours(2), timeEc);
+        const std::string expectedKeep = "{\"code\":\"" + snapCode +
+            "\",\"files\":3,\"dry_run\":false,\"backup\":\"" + backupCode +
+            "\",\"keep\":2,\"kept\":2,\"pruned\":2}\n";
+        const std::string expectedPlain = "{\"code\":\"" + snapCode +
+            "\",\"files\":3,\"dry_run\":false,\"backup\":\"" + snapCode +
+            "\"}\n";
+        std::ostringstream keepOut;
+        std::ostringstream keepErr;
+        const int keepRc = runRestore(snapCode, root, true, false, false,
+                                      true, false, true, keepOut, keepErr, 2);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runRestore(snapCode, root, true, false, false,
+                                       true, false, true, plainOut, plainErr,
+                                       0);
+        const std::string keepText = keepOut.str();
+        const std::string plainText = plainOut.str();
+        const std::size_t keepNl = keepText.find('\n');
+        const bool keepOneLine = keepNl != std::string::npos &&
+            keepNl == keepText.size() - 1;
+        const bool plainNoKeep =
+            plainText.find("keep") == std::string::npos &&
+            plainText.find("kept") == std::string::npos &&
+            plainText.find("pruned") == std::string::npos;
+        harness.check(
+            "restore --backup --keep json 追加键且 keep=0 输出不变",
+            fixtureOk && !timeEc && keepRc == kExitOk &&
+                keepErr.str().empty() && keepText == expectedKeep &&
+                keepOneLine && plainRc == kExitOk && plainErr.str().empty() &&
+                plainText == expectedPlain && plainNoKeep,
+            "keepRc=" + std::to_string(keepRc) + " keepOut=" + keepText +
+                " keepErr=" + keepErr.str() +
+                " plainRc=" + std::to_string(plainRc) +
+                " plainOut=" + plainText + " plainErr=" + plainErr.str() +
+                " plainNoKeep=" + (plainNoKeep ? "true" : "false"));
+    }
+
+    // 143. restore --keep 非法参数退 2 且零字节只读
+    {
+        const std::string root = work + "/restore-keep-arg-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string snapUserdict = "# 注释\n会心\thuixin\n";
+        const std::string snapTypos = "\nhuixn\t会心\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(backupsDir + "/" + snapCode + "/userdict.txt",
+                     snapUserdict) &&
+            writeAll(backupsDir + "/" + snapCode + "/typos.tsv", snapTypos) &&
+            writeAll(root + "/learning/weights.tsv", "# live arg w\n") &&
+            writeAll(root + "/userdict.txt", "live-arg-u\n") &&
+            writeAll(root + "/learning/typos.tsv", "live-arg-t\n");
+        std::string exe;
+        std::error_code exeEc;
+        exe = std::filesystem::read_symlink("/proc/self/exe", exeEc).string();
+        if (exeEc) {
+            exe.clear();
+        }
+        const auto before = snapshotRoot(root);
+        const std::string argSets[] = {
+            "restore " + snapCode + " --keep 2 --data-dir '" + root + "'",
+            "restore --latest --backup --keep 0 --data-dir '" + root + "'",
+            "restore --latest --backup --keep=-1 --data-dir '" + root + "'",
+            "restore --latest --backup --keep abc --data-dir '" + root + "'",
+            "restore --latest --backup --data-dir '" + root + "' --keep",
+            "restore --latest --backup --dry-run --keep 2 --data-dir '" +
+                root + "'",
+        };
+        bool allOk = fixtureOk && !exe.empty();
+        std::string detail;
+        for (std::size_t idx = 0; idx < 6; ++idx) {
+            const std::string outPath = work + "/restore-keep-arg-out-" +
+                std::to_string(idx) + ".txt";
+            const std::string errPath = work + "/restore-keep-arg-err-" +
+                std::to_string(idx) + ".txt";
+            const std::string cmd = "'" + exe + "' " + argSets[idx] +
+                " > '" + outPath + "' 2> '" + errPath + "'";
+            const int sysRc = std::system(cmd.c_str());
+            std::error_code outEc;
+            const bool sawOut = std::filesystem::exists(outPath, outEc);
+            std::string capturedOut;
+            if (sawOut) {
+                std::ifstream in(outPath, std::ios::binary);
+                capturedOut.assign(
+                    std::istreambuf_iterator<char>(in),
+                    std::istreambuf_iterator<char>());
+            }
+            const bool exitOk = sysRc != -1 && WIFEXITED(sysRc) &&
+                WEXITSTATUS(sysRc) == kExitUsage;
+            const bool ok = exitOk && sawOut && capturedOut.empty();
+            allOk = allOk && ok;
+            if (!ok) {
+                detail += " arg" + std::to_string(idx) + " rc=" +
+                    std::to_string(sysRc) + " out=" + capturedOut;
+            }
+        }
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        harness.check(
+            "restore --keep 非法参数退 2 且零字节只读",
+            allOk && same,
+            "allOk=" + std::string(allOk ? "true" : "false") +
+                " same=" + (same ? "true" : "false") + detail);
+    }
+
+    // 144. restore --latest --backup --keep 1 与 --exact 组合
+    {
+        const std::string root = work + "/restore-keep-one-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string snapUserdict = "# 注释\n会心\thuixin\n";
+        const std::string snapTypos = "\nhuixn\t会心\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights = "# live one w\n";
+        const std::string liveUserdict = "live-one-u\n";
+        const std::string liveTypos = "live-one-t\n";
+        const std::string backupCode =
+            digestOf(liveWeights + liveUserdict + liveTypos).code;
+        auto pickOld = [&](const std::string &cand) {
+            std::string c = cand;
+            if (c == snapCode || c == backupCode) {
+                c = "9" + c.substr(1);
+            }
+            return c;
+        };
+        const std::string old1 = pickOld("300001");
+        const std::string old2 = pickOld("300002");
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(backupsDir + "/" + snapCode + "/userdict.txt",
+                     snapUserdict) &&
+            writeAll(backupsDir + "/" + snapCode + "/typos.tsv", snapTypos) &&
+            writeAll(backupsDir + "/" + old1 + "/weights.tsv", "# old1\n") &&
+            writeAll(backupsDir + "/" + old2 + "/weights.tsv", "# old2\n") &&
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", liveUserdict) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos);
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/" + old1, base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + old2, base + std::chrono::hours(1), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/" + snapCode, base + std::chrono::hours(2), timeEc);
+        std::ostringstream oneOut;
+        std::ostringstream oneErr;
+        const int oneRc = runRestoreLatest(root, true, false, false, true,
+                                           false, false, oneOut, oneErr, 1);
+        const std::string oneExpected = "restored=learning/backups/" +
+            snapCode + " files=3 backup=" + backupCode +
+            " kept=1 pruned=3\n";
+        std::set<std::string> oneNames;
+        std::error_code iterEc;
+        std::filesystem::directory_iterator bit(backupsDir, iterEc);
+        const std::filesystem::directory_iterator bend;
+        while (!iterEc && bit != bend) {
+            oneNames.insert(bit->path().filename().string());
+            bit.increment(iterEc);
+        }
+        const std::set<std::string> oneExpectedNames = {backupCode};
+        const bool oneTables =
+            readAll(root + "/learning/weights.tsv") == snapWeights &&
+            readAll(root + "/userdict.txt") == snapUserdict &&
+            readAll(root + "/learning/typos.tsv") == snapTypos;
+        const bool oneOk = fixtureOk && !timeEc && oneRc == kExitOk &&
+            oneErr.str().empty() && oneOut.str() == oneExpected &&
+            !iterEc && oneNames == oneExpectedNames && oneTables;
+        // --exact 与 --keep 并用：快照缺 typos，删除多余表 removed=1；
+        // 文本与 JSON 各对一份独立根验证 removed 与 kept/pruned 并存。
+        auto setupExact = [&](const std::string &exactRoot,
+                              std::string &outSnapCode,
+                              std::string &outBackupCode,
+                              std::string &outSnapWeights,
+                              std::string &outSnapUserdict) {
+            const std::string dir = exactRoot + "/learning/backups";
+            outSnapWeights = std::string(kWeightsHeader) + "\n" + fixtureBody;
+            outSnapUserdict = "# 注释\n会心\thuixin\n";
+            outSnapCode =
+                digestOf(outSnapWeights + outSnapUserdict).code;
+            const std::string ew = "# live exact w\n";
+            const std::string eu = "live-exact-u\n";
+            const std::string et = "live-exact-t\n";
+            outBackupCode = digestOf(ew + eu + et).code;
+            auto pick = [&](const std::string &cand) {
+                std::string c = cand;
+                if (c == outSnapCode || c == outBackupCode) {
+                    c = "9" + c.substr(1);
+                }
+                return c;
+            };
+            const std::string eo1 = pick("400001");
+            const std::string eo2 = pick("400002");
+            const bool wrote =
+                writeAll(dir + "/" + outSnapCode + "/weights.tsv",
+                         outSnapWeights) &&
+                writeAll(dir + "/" + outSnapCode + "/userdict.txt",
+                         outSnapUserdict) &&
+                writeAll(dir + "/" + eo1 + "/weights.tsv", "# old1\n") &&
+                writeAll(dir + "/" + eo2 + "/weights.tsv", "# old2\n") &&
+                writeAll(exactRoot + "/learning/weights.tsv", ew) &&
+                writeAll(exactRoot + "/userdict.txt", eu) &&
+                writeAll(exactRoot + "/learning/typos.tsv", et);
+            const auto b = std::filesystem::file_time_type::clock::now() -
+                std::chrono::duration_cast<
+                    std::filesystem::file_time_type::duration>(
+                    std::chrono::hours(10));
+            std::error_code ec2;
+            std::filesystem::last_write_time(dir + "/" + eo1, b, ec2);
+            std::filesystem::last_write_time(
+                dir + "/" + eo2, b + std::chrono::hours(1), ec2);
+            std::filesystem::last_write_time(
+                dir + "/" + outSnapCode, b + std::chrono::hours(2), ec2);
+            return wrote && !ec2;
+        };
+        const std::string exactTextRoot = work + "/restore-exact-keep-text";
+        std::string exSnap;
+        std::string exBackup;
+        std::string exWeights;
+        std::string exUserdict;
+        const bool exTextFixture = setupExact(
+            exactTextRoot, exSnap, exBackup, exWeights, exUserdict);
+        std::ostringstream exTextOut;
+        std::ostringstream exTextErr;
+        const int exTextRc = runRestore(exSnap, exactTextRoot, true, false,
+                                        false, true, true, false, exTextOut,
+                                        exTextErr, 2);
+        const std::string exText = exTextOut.str();
+        const std::string exTextExpected = "restored=learning/backups/" +
+            exSnap + " files=2 backup=" + exBackup +
+            " removed=1 kept=2 pruned=2\n";
+        const bool exTextOk = exTextRc == kExitOk && exTextErr.str().empty() &&
+            exText == exTextExpected &&
+            exText.find("removed=1") != std::string::npos &&
+            exText.find("kept=2") != std::string::npos &&
+            exText.find("pruned=2") != std::string::npos;
+        const std::string exactJsonRoot = work + "/restore-exact-keep-json";
+        std::string ejSnap;
+        std::string ejBackup;
+        std::string ejWeights;
+        std::string ejUserdict;
+        const bool exJsonFixture = setupExact(
+            exactJsonRoot, ejSnap, ejBackup, ejWeights, ejUserdict);
+        std::ostringstream exJsonOut;
+        std::ostringstream exJsonErr;
+        const int exJsonRc = runRestore(ejSnap, exactJsonRoot, true, false,
+                                        false, true, true, true, exJsonOut,
+                                        exJsonErr, 2);
+        const std::string exJson = exJsonOut.str();
+        const std::string exJsonExpected = "{\"code\":\"" + ejSnap +
+            "\",\"files\":2,\"dry_run\":false,\"backup\":\"" + ejBackup +
+            "\",\"removed\":1,\"keep\":2,\"kept\":2,\"pruned\":2}\n";
+        const bool exJsonOk = exJsonRc == kExitOk &&
+            exJsonErr.str().empty() && exJson == exJsonExpected &&
+            exJson.find("\"removed\":1") != std::string::npos &&
+            exJson.find("\"pruned\":2") != std::string::npos;
+        harness.check(
+            "restore --latest --backup --keep 1 与 --exact --keep 2",
+            oneOk && exTextFixture && exJsonFixture && exTextOk && exJsonOk,
+            "oneRc=" + std::to_string(oneRc) + " oneOut=" + oneOut.str() +
+                " oneErr=" + oneErr.str() +
+                " exTextRc=" + std::to_string(exTextRc) +
+                " exText=" + exText + " exTextErr=" + exTextErr.str() +
+                " exJsonRc=" + std::to_string(exJsonRc) +
+                " exJson=" + exJson + " exJsonErr=" + exJsonErr.str() +
+                " oneOk=" + (oneOk ? "true" : "false") +
+                " exTextOk=" + (exTextOk ? "true" : "false") +
+                " exJsonOk=" + (exJsonOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -9903,9 +10341,12 @@ int main(int argc, char **argv) {
         bool backup = false;
         bool exact = false;
         bool json = false;
+        int keep = 0;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
+            bool isKeep = false;
+            std::string keepRaw;
             if (arg == "--dry-run") {
                 dryRun = true;
             } else if (arg == "--verify") {
@@ -9918,6 +10359,16 @@ int main(int argc, char **argv) {
                 json = true;
             } else if (arg == "--latest") {
                 latest = true;
+            } else if (arg == "--keep") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                keepRaw = argv[++i];
+                isKeep = true;
+            } else if (arg.rfind("--keep=", 0) == 0) {
+                keepRaw = arg.substr(7);
+                isKeep = true;
             } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
@@ -9938,19 +10389,51 @@ int main(int argc, char **argv) {
                 code = arg;
                 haveCode = true;
             }
+            if (isKeep) {
+                if (keepRaw.empty()) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                long long value = 0;
+                bool digitsOk = true;
+                for (char c : keepRaw) {
+                    if (c < '0' || c > '9') {
+                        digitsOk = false;
+                        break;
+                    }
+                    value = value * 10 + (c - '0');
+                    if (value > 2147483647LL) {
+                        digitsOk = false;
+                        break;
+                    }
+                }
+                if (!digitsOk || value < 1) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                keep = static_cast<int>(value);
+            }
         }
         if ((latest && haveCode) || (!latest && !haveCode) ||
             (!latest && !isSixDigits(code))) {
             usage(std::cerr);
             return kExitUsage;
         }
+        if (keep > 0 && !backup) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        if (keep > 0 && dryRun) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
         if (latest) {
             return runRestoreLatest(dataDir, haveDataDir, dryRun, verify,
                                     backup, exact, json, std::cout,
-                                    std::cerr);
+                                    std::cerr, keep);
         }
         return runRestore(code, dataDir, haveDataDir, dryRun, verify, backup,
-                          exact, json, std::cout, std::cerr);
+                          exact, json, std::cout, std::cerr, keep);
     }
     if (command == "verify") {
         return dispatchVerify(argc, argv, std::cout, std::cerr);
