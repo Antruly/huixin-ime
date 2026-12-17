@@ -65,8 +65,8 @@ void usage(std::ostream &out) {
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
-           "  restore <配对码> [--json] [--dry-run] [--data-dir <根>]\n"
-           "                             把该快照里的学习表原样复制回数据根；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
+           "  restore [<配对码> | --latest] [--json] [--dry-run] [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--data-dir <根>]\n"
@@ -1235,6 +1235,48 @@ int runBackup(const std::string &dataDir, bool hasDataDir, bool json,
     return kExitOk;
 }
 
+/// 快照目录：名字恰为 6 位数字的直接子目录。
+struct SnapshotEntry {
+    std::string code;
+    std::filesystem::file_time_type time;
+};
+
+/// 扫描 backupsDir，按修改时间降序、同时间码字典序升序排好。
+std::vector<SnapshotEntry> collectSnapshots(
+    const std::filesystem::path &backupsDir) {
+    std::vector<SnapshotEntry> snapshots;
+    std::error_code dirEc;
+    if (!std::filesystem::is_directory(backupsDir, dirEc) || dirEc) {
+        return snapshots;
+    }
+    std::error_code iterEc;
+    std::filesystem::directory_iterator iter(backupsDir, iterEc);
+    const std::filesystem::directory_iterator end;
+    while (!iterEc && iter != end) {
+        const std::filesystem::path entryPath = iter->path();
+        const std::string name = entryPath.filename().string();
+        std::error_code typeEc;
+        const bool isDir = iter->is_directory(typeEc) && !typeEc;
+        if (isDir && isSixDigits(name)) {
+            std::error_code timeEc;
+            auto time = std::filesystem::last_write_time(entryPath, timeEc);
+            if (timeEc) {
+                time = std::filesystem::file_time_type::min();
+            }
+            snapshots.push_back({name, time});
+        }
+        iter.increment(iterEc);
+    }
+    std::sort(snapshots.begin(), snapshots.end(),
+              [](const SnapshotEntry &a, const SnapshotEntry &b) {
+                  if (a.time != b.time) {
+                      return a.time > b.time;
+                  }
+                  return a.code < b.code;
+              });
+    return snapshots;
+}
+
 /// 列出 learning/backups/ 下名字恰为 6 位数字的快照目录。
 int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
                std::ostream &out, std::ostream &err) {
@@ -1244,29 +1286,16 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
     }
     const std::filesystem::path backupsDir =
         std::filesystem::path(root) / "learning" / "backups";
-    std::error_code dirEc;
-    if (!std::filesystem::is_directory(backupsDir, dirEc) || dirEc) {
-        if (json) {
-            out << "{\"backups\":0,\"latest\":\"-\",\"codes\":[]}\n";
-        }
-        return kExitOk;
-    }
-    std::vector<std::string> codes;
-    std::error_code iterEc;
-    std::filesystem::directory_iterator iter(backupsDir, iterEc);
-    const std::filesystem::directory_iterator end;
-    while (!iterEc && iter != end) {
-        const std::string name = iter->path().filename().string();
-        std::error_code typeEc;
-        if (iter->is_directory(typeEc) && !typeEc && isSixDigits(name)) {
-            codes.push_back(name);
-        }
-        iter.increment(iterEc);
-    }
-    std::sort(codes.begin(), codes.end());
+    const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
     if (json) {
+        std::vector<std::string> codes;
+        codes.reserve(snapshots.size());
+        for (const auto &snapshot : snapshots) {
+            codes.push_back(snapshot.code);
+        }
+        std::sort(codes.begin(), codes.end());
         const std::string latest =
-            codes.empty() ? std::string("-") : codes.back();
+            snapshots.empty() ? std::string("-") : snapshots.front().code;
         out << "{\"backups\":" << codes.size() << ",\"latest\":\"" << latest
             << "\",\"codes\":[";
         for (size_t i = 0; i < codes.size(); ++i) {
@@ -1278,6 +1307,15 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
         out << "]}\n";
         return kExitOk;
     }
+    if (snapshots.empty()) {
+        return kExitOk;
+    }
+    std::vector<std::string> codes;
+    codes.reserve(snapshots.size());
+    for (const auto &snapshot : snapshots) {
+        codes.push_back(snapshot.code);
+    }
+    std::sort(codes.begin(), codes.end());
     for (const auto &code : codes) {
         out << code << '\n';
     }
@@ -1346,6 +1384,24 @@ int runRestore(const std::string &code, const std::string &dataDir,
             << '\n';
     }
     return kExitOk;
+}
+
+/// 取修改时间最新的快照还原。
+int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
+                     bool json, std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
+    if (snapshots.empty()) {
+        err << "没有可还原的快照: learning/backups\n";
+        return kExitFail;
+    }
+    return runRestore(snapshots.front().code, dataDir, hasDataDir, dryRun,
+                      json, out, err);
 }
 
 
@@ -1450,40 +1506,7 @@ int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
     loadLocalWeightTables(root, entries, suppressions);
     const std::filesystem::path backupsDir =
         std::filesystem::path(root) / "learning" / "backups";
-    struct Snapshot {
-        std::string code;
-        std::filesystem::file_time_type time;
-    };
-    std::vector<Snapshot> snapshots;
-    std::error_code dirEc;
-    if (std::filesystem::is_directory(backupsDir, dirEc) && !dirEc) {
-        std::error_code iterEc;
-        std::filesystem::directory_iterator iter(backupsDir, iterEc);
-        const std::filesystem::directory_iterator end;
-        while (!iterEc && iter != end) {
-            const std::filesystem::path entryPath = iter->path();
-            const std::string name = entryPath.filename().string();
-            std::error_code typeEc;
-            const bool isDir = iter->is_directory(typeEc) && !typeEc;
-            if (isDir && isSixDigits(name)) {
-                std::error_code timeEc;
-                auto time =
-                    std::filesystem::last_write_time(entryPath, timeEc);
-                if (timeEc) {
-                    time = std::filesystem::file_time_type::min();
-                }
-                snapshots.push_back({name, time});
-            }
-            iter.increment(iterEc);
-        }
-    }
-    std::sort(snapshots.begin(), snapshots.end(),
-              [](const Snapshot &a, const Snapshot &b) {
-                  if (a.time != b.time) {
-                      return a.time > b.time;
-                  }
-                  return a.code < b.code;
-              });
+    const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
     const std::string latest =
         snapshots.empty() ? std::string("-") : snapshots.front().code;
     if (json) {
@@ -2854,12 +2877,27 @@ int selftest() {
     {
         const std::string backupsJsonRoot = work + "/backups-json-root";
         const std::string backupsDir = backupsJsonRoot + "/learning/backups";
-        const bool fixtureOk =
-            std::filesystem::create_directories(backupsDir + "/111111", ec) &&
-            std::filesystem::create_directories(backupsDir + "/222222", ec) &&
-            std::filesystem::create_directories(backupsDir + "/333333", ec) &&
-            std::filesystem::create_directories(backupsDir + "/123", ec) &&
+        bool fixtureOk =
+            writeAll(backupsDir + "/111111/weights.tsv", "# one\n") &&
+            writeAll(backupsDir + "/222222/weights.tsv", "# two\n") &&
+            writeAll(backupsDir + "/333333/weights.tsv", "# three\n") &&
+            writeAll(backupsDir + "/123/weights.tsv", "# short\n") &&
             writeAll(backupsDir + "/notes.txt", "notes\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        const std::pair<const char *, int> times[] = {
+            {"111111", 2}, {"222222", 0}, {"333333", 1}};
+        for (const auto &entry : times) {
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                backupsDir + "/" + entry.first,
+                base + std::chrono::hours(entry.second), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
         const auto before = snapshotRoot(backupsJsonRoot);
         std::ostringstream out;
         std::ostringstream err;
@@ -2870,11 +2908,12 @@ int selftest() {
             "backups json 列出快照",
             fixtureOk && rc == kExitOk && err.str().empty() &&
                 out.str() ==
-                    "{\"backups\":3,\"latest\":\"333333\",\"codes\":"
+                    "{\"backups\":3,\"latest\":\"111111\",\"codes\":"
                     "[\"111111\",\"222222\",\"333333\"]}\n" &&
                 same,
             "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
-                err.str() + " same=" + (same ? "true" : "false"));
+                err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " same=" + (same ? "true" : "false"));
     }
 
     // 41. prune json 空根计数为零
@@ -3388,6 +3427,175 @@ int selftest() {
                 err.str());
     }
 
+    // 60. restore --latest 选修改时间最新一份
+    {
+        const std::string root = work + "/restore-latest-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", "# current\n") &&
+            writeAll(backupsDir + "/111111/weights.tsv", "# newest\n") &&
+            writeAll(backupsDir + "/111111/userdict.txt", "newest\n") &&
+            writeAll(backupsDir + "/222222/weights.tsv", "# older\n") &&
+            writeAll(backupsDir + "/222222/userdict.txt", "older\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/222222",
+                                         base, timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(backupsDir + "/111111",
+                                         base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestoreLatest(root, true, false, false, out, err);
+        const bool restoredOk =
+            readAll(root + "/learning/weights.tsv") == "# newest\n" &&
+            readAll(root + "/userdict.txt") == "newest\n";
+        harness.check(
+            "restore --latest 选修改时间最新一份",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/111111 files=2\n" &&
+                restoredOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " restoredOk=" + (restoredOk ? "true" : "false"));
+    }
+
+    // 61. restore --latest 无快照目录退 1 零字节不建目录
+    {
+        const std::string root = work + "/restore-latest-empty-root";
+        std::error_code mkEc;
+        std::filesystem::create_directories(root, mkEc);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestoreLatest(root, true, false, false, out, err);
+        std::error_code existsEc;
+        const bool learningExists =
+            std::filesystem::exists(root + "/learning", existsEc);
+        harness.check(
+            "restore --latest 无快照目录退 1 零字节不建目录",
+            !mkEc && rc == kExitFail && out.str().empty() &&
+                err.str() == "没有可还原的快照: learning/backups\n" &&
+                !learningExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " learningExists=" +
+                (learningExists ? "true" : "false"));
+    }
+
+    // 62. restore --latest 无合格快照目录退 1 零字节
+    {
+        const std::string root = work + "/restore-latest-invalid-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const bool fixtureOk =
+            writeAll(backupsDir + "/notes.txt", "notes\n") &&
+            writeAll(backupsDir + "/123/weights.tsv", "# short\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestoreLatest(root, true, false, false, out, err);
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        harness.check(
+            "restore --latest 无合格快照目录退 1 零字节",
+            fixtureOk && rc == kExitFail && out.str().empty() &&
+                err.str() == "没有可还原的快照: learning/backups\n" && same,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false"));
+    }
+
+    // 63. restore --latest --dry-run 不写盘
+    {
+        const std::string root = work + "/restore-latest-dry-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", "# current\n") &&
+            writeAll(backupsDir + "/111111/weights.tsv", "# newest\n") &&
+            writeAll(backupsDir + "/222222/weights.tsv", "# older\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/222222",
+                                         base, timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(backupsDir + "/111111",
+                                         base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestoreLatest(root, true, true, false, out, err);
+        const auto after = snapshotRoot(root);
+        const bool same = before == after;
+        const bool currentKept =
+            readAll(root + "/learning/weights.tsv") == "# current\n";
+        harness.check(
+            "restore --latest --dry-run 不写盘",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/111111 files=1\n" &&
+                same && currentKept,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false") +
+                " currentKept=" + (currentKept ? "true" : "false"));
+    }
+
+    // 64. backups json 的 latest 与 status json 一致
+    {
+        const std::string root = work + "/latest-agree-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", "# current\n") &&
+            writeAll(backupsDir + "/111111/weights.tsv", "# one\n") &&
+            writeAll(backupsDir + "/222222/weights.tsv", "# two\n") &&
+            writeAll(backupsDir + "/333333/weights.tsv", "# three\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        const std::pair<const char *, int> times[] = {
+            {"111111", 2}, {"222222", 0}, {"333333", 1}};
+        for (const auto &entry : times) {
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                backupsDir + "/" + entry.first,
+                base + std::chrono::hours(entry.second), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        std::ostringstream backupsOut;
+        std::ostringstream backupsErr;
+        const int backupsRc =
+            runBackups(root, true, true, backupsOut, backupsErr);
+        std::ostringstream statusOut;
+        std::ostringstream statusErr;
+        const int statusRc = runStatus(root, true, true, statusOut, statusErr);
+        harness.check(
+            "backups json 的 latest 与 status json 一致",
+            fixtureOk && backupsRc == kExitOk && statusRc == kExitOk &&
+                backupsErr.str().empty() && statusErr.str().empty() &&
+                backupsOut.str().find("\"latest\":\"111111\"") !=
+                    std::string::npos &&
+                statusOut.str().find("\"latest\":\"111111\"") !=
+                    std::string::npos,
+            "backupsRc=" + std::to_string(backupsRc) +
+                " backupsOut=" + backupsOut.str() +
+                " statusRc=" + std::to_string(statusRc) +
+                " statusOut=" + statusOut.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3732,6 +3940,7 @@ int main(int argc, char **argv) {
     if (command == "restore") {
         std::string code;
         bool haveCode = false;
+        bool latest = false;
         bool haveDataDir = false;
         bool dryRun = false;
         bool json = false;
@@ -3742,6 +3951,8 @@ int main(int argc, char **argv) {
                 dryRun = true;
             } else if (arg == "--json") {
                 json = true;
+            } else if (arg == "--latest") {
+                latest = true;
             } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
@@ -3763,9 +3974,14 @@ int main(int argc, char **argv) {
                 haveCode = true;
             }
         }
-        if (!haveCode || !isSixDigits(code)) {
+        if ((latest && haveCode) || (!latest && !haveCode) ||
+            (!latest && !isSixDigits(code))) {
             usage(std::cerr);
             return kExitUsage;
+        }
+        if (latest) {
+            return runRestoreLatest(dataDir, haveDataDir, dryRun, json,
+                                    std::cout, std::cerr);
         }
         return runRestore(code, dataDir, haveDataDir, dryRun, json, std::cout,
                           std::cerr);
