@@ -51,8 +51,8 @@ void usage(std::ostream &out) {
            "  --version                  打版本号\n"
            "  --selftest                 在临时目录里跑内置自检\n"
            "  code <导出文件>            算整份文件原始字节的配对码与 SHA-256\n"
-           "  pack <导出文件> [--data-dir <根>]\n"
-           "                             从数据根导出权重并给出配对码与摘要\n"
+           "  pack <导出文件> [--json] [--data-dir <根>]\n"
+           "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
            "  bundle <导出文件> [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重、用户词库与敲错表；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
@@ -557,7 +557,8 @@ bool readOptionalFile(const std::string &path, std::string &out,
 }
 
 int runPack(const std::string &file, const std::string &dataDir,
-            bool hasDataDir, std::ostream &out, std::ostream &err) {
+            bool hasDataDir, bool json, std::ostream &out,
+            std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -589,9 +590,15 @@ int runPack(const std::string &file, const std::string &dataDir,
             break;
     }
     const PackageDigest digest = digestOf(raw);
-    out << "code=" << digest.code << " sha256=" << digest.sha256
-        << " bytes=" << raw.size()
-        << " entries=" << countDataLines(readBody) << '\n';
+    if (json) {
+        out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
+            << digest.sha256 << "\",\"bytes\":" << raw.size()
+            << ",\"entries\":" << countDataLines(readBody) << "}\n";
+    } else {
+        out << "code=" << digest.code << " sha256=" << digest.sha256
+            << " bytes=" << raw.size()
+            << " entries=" << countDataLines(readBody) << '\n';
+    }
     return kExitOk;
 }
 
@@ -1648,7 +1655,7 @@ int selftest() {
         std::ostringstream packOut;
         std::ostringstream packErr;
         const int packRc =
-            runPack(packedFile, dataRoot, true, packOut, packErr);
+            runPack(packedFile, dataRoot, true, false, packOut, packErr);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
         const int codeRc = runCode(packedFile, codeOut, codeErr);
@@ -1690,7 +1697,7 @@ int selftest() {
         std::filesystem::create_directories(dirTarget, mkEc);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPack(dirTarget, dataRoot, true, out, err);
+        const int rc = runPack(dirTarget, dataRoot, true, false, out, err);
         const bool tmpLeft =
             std::filesystem::exists(dirTarget + ".tmp", mkEc);
         harness.check("pack 失败清 .tmp",
@@ -1831,7 +1838,7 @@ int selftest() {
         std::ostringstream packOut;
         std::ostringstream packErr;
         const int packRc =
-            runPack(diffPackFile, dataRoot, true, packOut, packErr);
+            runPack(diffPackFile, dataRoot, true, false, packOut, packErr);
         std::ostringstream codeOut;
         std::ostringstream codeErr;
         const int codeRc = runCode(diffPackFile, codeOut, codeErr);
@@ -3161,6 +3168,53 @@ int selftest() {
                           " err=" + err.str());
     }
 
+    // 53. pack json 列出四项摘要
+    {
+        const std::string packJsonRoot = work + "/pack-json-root";
+        const bool jsonFixturesOk = writeAll(
+            packJsonRoot + "/learning/weights.tsv",
+            std::string(kWeightsHeader) + "\n" + fixtureBody);
+        const std::string packJsonFile = work + "/pack-json.txt";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            jsonFixturesOk
+                ? runPack(packJsonFile, packJsonRoot, true, true, out, err)
+                : kExitFail;
+        const std::string raw = readAll(packJsonFile);
+        const PackageDigest d = digestOf(raw);
+        const std::string expected =
+            "{\"code\":\"" + d.code + "\",\"sha256\":\"" + d.sha256 +
+            "\",\"bytes\":" + std::to_string(raw.size()) +
+            ",\"entries\":2}\n";
+        const std::string text = out.str();
+        const std::size_t newlinePos = text.find('\n');
+        const bool oneTrailingNewline =
+            newlinePos != std::string::npos &&
+            newlinePos == text.size() - 1 &&
+            text.find('\n', newlinePos + 1) == std::string::npos;
+        harness.check(
+            "pack json 列出四项摘要",
+            jsonFixturesOk && rc == kExitOk && err.str().empty() &&
+                text == expected && oneTrailingNewline &&
+                raw.rfind(std::string(kWeightsHeader) + "\n", 0) == 0,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " raw.size=" + std::to_string(raw.size()));
+    }
+
+    // 54. pack json 目录目标零字节
+    {
+        const std::string dirTarget = work + "/is-dir";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPack(dirTarget, dataRoot, true, true, out, err);
+        harness.check("pack json 目录目标零字节",
+                      rc == kExitFail && out.str().empty() &&
+                          !err.str().empty(),
+                      "rc=" + std::to_string(rc) + " out=" + out.str() +
+                          " err=" + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3253,6 +3307,7 @@ int main(int argc, char **argv) {
         bool haveFile = false;
         bool haveDataDir = false;
         std::string dataDir;
+        bool json = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--data-dir") {
@@ -3265,6 +3320,8 @@ int main(int argc, char **argv) {
             } else if (arg.rfind("--data-dir=", 0) == 0) {
                 dataDir = arg.substr(11);
                 haveDataDir = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -3280,7 +3337,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runPack(file, dataDir, haveDataDir, std::cout, std::cerr);
+        return runPack(file, dataDir, haveDataDir, json, std::cout,
+                       std::cerr);
     }
     if (command == "bundle") {
         std::string file;
