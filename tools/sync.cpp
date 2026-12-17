@@ -55,8 +55,8 @@ void usage(std::ostream &out) {
            "                             从数据根导出权重并给出配对码与摘要\n"
            "  bundle <导出文件> [--data-dir <根>]\n"
            "                             从数据根导出权重、用户词库与敲错表\n"
-           "  pull <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
-           "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表\n"
+           "  pull <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
+           "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--data-dir <根>] [--backup]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
            "  diff <导出文件> --code <6位> [--json] [--data-dir <根>] [--list]\n"
@@ -388,7 +388,7 @@ int backupLearningTables(const std::string &root, const std::string &code,
 
 int runPull(const std::string &file, const std::string &code,
             const std::string &dataDir, bool hasDataDir, bool backup,
-            std::ostream &out, std::ostream &err) {
+            bool json, std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -422,10 +422,19 @@ int runPull(const std::string &file, const std::string &code,
     if (importWeights(root, body, stats, err) != kExitOk) {
         return kExitFail;
     }
-    out << "added=" << stats.added << " merged=" << stats.merged
-        << " bad=" << stats.bad << '\n';
-    if (backup) {
-        out << "backup=learning/backups/" << code << '\n';
+    if (json) {
+        out << "{\"added\":" << stats.added << ",\"merged\":" << stats.merged
+            << ",\"bad\":" << stats.bad;
+        if (backup) {
+            out << ",\"backup\":\"learning/backups/" << code << "\"";
+        }
+        out << "}\n";
+    } else {
+        out << "added=" << stats.added << " merged=" << stats.merged
+            << " bad=" << stats.bad << '\n';
+        if (backup) {
+            out << "backup=learning/backups/" << code << '\n';
+        }
     }
     return kExitOk;
 }
@@ -1559,7 +1568,8 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc =
-            runPull(exportFile, wrongCode, dataRoot, true, false, out, err);
+            runPull(exportFile, wrongCode, dataRoot, true, false, false, out,
+                    err);
         std::error_code existsEc;
         const bool learningExists = std::filesystem::exists(
             std::filesystem::path(dataRoot) / "learning", existsEc);
@@ -1575,7 +1585,8 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc =
-            runPull(exportFile, pairingCode, dataRoot, true, false, out, err);
+            runPull(exportFile, pairingCode, dataRoot, true, false, false, out,
+                    err);
         const std::string weights =
             readAll(dataRoot + "/learning/weights.tsv");
         const bool hasRows =
@@ -1597,7 +1608,7 @@ int selftest() {
         std::ostringstream pullErr;
         const int codeRc = runCode(badFile, codeOut, codeErr);
         const int pullRc = runPull(badFile, pairingCode, dataRoot, true, false,
-                                   pullOut, pullErr);
+                                   false, pullOut, pullErr);
         const auto after = snapshotRoot(dataRoot);
         harness.check("坏头行拒绝且不写",
                       codeRc == kExitUsage && codeOut.str().empty() &&
@@ -1635,7 +1646,7 @@ int selftest() {
         int pullRc = kExitFail;
         if (packLine.size() > 5) {
             pullRc = runPull(packedFile, packLine.substr(5, 6), emptyRoot,
-                             true, false, pullOut, pullErr);
+                             true, false, false, pullOut, pullErr);
         }
         harness.check("pack 导出并匹配 code",
                       packRc == kExitOk && packErr.str().empty() &&
@@ -2059,7 +2070,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runPull(pullBackupFile, pullBackupCode, dataRoot, true,
-                               true, out, err);
+                               true, false, out, err);
         const std::string backupDir =
             dataRoot + "/learning/backups/" + pullBackupCode;
         const std::string outText = out.str();
@@ -2072,7 +2083,7 @@ int selftest() {
         std::ostringstream secondOut;
         std::ostringstream secondErr;
         const int secondRc = runPull(pullBackupFile, pullBackupCode, dataRoot,
-                                     true, false, secondOut, secondErr);
+                                     true, false, false, secondOut, secondErr);
         const auto backupsAfter = snapshotRoot(dataRoot + "/learning/backups");
         const auto secondLines = splitLines(secondOut.str());
         harness.check(
@@ -2131,7 +2142,7 @@ int selftest() {
         std::ostringstream pullOut;
         std::ostringstream pullErr;
         const int pullRc = runPull(exportFile, pairingCode, noBackupRoot, true,
-                                   false, pullOut, pullErr);
+                                   false, false, pullOut, pullErr);
         std::ostringstream unbundleOut;
         std::ostringstream unbundleErr;
         const int unbundleRc =
@@ -2175,7 +2186,7 @@ int selftest() {
         std::ostringstream pullOut;
         std::ostringstream pullErr;
         const int pullRc = runPull(pullBackupFile, wrongCode, dataRoot, true,
-                                   true, pullOut, pullErr);
+                                   true, false, pullOut, pullErr);
         std::ostringstream unbundleOut;
         std::ostringstream unbundleErr;
         const int unbundleRc =
@@ -2210,7 +2221,7 @@ int selftest() {
         std::ostringstream firstOut;
         std::ostringstream firstErr;
         const int firstRc = runPull(exportFile, pairingCode, backupListRoot,
-                                    true, true, firstOut, firstErr);
+                                    true, true, false, firstOut, firstErr);
         const std::string backupsPath =
             backupListRoot + "/learning/backups";
         const bool junkOk =
@@ -2219,8 +2230,8 @@ int selftest() {
         std::ostringstream secondOut;
         std::ostringstream secondErr;
         const int secondRc = runPull(pullBackupFile, pullBackupCode,
-                                     backupListRoot, true, true, secondOut,
-                                     secondErr);
+                                     backupListRoot, true, true, false,
+                                     secondOut, secondErr);
         std::ostringstream listOut;
         std::ostringstream listErr;
         const int listRc =
@@ -2325,8 +2336,8 @@ int selftest() {
         std::ostringstream pullOut;
         std::ostringstream pullErr;
         const int pullRc = runPull(exportFile, pairingCode,
-                                   restorePartialRoot, true, true, pullOut,
-                                   pullErr);
+                                   restorePartialRoot, true, true, false,
+                                   pullOut, pullErr);
         const std::string backupDir =
             restorePartialRoot + "/learning/backups/" + pairingCode;
         const std::string backupWeights = readAll(backupDir + "/weights.tsv");
@@ -2980,6 +2991,49 @@ int selftest() {
                 " badErr=" + badErr.str());
     }
 
+    // 47. pull json 列出三项计数
+    {
+        const std::string pullJsonRoot = work + "/pull-json-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPull(exportFile, pairingCode, pullJsonRoot, true,
+                               false, true, out, err);
+        const std::string weights =
+            readAll(pullJsonRoot + "/learning/weights.tsv");
+        const bool hasRows =
+            weights.find("nihao\t你好\t") != std::string::npos;
+        const std::string expected =
+            "{\"added\":2,\"merged\":0,\"bad\":1}\n";
+        harness.check(
+            "pull json 列出三项计数",
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+                hasRows,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str());
+    }
+
+    // 48. pull json 备份列出快照码
+    {
+        const std::string pullJsonBackupRoot =
+            work + "/pull-json-backup-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPull(exportFile, pairingCode, pullJsonBackupRoot,
+                               true, true, true, out, err);
+        const bool exists = std::filesystem::exists(
+            pullJsonBackupRoot + "/learning/backups/" + pairingCode);
+        const std::string expected =
+            "{\"added\":2,\"merged\":0,\"bad\":1,\"backup\":\"learning/"
+            "backups/" +
+            pairingCode + "\"}\n";
+        harness.check(
+            "pull json 备份列出快照码",
+            rc == kExitOk && err.str().empty() && out.str() == expected &&
+                exists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " exists=" + (exists ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -3022,6 +3076,7 @@ int main(int argc, char **argv) {
         bool haveDataDir = false;
         std::string dataDir;
         bool backup = false;
+        bool json = false;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--code") {
@@ -3046,6 +3101,8 @@ int main(int argc, char **argv) {
                 haveDataDir = true;
             } else if (arg == "--backup") {
                 backup = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg.empty() || arg[0] == '-') {
                 usage(std::cerr);
                 return kExitUsage;
@@ -3061,8 +3118,8 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runPull(file, code, dataDir, haveDataDir, backup, std::cout,
-                       std::cerr);
+        return runPull(file, code, dataDir, haveDataDir, backup, json,
+                       std::cout, std::cerr);
     }
     if (command == "pack") {
         std::string file;
