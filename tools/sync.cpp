@@ -67,8 +67,8 @@ void usage(std::ostream &out) {
            "                             把该快照里的学习表原样复制回数据根\n"
            "  prune [--keep <N>] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除\n"
-           "  status [--data-dir <根>]\n"
-           "                             只读汇总权重条数、抑制条数与快照数（不写盘）\n"
+           "  status [--json] [--data-dir <根>]\n"
+           "                             只读汇总权重条数、抑制条数与快照数（不写盘）；--json 输出单行 JSON\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -1293,7 +1293,7 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
 }
 
 /// 只读汇总权重条数、抑制条数与快照；不建目录、不写盘。
-int runStatus(const std::string &dataDir, bool hasDataDir,
+int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
               std::ostream &out, std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
@@ -1340,10 +1340,17 @@ int runStatus(const std::string &dataDir, bool hasDataDir,
               });
     const std::string latest =
         snapshots.empty() ? std::string("-") : snapshots.front().code;
-    out << "weights=" << entries.size() << '\n';
-    out << "suppressions=" << suppressions.size() << '\n';
-    out << "backups=" << snapshots.size() << '\n';
-    out << "latest=" << latest << '\n';
+    if (json) {
+        out << "{\"weights\":" << entries.size()
+            << ",\"suppressions\":" << suppressions.size()
+            << ",\"backups\":" << snapshots.size() << ",\"latest\":\""
+            << latest << "\"}\n";
+    } else {
+        out << "weights=" << entries.size() << '\n';
+        out << "suppressions=" << suppressions.size() << '\n';
+        out << "backups=" << snapshots.size() << '\n';
+        out << "latest=" << latest << '\n';
+    }
     return kExitOk;
 }
 
@@ -2417,7 +2424,7 @@ int selftest() {
         const std::string statusEmptyRoot = work + "/status-empty-root";
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusEmptyRoot, true, out, err);
+        const int rc = runStatus(statusEmptyRoot, true, false, out, err);
         std::error_code checkEc;
         const bool learningExists =
             std::filesystem::exists(statusEmptyRoot + "/learning", checkEc);
@@ -2470,7 +2477,7 @@ int selftest() {
         const auto before = snapshotRoot(statusRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus(statusRoot, true, out, err);
+        const int rc = runStatus(statusRoot, true, false, out, err);
         const auto after = snapshotRoot(statusRoot);
         const std::string expectedOut =
             "weights=2\nsuppressions=1\nbackups=3\nlatest=222222\n";
@@ -2487,13 +2494,67 @@ int selftest() {
     {
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runStatus("", true, out, err);
+        const int rc = runStatus("", true, false, out, err);
         harness.check(
             "status 根为空退 1",
             rc == kExitFail && out.str().empty() &&
                 err.str() == "找不到数据目录：给 --data-dir\n",
             "rc=" + std::to_string(rc) + " out=" + out.str() +
                 " err=" + err.str());
+    }
+
+    // 33. status --json 空根计数为零
+    {
+        const std::string statusJsonEmptyRoot =
+            work + "/status-json-empty-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runStatus(statusJsonEmptyRoot, true, true, out, err);
+        std::error_code checkEc;
+        const bool learningExists = std::filesystem::exists(
+            statusJsonEmptyRoot + "/learning", checkEc);
+        const std::string expectedOut =
+            "{\"weights\":0,\"suppressions\":0,\"backups\":0,"
+            "\"latest\":\"-\"}\n";
+        harness.check(
+            "status --json 空根计数为零",
+            rc == kExitOk && err.str().empty() && out.str() == expectedOut &&
+                !learningExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " learningExists=" +
+                (learningExists ? "true" : "false"));
+    }
+
+    // 34. status --json 权重与快照计数
+    {
+        const std::string statusJsonRoot = work + "/status-json-root";
+        const std::string weightsBody =
+            std::string(kWeightsHeader) + "\n" +
+            "nihao\t你好\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "nihao\t你号\t0.0500\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tsuppress\t0\n";
+        const std::string backups = statusJsonRoot + "/learning/backups";
+        bool fixtureOk =
+            writeAll(statusJsonRoot + "/learning/weights.tsv", weightsBody) &&
+            writeAll(backups + "/444444/weights.tsv", "# 444444\n") &&
+            writeAll(backups + "/notes.txt", "keep me\n") &&
+            writeAll(backups + "/123/weights.tsv", "# three\n");
+        const auto before = snapshotRoot(statusJsonRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runStatus(statusJsonRoot, true, true, out, err);
+        const auto after = snapshotRoot(statusJsonRoot);
+        const std::string expectedOut =
+            "{\"weights\":1,\"suppressions\":1,\"backups\":1,"
+            "\"latest\":\"444444\"}\n";
+        harness.check(
+            "status --json 权重与快照计数",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expectedOut && before == after,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " same=" + (before == after ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
@@ -2865,10 +2926,13 @@ int main(int argc, char **argv) {
     }
     if (command == "status") {
         bool haveDataDir = false;
+        bool json = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--data-dir") {
+            if (arg == "--json") {
+                json = true;
+            } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
                     return kExitUsage;
@@ -2883,7 +2947,7 @@ int main(int argc, char **argv) {
                 return kExitUsage;
             }
         }
-        return runStatus(dataDir, haveDataDir, std::cout, std::cerr);
+        return runStatus(dataDir, haveDataDir, json, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
