@@ -63,8 +63,8 @@ void usage(std::ostream &out) {
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
-           "  restore <配对码> [--dry-run] [--data-dir <根>]\n"
-           "                             把该快照里的学习表原样复制回数据根；--dry-run 只预览不写盘\n"
+           "  restore <配对码> [--json] [--dry-run] [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--data-dir <根>]\n"
@@ -1183,7 +1183,7 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
 
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
 int runRestore(const std::string &code, const std::string &dataDir,
-               bool hasDataDir, bool dryRun, std::ostream &out,
+               bool hasDataDir, bool dryRun, bool json, std::ostream &out,
                std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
@@ -1235,8 +1235,13 @@ int runRestore(const std::string &code, const std::string &dataDir,
         }
         ++copied;
     }
-    out << "restored=learning/backups/" << code << " files=" << copied
-        << '\n';
+    if (json) {
+        out << "{\"code\":\"" << code << "\",\"files\":" << copied
+            << ",\"dry_run\":" << (dryRun ? "true" : "false") << "}\n";
+    } else {
+        out << "restored=learning/backups/" << code << " files=" << copied
+            << '\n';
+    }
     return kExitOk;
 }
 
@@ -2262,8 +2267,8 @@ int selftest() {
                      "changed-typos\n");
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore(bundleCode, unbundleRoot, true, false, out,
-                                    err);
+        const int rc = runRestore(bundleCode, unbundleRoot, true, false,
+                                  false, out, err);
         const bool restoredOk =
             readAll(unbundleRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -2285,7 +2290,8 @@ int selftest() {
         const auto before = snapshotRoot(dataRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore("999999", dataRoot, true, false, out, err);
+        const int rc = runRestore("999999", dataRoot, true, false, false, out,
+                                  err);
         const auto after = snapshotRoot(dataRoot);
         harness.check(
             "restore 未知码退 1",
@@ -2326,7 +2332,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(pairingCode, restorePartialRoot, true,
-                                  false, out, err);
+                                  false, false, out, err);
         const bool filesOk =
             readAll(restorePartialRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -2683,8 +2689,8 @@ int selftest() {
         const auto before = snapshotRoot(restoreDryRoot);
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runRestore("123456", restoreDryRoot, true, true, out,
-                                  err);
+        const int rc = runRestore("123456", restoreDryRoot, true, true, false,
+                                  out, err);
         const auto after = snapshotRoot(restoreDryRoot);
         const bool same = before == after;
         harness.check(
@@ -2701,7 +2707,7 @@ int selftest() {
         std::ostringstream realOut;
         std::ostringstream realErr;
         const int rc = runRestore("123456", restoreDryRoot, true, false,
-                                  realOut, realErr);
+                                  false, realOut, realErr);
         const bool weightsOk =
             readAll(restoreDryRoot + "/learning/weights.tsv") ==
             "# snapshot weights\n";
@@ -2846,6 +2852,72 @@ int selftest() {
                 " fixtureOk=" + (fixtureOk ? "true" : "false") +
                 " dryAllPresent=" + (dryAllPresent ? "true" : "false") +
                 " remainOk=" + (remainOk ? "true" : "false"));
+    }
+
+    // 43. restore json 列出还原份数
+    {
+        const std::string restoreJsonRoot = work + "/restore-json-root";
+        const bool fixtureOk =
+            writeAll(restoreJsonRoot +
+                         "/learning/backups/123456/weights.tsv",
+                     "backup-w\n") &&
+            writeAll(restoreJsonRoot +
+                         "/learning/backups/123456/userdict.txt",
+                     "backup-u\n") &&
+            writeAll(restoreJsonRoot + "/learning/weights.tsv",
+                     "live-w\n") &&
+            writeAll(restoreJsonRoot + "/userdict.txt", "live-u\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore("123456", restoreJsonRoot, true, false, true,
+                                  out, err);
+        const bool restoredOk =
+            readAll(restoreJsonRoot + "/learning/weights.tsv") ==
+                "backup-w\n" &&
+            readAll(restoreJsonRoot + "/userdict.txt") == "backup-u\n";
+        harness.check(
+            "restore json 列出还原份数",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() ==
+                    "{\"code\":\"123456\",\"files\":2,\"dry_run\":false}\n" &&
+                restoredOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " restoredOk=" + (restoredOk ? "true" : "false"));
+    }
+
+    // 44. restore json dry-run 不写盘
+    {
+        const std::string restoreJsonDryRoot =
+            work + "/restore-json-dry-root";
+        const bool fixtureOk =
+            writeAll(restoreJsonDryRoot +
+                         "/learning/backups/654321/weights.tsv",
+                     "snap-w\n") &&
+            writeAll(restoreJsonDryRoot + "/learning/weights.tsv",
+                     "live-w\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore("654321", restoreJsonDryRoot, true, true,
+                                  true, out, err);
+        const bool unchanged =
+            readAll(restoreJsonDryRoot + "/learning/weights.tsv") == "live-w\n";
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badRc = runRestore("999999", restoreJsonDryRoot, true, false,
+                                     true, badOut, badErr);
+        harness.check(
+            "restore json dry-run 不写盘",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() ==
+                    "{\"code\":\"654321\",\"files\":1,\"dry_run\":true}\n" &&
+                unchanged && badRc == kExitFail && badOut.str().empty() &&
+                !badErr.str().empty(),
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " badRc=" + std::to_string(badRc) + " badOut=" +
+                badOut.str() + " badErr=" + badErr.str() +
+                " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " unchanged=" + (unchanged ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
@@ -3130,11 +3202,14 @@ int main(int argc, char **argv) {
         bool haveCode = false;
         bool haveDataDir = false;
         bool dryRun = false;
+        bool json = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--dry-run") {
                 dryRun = true;
+            } else if (arg == "--json") {
+                json = true;
             } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
@@ -3160,7 +3235,7 @@ int main(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return runRestore(code, dataDir, haveDataDir, dryRun, std::cout,
+        return runRestore(code, dataDir, haveDataDir, dryRun, json, std::cout,
                           std::cerr);
     }
     if (command == "prune") {
