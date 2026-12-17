@@ -53,14 +53,14 @@ void usage(std::ostream &out) {
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--json] [--data-dir <根>]\n"
            "                             从数据根导出权重并给出配对码与摘要；--json 输出单行 JSON\n"
-           "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>]\n"
-           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--json 输出单行 JSON\n"
+           "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
+           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
            "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
            "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
-           "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--list 逐条列出明细；--json 输出单行 JSON\n"
+           "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list] [--verify]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backup [--json] [--dry-run] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
@@ -949,7 +949,8 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
 int runBundleFromBackup(const std::string &file,
                         const std::string &backupCode,
                         const std::string &dataDir, bool hasDataDir, bool json,
-                        bool latest, std::ostream &out, std::ostream &err) {
+                        bool latest, bool verify, std::ostream &out,
+                        std::ostream &err) {
     if (!latest && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -1008,6 +1009,12 @@ int runBundleFromBackup(const std::string &file,
         !readOptionalFile(typosPath.string(), typosRaw, reason)) {
         err << reason << '\n';
         return kExitFail;
+    }
+    if (verify) {
+        const int verifyRc = verifyBackupTables(backupPath, code, err);
+        if (verifyRc != kExitOk) {
+            return verifyRc;
+        }
     }
     std::size_t weightsCount = 0;
     std::size_t userdictCount = 0;
@@ -1072,6 +1079,7 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
     bool haveDataDir = false;
     std::string dataDir;
     bool json = false;
+    bool verify = false;
     bool haveFromBackup = false;
     std::string fromBackup;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -1098,6 +1106,8 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
             haveFromBackup = true;
         } else if (arg == "--json") {
             json = true;
+        } else if (arg == "--verify") {
+            verify = true;
         } else if (arg.empty() || arg[0] == '-') {
             usage(err);
             return kExitUsage;
@@ -1120,7 +1130,11 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
     }
     if (haveFromBackup) {
         return runBundleFromBackup(file, fromBackup, dataDir, haveDataDir, json,
-                                   fromBackup == "latest", out, err);
+                                   fromBackup == "latest", verify, out, err);
+    }
+    if (verify) {
+        usage(err);
+        return kExitUsage;
     }
     return runBundle(file, dataDir, haveDataDir, json, out, err);
 }
@@ -1843,7 +1857,8 @@ int runDiff(const std::string &file, const std::string &code,
 /// 从快照直接对照当前数据根预览差异，不写盘、不校验快照码。
 int runDiffFromBackup(const std::string &backupCode,
                       const std::string &dataDir, bool hasDataDir, bool list,
-                      bool json, std::ostream &out, std::ostream &err) {
+                      bool json, bool verify, std::ostream &out,
+                      std::ostream &err) {
     if (backupCode != "latest" && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -1903,6 +1918,12 @@ int runDiffFromBackup(const std::string &backupCode,
         err << reason << '\n';
         return kExitFail;
     }
+    if (verify) {
+        const int verifyRc = verifyBackupTables(backupPath, code, err);
+        if (verifyRc != kExitOk) {
+            return verifyRc;
+        }
+    }
     std::size_t weightsCount = 0;
     std::size_t userdictCount = 0;
     std::size_t typosCount = 0;
@@ -1925,6 +1946,7 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
     std::string dataDir;
     bool list = false;
     bool json = false;
+    bool verify = false;
     bool haveFromBackup = false;
     std::string fromBackup;
     for (std::size_t i = 0; i < args.size(); ++i) {
@@ -1963,6 +1985,8 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
             list = true;
         } else if (arg == "--json") {
             json = true;
+        } else if (arg == "--verify") {
+            verify = true;
         } else if (arg.empty() || arg[0] == '-') {
             usage(err);
             return kExitUsage;
@@ -1988,7 +2012,11 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
             return kExitUsage;
         }
         return runDiffFromBackup(fromBackup, dataDir, haveDataDir, list, json,
-                                 out, err);
+                                 verify, out, err);
+    }
+    if (verify) {
+        usage(err);
+        return kExitUsage;
     }
     if (!haveFile || !haveCode || !isSixDigits(code)) {
         usage(err);
@@ -7210,7 +7238,7 @@ int selftest() {
         std::ostringstream bundleOut;
         std::ostringstream bundleErr;
         const int bundleRc = runBundleFromBackup(
-            exportFile, "111111", rootB, true, false, false, bundleOut,
+            exportFile, "111111", rootB, true, false, false, false, bundleOut,
             bundleErr);
         const std::string exportCode = digestOf(readAll(exportFile)).code;
         const auto snapBefore = snapshotRoot(rootB + "/learning/backups");
@@ -7976,6 +8004,234 @@ int selftest() {
                 " pullFileOut=" + pullFileOut.str() +
                 " unbundleFileRc=" + std::to_string(unbundleFileRc) +
                 " unbundleFileOut=" + unbundleFileOut.str());
+    }
+
+    // 117. diff --from-backup --verify 一致快照输出与不带 --verify 相同
+    {
+        const std::string root = work + "/diff-verify-same-root";
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "dvslw\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string liveUserdict = "dvslu\t现行词\n";
+        const std::string liveTypos = "dvslt\t现行错\n";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "dvsw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "dvsu\t快照词\n";
+        const std::string snapTypos = "dvst\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", liveUserdict) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos) &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runDiffCommand(
+            {"--from-backup", code, "--data-dir", root}, plainOut, plainErr);
+        std::ostringstream verifyOut;
+        std::ostringstream verifyErr;
+        const int verifyRc = runDiffCommand(
+            {"--from-backup", code, "--verify", "--data-dir", root}, verifyOut,
+            verifyErr);
+        std::ostringstream jsonPlainOut;
+        std::ostringstream jsonPlainErr;
+        const int jsonPlainRc = runDiffCommand(
+            {"--from-backup", code, "--json", "--data-dir", root},
+            jsonPlainOut, jsonPlainErr);
+        std::ostringstream jsonVerifyOut;
+        std::ostringstream jsonVerifyErr;
+        const int jsonVerifyRc = runDiffCommand(
+            {"--from-backup", code, "--verify", "--json", "--data-dir", root},
+            jsonVerifyOut, jsonVerifyErr);
+        const bool textOk = plainRc == kExitOk && verifyRc == kExitOk &&
+            plainErr.str().empty() && verifyErr.str().empty() &&
+            plainOut.str() == verifyOut.str();
+        const bool jsonOk = jsonPlainRc == kExitOk &&
+            jsonVerifyRc == kExitOk && jsonPlainErr.str().empty() &&
+            jsonVerifyErr.str().empty() &&
+            jsonPlainOut.str() == jsonVerifyOut.str();
+        harness.check(
+            "diff --from-backup --verify 一致快照与不带 --verify 输出相同",
+            fixtureOk && textOk && jsonOk,
+            "code=" + code + " plainRc=" + std::to_string(plainRc) +
+                " verifyRc=" + std::to_string(verifyRc) + " plainOut=" +
+                plainOut.str() + " verifyOut=" + verifyOut.str() +
+                " jsonPlainRc=" + std::to_string(jsonPlainRc) +
+                " jsonVerifyRc=" + std::to_string(jsonVerifyRc) +
+                " jsonPlainOut=" + jsonPlainOut.str() + " jsonVerifyOut=" +
+                jsonVerifyOut.str() + " errs=" + plainErr.str() +
+                verifyErr.str() + jsonPlainErr.str() + jsonVerifyErr.str());
+    }
+
+    // 118. diff --from-backup --verify 快照 weights.tsv 被改时退 3 且不动文件
+    {
+        const std::string root = work + "/diff-verify-mismatch-root";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "dvmw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "dvmu\t快照词\n";
+        const std::string snapTypos = "dvmt\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "dvml\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "dvmu0\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "dvmt0\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos) &&
+            writeAll(snapDir + "/weights.tsv", snapWeights + "x\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runDiffCommand(
+            {"--from-backup", code, "--verify", "--data-dir", root}, out, err);
+        const auto after = snapshotRoot(root);
+        const bool ok = fixtureOk && rc == kExitMismatch &&
+            out.str().empty() && err.str() == "配对码不匹配\n" &&
+            before == after;
+        harness.check(
+            "diff --from-backup --verify 快照被改时退 3 且不动文件",
+            ok,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " err=" + err.str() +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 119. bundle --from-backup latest --verify 快照 userdict.txt 被改时退 3 且不写文件
+    {
+        const std::string root = work + "/bundle-verify-mismatch-root";
+        const std::string outPath =
+            work + "/bundle-verify-mismatch-out.txt";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "bvmw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "bvmu\t快照词\n";
+        const std::string snapTypos = "bvmt\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "bvml\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir = root + "/learning/backups/" + code;
+        std::error_code removeEc;
+        std::filesystem::remove(outPath, removeEc);
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "bvmu0\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "bvmt0\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict + "x\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBundleCommand(
+            {outPath, "--from-backup", "latest", "--verify", "--json",
+             "--data-dir", root},
+            out, err);
+        const auto after = snapshotRoot(root);
+        std::error_code outEc;
+        const bool outExists = std::filesystem::exists(outPath, outEc);
+        const bool ok = fixtureOk && rc == kExitMismatch &&
+            out.str().empty() && err.str() == "配对码不匹配\n" && !outExists &&
+            before == after;
+        harness.check(
+            "bundle --from-backup latest --verify 快照被改时退 3 且不写盘",
+            ok,
+            "code=" + code + " rc=" + std::to_string(rc) + " out=" +
+                out.str() + " err=" + err.str() +
+                " outExists=" + (outExists ? "true" : "false") +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 120. bundle --from-backup --verify 一致快照产物相同与文件模式拒收
+    {
+        const std::string root = work + "/bundle-verify-same-root";
+        const std::string outPlain =
+            work + "/bundle-verify-same-plain.txt";
+        const std::string outVerify =
+            work + "/bundle-verify-same-verify.txt";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n"
+            "bvsw\t快照权\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "bvsu\t快照词\n";
+        const std::string snapTypos = "bvst\t快照错\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string liveWeights =
+            std::string(kWeightsHeader) + "\n"
+            "bvslw\t现行权\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapDir = root + "/learning/backups/" + code;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", liveWeights) &&
+            writeAll(root + "/userdict.txt", "bvslu\t现行词\n") &&
+            writeAll(root + "/learning/typos.tsv", "bvslt\t现行错\n") &&
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runBundleCommand(
+            {outPlain, "--from-backup", code, "--data-dir", root}, plainOut,
+            plainErr);
+        std::ostringstream verifyOut;
+        std::ostringstream verifyErr;
+        const int verifyRc = runBundleCommand(
+            {outVerify, "--from-backup", code, "--verify", "--data-dir", root},
+            verifyOut, verifyErr);
+        const std::string plainBytes = readAll(outPlain);
+        const std::string verifyBytes = readAll(outVerify);
+        const bool bundleOk = fixtureOk && plainRc == kExitOk &&
+            verifyRc == kExitOk && plainErr.str().empty() &&
+            verifyErr.str().empty() && plainOut.str() == verifyOut.str() &&
+            !plainBytes.empty() && plainBytes == verifyBytes &&
+            plainOut.str().find("from_backup=" + code) != std::string::npos;
+        std::ostringstream diffFileOut;
+        std::ostringstream diffFileErr;
+        const int diffFileRc = runDiffCommand(
+            {work + "/verify-file-export.txt", "--code", code, "--verify"},
+            diffFileOut, diffFileErr);
+        std::ostringstream bundleFileOut;
+        std::ostringstream bundleFileErr;
+        const int bundleFileRc = runBundleCommand(
+            {work + "/verify-bundle-file-out.txt", "--verify"}, bundleFileOut,
+            bundleFileErr);
+        const bool fileOk = diffFileRc == kExitUsage &&
+            diffFileOut.str().empty() && !diffFileErr.str().empty() &&
+            bundleFileRc == kExitUsage &&
+            bundleFileOut.str().empty() && !bundleFileErr.str().empty();
+        harness.check(
+            "bundle --from-backup --verify 一致快照产物相同与文件模式拒收",
+            bundleOk && fileOk,
+            "code=" + code + " plainRc=" + std::to_string(plainRc) +
+                " verifyRc=" + std::to_string(verifyRc) + " plainOut=" +
+                plainOut.str() + " verifyOut=" + verifyOut.str() +
+                " bytesSame=" + (plainBytes == verifyBytes ? "true" : "false") +
+                " diffFileRc=" + std::to_string(diffFileRc) +
+                " diffFileOut=" + diffFileOut.str() +
+                " bundleFileRc=" + std::to_string(bundleFileRc) +
+                " bundleFileOut=" + bundleFileOut.str() + " errs=" +
+                plainErr.str() + verifyErr.str() + diffFileErr.str() +
+                bundleFileErr.str());
     }
 
     std::filesystem::remove_all(work, ec);
