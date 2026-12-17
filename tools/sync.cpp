@@ -65,8 +65,8 @@ void usage(std::ostream &out) {
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
-           "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--data-dir <根>]\n"
-           "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--json 输出单行 JSON\n"
+           "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--data-dir <根>]\n"
+           "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--json 输出单行 JSON\n"
            "  verify [<配对码> | --latest | --all] [--json] [--data-dir <根>]\n"
            "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
@@ -1331,7 +1331,7 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
 int runRestore(const std::string &code, const std::string &dataDir,
                bool hasDataDir, bool dryRun, bool verify, bool backup,
-               bool json, std::ostream &out, std::ostream &err) {
+               bool exact, bool json, std::ostream &out, std::ostream &err) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -1439,17 +1439,57 @@ int runRestore(const std::string &code, const std::string &dataDir,
         }
         ++copied;
     }
+    int removed = 0;
+    if (exact) {
+        const std::pair<std::filesystem::path, std::filesystem::path>
+            exactTables[] = {
+                {backupDir / "weights.tsv",
+                 rootPath / "learning" / "weights.tsv"},
+                {backupDir / "userdict.txt", rootPath / "userdict.txt"},
+                {backupDir / "typos.tsv", rootPath / "learning" / "typos.tsv"},
+            };
+        for (const auto &table : exactTables) {
+            std::error_code snapEc;
+            const bool snapExists =
+                std::filesystem::exists(table.first, snapEc);
+            if (snapEc || snapExists) {
+                continue;
+            }
+            std::error_code liveEc;
+            const bool liveExists =
+                std::filesystem::exists(table.second, liveEc);
+            if (liveEc || !liveExists) {
+                continue;
+            }
+            if (!dryRun) {
+                std::error_code removeEc;
+                std::filesystem::remove(table.second, removeEc);
+                if (removeEc) {
+                    err << "删除多余学习表失败: " << table.second.string()
+                        << '\n';
+                    return kExitFail;
+                }
+            }
+            ++removed;
+        }
+    }
     if (json) {
         out << "{\"code\":\"" << code << "\",\"files\":" << copied
             << ",\"dry_run\":" << (dryRun ? "true" : "false");
         if (backup) {
             out << ",\"backup\":\"" << backupCode << "\"";
         }
+        if (exact) {
+            out << ",\"removed\":" << removed;
+        }
         out << "}\n";
     } else {
         out << "restored=learning/backups/" << code << " files=" << copied;
         if (backup) {
             out << " backup=" << backupCode;
+        }
+        if (exact) {
+            out << " removed=" << removed;
         }
         out << '\n';
     }
@@ -1458,7 +1498,7 @@ int runRestore(const std::string &code, const std::string &dataDir,
 
 /// 取修改时间最新的快照还原。
 int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
-                     bool verify, bool backup, bool json,
+                     bool verify, bool backup, bool exact, bool json,
                      std::ostream &out, std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
@@ -1472,7 +1512,7 @@ int runRestoreLatest(const std::string &dataDir, bool hasDataDir, bool dryRun,
         return kExitFail;
     }
     return runRestore(snapshots.front().code, dataDir, hasDataDir, dryRun,
-                      verify, backup, json, out, err);
+                      verify, backup, exact, json, out, err);
 }
 
 
@@ -2683,7 +2723,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(bundleCode, unbundleRoot, true, false,
-                                  false, false, false, out, err);
+                                  false, false, false, false, out, err);
         const bool restoredOk =
             readAll(unbundleRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -2706,7 +2746,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore("999999", dataRoot, true, false, false,
-                                  false, false, out, err);
+                                  false, false, false, out, err);
         const auto after = snapshotRoot(dataRoot);
         harness.check(
             "restore 未知码退 1",
@@ -2747,7 +2787,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(pairingCode, restorePartialRoot, true,
-                                  false, false, false, false, out, err);
+                                  false, false, false, false, false, out, err);
         const bool filesOk =
             readAll(restorePartialRoot + "/learning/weights.tsv") ==
                 backupWeights &&
@@ -3105,7 +3145,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore("123456", restoreDryRoot, true, true, false,
-                                  false, false, out, err);
+                                  false, false, false, out, err);
         const auto after = snapshotRoot(restoreDryRoot);
         const bool same = before == after;
         harness.check(
@@ -3122,7 +3162,7 @@ int selftest() {
         std::ostringstream realOut;
         std::ostringstream realErr;
         const int rc = runRestore("123456", restoreDryRoot, true, false,
-                                  false, false, false, realOut, realErr);
+                                  false, false, false, false, realOut, realErr);
         const bool weightsOk =
             readAll(restoreDryRoot + "/learning/weights.tsv") ==
             "# snapshot weights\n";
@@ -3301,7 +3341,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore("123456", restoreJsonRoot, true, false,
-                                  false, false, true, out, err);
+                                  false, false, false, true, out, err);
         const bool restoredOk =
             readAll(restoreJsonRoot + "/learning/weights.tsv") ==
                 "backup-w\n" &&
@@ -3330,13 +3370,13 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore("654321", restoreJsonDryRoot, true, true,
-                                  false, false, true, out, err);
+                                  false, false, false, true, out, err);
         const bool unchanged =
             readAll(restoreJsonDryRoot + "/learning/weights.tsv") == "live-w\n";
         std::ostringstream badOut;
         std::ostringstream badErr;
         const int badRc = runRestore("999999", restoreJsonDryRoot, true, false,
-                                     false, false, true, badOut, badErr);
+                                     false, false, false, true, badOut, badErr);
         harness.check(
             "restore json dry-run 不写盘",
             fixtureOk && rc == kExitOk && err.str().empty() &&
@@ -3741,7 +3781,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestoreLatest(root, true, false, false, false, false,
-                                        out, err);
+                                        false, out, err);
         const bool restoredOk =
             readAll(root + "/learning/weights.tsv") == "# newest\n" &&
             readAll(root + "/userdict.txt") == "newest\n";
@@ -3763,7 +3803,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestoreLatest(root, true, false, false, false, false,
-                                        out, err);
+                                        false, out, err);
         std::error_code existsEc;
         const bool learningExists =
             std::filesystem::exists(root + "/learning", existsEc);
@@ -3788,7 +3828,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestoreLatest(root, true, false, false, false, false,
-                                        out, err);
+                                        false, out, err);
         const auto after = snapshotRoot(root);
         const bool same = before == after;
         harness.check(
@@ -3826,7 +3866,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestoreLatest(root, true, true, false, false, false,
-                                        out, err);
+                                        false, out, err);
         const auto after = snapshotRoot(root);
         const bool same = before == after;
         const bool currentKept =
@@ -4582,7 +4622,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(code, root, true, false, true, false, false,
-                                  out, err);
+                                  false, out, err);
         const auto after = snapshotRoot(root);
         const bool restoredOk =
             readAll(root + "/learning/weights.tsv") == snapWeights &&
@@ -4644,7 +4684,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(code, root, true, false, true, false, false,
-                                  out, err);
+                                  false, out, err);
         const auto after = snapshotRoot(root);
         const bool mismatchOk =
             rc == kExitMismatch && out.str().empty() &&
@@ -4654,7 +4694,7 @@ int selftest() {
         std::ostringstream plainOut;
         std::ostringstream plainErr;
         const int plainRc = runRestore(code, root, true, false, false, false,
-                                       false, plainOut, plainErr);
+                                       false, false, plainOut, plainErr);
         const bool plainOk =
             plainRc == kExitOk &&
             plainOut.str() ==
@@ -4689,7 +4729,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore("123456", root, true, false, true, false,
-                                  false, out, err);
+                                  false, false, out, err);
         const auto after = snapshotRoot(root);
         harness.check(
             "restore --verify 空快照目录退 3",
@@ -4725,7 +4765,7 @@ int selftest() {
         std::ostringstream okOut;
         std::ostringstream okErr;
         const int okRc = runRestore(comboCode, dryRoot, true, true, true, false,
-                                    true, okOut, okErr);
+                                    false, true, okOut, okErr);
         const std::string expectedDryJson = "{\"code\":\"" + comboCode +
             "\",\"files\":3,\"dry_run\":true}\n";
         const bool okDryOk = okRc == kExitOk && okErr.str().empty() &&
@@ -4783,8 +4823,8 @@ int selftest() {
         std::ostringstream tamperDryOut;
         std::ostringstream tamperDryErr;
         const int tamperDryRc = runRestore(tamperCode, latestRoot, true, true,
-                                           true, false, false, tamperDryOut,
-                                           tamperDryErr);
+                                           true, false, false, false,
+                                           tamperDryOut, tamperDryErr);
         const bool tamperDryOk =
             tamperDryRc == kExitMismatch && tamperDryOut.str().empty() &&
             tamperDryErr.str().find(
@@ -4794,7 +4834,7 @@ int selftest() {
         std::ostringstream latestOut;
         std::ostringstream latestErr;
         const int latestRc = runRestoreLatest(latestRoot, true, false, true,
-                                              false, false, latestOut,
+                                              false, false, false, latestOut,
                                               latestErr);
         const bool latestOk =
             latestRc == kExitMismatch && latestOut.str().empty() &&
@@ -4852,7 +4892,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(snapCode, root, true, false, false, true,
-                                  false, out, err);
+                                  false, false, out, err);
         const auto backupsAfter = snapshotRoot(backupsDir);
         const bool newFilesOk =
             readAll(newDir + "/weights.tsv") == liveWeights &&
@@ -4912,11 +4952,11 @@ int selftest() {
         std::ostringstream textOut;
         std::ostringstream textErr;
         const int textRc = runRestore(snapCode, root, true, true, false, true,
-                                      false, textOut, textErr);
+                                      false, false, textOut, textErr);
         std::ostringstream jsonOut;
         std::ostringstream jsonErr;
         const int jsonRc = runRestore(snapCode, root, true, true, false, true,
-                                      true, jsonOut, jsonErr);
+                                      false, true, jsonOut, jsonErr);
         std::error_code existsEc;
         const bool newDirAbsent =
             !std::filesystem::exists(backupsDir + "/" + liveCode, existsEc) &&
@@ -4967,7 +5007,7 @@ int selftest() {
         std::ostringstream textOut;
         std::ostringstream textErr;
         const int textRc = runRestore(snapCode, textRoot, true, false, false,
-                                      true, false, textOut, textErr);
+                                      true, false, false, textOut, textErr);
         const bool textRestoredOk =
             readAll(textRoot + "/learning/weights.tsv") == snapWeights &&
             readAll(textRoot + "/userdict.txt") == snapUserdict &&
@@ -4975,7 +5015,7 @@ int selftest() {
         std::ostringstream jsonOut;
         std::ostringstream jsonErr;
         const int jsonRc = runRestore(snapCode, jsonRoot, true, false, false,
-                                      true, true, jsonOut, jsonErr);
+                                      true, false, true, jsonOut, jsonErr);
         const std::string expectedJson = "{\"code\":\"" + snapCode +
             "\",\"files\":3,\"dry_run\":false,\"backup\":\"-\"}\n";
         const bool jsonRestoredOk =
@@ -5044,7 +5084,7 @@ int selftest() {
         std::ostringstream out;
         std::ostringstream err;
         const int rc = runRestore(snapCode, root, true, false, true, true,
-                                  false, out, err);
+                                  false, false, out, err);
         const bool tamperOk =
             rc == kExitMismatch && out.str().empty() &&
             err.str().find("配对码不匹配: learning/backups/" + snapCode +
@@ -5067,12 +5107,12 @@ int selftest() {
         std::ostringstream plainOut;
         std::ostringstream plainErr;
         const int plainRc = runRestore(snapCode, plainRoot, true, false, false,
-                                       false, false, plainOut, plainErr);
+                                       false, false, false, plainOut, plainErr);
         std::ostringstream plainJsonOut;
         std::ostringstream plainJsonErr;
         const int plainJsonRc = runRestore(snapCode, plainRoot, true, false,
-                                           false, false, true, plainJsonOut,
-                                           plainJsonErr);
+                                           false, false, false, true,
+                                           plainJsonOut, plainJsonErr);
         const bool plainOk =
             plainRc == kExitOk && plainErr.str().empty() &&
             plainOut.str() ==
@@ -5096,6 +5136,194 @@ int selftest() {
                 " plainJsonErr=" + plainJsonErr.str() +
                 " plainFixtureOk=" + (plainFixtureOk ? "true" : "false") +
                 " plainOk=" + (plainOk ? "true" : "false"));
+    }
+
+    // 85. restore --exact 正常：还原快照里的表并删掉数据根多余表
+    {
+        const std::string root = work + "/restore-exact-ok-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\nexact-ok\t精确\t0.1000\t1\t1\t"
+            "2026-01-01T00:00:00\t2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapCode = digestOf(snapWeights).code;
+        const std::string snapDir = backupsDir + "/" + snapCode;
+        const bool fixtureOk =
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(root + "/learning/weights.tsv", "# live weights\n") &&
+            writeAll(root + "/userdict.txt", "live-userdict\n") &&
+            writeAll(root + "/learning/typos.tsv", "live-typos\n");
+        const auto before = snapshotRoot(snapDir);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(snapCode, root, true, false, false, false,
+                                  true, false, out, err);
+        std::error_code userdictEc;
+        std::error_code typosEc;
+        const bool removedOk =
+            !std::filesystem::exists(root + "/userdict.txt", userdictEc) &&
+            !std::filesystem::exists(root + "/learning/typos.tsv", typosEc) &&
+            !userdictEc && !typosEc;
+        harness.check(
+            "restore --exact 正常删掉快照没有的表",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/" + snapCode +
+                    " files=1 removed=2\n" &&
+                readAll(root + "/learning/weights.tsv") == snapWeights &&
+                removedOk && before == snapshotRoot(snapDir),
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " removedOk=" + (removedOk ? "true" : "false") +
+                " same=" + (before == snapshotRoot(snapDir) ? "true"
+                                                           : "false"));
+    }
+
+    // 86. restore --exact --dry-run 只计数不删表不写盘
+    {
+        const std::string root = work + "/restore-exact-dry-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\nexact-dry\t预览\t0.1000\t1\t1\t"
+            "2026-01-01T00:00:00\t2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapCode = digestOf(snapWeights).code;
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(root + "/learning/weights.tsv", "live-w\n") &&
+            writeAll(root + "/userdict.txt", "live-u\n") &&
+            writeAll(root + "/learning/typos.tsv", "live-t\n");
+        const auto before = snapshotRoot(root);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(snapCode, root, true, true, false, false,
+                                  true, false, out, err);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runRestore(snapCode, root, true, true, false, false,
+                                      true, true, jsonOut, jsonErr);
+        const std::string expectedJson = "{\"code\":\"" + snapCode +
+            "\",\"files\":1,\"dry_run\":true,\"removed\":2}\n";
+        harness.check(
+            "restore --exact --dry-run 只预览不写盘",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/" + snapCode +
+                    " files=1 removed=2\n" &&
+                jsonRc == kExitOk && jsonErr.str().empty() &&
+                jsonOut.str() == expectedJson &&
+                jsonOut.str().find("\"dry_run\":true") != std::string::npos &&
+                jsonOut.str().find("\"removed\":2") != std::string::npos &&
+                before == snapshotRoot(root),
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " jsonRc=" + std::to_string(jsonRc) +
+                " jsonOut=" + jsonOut.str() + " jsonErr=" + jsonErr.str() +
+                " same=" + (before == snapshotRoot(root) ? "true" : "false"));
+    }
+
+    // 87. restore --exact 三份表齐全 removed=0；JSON 键序
+    {
+        const std::string root = work + "/restore-exact-full-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\nexact-full\t齐全\t0.1000\t1\t1\t"
+            "2026-01-01T00:00:00\t2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "full-snap-u\t词\n";
+        const std::string snapTypos = "full-snap-t\t错\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string snapDir = backupsDir + "/" + snapCode;
+        const bool fixtureOk =
+            writeAll(snapDir + "/weights.tsv", snapWeights) &&
+            writeAll(snapDir + "/userdict.txt", snapUserdict) &&
+            writeAll(snapDir + "/typos.tsv", snapTypos) &&
+            writeAll(root + "/learning/weights.tsv", "# live full w\n") &&
+            writeAll(root + "/userdict.txt", "live-full-u\n") &&
+            writeAll(root + "/learning/typos.tsv", "live-full-t\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(snapCode, root, true, false, false, false,
+                                  true, false, out, err);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runRestore(snapCode, root, true, false, false, false,
+                                      true, true, jsonOut, jsonErr);
+        const std::string expectedJson = "{\"code\":\"" + snapCode +
+            "\",\"files\":3,\"dry_run\":false,\"removed\":0}\n";
+        const bool jsonOk = jsonRc == kExitOk && jsonErr.str().empty() &&
+            jsonOut.str() == expectedJson &&
+            jsonOut.str().find("\"removed\":0") != std::string::npos &&
+            jsonOut.str().find("\"backup\"") == std::string::npos;
+        const std::string liveWeights2 = "# live full w2\n";
+        const std::string liveUserdict2 = "live-full-u2\n";
+        const std::string liveTypos2 = "live-full-t2\n";
+        const std::string backupCode =
+            digestOf(liveWeights2 + liveUserdict2 + liveTypos2).code;
+        const bool refillOk =
+            backupCode != snapCode &&
+            writeAll(root + "/learning/weights.tsv", liveWeights2) &&
+            writeAll(root + "/userdict.txt", liveUserdict2) &&
+            writeAll(root + "/learning/typos.tsv", liveTypos2);
+        std::ostringstream backupOut;
+        std::ostringstream backupErr;
+        const int backupRc = runRestore(snapCode, root, true, false, false,
+                                        true, true, true, backupOut,
+                                        backupErr);
+        const std::string expectedBackupJson = "{\"code\":\"" + snapCode +
+            "\",\"files\":3,\"dry_run\":false,\"backup\":\"" + backupCode +
+            "\",\"removed\":0}\n";
+        harness.check(
+            "restore --exact 三份表齐全 removed=0 且 JSON 键序正确",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "restored=learning/backups/" + snapCode +
+                    " files=3 removed=0\n" &&
+                jsonOk && refillOk && backupRc == kExitOk &&
+                backupErr.str().empty() &&
+                backupOut.str() == expectedBackupJson,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " jsonRc=" + std::to_string(jsonRc) +
+                " jsonOut=" + jsonOut.str() + " backupRc=" +
+                std::to_string(backupRc) + " backupOut=" + backupOut.str() +
+                " backupErr=" + backupErr.str() +
+                " refillOk=" + (refillOk ? "true" : "false"));
+    }
+
+    // 88. restore --exact --verify 篡改退 3：不删表也不打新快照
+    {
+        const std::string root = work + "/restore-exact-verify-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\nexact-tamper\t篡改\t0.1000\t1\t1\t"
+            "2026-01-01T00:00:00\t2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "exact-tamper-u\t词\n";
+        const std::string snapTypos = "exact-tamper-t\t错\n";
+        const std::string snapCode =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const bool fixtureOk =
+            writeAll(backupsDir + "/" + snapCode + "/weights.tsv",
+                     snapWeights) &&
+            writeAll(root + "/learning/weights.tsv", "live-w\n") &&
+            writeAll(root + "/userdict.txt", "live-u\n") &&
+            writeAll(root + "/learning/typos.tsv", "live-t\n");
+        const auto before = snapshotRoot(root);
+        const auto backupsBefore = snapshotRoot(backupsDir);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runRestore(snapCode, root, true, false, true, false,
+                                  true, false, out, err);
+        const bool mismatchOk =
+            rc == kExitMismatch && out.str().empty() &&
+            err.str().find("配对码不匹配: learning/backups/" + snapCode +
+                           " 重算=") == 0;
+        const bool unchanged =
+            before == snapshotRoot(root) &&
+            backupsBefore == snapshotRoot(backupsDir) &&
+            readAll(root + "/learning/weights.tsv") == "live-w\n" &&
+            readAll(root + "/userdict.txt") == "live-u\n" &&
+            readAll(root + "/learning/typos.tsv") == "live-t\n";
+        harness.check(
+            "restore --exact --verify 篡改退 3 且不删表不打快照",
+            fixtureOk && mismatchOk && unchanged,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " mismatchOk=" +
+                (mismatchOk ? "true" : "false") +
+                " unchanged=" + (unchanged ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
@@ -5451,6 +5679,7 @@ int main(int argc, char **argv) {
         bool dryRun = false;
         bool verify = false;
         bool backup = false;
+        bool exact = false;
         bool json = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
@@ -5461,6 +5690,8 @@ int main(int argc, char **argv) {
                 verify = true;
             } else if (arg == "--backup") {
                 backup = true;
+            } else if (arg == "--exact") {
+                exact = true;
             } else if (arg == "--json") {
                 json = true;
             } else if (arg == "--latest") {
@@ -5493,10 +5724,11 @@ int main(int argc, char **argv) {
         }
         if (latest) {
             return runRestoreLatest(dataDir, haveDataDir, dryRun, verify,
-                                    backup, json, std::cout, std::cerr);
+                                    backup, exact, json, std::cout,
+                                    std::cerr);
         }
         return runRestore(code, dataDir, haveDataDir, dryRun, verify, backup,
-                          json, std::cout, std::cerr);
+                          exact, json, std::cout, std::cerr);
     }
     if (command == "verify") {
         return dispatchVerify(argc, argv, std::cout, std::cerr);
