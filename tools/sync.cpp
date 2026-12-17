@@ -61,8 +61,8 @@ void usage(std::ostream &out) {
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表\n"
            "  diff <导出文件> --code <6位> [--data-dir <根>] [--list]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细\n"
-           "  backups [--data-dir <根>]\n"
-           "                             列出 learning/backups/ 下的快照配对码（字典序）\n"
+           "  backups [--json] [--data-dir <根>]\n"
+           "                             列出 learning/backups/ 下的快照配对码（字典序）；--json 输出单行 JSON\n"
            "  restore <配对码> [--dry-run] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--dry-run 只预览不写盘\n"
            "  prune [--keep <N>] [--dry-run] [--data-dir <根>]\n"
@@ -1133,7 +1133,7 @@ int runDiff(const std::string &file, const std::string &code,
 }
 
 /// 列出 learning/backups/ 下名字恰为 6 位数字的快照目录。
-int runBackups(const std::string &dataDir, bool hasDataDir,
+int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
                std::ostream &out, std::ostream &err) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
@@ -1143,6 +1143,9 @@ int runBackups(const std::string &dataDir, bool hasDataDir,
         std::filesystem::path(root) / "learning" / "backups";
     std::error_code dirEc;
     if (!std::filesystem::is_directory(backupsDir, dirEc) || dirEc) {
+        if (json) {
+            out << "{\"backups\":0,\"latest\":\"-\",\"codes\":[]}\n";
+        }
         return kExitOk;
     }
     std::vector<std::string> codes;
@@ -1158,6 +1161,20 @@ int runBackups(const std::string &dataDir, bool hasDataDir,
         iter.increment(iterEc);
     }
     std::sort(codes.begin(), codes.end());
+    if (json) {
+        const std::string latest =
+            codes.empty() ? std::string("-") : codes.back();
+        out << "{\"backups\":" << codes.size() << ",\"latest\":\"" << latest
+            << "\",\"codes\":[";
+        for (size_t i = 0; i < codes.size(); ++i) {
+            if (i > 0) {
+                out << ',';
+            }
+            out << '"' << codes[i] << '"';
+        }
+        out << "]}\n";
+        return kExitOk;
+    }
     for (const auto &code : codes) {
         out << code << '\n';
     }
@@ -2176,7 +2193,7 @@ int selftest() {
         std::ostringstream listOut;
         std::ostringstream listErr;
         const int listRc =
-            runBackups(backupListRoot, true, listOut, listErr);
+            runBackups(backupListRoot, true, false, listOut, listErr);
         std::vector<std::string> expectedCodes = {pairingCode,
                                                    pullBackupCode};
         std::sort(expectedCodes.begin(), expectedCodes.end());
@@ -2187,7 +2204,8 @@ int selftest() {
         const std::string cleanRoot = work + "/backup-list-clean-root";
         std::ostringstream cleanOut;
         std::ostringstream cleanErr;
-        const int cleanRc = runBackups(cleanRoot, true, cleanOut, cleanErr);
+        const int cleanRc =
+            runBackups(cleanRoot, true, false, cleanOut, cleanErr);
         std::error_code cleanEc;
         const bool cleanBackupsExists = std::filesystem::exists(
             std::filesystem::path(cleanRoot) / "learning" / "backups",
@@ -2688,6 +2706,47 @@ int selftest() {
                 " typosOk=" + (typosOk ? "true" : "false"));
     }
 
+    // 39. backups json 空根计数为零
+    {
+        const std::string backupsJsonEmptyRoot = work + "/backups-json-empty-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackups(backupsJsonEmptyRoot, true, true, out, err);
+        harness.check(
+            "backups json 空根计数为零",
+            rc == kExitOk && err.str().empty() &&
+                out.str() == "{\"backups\":0,\"latest\":\"-\",\"codes\":[]}\n",
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str());
+    }
+
+    // 40. backups json 列出快照
+    {
+        const std::string backupsJsonRoot = work + "/backups-json-root";
+        const std::string backupsDir = backupsJsonRoot + "/learning/backups";
+        const bool fixtureOk =
+            std::filesystem::create_directories(backupsDir + "/111111", ec) &&
+            std::filesystem::create_directories(backupsDir + "/222222", ec) &&
+            std::filesystem::create_directories(backupsDir + "/333333", ec) &&
+            std::filesystem::create_directories(backupsDir + "/123", ec) &&
+            writeAll(backupsDir + "/notes.txt", "notes\n");
+        const auto before = snapshotRoot(backupsJsonRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runBackups(backupsJsonRoot, true, true, out, err);
+        const auto after = snapshotRoot(backupsJsonRoot);
+        const bool same = before == after;
+        harness.check(
+            "backups json 列出快照",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() ==
+                    "{\"backups\":3,\"latest\":\"333333\",\"codes\":"
+                    "[\"111111\",\"222222\",\"333333\"]}\n" &&
+                same,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2942,10 +3001,13 @@ int main(int argc, char **argv) {
     }
     if (command == "backups") {
         bool haveDataDir = false;
+        bool json = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--data-dir") {
+            if (arg == "--json") {
+                json = true;
+            } else if (arg == "--data-dir") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
                     return kExitUsage;
@@ -2960,7 +3022,7 @@ int main(int argc, char **argv) {
                 return kExitUsage;
             }
         }
-        return runBackups(dataDir, haveDataDir, std::cout, std::cerr);
+        return runBackups(dataDir, haveDataDir, json, std::cout, std::cerr);
     }
     if (command == "restore") {
         std::string code;
