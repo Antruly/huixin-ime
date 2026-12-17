@@ -65,8 +65,8 @@ void usage(std::ostream &out) {
            "                             列出 learning/backups/ 下的快照配对码（字典序）\n"
            "  restore <配对码> [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根\n"
-           "  prune [--keep <N>] [--data-dir <根>]\n"
-           "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除\n"
+           "  prune [--keep <N>] [--dry-run] [--data-dir <根>]\n"
+           "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删\n"
            "  status [--json] [--data-dir <根>]\n"
            "                             只读汇总权重条数、抑制条数与快照数（不写盘）；--json 输出单行 JSON\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
@@ -1223,7 +1223,7 @@ int runRestore(const std::string &code, const std::string &dataDir,
 
 /// 按快照目录修改时间只留最近 keep 份，其余删掉。
 int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
-             std::ostream &out, std::ostream &err) {
+             bool dryRun, std::ostream &out, std::ostream &err) {
     if (keep <= 0) {
         usage(err);
         return kExitUsage;
@@ -1276,11 +1276,13 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
     std::vector<std::string> removed;
     for (std::size_t i = keepCount; i < snapshots.size(); ++i) {
         const std::string &code = snapshots[i].code;
-        std::error_code removeEc;
-        std::filesystem::remove_all(backupsDir / code, removeEc);
-        if (removeEc) {
-            err << "删除失败: learning/backups/" << code << '\n';
-            return kExitFail;
+        if (!dryRun) {
+            std::error_code removeEc;
+            std::filesystem::remove_all(backupsDir / code, removeEc);
+            if (removeEc) {
+                err << "删除失败: learning/backups/" << code << '\n';
+                return kExitFail;
+            }
         }
         removed.push_back(code);
     }
@@ -2331,7 +2333,7 @@ int selftest() {
         }
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPrune(3, pruneRoot, true, out, err);
+        const int rc = runPrune(3, pruneRoot, true, false, out, err);
         std::error_code checkEc;
         const bool dirsOk =
             !std::filesystem::exists(backups + "/111111", checkEc) &&
@@ -2359,7 +2361,7 @@ int selftest() {
             writeAll(backups + "/123/weights.tsv", "# three\n");
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPrune(1, pruneRoot, true, out, err);
+        const int rc = runPrune(1, pruneRoot, true, false, out, err);
         std::error_code checkEc;
         const bool remainOk =
             std::filesystem::is_directory(backups + "/555555", checkEc) &&
@@ -2383,7 +2385,7 @@ int selftest() {
         const std::string pruneEmptyRoot = work + "/prune-empty-root";
         std::ostringstream out;
         std::ostringstream err;
-        const int rc = runPrune(3, pruneEmptyRoot, true, out, err);
+        const int rc = runPrune(3, pruneEmptyRoot, true, false, out, err);
         std::error_code checkEc;
         const bool backupsExists = std::filesystem::exists(
             pruneEmptyRoot + "/learning/backups", checkEc);
@@ -2401,10 +2403,10 @@ int selftest() {
         const auto before = snapshotRoot(pruneRoot);
         std::ostringstream zeroOut;
         std::ostringstream zeroErr;
-        const int zeroRc = runPrune(0, pruneRoot, true, zeroOut, zeroErr);
+        const int zeroRc = runPrune(0, pruneRoot, true, false, zeroOut, zeroErr);
         std::ostringstream negOut;
         std::ostringstream negErr;
-        const int negRc = runPrune(-1, pruneRoot, true, negOut, negErr);
+        const int negRc = runPrune(-1, pruneRoot, true, false, negOut, negErr);
         const auto after = snapshotRoot(pruneRoot);
         harness.check(
             "prune keep 非正退 2",
@@ -2555,6 +2557,74 @@ int selftest() {
             "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
                 err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
                 " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 35. prune dry-run 只预览不删除
+    const std::string pruneDryRoot = work + "/prune-dry-root";
+    {
+        const std::string backups = pruneDryRoot + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 4; ++i) {
+            const std::string dir = backups + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        const auto before = snapshotRoot(pruneDryRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPrune(2, pruneDryRoot, true, true, out, err);
+        const auto after = snapshotRoot(pruneDryRoot);
+        const std::string expectedOut =
+            "removed=111111\nremoved=222222\nkept=2 removed=2\n";
+        const bool same = before == after;
+        harness.check(
+            "prune dry-run 只预览不删除",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expectedOut && same,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " same=" + (same ? "true" : "false"));
+    }
+
+    // 36. prune dry-run 结果与真删一致
+    {
+        std::ostringstream realOut;
+        std::ostringstream realErr;
+        const int rc =
+            runPrune(2, pruneDryRoot, true, false, realOut, realErr);
+        std::error_code checkEc;
+        const bool has333333 = std::filesystem::exists(
+            pruneDryRoot + "/learning/backups/333333", checkEc);
+        const bool has444444 = std::filesystem::exists(
+            pruneDryRoot + "/learning/backups/444444", checkEc);
+        const bool has111111 = std::filesystem::exists(
+            pruneDryRoot + "/learning/backups/111111", checkEc);
+        const bool has222222 = std::filesystem::exists(
+            pruneDryRoot + "/learning/backups/222222", checkEc);
+        const std::string expectedOut =
+            "removed=111111\nremoved=222222\nkept=2 removed=2\n";
+        harness.check(
+            "prune dry-run 结果与真删一致",
+            rc == kExitOk && realErr.str().empty() &&
+                realOut.str() == expectedOut && has333333 && has444444 &&
+                !has111111 && !has222222,
+            "rc=" + std::to_string(rc) + " realOut=" + realOut.str() +
+                " realErr=" + realErr.str() +
+                " exists333333=" + (has333333 ? "true" : "false") +
+                " exists444444=" + (has444444 ? "true" : "false") +
+                " exists111111=" + (has111111 ? "true" : "false") +
+                " exists222222=" + (has222222 ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
@@ -2868,12 +2938,15 @@ int main(int argc, char **argv) {
     if (command == "prune") {
         int keep = 3;
         bool haveDataDir = false;
+        bool dryRun = false;
         std::string dataDir;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             bool isKeep = false;
             std::string keepRaw;
-            if (arg == "--keep") {
+            if (arg == "--dry-run") {
+                dryRun = true;
+            } else if (arg == "--keep") {
                 if (i + 1 >= argc) {
                     usage(std::cerr);
                     return kExitUsage;
@@ -2922,7 +2995,8 @@ int main(int argc, char **argv) {
                 keep = static_cast<int>(value);
             }
         }
-        return runPrune(keep, dataDir, haveDataDir, std::cout, std::cerr);
+        return runPrune(keep, dataDir, haveDataDir, dryRun, std::cout,
+                        std::cerr);
     }
     if (command == "status") {
         bool haveDataDir = false;
