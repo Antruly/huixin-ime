@@ -60,7 +60,7 @@ void usage(std::ostream &out) {
            "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--verify]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--json 输出单行 JSON\n"
            "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list] [--verify]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）\n"
            "  backup [--json] [--dry-run] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
@@ -1862,6 +1862,51 @@ int countSegmentAdded(const std::string &path, std::string_view segment,
     return kExitOk;
 }
 
+/// JSON 字符串转义（不含两侧引号）：常见控制字符两字符转义，其余 <0x20 用 \u00XX。
+std::string jsonEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    for (const char ch : text) {
+        const unsigned char byte = static_cast<unsigned char>(ch);
+        switch (byte) {
+            case '\\':
+                out += "\\\\";
+                break;
+            case '"':
+                out += "\\\"";
+                break;
+            case '\n':
+                out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
+                break;
+            case '\t':
+                out += "\\t";
+                break;
+            default:
+                if (byte < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04X",
+                                  static_cast<unsigned int>(byte));
+                    out += buf;
+                } else {
+                    out.push_back(ch);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+std::string weightJsonItem(const char *op, const DiffWeightRow &row,
+                           const char *wText) {
+    return std::string("{\"kind\":\"weight\",\"op\":\"") + op +
+           "\",\"pattern\":\"" + jsonEscape(row.pattern) +
+           "\",\"target\":\"" + jsonEscape(row.target) + "\",\"w\":\"" +
+           wText + "\",\"source\":\"" + jsonEscape(row.source) + "\"}";
+}
+
 /// 按已解析的三节内容对照当前数据根统计差异，只读不写。
 int runDiffContent(const std::string &root, bool bundle,
                    const BundleSections &sections,
@@ -1876,6 +1921,7 @@ int runDiffContent(const std::string &root, bool bundle,
     std::size_t weightsSame = 0;
     std::size_t weightsBad = 0;
     std::vector<std::string> weightLines;
+    std::vector<std::string> jsonItems;
     for (const auto &line : splitLines(weightsBody)) {
         if (line.empty() || line.front() == '#') {
             continue;
@@ -1901,6 +1947,9 @@ int runDiffContent(const std::string &root, bool bundle,
                 weightLines.push_back("+weight " + row.pattern + " -> " +
                                       row.target + " w=" + wbuf + " " +
                                       row.source);
+                if (json) {
+                    jsonItems.push_back(weightJsonItem("add", row, wbuf));
+                }
             }
             continue;
         }
@@ -1914,6 +1963,9 @@ int runDiffContent(const std::string &root, bool bundle,
                 weightLines.push_back("~weight " + row.pattern + " -> " +
                                       row.target + " w=" + wbuf + " " +
                                       row.source);
+                if (json) {
+                    jsonItems.push_back(weightJsonItem("changed", row, wbuf));
+                }
             }
         } else {
             ++weightsSame;
@@ -1944,7 +1996,36 @@ int runDiffContent(const std::string &root, bool bundle,
             << ",\"weights_same\":" << weightsSame
             << ",\"weights_bad\":" << weightsBad
             << ",\"userdict_added\":" << userdictAdded
-            << ",\"typos_added\":" << typosAdded << "}\n";
+            << ",\"typos_added\":" << typosAdded;
+        if (list) {
+            out << ",\"items\":[";
+            bool first = true;
+            for (const auto &item : jsonItems) {
+                if (!first) {
+                    out << ',';
+                }
+                first = false;
+                out << item;
+            }
+            for (const auto &line : userdictLines) {
+                if (!first) {
+                    out << ',';
+                }
+                first = false;
+                out << "{\"kind\":\"userdict\",\"op\":\"add\",\"line\":\""
+                    << jsonEscape(line) << "\"}";
+            }
+            for (const auto &line : typosLines) {
+                if (!first) {
+                    out << ',';
+                }
+                first = false;
+                out << "{\"kind\":\"typos\",\"op\":\"add\",\"line\":\""
+                    << jsonEscape(line) << "\"}";
+            }
+            out << ']';
+        }
+        out << "}\n";
     } else {
         out << "weights_added=" << weightsAdded
             << " weights_changed=" << weightsChanged
@@ -2152,10 +2233,6 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
             file = arg;
             haveFile = true;
         }
-    }
-    if (json && list) {
-        usage(err);
-        return kExitUsage;
     }
     if (haveFromBackup) {
         if (haveFile || haveCode) {
@@ -8682,6 +8759,251 @@ int selftest() {
                 " fileJsonVerifyRc=" + std::to_string(fileJsonVerifyRc) +
                 " fileRc=" + std::to_string(fileRc) + " fileOut=" +
                 fileOut.str());
+    }
+
+    // 125–128 夹具：diff --list --json 独立子目录
+    {
+        const std::string jfDir = work + "/diff-json-fixture";
+        const std::string jfRoot = jfDir + "/root";
+        const std::string jfBundle = jfDir + "/bundle.txt";
+        const std::string jfBackupRoot = jfDir + "/backup-root";
+        const std::string jfEmptyRoot = jfDir + "/empty-root";
+        const std::string jfEmptyBundle = jfDir + "/empty-bundle.txt";
+
+        const std::string jfRowAdd =
+            "add\t加\t0.3000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string jfRowChanged =
+            "changed\t变\t0.5000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string jfRowSame =
+            "same\t同\t0.4000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string jfLocalChanged =
+            "changed\t变\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string jfUserExisting = "已有\t词";
+        const std::string jfTypoExisting = "ycuo\t错";
+        const std::string jfUserNew = "新词\"引号\txin\\y\x01";
+        const std::string jfTypoNew = "huixn\t会心";
+
+        const std::string jfWeightsSegment =
+            jfRowAdd + jfRowChanged + jfRowSame;
+        const std::string jfUserdictSegment =
+            jfUserExisting + "\n" + jfUserNew + "\n";
+        const std::string jfTyposSegment =
+            jfTypoExisting + "\n" + jfTypoNew + "\n";
+        const std::string jfBundleRaw =
+            std::string(kBundleHeader) + "\n" + kWeightsSection + "\n" +
+            jfWeightsSegment + kUserdictSection + "\n" +
+            jfUserdictSegment + kTyposSection + "\n" + jfTyposSegment;
+        const std::string jfCode = digestOf(jfBundleRaw).code;
+        const std::string jfEmptyRaw =
+            std::string(kBundleHeader) + "\n" + kWeightsSection + "\n" +
+            kUserdictSection + "\n" + kTyposSection + "\n";
+        const std::string jfEmptyCode = digestOf(jfEmptyRaw).code;
+        const std::string jfLocalWeights =
+            std::string(kWeightsHeader) + "\n" + jfLocalChanged + jfRowSame;
+        const bool jfFixtureOk =
+            writeAll(jfBundle, jfBundleRaw) &&
+            writeAll(jfRoot + "/learning/weights.tsv", jfLocalWeights) &&
+            writeAll(jfRoot + "/userdict.txt",
+                     jfUserExisting + "\n") &&
+            writeAll(jfRoot + "/learning/typos.tsv",
+                     jfTypoExisting + "\n") &&
+            writeAll(jfEmptyBundle, jfEmptyRaw) &&
+            writeAll(jfEmptyRoot + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n") &&
+            writeAll(jfEmptyRoot + "/userdict.txt", "# 注释\n") &&
+            writeAll(jfEmptyRoot + "/learning/typos.tsv", "");
+
+        const std::string jfOldJson =
+            "{\"weights_added\":1,\"weights_changed\":1,\"weights_same\":1,"
+            "\"weights_bad\":0,\"userdict_added\":1,\"typos_added\":1}\n";
+        const std::string jfCountLine =
+            "weights_added=1 weights_changed=1 weights_same=1 "
+            "weights_bad=0 userdict_added=1 typos_added=1\n";
+        const std::string jfListText =
+            jfCountLine +
+            "+weight add -> 加 w=0.3000 select\n"
+            "~weight changed -> 变 w=0.5000 select\n" +
+            "+userdict " + jfUserNew + "\n" + "+typos " + jfTypoNew + "\n";
+        const std::string jfListJson =
+            "{\"weights_added\":1,\"weights_changed\":1,\"weights_same\":1,"
+            "\"weights_bad\":0,\"userdict_added\":1,\"typos_added\":1,"
+            "\"items\":["
+            "{\"kind\":\"weight\",\"op\":\"add\",\"pattern\":\"add\","
+            "\"target\":\"加\",\"w\":\"0.3000\",\"source\":\"select\"},"
+            "{\"kind\":\"weight\",\"op\":\"changed\","
+            "\"pattern\":\"changed\",\"target\":\"变\",\"w\":\"0.5000\","
+            "\"source\":\"select\"},"
+            "{\"kind\":\"userdict\",\"op\":\"add\","
+            "\"line\":\"新词\\\"引号\\txin\\\\y\\u0001\"},"
+            "{\"kind\":\"typos\",\"op\":\"add\","
+            "\"line\":\"huixn\\t会心\"}]}\n";
+
+        // 125. 文件模式 --list --json
+        {
+            const auto before = snapshotRoot(jfRoot);
+            std::ostringstream out;
+            std::ostringstream err;
+            const int rc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--list", "--json",
+                 "--data-dir", jfRoot},
+                out, err);
+            std::ostringstream textOut;
+            std::ostringstream textErr;
+            const int textRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--list", "--data-dir", jfRoot},
+                textOut, textErr);
+            const auto after = snapshotRoot(jfRoot);
+            const std::string json = out.str();
+            const std::string text = textOut.str();
+            const auto weightPos = json.find("\"kind\":\"weight\"");
+            const auto userdictPos = json.find("\"kind\":\"userdict\"");
+            const auto typosPos = json.find("\"kind\":\"typos\"");
+            const bool orderOk = weightPos != std::string::npos &&
+                userdictPos != std::string::npos &&
+                typosPos != std::string::npos && weightPos < userdictPos &&
+                userdictPos < typosPos;
+            const std::string textCount =
+                text.find('\n') == std::string::npos
+                    ? text
+                    : text.substr(0, text.find('\n') + 1);
+            harness.check(
+                "diff --list --json 文件模式单行附 items 明细",
+                jfFixtureOk && rc == kExitOk && err.str().empty() &&
+                    json == jfListJson &&
+                    textRc == kExitOk && textErr.str().empty() &&
+                    textCount == jfCountLine && orderOk && before == after,
+                "rc=" + std::to_string(rc) + " json=" + json +
+                    " expected=" + jfListJson + " err=" + err.str() +
+                    " textRc=" + std::to_string(textRc) + " text=" + text);
+        }
+
+        // 126. --from-backup --list --json 与等价包文件模式逐字节一致且只读
+        {
+            const std::string jfSnapWeightsRaw =
+                std::string(kWeightsHeader) + "\n" + jfWeightsSegment;
+            const std::string jfSnapCode =
+                digestOf(jfSnapWeightsRaw + jfUserdictSegment +
+                         jfTyposSegment).code;
+            const std::string jfSnapDir =
+                jfBackupRoot + "/learning/backups/" + jfSnapCode;
+            const bool backupFixtureOk =
+                jfFixtureOk &&
+                writeAll(jfBackupRoot + "/learning/weights.tsv",
+                         jfLocalWeights) &&
+                writeAll(jfBackupRoot + "/userdict.txt",
+                         jfUserExisting + "\n") &&
+                writeAll(jfBackupRoot + "/learning/typos.tsv",
+                         jfTypoExisting + "\n") &&
+                writeAll(jfSnapDir + "/weights.tsv", jfSnapWeightsRaw) &&
+                writeAll(jfSnapDir + "/userdict.txt", jfUserdictSegment) &&
+                writeAll(jfSnapDir + "/typos.tsv", jfTyposSegment);
+            const auto before = snapshotRoot(jfBackupRoot);
+            std::ostringstream fileOut;
+            std::ostringstream fileErr;
+            const int fileRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--list", "--json",
+                 "--data-dir", jfBackupRoot},
+                fileOut, fileErr);
+            std::ostringstream backupOut;
+            std::ostringstream backupErr;
+            const int backupRc = runDiffCommand(
+                {"--from-backup", jfSnapCode, "--list", "--json",
+                 "--data-dir", jfBackupRoot},
+                backupOut, backupErr);
+            const auto after = snapshotRoot(jfBackupRoot);
+            harness.check(
+                "diff --from-backup --list --json 与文件模式逐字节一致且只读",
+                backupFixtureOk && fileRc == kExitOk &&
+                    fileErr.str().empty() && backupRc == kExitOk &&
+                    backupErr.str().empty() &&
+                    backupOut.str() == fileOut.str() &&
+                    backupOut.str() == jfListJson && before == after,
+                "fileRc=" + std::to_string(fileRc) +
+                    " fileErr=" + fileErr.str() + " backupRc=" +
+                    std::to_string(backupRc) + " backupErr=" +
+                    backupErr.str() + " backup=" + backupOut.str() +
+                    " file=" + fileOut.str());
+        }
+
+        // 127. 空差异与错误分支
+        {
+            std::ostringstream emptyOut;
+            std::ostringstream emptyErr;
+            const int emptyRc = runDiffCommand(
+                {jfEmptyBundle, "--code", jfEmptyCode, "--list", "--json",
+                 "--data-dir", jfEmptyRoot},
+                emptyOut, emptyErr);
+            const std::string emptyExpected =
+                "{\"weights_added\":0,\"weights_changed\":0,"
+                "\"weights_same\":0,\"weights_bad\":0,\"userdict_added\":0,"
+                "\"typos_added\":0,\"items\":[]}\n";
+            const bool emptyOk = emptyRc == kExitOk &&
+                emptyErr.str().empty() && emptyOut.str() == emptyExpected;
+            const bool wrongCodeOk = jfCode != "999999";
+            std::ostringstream wrongOut;
+            std::ostringstream wrongErr;
+            const int wrongRc = runDiffCommand(
+                {jfBundle, "--code", "999999", "--list", "--json",
+                 "--data-dir", jfRoot},
+                wrongOut, wrongErr);
+            const bool mismatchOk = wrongRc == kExitMismatch &&
+                wrongOut.str().empty() &&
+                wrongErr.str() == "配对码不匹配\n";
+            std::ostringstream bothOut;
+            std::ostringstream bothErr;
+            const int bothRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--from-backup", "latest",
+                 "--list", "--json", "--data-dir", jfRoot},
+                bothOut, bothErr);
+            const bool bothOk = bothRc == kExitUsage && bothOut.str().empty();
+            std::ostringstream verifyOut;
+            std::ostringstream verifyErr;
+            const int verifyRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--list", "--json", "--verify",
+                 "--data-dir", jfRoot},
+                verifyOut, verifyErr);
+            const bool verifyOk =
+                verifyRc == kExitUsage && verifyOut.str().empty();
+            harness.check(
+                "diff --list --json 空差异与错误分支",
+                jfFixtureOk && emptyOk && wrongCodeOk && mismatchOk &&
+                    bothOk && verifyOk,
+                "emptyRc=" + std::to_string(emptyRc) + " empty=" +
+                    emptyOut.str() + " emptyErr=" + emptyErr.str() +
+                    " wrongRc=" + std::to_string(wrongRc) + " wrongOut=" +
+                    wrongOut.str() + " wrongErr=" + wrongErr.str() +
+                    " bothRc=" + std::to_string(bothRc) + " verifyRc=" +
+                    std::to_string(verifyRc));
+        }
+
+        // 128. --list / --json 单独使用时输出逐字节不变
+        {
+            std::ostringstream oldJsonOut;
+            std::ostringstream oldJsonErr;
+            const int oldJsonRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--json", "--data-dir", jfRoot},
+                oldJsonOut, oldJsonErr);
+            std::ostringstream oldTextOut;
+            std::ostringstream oldTextErr;
+            const int oldTextRc = runDiffCommand(
+                {jfBundle, "--code", jfCode, "--list", "--data-dir", jfRoot},
+                oldTextOut, oldTextErr);
+            harness.check(
+                "diff --json/--list 旧口径输出逐字节不变",
+                jfFixtureOk && oldJsonRc == kExitOk &&
+                    oldJsonErr.str().empty() &&
+                    oldJsonOut.str() == jfOldJson &&
+                    oldTextRc == kExitOk && oldTextErr.str().empty() &&
+                    oldTextOut.str() == jfListText,
+                "jsonRc=" + std::to_string(oldJsonRc) + " json=" +
+                    oldJsonOut.str() + " expectedJson=" + jfOldJson +
+                    " textRc=" + std::to_string(oldTextRc) + " text=" +
+                    oldTextOut.str() + " expectedText=" + jfListText);
+        }
     }
 
     std::filesystem::remove_all(work, ec);
