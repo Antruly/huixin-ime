@@ -67,6 +67,8 @@ void usage(std::ostream &out) {
            "                             把该快照里的学习表原样复制回数据根\n"
            "  prune [--keep <N>] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除\n"
+           "  status [--data-dir <根>]\n"
+           "                             只读汇总权重条数、抑制条数与快照数（不写盘）\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -1290,6 +1292,61 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
     return kExitOk;
 }
 
+/// 只读汇总权重条数、抑制条数与快照；不建目录、不写盘。
+int runStatus(const std::string &dataDir, bool hasDataDir,
+              std::ostream &out, std::ostream &err) {
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    LocalWeightTable entries;
+    LocalWeightTable suppressions;
+    loadLocalWeightTables(root, entries, suppressions);
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    struct Snapshot {
+        std::string code;
+        std::filesystem::file_time_type time;
+    };
+    std::vector<Snapshot> snapshots;
+    std::error_code dirEc;
+    if (std::filesystem::is_directory(backupsDir, dirEc) && !dirEc) {
+        std::error_code iterEc;
+        std::filesystem::directory_iterator iter(backupsDir, iterEc);
+        const std::filesystem::directory_iterator end;
+        while (!iterEc && iter != end) {
+            const std::filesystem::path entryPath = iter->path();
+            const std::string name = entryPath.filename().string();
+            std::error_code typeEc;
+            const bool isDir = iter->is_directory(typeEc) && !typeEc;
+            if (isDir && isSixDigits(name)) {
+                std::error_code timeEc;
+                auto time =
+                    std::filesystem::last_write_time(entryPath, timeEc);
+                if (timeEc) {
+                    time = std::filesystem::file_time_type::min();
+                }
+                snapshots.push_back({name, time});
+            }
+            iter.increment(iterEc);
+        }
+    }
+    std::sort(snapshots.begin(), snapshots.end(),
+              [](const Snapshot &a, const Snapshot &b) {
+                  if (a.time != b.time) {
+                      return a.time > b.time;
+                  }
+                  return a.code < b.code;
+              });
+    const std::string latest =
+        snapshots.empty() ? std::string("-") : snapshots.front().code;
+    out << "weights=" << entries.size() << '\n';
+    out << "suppressions=" << suppressions.size() << '\n';
+    out << "backups=" << snapshots.size() << '\n';
+    out << "latest=" << latest << '\n';
+    return kExitOk;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -2355,6 +2412,90 @@ int selftest() {
                 " same=" + (before == after ? "true" : "false"));
     }
 
+    // 30. status 空根计数为零
+    {
+        const std::string statusEmptyRoot = work + "/status-empty-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runStatus(statusEmptyRoot, true, out, err);
+        std::error_code checkEc;
+        const bool learningExists =
+            std::filesystem::exists(statusEmptyRoot + "/learning", checkEc);
+        const std::string expectedOut =
+            "weights=0\nsuppressions=0\nbackups=0\nlatest=-\n";
+        harness.check(
+            "status 空根计数为零",
+            rc == kExitOk && err.str().empty() && out.str() == expectedOut &&
+                !learningExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " learningExists=" +
+                (learningExists ? "true" : "false"));
+    }
+
+    // 31. status 权重与快照计数
+    {
+        const std::string statusRoot = work + "/status-root";
+        const std::string weightsBody =
+            std::string(kWeightsHeader) + "\n" +
+            "nihao\t你好\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "shijie\t世界\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "nihao\t你号\t0.0500\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tsuppress\t0\n";
+        bool fixtureOk =
+            writeAll(statusRoot + "/learning/weights.tsv", weightsBody);
+        const std::string backups = statusRoot + "/learning/backups";
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        const std::pair<const char *, int> snapshots[] = {
+            {"111111", 0}, {"222222", 2}, {"333333", 1}};
+        for (const auto &snap : snapshots) {
+            const std::string dir = backups + "/" + snap.first;
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + snap.first + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(snap.second), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        fixtureOk = fixtureOk &&
+                    writeAll(backups + "/notes.txt", "keep me\n") &&
+                    writeAll(backups + "/123/weights.tsv", "# three\n");
+        const auto before = snapshotRoot(statusRoot);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runStatus(statusRoot, true, out, err);
+        const auto after = snapshotRoot(statusRoot);
+        const std::string expectedOut =
+            "weights=2\nsuppressions=1\nbackups=3\nlatest=222222\n";
+        harness.check(
+            "status 权重与快照计数",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expectedOut && before == after,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
+    // 32. status 根为空退 1
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runStatus("", true, out, err);
+        harness.check(
+            "status 根为空退 1",
+            rc == kExitFail && out.str().empty() &&
+                err.str() == "找不到数据目录：给 --data-dir\n",
+            "rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2721,6 +2862,28 @@ int main(int argc, char **argv) {
             }
         }
         return runPrune(keep, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "status") {
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+        }
+        return runStatus(dataDir, haveDataDir, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
