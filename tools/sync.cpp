@@ -59,8 +59,8 @@ void usage(std::ostream &out) {
            "                             验配对码后把权重合并进数据根；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> [--json] [--data-dir <根>] [--backup]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--backup 导入前先备份已有学习表；--json 输出单行 JSON\n"
-           "  diff <导出文件> --code <6位> [--json] [--data-dir <根>] [--list]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘；--list 逐条列出明细；--json 输出单行 JSON\n"
+           "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--list 逐条列出明细；--json 输出单行 JSON\n"
            "  backup [--json] [--dry-run] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--json 输出单行 JSON\n"
            "  backups [--json] [--data-dir <根>]\n"
@@ -1241,45 +1241,11 @@ int countSegmentAdded(const std::string &path, std::string_view segment,
     return kExitOk;
 }
 
-int runDiff(const std::string &file, const std::string &code,
-            const std::string &dataDir, bool hasDataDir, bool list, bool json,
-            std::ostream &out, std::ostream &err) {
-    if (!isSixDigits(code)) {
-        usage(err);
-        return kExitUsage;
-    }
-    std::string raw;
-    std::string body;
-    std::string reason;
-    switch (loadExport(file, raw, body, reason,
-                       {kWeightsHeader, kBundleHeader})) {
-        case LoadStatus::IoError:
-            err << reason << '\n';
-            return kExitFail;
-        case LoadStatus::BadHeader:
-            err << reason << '\n';
-            return kExitUsage;
-        case LoadStatus::Ok:
-            break;
-    }
-    const PackageDigest digest = digestOf(raw);
-    if (digest.code != code) {
-        err << "配对码不匹配\n";
-        return kExitMismatch;
-    }
-    const std::string root = resolveRoot(dataDir, hasDataDir, err);
-    if (root.empty()) {
-        return kExitFail;
-    }
-    const bool bundle = isBundleRaw(raw);
-    BundleSections sections;
-    std::string weightsBody;
-    if (bundle) {
-        sections = parseBundleBody(body);
-        weightsBody = sections.weights;
-    } else {
-        weightsBody = body;
-    }
+/// 按已解析的三节内容对照当前数据根统计差异，只读不写。
+int runDiffContent(const std::string &root, bool bundle,
+                   const BundleSections &sections,
+                   const std::string &weightsBody, bool list, bool json,
+                   std::ostream &out, std::ostream &err) {
     LocalWeightTable entries;
     LocalWeightTable suppressions;
     loadLocalWeightTables(root, entries, suppressions);
@@ -1377,6 +1343,206 @@ int runDiff(const std::string &file, const std::string &code,
         }
     }
     return kExitOk;
+}
+
+int runDiff(const std::string &file, const std::string &code,
+            const std::string &dataDir, bool hasDataDir, bool list, bool json,
+            std::ostream &out, std::ostream &err) {
+    if (!isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    std::string raw;
+    std::string body;
+    std::string reason;
+    switch (loadExport(file, raw, body, reason,
+                       {kWeightsHeader, kBundleHeader})) {
+        case LoadStatus::IoError:
+            err << reason << '\n';
+            return kExitFail;
+        case LoadStatus::BadHeader:
+            err << reason << '\n';
+            return kExitUsage;
+        case LoadStatus::Ok:
+            break;
+    }
+    const PackageDigest digest = digestOf(raw);
+    if (digest.code != code) {
+        err << "配对码不匹配\n";
+        return kExitMismatch;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const bool bundle = isBundleRaw(raw);
+    BundleSections sections;
+    std::string weightsBody;
+    if (bundle) {
+        sections = parseBundleBody(body);
+        weightsBody = sections.weights;
+    } else {
+        weightsBody = body;
+    }
+    return runDiffContent(root, bundle, sections, weightsBody, list, json, out,
+                          err);
+}
+
+/// 从快照直接对照当前数据根预览差异，不写盘、不校验快照码。
+int runDiffFromBackup(const std::string &backupCode,
+                      const std::string &dataDir, bool hasDataDir, bool list,
+                      bool json, std::ostream &out, std::ostream &err) {
+    if (backupCode != "latest" && !isSixDigits(backupCode)) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    std::string code = backupCode;
+    if (backupCode == "latest") {
+        const std::vector<SnapshotEntry> snapshots = collectSnapshots(
+            std::filesystem::path(root) / "learning" / "backups");
+        if (snapshots.empty()) {
+            err << "没有可对照的快照: learning/backups\n";
+            return kExitFail;
+        }
+        code = snapshots.front().code;
+    }
+    const std::filesystem::path backupPath =
+        std::filesystem::path(root) / "learning" / "backups" / code;
+    const std::string backupRel = "learning/backups/" + code;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(backupPath, ec) || ec) {
+        err << "备份不存在: " << backupRel << '\n';
+        return kExitFail;
+    }
+    const std::filesystem::path weightsPath = backupPath / "weights.tsv";
+    const std::filesystem::path userdictPath = backupPath / "userdict.txt";
+    const std::filesystem::path typosPath = backupPath / "typos.tsv";
+    std::error_code existsEc;
+    const bool weightsExists = std::filesystem::exists(weightsPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << weightsPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool userdictExists = std::filesystem::exists(userdictPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << userdictPath.string() << '\n';
+        return kExitFail;
+    }
+    const bool typosExists = std::filesystem::exists(typosPath, existsEc);
+    if (existsEc) {
+        err << "读不了: " << typosPath.string() << '\n';
+        return kExitFail;
+    }
+    if (!weightsExists && !userdictExists && !typosExists) {
+        err << "备份里没有学习表: " << backupRel << '\n';
+        return kExitFail;
+    }
+    std::string weightsRaw;
+    std::string userdictRaw;
+    std::string typosRaw;
+    std::string reason;
+    if (!readOptionalFile(weightsPath.string(), weightsRaw, reason) ||
+        !readOptionalFile(userdictPath.string(), userdictRaw, reason) ||
+        !readOptionalFile(typosPath.string(), typosRaw, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    std::size_t weightsCount = 0;
+    std::size_t userdictCount = 0;
+    std::size_t typosCount = 0;
+    BundleSections sections;
+    sections.weights = filterSectionLines(weightsRaw, weightsCount);
+    sections.userdict = filterSectionLines(userdictRaw, userdictCount);
+    sections.typos = filterSectionLines(typosRaw, typosCount);
+    return runDiffContent(root, true, sections, sections.weights, list, json,
+                          out, err);
+}
+
+/// diff 命令行分派：文件模式或 --from-backup 快照模式。
+int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
+                   std::ostream &err) {
+    std::string file;
+    bool haveFile = false;
+    bool haveCode = false;
+    std::string code;
+    bool haveDataDir = false;
+    std::string dataDir;
+    bool list = false;
+    bool json = false;
+    bool haveFromBackup = false;
+    std::string fromBackup;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--code") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            code = args[++i];
+            haveCode = true;
+        } else if (arg.rfind("--code=", 0) == 0) {
+            code = arg.substr(7);
+            haveCode = true;
+        } else if (arg == "--from-backup") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            fromBackup = args[++i];
+            haveFromBackup = true;
+        } else if (arg.rfind("--from-backup=", 0) == 0) {
+            fromBackup = arg.substr(14);
+            haveFromBackup = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else if (arg == "--list") {
+            list = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg.empty() || arg[0] == '-') {
+            usage(err);
+            return kExitUsage;
+        } else if (haveFile) {
+            usage(err);
+            return kExitUsage;
+        } else {
+            file = arg;
+            haveFile = true;
+        }
+    }
+    if (json && list) {
+        usage(err);
+        return kExitUsage;
+    }
+    if (haveFromBackup) {
+        if (haveFile || haveCode) {
+            usage(err);
+            return kExitUsage;
+        }
+        if (fromBackup != "latest" && !isSixDigits(fromBackup)) {
+            usage(err);
+            return kExitUsage;
+        }
+        return runDiffFromBackup(fromBackup, dataDir, haveDataDir, list, json,
+                                 out, err);
+    }
+    if (!haveFile || !haveCode || !isSixDigits(code)) {
+        usage(err);
+        return kExitUsage;
+    }
+    return runDiff(file, code, dataDir, haveDataDir, list, json, out, err);
 }
 
 std::string readAll(const std::string &path);
@@ -5956,6 +6122,342 @@ int selftest() {
                 std::to_string(files.size()));
     }
 
+    // 97–100 夹具：快照对照根（111111 较旧、222222 较新）与仅 weights 快照根
+    const std::string dbRoot = work + "/diff-backup-root";
+    const std::string dbOldDir = dbRoot + "/learning/backups/111111";
+    const std::string dbNewDir = dbRoot + "/learning/backups/222222";
+    const std::string dbRowTail =
+        "\t2026-01-01T00:00:00\t2026-01-02T00:00:00\tselect\t";
+    const bool dbFixtureOk =
+        writeAll(dbOldDir + "/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "shared\t共同\t0.2000\t1\t1" + dbRowTail + "0\n"
+                 "changed\t变\t0.5000\t5\t3" + dbRowTail + "4\n"
+                 "old111\t旧\t0.1000\t1\t1" + dbRowTail + "0\n") &&
+        writeAll(dbOldDir + "/userdict.txt",
+                 "# 注释\noldu111\t旧词\nshared-u\t共同词\n") &&
+        writeAll(dbOldDir + "/typos.tsv", "oldt111\t旧错\n") &&
+        writeAll(dbNewDir + "/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "shared\t共同\t0.2000\t1\t1" + dbRowTail + "0\n"
+                 "changed\t变\t0.6000\t6\t4" + dbRowTail + "5\n"
+                 "new222a\t新一\t0.3000\t3\t2" + dbRowTail + "0\n"
+                 "new222b\t新二\t0.2000\t2\t1" + dbRowTail + "0\n") &&
+        writeAll(dbNewDir + "/userdict.txt", "newu222\t新词\n") &&
+        writeAll(dbNewDir + "/typos.tsv", "newt222\t新错\n") &&
+        writeAll(dbRoot + "/learning/weights.tsv",
+                 std::string(kWeightsHeader) + "\n"
+                 "shared\t共同\t0.2000\t1\t1" + dbRowTail + "0\n"
+                 "changed\t变\t0.2000\t1\t1" + dbRowTail + "0\n") &&
+        writeAll(dbRoot + "/userdict.txt",
+                 "shared-u\t共同词\nliveu\t现行词\n") &&
+        writeAll(dbRoot + "/learning/typos.tsv", "livet\t现行错\n");
+    bool dbTimeOk = true;
+    if (dbFixtureOk) {
+        std::error_code timeEc;
+        const auto baseTime = std::filesystem::last_write_time(dbRoot, timeEc);
+        if (timeEc) {
+            dbTimeOk = false;
+        } else {
+            std::filesystem::last_write_time(
+                dbOldDir, baseTime - std::chrono::hours(1), timeEc);
+            dbTimeOk = dbTimeOk && !timeEc;
+            std::filesystem::last_write_time(dbNewDir, baseTime, timeEc);
+            dbTimeOk = dbTimeOk && !timeEc;
+        }
+    }
+
+    // 97. diff --from-backup latest / 按码 与 bundle 后 diff 逐字节一致且只读
+    {
+        const auto before = snapshotRoot(dbRoot);
+        std::ostringstream latestOut;
+        std::ostringstream latestErr;
+        const int latestRc = runDiffCommand(
+            {"--from-backup", "latest", "--data-dir", dbRoot}, latestOut,
+            latestErr);
+        const std::string latestBundleFile =
+            work + "/diff-backup-latest-bundle.txt";
+        std::ostringstream latestBundleOut;
+        std::ostringstream latestBundleErr;
+        const int latestBundleRc = runBundleCommand(
+            {latestBundleFile, "--from-backup", "latest", "--data-dir", dbRoot},
+            latestBundleOut, latestBundleErr);
+        const std::string latestBundleText = latestBundleOut.str();
+        const std::string latestExportCode =
+            latestBundleText.rfind("code=", 0) == 0 &&
+                    latestBundleText.size() >= 11
+                ? latestBundleText.substr(5, 6)
+                : std::string();
+        std::ostringstream latestRefOut;
+        std::ostringstream latestRefErr;
+        const int latestRefRc =
+            latestExportCode.empty()
+                ? kExitFail
+                : runDiff(latestBundleFile, latestExportCode, dbRoot, true,
+                          false, false, latestRefOut, latestRefErr);
+        std::ostringstream codeOut;
+        std::ostringstream codeErr;
+        const int codeRc = runDiffCommand(
+            {"--from-backup", "111111", "--data-dir", dbRoot}, codeOut,
+            codeErr);
+        const std::string codeBundleFile =
+            work + "/diff-backup-code-bundle.txt";
+        std::ostringstream codeBundleOut;
+        std::ostringstream codeBundleErr;
+        const int codeBundleRc = runBundleCommand(
+            {codeBundleFile, "--from-backup", "111111", "--data-dir", dbRoot},
+            codeBundleOut, codeBundleErr);
+        const std::string codeBundleText = codeBundleOut.str();
+        const std::string codeExportCode =
+            codeBundleText.rfind("code=", 0) == 0 &&
+                    codeBundleText.size() >= 11
+                ? codeBundleText.substr(5, 6)
+                : std::string();
+        std::ostringstream codeRefOut;
+        std::ostringstream codeRefErr;
+        const int codeRefRc =
+            codeExportCode.empty()
+                ? kExitFail
+                : runDiff(codeBundleFile, codeExportCode, dbRoot, true, false,
+                          false, codeRefOut, codeRefErr);
+        const auto after = snapshotRoot(dbRoot);
+        const std::string latestText = latestOut.str();
+        const std::string codeText = codeOut.str();
+        harness.check(
+            "diff --from-backup latest 与按码对照 bundle 后 diff 一致",
+            dbFixtureOk && dbTimeOk && latestRc == kExitOk &&
+                latestErr.str().empty() && latestBundleRc == kExitOk &&
+                latestBundleErr.str().empty() && latestRefRc == kExitOk &&
+                latestRefErr.str().empty() &&
+                latestText == latestRefOut.str() &&
+                latestText.rfind("weights_added=2 ", 0) == 0 &&
+                codeRc == kExitOk && codeErr.str().empty() &&
+                codeBundleRc == kExitOk && codeBundleErr.str().empty() &&
+                codeRefRc == kExitOk && codeRefErr.str().empty() &&
+                codeText == codeRefOut.str() &&
+                codeText.rfind("weights_added=1 ", 0) == 0 && before == after,
+            "latestRc=" + std::to_string(latestRc) + " text=" + latestText +
+                " ref=" + latestRefOut.str() + " codeRc=" +
+                std::to_string(codeRc) + " codeText=" + codeText +
+                " codeRef=" + codeRefOut.str() + " errs=" + latestErr.str() +
+                latestBundleErr.str() + codeErr.str() +
+                latestRefErr.str() + codeBundleErr.str() + codeRefErr.str());
+    }
+
+    // 98. diff --from-backup latest --json 单行六键与文件模式一致
+    {
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc = runDiffCommand(
+            {"--from-backup", "latest", "--data-dir", dbRoot}, textOut,
+            textErr);
+        const std::string text = textOut.str();
+        auto fieldOf = [&](const std::string &key) -> std::string {
+            const std::string needle = key + "=";
+            const auto pos = text.find(needle);
+            if (pos == std::string::npos) {
+                return "?";
+            }
+            const auto start = pos + needle.size();
+            const auto end = text.find(' ', start);
+            const auto nl = text.find('\n', start);
+            auto stop = end;
+            if (stop == std::string::npos ||
+                (nl != std::string::npos && nl < stop)) {
+                stop = nl;
+            }
+            return text.substr(start, stop == std::string::npos
+                                          ? std::string::npos
+                                          : stop - start);
+        };
+        const std::string expected =
+            "{\"weights_added\":" + fieldOf("weights_added") +
+            ",\"weights_changed\":" + fieldOf("weights_changed") +
+            ",\"weights_same\":" + fieldOf("weights_same") +
+            ",\"weights_bad\":" + fieldOf("weights_bad") +
+            ",\"userdict_added\":" + fieldOf("userdict_added") +
+            ",\"typos_added\":" + fieldOf("typos_added") + "}\n";
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc = runDiffCommand(
+            {"--from-backup=latest", "--json", "--data-dir", dbRoot}, jsonOut,
+            jsonErr);
+        const std::string json = jsonOut.str();
+        const std::size_t nl = json.find('\n');
+        const bool oneLine = nl != std::string::npos &&
+                             nl == json.size() - 1 &&
+                             json.find('\n') == nl;
+        harness.check(
+            "diff --from-backup latest --json 单行六键与文件模式一致",
+            dbFixtureOk && dbTimeOk && textRc == kExitOk &&
+                textErr.str().empty() && jsonRc == kExitOk &&
+                jsonErr.str().empty() && oneLine && json == expected,
+            "textRc=" + std::to_string(textRc) + " text=" + text +
+                " jsonRc=" + std::to_string(jsonRc) + " json=" + json +
+                " expected=" + expected + " errs=" + textErr.str() +
+                jsonErr.str());
+    }
+
+    // 99. diff --from-backup 错误分支
+    {
+        const std::string noBackupRoot = work + "/diff-backup-nobackup-root";
+        const std::string emptyBackupRoot =
+            work + "/diff-backup-emptybackup-root";
+        const std::string emptySnapRoot = work + "/diff-backup-emptysnap-root";
+        std::error_code dirEc;
+        const bool dirsOk =
+            std::filesystem::create_directories(noBackupRoot, dirEc) &&
+            !dirEc &&
+            std::filesystem::create_directories(
+                emptyBackupRoot + "/learning/backups", dirEc) &&
+            !dirEc &&
+            std::filesystem::create_directories(
+                emptySnapRoot + "/learning/backups/777777", dirEc) &&
+            !dirEc;
+        std::ostringstream missOut1;
+        std::ostringstream missErr1;
+        const int missRc1 = runDiffCommand(
+            {"--from-backup", "latest", "--data-dir", noBackupRoot}, missOut1,
+            missErr1);
+        const std::string noBackupErr = "没有可对照的快照: learning/backups\n";
+        const bool missOk1 = missRc1 == kExitFail && missOut1.str().empty() &&
+                             missErr1.str() == noBackupErr;
+        std::ostringstream missOut2;
+        std::ostringstream missErr2;
+        const int missRc2 = runDiffCommand(
+            {"--from-backup", "latest", "--data-dir", emptyBackupRoot},
+            missOut2, missErr2);
+        const bool missOk2 = missRc2 == kExitFail && missOut2.str().empty() &&
+                             missErr2.str() == noBackupErr;
+        std::ostringstream missCodeOut;
+        std::ostringstream missCodeErr;
+        const int missCodeRc = runDiffCommand(
+            {"--from-backup", "999999", "--data-dir", dbRoot}, missCodeOut,
+            missCodeErr);
+        const bool missCodeOk =
+            missCodeRc == kExitFail && missCodeOut.str().empty() &&
+            missCodeErr.str() == "备份不存在: learning/backups/999999\n";
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = runDiffCommand(
+            {"--from-backup", "777777", "--data-dir", emptySnapRoot}, emptyOut,
+            emptyErr);
+        const bool emptyOk =
+            emptyRc == kExitFail && emptyOut.str().empty() &&
+            emptyErr.str() == "备份里没有学习表: learning/backups/777777\n";
+        const std::vector<std::vector<std::string>> badArgSets = {
+            {"--from-backup", "LATEST", "--data-dir", dbRoot},
+            {"--from-backup", "latestx", "--data-dir", dbRoot},
+            {"--from-backup=latestx", "--data-dir", dbRoot},
+            {"--from-backup"},
+            {"some-file.txt", "--from-backup", "latest", "--data-dir", dbRoot},
+            {"--from-backup", "latest", "--code", "111111", "--data-dir",
+             dbRoot},
+            {"--from-backup=111111", "--code=111111", "--data-dir", dbRoot},
+        };
+        bool badOk = true;
+        std::string badDetail;
+        for (const auto &badArgs : badArgSets) {
+            std::ostringstream badOut;
+            std::ostringstream badErr;
+            const int badRc = runDiffCommand(badArgs, badOut, badErr);
+            if (badRc != kExitUsage || !badOut.str().empty() ||
+                badErr.str().empty()) {
+                badOk = false;
+                badDetail += " rc=" + std::to_string(badRc) + "out=" +
+                             badOut.str();
+            }
+        }
+        harness.check(
+            "diff --from-backup 错误分支",
+            dbFixtureOk && dirsOk && missOk1 && missOk2 && missCodeOk &&
+                emptyOk && badOk,
+            "missRc1=" + std::to_string(missRc1) + " err1=" + missErr1.str() +
+                " missRc2=" + std::to_string(missRc2) + " err2=" +
+                missErr2.str() + " missCodeRc=" +
+                std::to_string(missCodeRc) + " err3=" + missCodeErr.str() +
+                " emptyRc=" + std::to_string(emptyRc) + " err4=" +
+                emptyErr.str() + " badOk=" + (badOk ? "true" : "false") +
+                badDetail);
+    }
+
+    // 100. diff --from-backup --list 一致且仅 weights 快照不读当前 userdict/typos
+    {
+        std::ostringstream listOut;
+        std::ostringstream listErr;
+        const int listRc = runDiffCommand(
+            {"--from-backup", "111111", "--list", "--data-dir", dbRoot},
+            listOut, listErr);
+        const std::string listBundleFile =
+            work + "/diff-backup-list-bundle.txt";
+        std::ostringstream listBundleOut;
+        std::ostringstream listBundleErr;
+        const int listBundleRc = runBundleCommand(
+            {listBundleFile, "--from-backup", "111111", "--data-dir", dbRoot},
+            listBundleOut, listBundleErr);
+        const std::string listBundleText = listBundleOut.str();
+        const std::string listExportCode =
+            listBundleText.rfind("code=", 0) == 0 &&
+                    listBundleText.size() >= 11
+                ? listBundleText.substr(5, 6)
+                : std::string();
+        std::ostringstream listRefOut;
+        std::ostringstream listRefErr;
+        const int listRefRc =
+            listExportCode.empty()
+                ? kExitFail
+                : runDiff(listBundleFile, listExportCode, dbRoot, true, true,
+                          false, listRefOut, listRefErr);
+        const std::string listed = listOut.str();
+        const bool listOk =
+            listRc == kExitOk && listErr.str().empty() &&
+            listBundleRc == kExitOk && listBundleErr.str().empty() &&
+            listRefRc == kExitOk && listRefErr.str().empty() &&
+            listed == listRefOut.str() &&
+            listed.find("+weight old111 -> 旧 w=0.1000 select\n") !=
+                std::string::npos &&
+            listed.find("~weight changed -> 变 w=0.5000 select\n") !=
+                std::string::npos &&
+            listed.find("+userdict oldu111\t旧词\n") != std::string::npos &&
+            listed.find("+typos oldt111\t旧错\n") != std::string::npos;
+        const std::string onlyRoot =
+            work + "/diff-backup-onlyweights-root";
+        const std::string onlyRow =
+            "onlyw\t单表\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const bool onlyFixtureOk =
+            writeAll(onlyRoot + "/learning/backups/111111/weights.tsv",
+                     std::string(kWeightsHeader) + "\n" + onlyRow) &&
+            writeAll(onlyRoot + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n"
+                     "liveonly\t现行\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+                     "2026-01-02T00:00:00\tselect\t0\n") &&
+            writeAll(onlyRoot + "/userdict.txt", "liveonly-u\t现行词\n") &&
+            writeAll(onlyRoot + "/learning/typos.tsv",
+                     "liveonly-t\t现行错\n");
+        const auto onlyBefore = snapshotRoot(onlyRoot);
+        std::ostringstream onlyOut;
+        std::ostringstream onlyErr;
+        const int onlyRc = runDiffCommand(
+            {"--from-backup", "111111", "--data-dir", onlyRoot}, onlyOut,
+            onlyErr);
+        const auto onlyAfter = snapshotRoot(onlyRoot);
+        const std::string onlyExpected =
+            "weights_added=1 weights_changed=0 weights_same=0 weights_bad=0 "
+            "userdict_added=0 typos_added=0\n";
+        harness.check(
+            "diff --from-backup --list 一致与仅 weights 快照计数",
+            dbFixtureOk && dbTimeOk && listOk && onlyFixtureOk &&
+                onlyRc == kExitOk && onlyErr.str().empty() &&
+                onlyOut.str() == onlyExpected && onlyBefore == onlyAfter,
+            "listRc=" + std::to_string(listRc) + " list=" + listed +
+                " listRefRc=" + std::to_string(listRefRc) +
+                " listRef=" + listRefOut.str() + " onlyRc=" +
+                std::to_string(onlyRc) + " only=" + onlyOut.str() +
+                " onlyErr=" + onlyErr.str() + " listErr=" + listErr.str() +
+                listBundleErr.str() + listRefErr.str());
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -6160,61 +6662,11 @@ int main(int argc, char **argv) {
                            std::cout, std::cerr);
     }
     if (command == "diff") {
-        std::string file;
-        bool haveFile = false;
-        bool haveCode = false;
-        std::string code;
-        bool haveDataDir = false;
-        std::string dataDir;
-        bool list = false;
-        bool json = false;
+        std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--code") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                code = argv[++i];
-                haveCode = true;
-            } else if (arg.rfind("--code=", 0) == 0) {
-                code = arg.substr(7);
-                haveCode = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else if (arg == "--list") {
-                list = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg.empty() || arg[0] == '-') {
-                usage(std::cerr);
-                return kExitUsage;
-            } else if (haveFile) {
-                usage(std::cerr);
-                return kExitUsage;
-            } else {
-                file = arg;
-                haveFile = true;
-            }
+            args.emplace_back(argv[i]);
         }
-        if (json && list) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        if (!haveFile || !haveCode || !isSixDigits(code)) {
-            usage(std::cerr);
-            return kExitUsage;
-        }
-        return runDiff(file, code, dataDir, haveDataDir, list, json, std::cout,
-                       std::cerr);
+        return runDiffCommand(args, std::cout, std::cerr);
     }
     if (command == "backup") {
         bool haveDataDir = false;
