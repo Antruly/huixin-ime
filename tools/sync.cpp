@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +65,8 @@ void usage(std::ostream &out) {
            "                             列出 learning/backups/ 下的快照配对码（字典序）\n"
            "  restore <配对码> [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根\n"
+           "  prune [--keep <N>] [--data-dir <根>]\n"
+           "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -1215,6 +1218,78 @@ int runRestore(const std::string &code, const std::string &dataDir,
     return kExitOk;
 }
 
+
+/// 按快照目录修改时间只留最近 keep 份，其余删掉。
+int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
+             std::ostream &out, std::ostream &err) {
+    if (keep <= 0) {
+        usage(err);
+        return kExitUsage;
+    }
+    const std::string root = resolveRoot(dataDir, hasDataDir, err);
+    if (root.empty()) {
+        return kExitFail;
+    }
+    const std::filesystem::path backupsDir =
+        std::filesystem::path(root) / "learning" / "backups";
+    std::error_code dirEc;
+    if (!std::filesystem::is_directory(backupsDir, dirEc) || dirEc) {
+        out << "kept=0 removed=0\n";
+        return kExitOk;
+    }
+    struct Snapshot {
+        std::string code;
+        std::filesystem::file_time_type time;
+    };
+    std::vector<Snapshot> snapshots;
+    std::error_code iterEc;
+    std::filesystem::directory_iterator iter(backupsDir, iterEc);
+    const std::filesystem::directory_iterator end;
+    while (!iterEc && iter != end) {
+        const std::filesystem::path entryPath = iter->path();
+        const std::string name = entryPath.filename().string();
+        std::error_code typeEc;
+        const bool isDir = iter->is_directory(typeEc) && !typeEc;
+        if (isDir && isSixDigits(name)) {
+            std::error_code timeEc;
+            auto time = std::filesystem::last_write_time(entryPath, timeEc);
+            if (timeEc) {
+                time = std::filesystem::file_time_type::min();
+            }
+            snapshots.push_back({name, time});
+        }
+        iter.increment(iterEc);
+    }
+    std::sort(snapshots.begin(), snapshots.end(),
+              [](const Snapshot &a, const Snapshot &b) {
+                  if (a.time != b.time) {
+                      return a.time > b.time;
+                  }
+                  return a.code < b.code;
+              });
+    const std::size_t keepCount =
+        snapshots.size() < static_cast<std::size_t>(keep)
+            ? snapshots.size()
+            : static_cast<std::size_t>(keep);
+    std::vector<std::string> removed;
+    for (std::size_t i = keepCount; i < snapshots.size(); ++i) {
+        const std::string &code = snapshots[i].code;
+        std::error_code removeEc;
+        std::filesystem::remove_all(backupsDir / code, removeEc);
+        if (removeEc) {
+            err << "删除失败: learning/backups/" << code << '\n';
+            return kExitFail;
+        }
+        removed.push_back(code);
+    }
+    std::sort(removed.begin(), removed.end());
+    for (const auto &code : removed) {
+        out << "removed=" << code << '\n';
+    }
+    out << "kept=" << keepCount << " removed=" << removed.size() << '\n';
+    return kExitOk;
+}
+
 // ---- 自检 ----
 
 struct Harness {
@@ -2167,6 +2242,119 @@ int selftest() {
                 err.str() + " filesOk=" + (filesOk ? "true" : "false"));
     }
 
+    // 26. prune 保留最新三份
+    const std::string pruneRoot = work + "/prune-root";
+    {
+        const std::string backups = pruneRoot + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444",
+                               "555555"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 5; ++i) {
+            const std::string dir = backups + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPrune(3, pruneRoot, true, out, err);
+        std::error_code checkEc;
+        const bool dirsOk =
+            !std::filesystem::exists(backups + "/111111", checkEc) &&
+            !std::filesystem::exists(backups + "/222222", checkEc) &&
+            std::filesystem::is_directory(backups + "/333333", checkEc) &&
+            std::filesystem::is_directory(backups + "/444444", checkEc) &&
+            std::filesystem::is_directory(backups + "/555555", checkEc);
+        const std::string expectedOut =
+            "removed=111111\nremoved=222222\nkept=3 removed=2\n";
+        harness.check(
+            "prune 保留最新三份",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expectedOut && dirsOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " dirsOk=" + (dirsOk ? "true" : "false"));
+    }
+
+    // 27. prune 跳过非快照条目
+    {
+        const std::string backups = pruneRoot + "/learning/backups";
+        const std::string notesContent = "keep me\n";
+        const std::string notesPath = backups + "/notes.txt";
+        const bool extraOk =
+            writeAll(notesPath, notesContent) &&
+            writeAll(backups + "/123/weights.tsv", "# three\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPrune(1, pruneRoot, true, out, err);
+        std::error_code checkEc;
+        const bool remainOk =
+            std::filesystem::is_directory(backups + "/555555", checkEc) &&
+            !std::filesystem::exists(backups + "/333333", checkEc) &&
+            !std::filesystem::exists(backups + "/444444", checkEc) &&
+            std::filesystem::is_directory(backups + "/123", checkEc) &&
+            std::filesystem::is_regular_file(notesPath, checkEc) &&
+            readAll(notesPath) == notesContent;
+        const std::string expectedOut =
+            "removed=333333\nremoved=444444\nkept=1 removed=2\n";
+        harness.check(
+            "prune 跳过非快照条目",
+            extraOk && rc == kExitOk && err.str().empty() &&
+                out.str() == expectedOut && remainOk,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " remainOk=" + (remainOk ? "true" : "false"));
+    }
+
+    // 28. prune 空根无目录
+    {
+        const std::string pruneEmptyRoot = work + "/prune-empty-root";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc = runPrune(3, pruneEmptyRoot, true, out, err);
+        std::error_code checkEc;
+        const bool backupsExists = std::filesystem::exists(
+            pruneEmptyRoot + "/learning/backups", checkEc);
+        harness.check(
+            "prune 空根无目录",
+            rc == kExitOk && err.str().empty() &&
+                out.str() == "kept=0 removed=0\n" && !backupsExists,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " backupsExists=" +
+                (backupsExists ? "true" : "false"));
+    }
+
+    // 29. prune keep 非正退 2
+    {
+        const auto before = snapshotRoot(pruneRoot);
+        std::ostringstream zeroOut;
+        std::ostringstream zeroErr;
+        const int zeroRc = runPrune(0, pruneRoot, true, zeroOut, zeroErr);
+        std::ostringstream negOut;
+        std::ostringstream negErr;
+        const int negRc = runPrune(-1, pruneRoot, true, negOut, negErr);
+        const auto after = snapshotRoot(pruneRoot);
+        harness.check(
+            "prune keep 非正退 2",
+            zeroRc == kExitUsage && zeroOut.str().empty() &&
+                !zeroErr.str().empty() && negRc == kExitUsage &&
+                negOut.str().empty() && !negErr.str().empty() &&
+                before == after,
+            "zeroRc=" + std::to_string(zeroRc) + " zeroOut=" + zeroOut.str() +
+                " zeroErr=" + zeroErr.str() +
+                " negRc=" + std::to_string(negRc) + " negOut=" + negOut.str() +
+                " negErr=" + negErr.str() +
+                " same=" + (before == after ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -2474,6 +2662,65 @@ int main(int argc, char **argv) {
             return kExitUsage;
         }
         return runRestore(code, dataDir, haveDataDir, std::cout, std::cerr);
+    }
+    if (command == "prune") {
+        int keep = 3;
+        bool haveDataDir = false;
+        std::string dataDir;
+        for (int i = 2; i < argc; ++i) {
+            const std::string arg = argv[i];
+            bool isKeep = false;
+            std::string keepRaw;
+            if (arg == "--keep") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                keepRaw = argv[++i];
+                isKeep = true;
+            } else if (arg.rfind("--keep=", 0) == 0) {
+                keepRaw = arg.substr(7);
+                isKeep = true;
+            } else if (arg == "--data-dir") {
+                if (i + 1 >= argc) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                dataDir = argv[++i];
+                haveDataDir = true;
+            } else if (arg.rfind("--data-dir=", 0) == 0) {
+                dataDir = arg.substr(11);
+                haveDataDir = true;
+            } else {
+                usage(std::cerr);
+                return kExitUsage;
+            }
+            if (isKeep) {
+                if (keepRaw.empty()) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                long long value = 0;
+                bool digitsOk = true;
+                for (char c : keepRaw) {
+                    if (c < '0' || c > '9') {
+                        digitsOk = false;
+                        break;
+                    }
+                    value = value * 10 + (c - '0');
+                    if (value > 2147483647LL) {
+                        digitsOk = false;
+                        break;
+                    }
+                }
+                if (!digitsOk || value < 1) {
+                    usage(std::cerr);
+                    return kExitUsage;
+                }
+                keep = static_cast<int>(value);
+            }
+        }
+        return runPrune(keep, dataDir, haveDataDir, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
