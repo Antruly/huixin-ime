@@ -103,6 +103,8 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
     }
     if (options.tsv) {
         lr::writeTsv(out, selected);
+    } else if (options.quiet) {
+        out << "total=" << selected.size() << '\n';
     } else {
         lr::writeTable(out, selected, options);
     }
@@ -563,6 +565,189 @@ int selftest() {
         harness.check("默认数据根未建目录", xdgClean && homeClean,
                       std::string("xdg=") + (xdgClean ? "ok" : "dirty") +
                           " home=" + (homeClean ? "ok" : "dirty"));
+    }
+
+    // 17. --quiet 文本与筛选
+    {
+        std::string plainOut;
+        std::string plainErr;
+        const int plainCode = cli({"--dir", root}, plainOut, plainErr);
+        const auto plainLines = splitLines(plainOut);
+        std::string quietOut;
+        std::string quietErr;
+        const int quietCode =
+            cli({"--dir", root, "--quiet"}, quietOut, quietErr);
+        bool ok = plainCode == kExitOk && plainErr.empty() &&
+                  !plainLines.empty() && quietCode == kExitOk &&
+                  quietErr.empty() && quietOut == "total=5\n" &&
+                  quietOut == plainLines.back() + "\n";
+
+        std::string limitOut;
+        std::string limitErr;
+        const int limitCode =
+            cli({"--dir", root, "--quiet", "--limit", "1"}, limitOut, limitErr);
+        ok = ok && limitCode == kExitOk && limitErr.empty() &&
+             limitOut == "total=1\n";
+
+        std::string patternOut;
+        std::string patternErr;
+        const int patternCode = cli(
+            {"--dir", root, "--quiet", "--pattern", "nihao"}, patternOut,
+            patternErr);
+        ok = ok && patternCode == kExitOk && patternErr.empty() &&
+             patternOut == "total=2\n";
+
+        std::string plainPatternOut;
+        std::string plainPatternErr;
+        const int plainPatternCode = cli(
+            {"--dir", root, "--pattern", "nihao"}, plainPatternOut,
+            plainPatternErr);
+        const auto plainPatternLines = splitLines(plainPatternOut);
+        ok = ok && plainPatternCode == kExitOk && plainPatternErr.empty() &&
+             !plainPatternLines.empty() &&
+             patternOut == plainPatternLines.back() + "\n";
+
+        std::string suppressedOut;
+        std::string suppressedErr;
+        const int suppressedCode = cli(
+            {"--dir", root, "--quiet", "--suppressed"}, suppressedOut,
+            suppressedErr);
+        ok = ok && suppressedCode == kExitOk && suppressedErr.empty() &&
+             suppressedOut == "total=1\n";
+        harness.check("--quiet 文本与筛选", ok,
+                      quietOut + quietErr + limitOut + limitErr + patternOut +
+                          patternErr + suppressedOut + suppressedErr);
+    }
+
+    // 18. --quiet 边界与其它输出面
+    {
+        const std::string missing = home + "/missing-root";
+        std::string missingPlainOut;
+        std::string missingPlainErr;
+        const int missingPlainCode =
+            cli({"--dir", missing}, missingPlainOut, missingPlainErr);
+        std::string missingQuietOut;
+        std::string missingQuietErr;
+        const int missingQuietCode = cli(
+            {"--dir", missing, "--quiet"}, missingQuietOut, missingQuietErr);
+        bool ok = missingPlainCode == kExitOk && missingQuietCode == kExitOk &&
+                  missingPlainErr.empty() && missingQuietErr.empty() &&
+                  missingPlainOut == missingQuietOut &&
+                  missingQuietOut ==
+                      "没有学习数据：" + missing + "/learning/weights.tsv\n";
+
+        std::string noMatchOut;
+        std::string noMatchErr;
+        const int noMatchCode = cli(
+            {"--dir", root, "--quiet", "--pattern", "no-such"}, noMatchOut,
+            noMatchErr);
+        ok = ok && noMatchCode == kExitOk && noMatchErr.empty() &&
+             noMatchOut == "total=0\n";
+
+        std::string jsonOut;
+        std::string jsonErr;
+        const int jsonCode = cli({"--dir", root, "--json"}, jsonOut, jsonErr);
+        std::string jsonQuietOut;
+        std::string jsonQuietErr;
+        const int jsonQuietCode = cli(
+            {"--dir", root, "--json", "--quiet"}, jsonQuietOut, jsonQuietErr);
+        ok = ok && jsonCode == kExitOk && jsonQuietCode == kExitOk &&
+             jsonErr.empty() && jsonQuietErr.empty() &&
+             jsonOut == jsonQuietOut;
+
+        std::string tsvOut;
+        std::string tsvErr;
+        const int tsvCode = cli({"--dir", root, "--tsv"}, tsvOut, tsvErr);
+        std::string tsvQuietOut;
+        std::string tsvQuietErr;
+        const int tsvQuietCode = cli(
+            {"--dir", root, "--tsv", "--quiet"}, tsvQuietOut, tsvQuietErr);
+        ok = ok && tsvCode == kExitOk && tsvQuietCode == kExitOk &&
+             tsvErr.empty() && tsvQuietErr.empty() &&
+             tsvOut == tsvQuietOut;
+
+        const std::string htmlPlain = home + "/quiet-plain.html";
+        const std::string htmlQuiet = home + "/quiet-quiet.html";
+        std::string htmlPlainOut;
+        std::string htmlPlainErr;
+        const int htmlPlainCode = cli(
+            {"--dir", root, "--html", htmlPlain}, htmlPlainOut, htmlPlainErr);
+        std::string htmlQuietOut;
+        std::string htmlQuietErr;
+        const int htmlQuietCode = cli(
+            {"--dir", root, "--quiet", "--html", htmlQuiet}, htmlQuietOut,
+            htmlQuietErr);
+        const std::string htmlPlainBody = readAll(htmlPlain);
+        const std::string htmlQuietBody = readAll(htmlQuiet);
+        ok = ok && htmlPlainCode == kExitOk && htmlQuietCode == kExitOk &&
+             htmlPlainErr.empty() && htmlQuietErr.empty() &&
+             htmlPlainOut.empty() && htmlQuietOut.empty() &&
+             !htmlPlainBody.empty() && htmlPlainBody == htmlQuietBody;
+        harness.check("--quiet 边界与其它输出面", ok,
+                      missingQuietOut + missingQuietErr + noMatchOut +
+                          noMatchErr + jsonQuietOut + tsvQuietOut +
+                          htmlQuietOut + htmlQuietErr);
+    }
+
+    // 19. --quiet 参数面
+    {
+        std::string singleOut;
+        std::string singleErr;
+        const int singleCode = cli({"--quiet", "--dir", root}, singleOut,
+                                   singleErr);
+        std::string twiceOut;
+        std::string twiceErr;
+        const int twiceCode = cli({"--quiet", "--quiet", "--dir", root},
+                                  twiceOut, twiceErr);
+        bool ok = singleCode == kExitOk && twiceCode == kExitOk &&
+                  singleErr.empty() && twiceErr.empty() &&
+                  singleOut == twiceOut && singleOut == "total=5\n";
+
+        std::string patternFirstOut;
+        std::string patternFirstErr;
+        const int patternFirstCode = cli(
+            {"--pattern", "nihao", "--quiet", "--dir", root}, patternFirstOut,
+            patternFirstErr);
+        std::string quietFirstOut;
+        std::string quietFirstErr;
+        const int quietFirstCode = cli(
+            {"--quiet", "--pattern", "nihao", "--dir", root}, quietFirstOut,
+            quietFirstErr);
+        ok = ok && patternFirstCode == kExitOk && quietFirstCode == kExitOk &&
+             patternFirstErr.empty() && quietFirstErr.empty() &&
+             patternFirstOut == quietFirstOut &&
+             patternFirstOut == "total=2\n";
+
+        std::string badOut;
+        std::string badErr;
+        const int badCode = cli({"--quiet=1"}, badOut, badErr);
+        ok = ok && badCode == kExitUsage && badOut.empty() && !badErr.empty();
+
+        std::string helpOut;
+        std::string helpErr;
+        const int helpCode = cli({"--help"}, helpOut, helpErr);
+        const auto helpLines = splitLines(helpOut);
+        const std::size_t absent = helpLines.size();
+        std::size_t suppressedLine = absent;
+        std::size_t quietLine = absent;
+        std::size_t tsvLine = absent;
+        for (std::size_t i = 0; i < helpLines.size(); ++i) {
+            if (suppressedLine == absent &&
+                contains(helpLines[i], "--suppressed")) {
+                suppressedLine = i;
+            }
+            if (quietLine == absent && contains(helpLines[i], "--quiet")) {
+                quietLine = i;
+            }
+            if (tsvLine == absent && contains(helpLines[i], "--tsv")) {
+                tsvLine = i;
+            }
+        }
+        ok = ok && helpCode == kExitOk && helpErr.empty() &&
+             contains(helpOut, "--quiet") &&
+             contains(helpOut, "文本只输出汇总行 total=<n>") &&
+             suppressedLine < quietLine && quietLine < tsvLine;
+        harness.check("--quiet 参数面", ok, singleOut + singleErr + badErr);
     }
 
     std::filesystem::remove_all(home, ec);
