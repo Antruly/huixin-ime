@@ -72,8 +72,8 @@ void usage(std::ostream &out) {
            "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--quiet 仅与 --all 同用：只输出汇总（文本一行 snapshots=… ok=… bad=…，JSON 省略 results 数组）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--quiet] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--quiet 只输出汇总（文本一行 kept=… removed=…，JSON 用 removed_count 计数替代 removed 数组）；--json 输出单行 JSON\n"
-           "  status [--json] [--strict] [--data-dir <根>]\n"
-           "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON；--strict 在 latest_ok 为假时退 3（输出照常不变）\n"
+           "  status [--json] [--strict] [--quiet] [--data-dir <根>]\n"
+           "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON；--strict 在 latest_ok 为假时退 3（输出照常不变）；--quiet 只输出汇总（文本一行 weights=… suppressions=… userdict=… typos=… backups=… latest=… latest_ok=0|1）\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
            "退出码: 0 成功，1 读写失败，2 用法错误或头行不对，3 配对码不匹配\n";
 }
@@ -3255,7 +3255,8 @@ int dispatchPrune(int argc, char **argv, std::ostream &out,
 
 /// 只读汇总权重、抑制、用户词库、敲错表条数与快照；校验最新快照配对码。不建目录、不写盘。
 int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
-              bool strict, std::ostream &out, std::ostream &err) {
+              bool strict, std::ostream &out, std::ostream &err,
+              bool quiet = false) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -3315,6 +3316,14 @@ int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
             << ",\"backups\":" << snapshots.size()
             << ",\"latest\":\"" << latest << "\",\"latest_ok\":"
             << (latestOk ? "true" : "false") << "}\n";
+    } else if (quiet) {
+        out << "weights=" << entries.size()
+            << " suppressions=" << suppressions.size()
+            << " userdict=" << userdictCount
+            << " typos=" << typosCount
+            << " backups=" << snapshots.size()
+            << " latest=" << latest
+            << " latest_ok=" << (latestOk ? 1 : 0) << '\n';
     } else {
         out << "weights=" << entries.size() << '\n';
         out << "suppressions=" << suppressions.size() << '\n';
@@ -3328,6 +3337,40 @@ int runStatus(const std::string &dataDir, bool hasDataDir, bool json,
         return kExitMismatch;
     }
     return kExitOk;
+}
+
+/// 解析 status 子命令参数。
+int runStatusCommand(const std::vector<std::string> &args,
+                     std::ostream &out, std::ostream &err) {
+    bool haveDataDir = false;
+    bool json = false;
+    bool strict = false;
+    bool quiet = false;
+    std::string dataDir;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::string &arg = args[i];
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--strict") {
+            strict = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = args[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else {
+            usage(err);
+            return kExitUsage;
+        }
+    }
+    return runStatus(dataDir, haveDataDir, json, strict, out, err, quiet);
 }
 
 // ---- 自检 ----
@@ -12102,6 +12145,219 @@ int selftest() {
                 " timeOk=" + (timeOk ? "true" : "false"));
     }
 
+    // 169-172. status --quiet 汇总、JSON 不变、strict 与参数面
+    {
+        const std::string root = work + "/status-quiet-root";
+        const std::string weightsBody =
+            std::string(kWeightsHeader) + "\n" +
+            "nihao\t你好\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "shijie\t世界\t0.2000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n"
+            "nihao\t你号\t0.0500\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tsuppress\t0\n";
+        const std::string userdict =
+            "# 注释\n\n会心\thuixin\n世界\tshijie\n";
+        const std::string typos = "huixn\t会心\n";
+        const std::string snapWeights =
+            std::string(kWeightsHeader) + "\n" +
+            "kuaizhao\t快照\t0.3000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string snapUserdict = "# 注释\n快照词\tkuaizhao\n";
+        const std::string snapTypos = "\nsnap\t快照\n";
+        const std::string code =
+            digestOf(snapWeights + snapUserdict + snapTypos).code;
+        const std::string oldCode = digestOf("old quiet snapshot\n").code;
+        const std::string backups = root + "/learning/backups";
+        const std::string newDir = backups + "/" + code;
+        bool fixtureOk = code != oldCode &&
+            writeAll(root + "/learning/weights.tsv", weightsBody) &&
+            writeAll(root + "/userdict.txt", userdict) &&
+            writeAll(root + "/learning/typos.tsv", typos) &&
+            writeAll(newDir + "/weights.tsv", snapWeights) &&
+            writeAll(newDir + "/userdict.txt", snapUserdict) &&
+            writeAll(newDir + "/typos.tsv", snapTypos) &&
+            writeAll(backups + "/" + oldCode + "/weights.tsv", "# old\n");
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backups + "/" + oldCode, base,
+                                         timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        std::filesystem::last_write_time(newDir,
+                                         base + std::chrono::hours(1), timeEc);
+        if (timeEc) {
+            fixtureOk = false;
+        }
+        const std::string emptyRoot = work + "/status-quiet-empty-root";
+        const std::string badRoot = work + "/status-quiet-bad-root";
+        const bool badFixtureOk = writeAll(
+            badRoot + "/learning/backups/700001/weights.tsv", "mismatch\n");
+        const std::string goodText =
+            "weights=2\nsuppressions=1\nuserdict=2\ntypos=1\n"
+            "backups=2\nlatest=" + code + "\nlatest_ok=1\n";
+        const std::string goodQuiet =
+            "weights=2 suppressions=1 userdict=2 typos=1 backups=2 latest=" +
+            code + " latest_ok=1\n";
+        const std::string goodJson =
+            "{\"weights\":2,\"suppressions\":1,\"userdict\":2,"
+            "\"typos\":1,\"backups\":2,\"latest\":\"" + code +
+            "\",\"latest_ok\":true}\n";
+        const std::string emptyQuiet =
+            "weights=0 suppressions=0 userdict=0 typos=0 backups=0 "
+            "latest=- latest_ok=0\n";
+        const std::string badQuiet =
+            "weights=0 suppressions=0 userdict=0 typos=0 backups=1 "
+            "latest=700001 latest_ok=0\n";
+        const std::string badText =
+            "weights=0\nsuppressions=0\nuserdict=0\ntypos=0\n"
+            "backups=1\nlatest=700001\nlatest_ok=0\n";
+
+        // 169. 文本 quiet 与非 quiet 对照（含空根）
+        {
+            std::ostringstream quietOut;
+            std::ostringstream quietErr;
+            const int quietRc = runStatus(root, true, false, false, quietOut,
+                                          quietErr, true);
+            std::ostringstream plainOut;
+            std::ostringstream plainErr;
+            const int plainRc =
+                runStatus(root, true, false, false, plainOut, plainErr);
+            std::ostringstream emptyOut;
+            std::ostringstream emptyErr;
+            const int emptyRc = runStatus(
+                emptyRoot, true, false, false, emptyOut, emptyErr, true);
+            harness.check(
+                "status --quiet 文本只输出汇总一行且非 quiet 七行不变",
+                fixtureOk && quietRc == kExitOk && quietErr.str().empty() &&
+                    quietOut.str() == goodQuiet && plainRc == kExitOk &&
+                    plainErr.str().empty() && plainOut.str() == goodText &&
+                    emptyRc == kExitOk && emptyErr.str().empty() &&
+                    emptyOut.str() == emptyQuiet,
+                "quietRc=" + std::to_string(quietRc) + " quietOut=" +
+                    quietOut.str() + " quietErr=" + quietErr.str() +
+                    " plainRc=" + std::to_string(plainRc) + " plainOut=" +
+                    plainOut.str() + " emptyRc=" +
+                    std::to_string(emptyRc) + " emptyOut=" + emptyOut.str());
+        }
+
+        // 170. JSON 不受 quiet 影响与 strict + quiet 有效快照退 0
+        {
+            std::ostringstream quietJsonOut;
+            std::ostringstream quietJsonErr;
+            const int quietJsonRc = runStatus(
+                root, true, true, false, quietJsonOut, quietJsonErr, true);
+            std::ostringstream plainJsonOut;
+            std::ostringstream plainJsonErr;
+            const int plainJsonRc =
+                runStatus(root, true, true, false, plainJsonOut, plainJsonErr);
+            std::ostringstream strictOut;
+            std::ostringstream strictErr;
+            const int strictRc = runStatus(
+                root, true, false, true, strictOut, strictErr, true);
+            harness.check(
+                "status --json 不受 --quiet 影响且 strict+quiet 有效快照退 0",
+                fixtureOk && quietJsonRc == kExitOk &&
+                    quietJsonErr.str().empty() &&
+                    quietJsonOut.str() == goodJson &&
+                    plainJsonRc == kExitOk && plainJsonErr.str().empty() &&
+                    plainJsonOut.str() == goodJson &&
+                    quietJsonOut.str() == plainJsonOut.str() &&
+                    strictRc == kExitOk && strictErr.str().empty() &&
+                    strictOut.str() == goodQuiet,
+                "quietJsonRc=" + std::to_string(quietJsonRc) +
+                    " quietJsonOut=" + quietJsonOut.str() +
+                    " plainJsonOut=" + plainJsonOut.str() +
+                    " strictRc=" + std::to_string(strictRc) +
+                    " strictOut=" + strictOut.str());
+        }
+
+        // 171. strict + 篡改快照与空根
+        {
+            std::ostringstream strictOut;
+            std::ostringstream strictErr;
+            const int strictRc = runStatus(
+                badRoot, true, false, true, strictOut, strictErr, true);
+            std::ostringstream looseOut;
+            std::ostringstream looseErr;
+            const int looseRc = runStatus(
+                badRoot, true, false, false, looseOut, looseErr, true);
+            std::ostringstream plainOut;
+            std::ostringstream plainErr;
+            const int plainRc =
+                runStatus(badRoot, true, false, false, plainOut, plainErr);
+            std::ostringstream emptyOut;
+            std::ostringstream emptyErr;
+            const int emptyRc = runStatus(
+                emptyRoot, true, false, true, emptyOut, emptyErr, true);
+            harness.check(
+                "status --strict --quiet 篡改与空根退 3 且汇总不变",
+                badFixtureOk && strictRc == kExitMismatch &&
+                    strictErr.str().empty() &&
+                    strictOut.str() == badQuiet && looseRc == kExitOk &&
+                    looseErr.str().empty() && looseOut.str() == badQuiet &&
+                    plainRc == kExitOk && plainErr.str().empty() &&
+                    plainOut.str() == badText &&
+                    emptyRc == kExitMismatch && emptyErr.str().empty() &&
+                    emptyOut.str() == emptyQuiet,
+                "strictRc=" + std::to_string(strictRc) +
+                    " strictOut=" + strictOut.str() +
+                    " looseRc=" + std::to_string(looseRc) +
+                    " looseOut=" + looseOut.str() + " plainOut=" +
+                    plainOut.str() + " emptyRc=" +
+                    std::to_string(emptyRc) + " emptyOut=" + emptyOut.str());
+        }
+
+        // 172. status --quiet 参数面
+        {
+            std::ostringstream badOut;
+            std::ostringstream badErr;
+            const int badRc = runStatusCommand({"--quiet=1"}, badOut, badErr);
+            std::ostringstream jsonOut;
+            std::ostringstream jsonErr;
+            const int jsonRc = runStatusCommand(
+                {"--quiet", "--quiet", "--json", "--data-dir=" + root},
+                jsonOut, jsonErr);
+            std::ostringstream emptyOut;
+            std::ostringstream emptyErr;
+            const int emptyRc = runStatusCommand(
+                {"--quiet", "--data-dir", emptyRoot}, emptyOut, emptyErr);
+            std::ostringstream missingOut;
+            std::ostringstream missingErr;
+            const int missingRc =
+                runStatusCommand({"--quiet", "--data-dir"}, missingOut,
+                                 missingErr);
+            std::ostringstream strictOut;
+            std::ostringstream strictErr;
+            const int strictRc = runStatusCommand(
+                {"--strict", "--quiet", "--data-dir=" + badRoot}, strictOut,
+                strictErr);
+            harness.check(
+                "status --quiet 参数面：未知参数退 2 且组合与空根汇总不变",
+                fixtureOk && badRc == kExitUsage && badOut.str().empty() &&
+                    !badErr.str().empty() && jsonRc == kExitOk &&
+                    jsonErr.str().empty() && jsonOut.str() == goodJson &&
+                    emptyRc == kExitOk && emptyErr.str().empty() &&
+                    emptyOut.str() == emptyQuiet &&
+                    missingRc == kExitUsage && missingOut.str().empty() &&
+                    strictRc == kExitMismatch && strictErr.str().empty() &&
+                    strictOut.str() == badQuiet,
+                "badRc=" + std::to_string(badRc) + " badOut=" +
+                    badOut.str() + " badErr=" + badErr.str() +
+                    " jsonRc=" + std::to_string(jsonRc) + " jsonOut=" +
+                    jsonOut.str() + " emptyRc=" +
+                    std::to_string(emptyRc) + " emptyOut=" +
+                    emptyOut.str() + " missingRc=" +
+                    std::to_string(missingRc) + " strictRc=" +
+                    std::to_string(strictRc) + " strictOut=" +
+                    strictOut.str());
+        }
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -12383,33 +12639,11 @@ int main(int argc, char **argv) {
         return dispatchPrune(argc, argv, std::cout, std::cerr);
     }
     if (command == "status") {
-        bool haveDataDir = false;
-        bool json = false;
-        bool strict = false;
-        std::string dataDir;
+        std::vector<std::string> args;
         for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            if (arg == "--json") {
-                json = true;
-            } else if (arg == "--strict") {
-                strict = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else {
-                usage(std::cerr);
-                return kExitUsage;
-            }
+            args.emplace_back(argv[i]);
         }
-        return runStatus(dataDir, haveDataDir, json, strict, std::cout,
-                         std::cerr);
+        return runStatusCommand(args, std::cout, std::cerr);
     }
     usage(std::cerr);
     return kExitUsage;
