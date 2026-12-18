@@ -34,7 +34,7 @@ void usage(std::ostream &out) {
            "  --version                  打版本号\n"
            "  --selftest      在临时目录里跑内置自检\n"
            "  add <词> <拼音> [--json]   追加一条；同词同拼音已存在则不动\n"
-           "  list [--json]                  列全部条目，末尾 total=<n> bad=<m>\n"
+           "  list [--json] [--quiet]            列全部条目，末尾 total=<n> bad=<m>；--quiet 文本只输出总计行\n"
            "  remove <词> [拼音] [--json]  删条目；不给拼音删该词全部读音\n"
            "  export <文件> [--json]     导出为带版本头行的文本\n"
            "  import <文件> [--json]     从导出文件合并，打印 added=/skipped=\n"
@@ -168,7 +168,8 @@ int dictAdd(const std::string &path, const std::string &word,
     return kExitOk;
 }
 
-int dictList(const std::string &path, std::ostream &out, std::ostream &err) {
+int dictList(const std::string &path, std::ostream &out, std::ostream &err,
+             bool quiet = false) {
     Document doc;
     std::string reason;
     if (!readDocument(path, doc, reason)) {
@@ -182,7 +183,9 @@ int dictList(const std::string &path, std::ostream &out, std::ostream &err) {
         std::string pinyin;
         switch (huixin::parseUserDictLine(line, word, pinyin)) {
             case huixin::UserDictLine::Entry:
-                out << word << '\t' << pinyin << '\n';
+                if (!quiet) {
+                    out << word << '\t' << pinyin << '\n';
+                }
                 ++total;
                 break;
             case huixin::UserDictLine::Bad:
@@ -710,6 +713,153 @@ int selftest() {
         harness.check("默认路径走临时目录", ok, defaultPath);
     }
 
+    // 9. list --quiet 文本只输出总计行，旧口径不变
+    {
+        const std::string fixture = work + "/quiet-list.txt";
+        writeAll(fixture, "你好\tnihao\n坏行无制表符\n");
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietCode = dictList(fixture, quietOut, quietErr, true);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainCode = dictList(fixture, plainOut, plainErr);
+        harness.check("list --quiet 文本只输出总计行",
+                      quietCode == kExitOk && plainCode == kExitOk &&
+                          quietErr.str().empty() && plainErr.str().empty() &&
+                          quietOut.str() == "total=1 bad=1\n" &&
+                          plainOut.str() == "你好\tnihao\ntotal=1 bad=1\n",
+                      quietOut.str() + plainOut.str() + quietErr.str() +
+                          plainErr.str());
+    }
+
+    // 10. list --quiet 缺文件与只有坏行
+    {
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = dictList(work + "/quiet-missing.txt", out, err, true);
+        const std::string fixture = work + "/quiet-bad.txt";
+        writeAll(fixture, "坏1\n坏2\n");
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badCode = dictList(fixture, badOut, badErr, true);
+        harness.check("list --quiet 缺文件与只有坏行",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() == "total=0 bad=0\n" &&
+                          badCode == kExitOk && badErr.str().empty() &&
+                          badOut.str() == "total=0 bad=2\n",
+                      out.str() + badOut.str() + err.str() + badErr.str());
+    }
+
+    // 11. list --quiet 子进程参数面
+    {
+        const std::string dir = work + "/quiet-cli";
+        std::filesystem::create_directories(dir, ec);
+        const std::string fixture = dir + "/list.txt";
+        writeAll(fixture, "你好\tnihao\n坏行无制表符\n");
+        const std::string addTarget = dir + "/add-target.txt";
+        std::error_code exEc;
+        std::filesystem::remove(addTarget, exEc);
+        const std::string self =
+            std::filesystem::read_symlink("/proc/self/exe", exEc).string();
+        const auto shellQuote = [](const std::string &text) {
+            std::string quoted = "'";
+            for (const char ch : text) {
+                if (ch == '\'') {
+                    quoted += "'\\''";
+                } else {
+                    quoted += ch;
+                }
+            }
+            quoted += "'";
+            return quoted;
+        };
+        const auto runCli = [&](const std::string &args,
+                                const std::string &tag, std::string &outText,
+                                std::string &errText, int &code) {
+            const std::string outFile = dir + "/" + tag + ".out";
+            const std::string errFile = dir + "/" + tag + ".err";
+            const std::string rcFile = dir + "/" + tag + ".rc";
+            std::error_code rmEc;
+            std::filesystem::remove(outFile, rmEc);
+            std::filesystem::remove(errFile, rmEc);
+            std::filesystem::remove(rcFile, rmEc);
+            const std::string cmd = shellQuote(self) + " " + args + " > " +
+                                    shellQuote(outFile) + " 2> " +
+                                    shellQuote(errFile) + "; echo $? > " +
+                                    shellQuote(rcFile);
+            if (self.empty() || std::system(cmd.c_str()) == -1) {
+                return false;
+            }
+            const std::string rcText = readAll(rcFile);
+            if (rcText.empty()) {
+                return false;
+            }
+            code = std::atoi(rcText.c_str());
+            outText = readAll(outFile);
+            errText = readAll(errFile);
+            return true;
+        };
+        std::string q1Out;
+        std::string q1Err;
+        int q1Code = -1;
+        const bool q1Ok = runCli("list --quiet --path " + shellQuote(fixture),
+                                 "q1", q1Out, q1Err, q1Code);
+        std::string q2Out;
+        std::string q2Err;
+        int q2Code = -1;
+        const bool q2Ok =
+            runCli("list --quiet --quiet --path " + shellQuote(fixture),
+                   "q2", q2Out, q2Err, q2Code);
+        std::string q3Out;
+        std::string q3Err;
+        int q3Code = -1;
+        const bool q3Ok = runCli(
+            "list --path " + shellQuote(fixture) + " --quiet", "q3", q3Out,
+            q3Err, q3Code);
+        std::string jsonOut;
+        std::string jsonErr;
+        int jsonCode = -1;
+        const bool jsonOk =
+            runCli("list --json --path " + shellQuote(fixture), "json",
+                   jsonOut, jsonErr, jsonCode);
+        std::string jsonQuietOut;
+        std::string jsonQuietErr;
+        int jsonQuietCode = -1;
+        const bool jsonQuietOk =
+            runCli("list --json --quiet --path " + shellQuote(fixture),
+                   "jsonquiet", jsonQuietOut, jsonQuietErr, jsonQuietCode);
+        std::string addOut;
+        std::string addErr;
+        int addCode = -1;
+        const bool addOk = runCli(
+            "add 新词 xinci --quiet --path " + shellQuote(addTarget), "addquiet",
+            addOut, addErr, addCode);
+        std::string eqOut;
+        std::string eqErr;
+        int eqCode = -1;
+        const bool eqOk =
+            runCli("list --quiet=1 --path " + shellQuote(fixture), "quieteq",
+                   eqOut, eqErr, eqCode);
+        const bool addCreated = std::filesystem::exists(addTarget, exEc);
+        const std::string wantJson =
+            "{\"entries\":[{\"word\":\"你好\",\"pinyin\":\"nihao\"}],"
+            "\"total\":1,\"bad\":1}\n";
+        harness.check(
+            "list --quiet 子进程参数面",
+            q1Ok && q2Ok && q3Ok && jsonOk && jsonQuietOk && addOk && eqOk &&
+                q1Code == kExitOk && q1Out == "total=1 bad=1\n" &&
+                q1Err.empty() && q2Code == kExitOk && q2Out == q1Out &&
+                q2Err.empty() && q3Code == kExitOk && q3Out == q1Out &&
+                q3Err.empty() && jsonCode == kExitOk && jsonOut == wantJson &&
+                jsonErr.empty() && jsonQuietCode == kExitOk &&
+                jsonQuietOut == jsonOut && jsonQuietErr.empty() &&
+                addCode == kExitUsage && addOut.empty() && !addErr.empty() &&
+                !addCreated && eqCode == kExitUsage && eqOut.empty() &&
+                !eqErr.empty(),
+            q1Out + q2Out + q3Out + jsonOut + jsonQuietOut + addOut + addErr +
+                eqOut + eqErr);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -741,11 +891,14 @@ int main(int argc, char **argv) {
     std::string path;
     std::string dataDir;
     bool json = false;
+    bool quiet = false;
     std::vector<std::string> args;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--json") {
             json = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
         } else if (arg == "--path") {
             if (i + 1 >= argc) {
                 usage(std::cerr);
@@ -770,6 +923,10 @@ int main(int argc, char **argv) {
             args.push_back(arg);
         }
     }
+    if (quiet && command != "list") {
+        usage(std::cerr);
+        return kExitUsage;
+    }
     if (resolvePath(path, dataDir, std::cerr) != kExitOk) {
         return kExitFail;
     }
@@ -782,7 +939,7 @@ int main(int argc, char **argv) {
         if (json) {
             return dictListJson(path, std::cout, std::cerr);
         }
-        return dictList(path, std::cout, std::cerr);
+        return dictList(path, std::cout, std::cerr, quiet);
     }
     if (command == "add") {
         if (args.size() != 2) {
