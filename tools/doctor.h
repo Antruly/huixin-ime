@@ -61,6 +61,8 @@ struct Options {
     bool tsv = false;
     /// 单行 JSON 输出，不能与 --tsv 同用。
     bool json = false;
+    /// 文本与 --tsv 省略 ok 事实行，保留建议与结论；--json 不受影响。
+    bool quiet = false;
     /// 用户导出的日志文件；空表示未给 --crash。
     std::string crashLog;
 };
@@ -75,6 +77,7 @@ inline std::string helpText() {
            "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
+           "  --quiet            人类可读与 --tsv 输出省略 ok 事实行，保留建议与结论；--json 不变\n"
            "  --crash <文件>    读一份日志找崩溃证据（segfault / SIGSEGV / terminate / 断言），不改文件\n"
            "  -h, --help        打这份帮助\n"
            "  --version         打版本号\n"
@@ -152,6 +155,8 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             options.tsv = true;
         } else if (arg == "--json") {
             options.json = true;
+        } else if (arg == "--quiet") {
+            options.quiet = true;
         } else if (!arg.empty() && arg.front() == '-') {
             error = "不认识的选项: " + arg;
             return ParseStatus::Error;
@@ -985,6 +990,18 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
                         " fail=" + std::to_string(failCount)});
     if (options.json) {
         detail::writeJson(rows, okCount, warnCount, failCount, overall, out);
+    } else if (options.quiet) {
+        // --quiet 只丢事实行里的 ok；建议与结论节整节保留。
+        std::vector<Row> shown;
+        shown.reserve(rows.size());
+        for (const auto &row : rows) {
+            if (row.status == Status::Ok && row.section != "建议" &&
+                row.section != "结论") {
+                continue;
+            }
+            shown.push_back(row);
+        }
+        writeRows(shown, options.tsv, out);
     } else {
         writeRows(rows, options.tsv, out);
     }
