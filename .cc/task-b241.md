@@ -37,12 +37,14 @@
    ③ `--from-backup` 路径：造一个合法快照（weights.tsv 内容算出六位码，作为目录名）与两个同构当前根，`runPullFromBackup(code, root, true, true, false, out, err, 2, true)` 与不带 quiet 的调用（另一根）比较：quiet 一行且等于两行空格拼接；不带 `--backup` 的 from-backup quiet/非 quiet 逐字节相同；JSON 相同；`verify=true` + `--quiet`（快照未被篡改）退 0 且输出与不带 `--verify` 的 quiet 相同；篡改快照后 `verify=true` + `--quiet` 仍退 3、stderr 非空、当前表字节不变；
    ④ 参数面（可用 `runPullCommand` 直调，也可以照 180 的 `/proc/self/exe` + `std::system` 起子进程，各用独立根）：`pull <导出文件> --code <码> --backup --keep 2 --quiet --data-dir <根>` 退 0、stdout 恰一行且与期望相等、stderr 空；`pull <导出文件> --code <码> --backup --quiet=1 --data-dir <根>` 退 2、stdout 零字节、stderr 非空且根下文件清单未变；`--quiet --quiet`（重复）与单次输出相同；`--quiet` 放最前（`--quiet --backup --keep 2`）与放最后输出相同；不带 `--quiet` 的 `pull ... --backup --keep 2` 仍是两行旧口径；`pull ... --quiet`（无 `--backup`）退 0 且与不带 `--quiet` 逐字节相同；`pull ... --keep 2 --quiet`（无 `--backup`）仍退 2。既有 180 条断言全部保持 PASS。
 5. `VERSION` 第三位 +1（开工 `cat VERSION` 现读后 +1；现为 `0.3.106` → `0.3.107`）。
+6. **编译时长（硬）**：上一轮 PR #1102 功能全过，但 `build (ubuntu-24.04)` 停在「编译」>17 分钟被取消——原因已定位：g++-13 `-O3` 编译 `tools/sync.cpp`，origin/main 只要 31s，加了 183 号断言块（约 174 行、`setupRoot` 大 lambda 在块内被调 7 次、另有 `liveCode`/`pickOld` 等 lambda）后 >400s 未出 .o；删掉 183 块立刻回到 33s，`-O1` 也只要 43s。修法：把 181–184 四条新断言各自拆成 `selftest()` 外的独立函数（例：`static bool selftestPullQuietText(const std::filesystem::path &work, std::string &detail)` 之类，返回 bool、detail 带失败信息，`selftest()` 里各调一次后 `harness.check(...)`）；块内大 lambda 不得在同一函数里被多处调用（`setupRoot`/`buildFixture` 这类要么改成普通静态函数只编译一份，要么改成调用一次循环复用）。硬指标：本机 g++-13 `-O3 -DNDEBUG -std=c++20` 单编 `tools/sync.cpp` ≤120 秒，且与 origin/main 的 31s 同量级。
 
 ## 不许
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
 - 不改 `tools/sync.cpp`、`VERSION`、`docs/verification/b241.md` 之外的文件；不改其它子命令用法与行为；不改不带 `--quiet` 时 `pull` 的任何输出（文本两行/一行、JSON、`--from-backup`、`--verify`、错误路径）。
 - 不新增外部依赖（只用标准库与现有辅助函数）。
+- 不在 `selftest()` 巨型函数里继续堆大 lambda；不把大 lambda 在同一个函数里重复调用（会触发 GCC 13 `-O3` 优化爆炸，24.04 CI 直接拖死）。
 - 文档、注释、提交信息里不出现代理/IDE 工具名；文档里不写家目录点目录的绝对路径（CI lint 会查）。
 
 ## 交付物
@@ -58,8 +60,28 @@
   - 真 CLI 演示（`mktemp -d` 造含三份表与旧快照目录的数据根，先 `pack`/`bundle` 或 `code` 得到导出文件与码）：`pull <导出文件> --code <码> --backup --keep 2` 原文（两行）；独立同构根 `pull ... --backup --keep 2 --quiet` 原文（仅一行）；`pull ... --json --backup --keep 2` 与加 `--quiet` 各一行原文（逐字节相同）；`pull ... --quiet`（无 `--backup`）一行原文；`pull ... --from-backup latest --backup --quiet` 一行原文；`pull ... --backup --quiet=1` 的退出码与 `wc -c` stdout 零字节；
   - `./scripts/build.sh --deb` 出 `build/huixin-ime_<新版本>_amd64.deb`，`bash scripts/check-deb.sh build/huixin-ime_<新版本>_amd64.deb` 末行 `total=39 pass=39 fail=0`；
   - `bash scripts/check-cli-selftest.sh` 末行 `total=36 pass=36 fail=0`，以及其中 sync 的 `PASS huixin-sync --selftest (total=<基数+4> pass=<基数+4> fail=0)` 与 `PASS huixin-sync --version (huixin-sync <新版本>)` 两行；
-  - `git diff --check` 无输出。
-- `## 4. 结论` 一节逐条核对上面 1–5 与 #1100 验收条目，写清每条对应 §3 哪段输出。
+  - `git diff --check` 无输出；
+  - **GCC 13 编译计时（硬）**：本机取 g++-13（apt download 即可，不需要 root，不要 apt install）后单编 `tools/sync.cpp` 的 `time` 输出，必须 ≤120 秒。取法：
+
+    ```bash
+    mkdir -p /tmp/gcc13/debs && cd /tmp/gcc13/debs
+    apt-get download gcc-13-x86-64-linux-gnu g++-13-x86-64-linux-gnu \
+      cpp-13-x86-64-linux-gnu gcc-13-base libstdc++-13-dev libgcc-13-dev
+    for d in *.deb; do dpkg-deb -x "$d" /tmp/gcc13/root; done
+    ```
+
+    计时命令（在仓库根执行）：
+
+    ```bash
+    time /tmp/gcc13/root/usr/bin/g++-13 -O3 -DNDEBUG -std=c++20 \
+      -isystem /tmp/gcc13/root/usr/include/c++/13 \
+      -isystem /tmp/gcc13/root/usr/include/x86_64-linux-gnu/c++/13 \
+      -I src -isystem "$HOME/.local/opt/huixin-deps/usr/include" \
+      -c tools/sync.cpp -o /tmp/sync-gcc13.o
+    ```
+
+    参照：origin/main 的 `tools/sync.cpp` 是 31s；上一轮 PR 是 >400s。
+- `## 4. 结论` 一节逐条核对上面 1–6 与 #1100 验收条目，写清每条对应 §3 哪段输出。
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
