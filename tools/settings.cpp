@@ -977,7 +977,7 @@ void writeJsonString(std::string_view text, std::ostream &out) {
 
 /// 只读列全表。limit 为负表示不限；构造时 enabled=true 才会读盘。
 int learnList(const std::string &root, long limit, std::ostream &out,
-              std::ostream &err, bool json = false) {
+              std::ostream &err, bool json = false, bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1012,6 +1012,10 @@ int learnList(const std::string &root, long limit, std::ostream &out,
         out << "],\"source\":";
         writeJsonString(learner.loadSource(), out);
         out << ",\"total\":" << rows.size() << "}\n";
+        return kExitOk;
+    }
+    if (quiet) {
+        out << "total=" << rows.size() << '\n';
         return kExitOk;
     }
     for (const auto &row : rows) {
@@ -1825,10 +1829,15 @@ int runLearn(int argc, char **argv) {
     if (command == "list") {
         long limit = -1;
         bool json = false;
+        bool quiet = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             std::string value;
@@ -1856,7 +1865,7 @@ int runLearn(int argc, char **argv) {
             }
             limit = parsed;
         }
-        return learnList(root, limit, std::cout, std::cerr, json);
+        return learnList(root, limit, std::cout, std::cerr, json, quiet);
     }
     if (command == "drop") {
         bool json = false;
@@ -2573,6 +2582,62 @@ int selftest() {
             lines[1] == "jian\t见\t0.0800\t1\t1\tselect" &&
             lines[2] == "source=main" && lines[3] == "total=2";
         harness.check("learn list 按 w 降序", ok, out.str());
+    }
+
+    // 19. learn list --quiet 只打 total
+    {
+        const std::string root = home + "/learn-two";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnList(root, -1, out, err, false, true);
+        std::ostringstream fullOut;
+        std::ostringstream fullErr;
+        const int fullCode = learnList(root, -1, fullOut, fullErr);
+        const auto lines = splitLines(fullOut.str());
+        const bool ok =
+            code == kExitOk && err.str().empty() && out.str() == "total=2\n" &&
+            fullCode == kExitOk && !lines.empty() &&
+            lines.back() + "\n" == out.str() &&
+            out.str().find("source=") == std::string::npos;
+        harness.check("learn list --quiet 只打 total", ok, out.str());
+    }
+
+    // 20. learn list --quiet 空表
+    {
+        const std::string root = home + "/learn-empty";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnList(root, -1, out, err, false, true);
+        harness.check("learn list --quiet 空表",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() == "total=0\n");
+    }
+
+    // 21. learn list --quiet 与 limit/json 组合
+    {
+        const std::string root = home + "/learn-two";
+        std::ostringstream limited;
+        std::ostringstream err;
+        const int limitedCode =
+            learnList(root, 1, limited, err, false, true);
+        std::ostringstream j1;
+        std::ostringstream j2;
+        std::ostringstream jerr;
+        const int j1Code = learnList(root, -1, j1, jerr, true);
+        const int j2Code = learnList(root, -1, j2, jerr, true, true);
+        std::ostringstream plain;
+        std::ostringstream plainErr;
+        const int plainCode = learnList(root, -1, plain, plainErr);
+        const std::string suffix = "source=main\ntotal=2\n";
+        const bool endsWith =
+            plain.str().size() >= suffix.size() &&
+            plain.str().compare(plain.str().size() - suffix.size(),
+                                suffix.size(), suffix) == 0;
+        const bool ok =
+            limitedCode == kExitOk && limited.str() == "total=2\n" &&
+            j1Code == kExitOk && j2Code == kExitOk && j1.str() == j2.str() &&
+            plainCode == kExitOk && endsWith;
+        harness.check("learn list --quiet 组合", ok);
     }
 
     // 19. learn drop 后少一条，再删同一条返回 4
@@ -4481,7 +4546,7 @@ void usage(std::ostream &out) {
            "  phrase export <文件> [--path <文件>] [--json]\n"
            "  phrase import <文件> [--path <文件>] [--json]\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
-           "  learn list [--limit N] [--json]\n"
+           "  learn list [--limit N] [--quiet] [--json]\n"
            "  learn stats [--json]（只读总览）\n"
            "  learn drop <缩写> <词> [--json]（删不到时退出码 4）\n"
            "  learn undo [--json]（回滚最近一条学习，栈空退出码 4）\n"
@@ -4496,6 +4561,7 @@ void usage(std::ostream &out) {
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
            "learn list --json 输出单行 JSON，含 entries、source、total；\n"
+           "learn list --quiet 文本只输出汇总行 total=<n>；\n"
            "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
            "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
            "learn history --json 输出单行 JSON，含 depth、rows；\n"
