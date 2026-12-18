@@ -767,6 +767,147 @@ int selftest() {
                       out + err);
     }
 
+    // 17. --quiet 文本省略 ok 事实行、保留建议与结论
+    {
+        auto isOkFactTextLine = [](const std::string &line) {
+            if (line.rfind("ok", 0) != 0) {
+                return false;
+            }
+            if (line.size() > 2 && line[2] != ' ') {
+                return false;
+            }
+            std::size_t pos = 2;
+            while (pos < line.size() && line[pos] == ' ') {
+                ++pos;
+            }
+            std::size_t end = pos;
+            while (end < line.size() && line[end] != ' ' &&
+                   line[end] != '\t') {
+                ++end;
+            }
+            const std::string name = line.substr(pos, end - pos);
+            return name.rfind("建议/", 0) != 0 && name.rfind("结论/", 0) != 0;
+        };
+        std::string plainOut;
+        std::string plainErr;
+        const int plainCode =
+            runDoctor({"--dir", emptyRoot}, plainOut, plainErr);
+        std::string quietOut;
+        std::string quietErr;
+        const int quietCode =
+            runDoctor({"--dir", emptyRoot, "--quiet"}, quietOut, quietErr);
+        const auto plainLines = splitLines(plainOut);
+        const auto quietLines = splitLines(quietOut);
+        bool plainHasOkFact = false;
+        for (const auto &line : plainLines) {
+            if (isOkFactTextLine(line)) {
+                plainHasOkFact = true;
+            }
+        }
+        bool quietHasOkFact = false;
+        for (const auto &line : quietLines) {
+            if (isOkFactTextLine(line)) {
+                quietHasOkFact = true;
+            }
+        }
+        harness.check("--quiet 文本省略 ok 事实行",
+                      quietCode == 3 && plainCode == quietCode &&
+                          quietErr.empty() && plainErr.empty() &&
+                          contains(quietOut, "结论/总览") &&
+                          contains(quietOut, "建议/") && plainHasOkFact &&
+                          !quietHasOkFact &&
+                          quietLines.size() < plainLines.size(),
+                      quietOut + quietErr);
+    }
+
+    // 18. --quiet 与 --tsv / --json 配合
+    {
+        std::string tsvOut;
+        std::string tsvErr;
+        const int tsvCode =
+            runDoctor({"--dir", emptyRoot, "--tsv"}, tsvOut, tsvErr);
+        std::string quietTsvOut;
+        std::string quietTsvErr;
+        const int quietTsvCode = runDoctor(
+            {"--dir", emptyRoot, "--tsv", "--quiet"}, quietTsvOut,
+            quietTsvErr);
+        const auto tsvLines = splitLines(tsvOut);
+        const auto quietTsvLines = splitLines(quietTsvOut);
+        bool tsvShapeOk = true;
+        for (const auto &line : quietTsvLines) {
+            const auto fields = splitTabs(line);
+            if (fields.size() != 3) {
+                tsvShapeOk = false;
+                break;
+            }
+            if (fields[0] == "ok" && fields[1].rfind("建议/", 0) != 0 &&
+                fields[1].rfind("结论/", 0) != 0) {
+                tsvShapeOk = false;
+                break;
+            }
+        }
+        std::string jsonOut;
+        std::string jsonErr;
+        const int jsonCode =
+            runDoctor({"--dir", emptyRoot, "--json"}, jsonOut, jsonErr);
+        std::string quietJsonOut;
+        std::string quietJsonErr;
+        const int quietJsonCode = runDoctor(
+            {"--dir", emptyRoot, "--json", "--quiet"}, quietJsonOut,
+            quietJsonErr);
+        harness.check("--quiet 与 --tsv/--json 配合",
+                      tsvCode == 3 && quietTsvCode == 3 &&
+                          tsvErr.empty() && quietTsvErr.empty() &&
+                          tsvShapeOk &&
+                          quietTsvLines.size() < tsvLines.size() &&
+                          jsonCode == 3 && quietJsonCode == jsonCode &&
+                          jsonErr.empty() && quietJsonErr.empty() &&
+                          !quietJsonOut.empty() &&
+                          quietJsonOut == jsonOut,
+                      quietTsvOut + quietTsvErr);
+    }
+
+    // 19. --quiet 参数面：重复、顺序、--quiet=1、帮助
+    {
+        std::string baseOut;
+        std::string baseErr;
+        const int baseCode =
+            runDoctor({"--dir", emptyRoot, "--quiet"}, baseOut, baseErr);
+        std::string dupOut;
+        std::string dupErr;
+        const int dupCode = runDoctor(
+            {"--dir", emptyRoot, "--quiet", "--quiet"}, dupOut, dupErr);
+        std::string baseTsvOut;
+        std::string baseTsvErr;
+        const int baseTsvCode = runDoctor(
+            {"--dir", emptyRoot, "--tsv", "--quiet"}, baseTsvOut,
+            baseTsvErr);
+        std::string tsvFirstOut;
+        std::string tsvFirstErr;
+        const int tsvFirstCode = runDoctor(
+            {"--dir", emptyRoot, "--quiet", "--tsv"}, tsvFirstOut,
+            tsvFirstErr);
+        std::string equalOut;
+        std::string equalErr;
+        const int equalCode = runDoctor(
+            {"--quiet=1", "--dir", emptyRoot}, equalOut, equalErr);
+        std::string helpOut;
+        std::string helpErr;
+        const int helpCode = runDoctor({"--help"}, helpOut, helpErr);
+        harness.check("--quiet 参数面",
+                      baseCode == 3 && dupCode == baseCode &&
+                          baseErr.empty() && dupErr.empty() &&
+                          dupOut == baseOut && baseTsvCode == 3 &&
+                          tsvFirstCode == baseTsvCode &&
+                          baseTsvErr.empty() && tsvFirstErr.empty() &&
+                          tsvFirstOut == baseTsvOut && equalCode == 2 &&
+                          equalOut.empty() && !equalErr.empty() &&
+                          helpCode == 0 && helpErr.empty() &&
+                          contains(helpOut, "--quiet") &&
+                          contains(helpOut, "省略 ok 事实行"),
+                      helpOut + equalOut + equalErr);
+    }
+
     std::error_code cleanupEc;
     std::filesystem::remove_all(tempRoot, cleanupEc);
     harness.check("临时根已清理",
