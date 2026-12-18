@@ -34,6 +34,8 @@
 #include <unordered_set>
 #include <vector>
 
+int main(int argc, char **argv);
+
 namespace {
 
 constexpr int kExitOk = 0;
@@ -90,7 +92,8 @@ std::string tooltipOf(const fcitx::RawConfig &desc, const std::string &key) {
 
 void writeJsonString(std::string_view text, std::ostream &out);
 
-int listConfig(const std::string &path, std::ostream &out, bool json = false) {
+int listConfig(const std::string &path, std::ostream &out, bool json = false,
+               bool quiet = false) {
     huixin::HuixinConfig config;
     loadOrDefaults(config, path);
     fcitx::RawConfig desc;
@@ -120,6 +123,11 @@ int listConfig(const std::string &path, std::ostream &out, bool json = false) {
             out << '}';
         }
         out << "]}\n";
+        return kExitOk;
+    }
+
+    if (quiet) {
+        out << "entries=" << keys.size() << '\n';
         return kExitOk;
     }
 
@@ -4801,6 +4809,111 @@ int selftest() {
                           jsonQuietOut.str() + cliJsonQuietOut + badErr);
     }
 
+    // 59. list --quiet：单行汇总、--json 等价与参数面
+    {
+        const std::string dir = home + "/list-quiet";
+        std::filesystem::create_directories(dir);
+        const std::string conf = dir + "/huixin.conf";
+        const auto keys = huixin_cli::configKeys();
+        const bool existedBefore = std::filesystem::exists(conf);
+        const std::string bytesBefore =
+            existedBefore ? readAll(conf) : std::string();
+
+        std::ostringstream quietOut;
+        const int quietCode = listConfig(conf, quietOut, false, true);
+        const std::string wantQuiet =
+            "entries=" + std::to_string(keys.size()) + "\n";
+
+        std::ostringstream textOut;
+        const int textCode = listConfig(conf, textOut);
+        const std::string text = textOut.str();
+        const std::size_t newlines =
+            static_cast<std::size_t>(std::count(text.begin(), text.end(), '\n'));
+
+        const bool existedAfter = std::filesystem::exists(conf);
+        const std::string bytesAfter =
+            existedAfter ? readAll(conf) : std::string();
+        const bool outOk =
+            quietCode == kExitOk && textCode == kExitOk &&
+            quietOut.str() == wantQuiet &&
+            quietOut.str().find('\t') == std::string::npos &&
+            text.rfind("名称\t当前值\t默认值\t说明\n", 0) == 0 &&
+            newlines == keys.size() + 1 && existedAfter == existedBefore &&
+            bytesAfter == bytesBefore;
+        harness.check("list --quiet 单行汇总", outOk,
+                      quietOut.str() + text.substr(0, 80));
+
+        std::ostringstream jsonQuietOut;
+        std::ostringstream jsonOut;
+        const int jsonQuietCode = listConfig(conf, jsonQuietOut, true, true);
+        const int jsonCode = listConfig(conf, jsonOut, true);
+        const bool jsonOk = jsonQuietCode == kExitOk && jsonCode == kExitOk &&
+                            jsonQuietOut.str() == jsonOut.str();
+        harness.check("list --quiet 与 --json 逐字节相同", jsonOk,
+                      jsonQuietOut.str().substr(0, 120));
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code =
+                main(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+
+        std::string cliQuietOut;
+        std::string cliQuietErr;
+        const int cliQuietCode =
+            invoke({"list", "--quiet"}, cliQuietOut, cliQuietErr);
+        std::string cliTwiceOut;
+        std::string cliTwiceErr;
+        const int cliTwiceCode =
+            invoke({"list", "--quiet", "--quiet"}, cliTwiceOut, cliTwiceErr);
+        std::string cliJsonQuietOut;
+        std::string cliJsonQuietErr;
+        const int cliJsonQuietCode = invoke({"list", "--json", "--quiet"},
+                                            cliJsonQuietOut, cliJsonQuietErr);
+        std::string cliJsonOut;
+        std::string cliJsonErr;
+        const int cliJsonCode =
+            invoke({"list", "--json"}, cliJsonOut, cliJsonErr);
+        std::string badOut;
+        std::string badErr;
+        const int badCode = invoke({"list", "--quiet=1"}, badOut, badErr);
+        std::string getBadOut;
+        std::string getBadErr;
+        const int getBadCode =
+            invoke({"get", "PageSize", "--quiet"}, getBadOut, getBadErr);
+
+        const bool argsOk =
+            cliQuietCode == kExitOk && cliQuietErr.empty() &&
+            cliQuietOut == wantQuiet && cliTwiceCode == kExitOk &&
+            cliTwiceErr.empty() && cliTwiceOut == wantQuiet &&
+            cliJsonQuietCode == kExitOk && cliJsonCode == kExitOk &&
+            cliJsonQuietErr.empty() && cliJsonErr.empty() &&
+            cliJsonQuietOut == cliJsonOut &&
+            cliJsonQuietOut == jsonOut.str() &&
+            badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            getBadCode == kExitUsage && getBadOut.empty() &&
+            getBadErr.rfind("未知参数: --quiet\n", 0) == 0;
+        harness.check("list --quiet 参数面", argsOk,
+                      cliQuietOut + cliTwiceOut + badErr + getBadErr);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4810,7 +4923,7 @@ int selftest() {
 void usage(std::ostream &out) {
     out << "用法: huixin-settings <命令>\n"
            "  --version          打版本号\n"
-           "  list [--json]\n"
+           "  list [--quiet] [--json]\n"
            "  get <名称> [--json]\n"
            "  set <名称> <值> [--json]\n"
            "  reload [--json]\n"
@@ -4865,6 +4978,7 @@ void usage(std::ostream &out) {
            "phrase add --json 输出单行 JSON，含 key、text、added；\n"
            "phrase del --json 输出单行 JSON，含 key、text、removed；\n"
            "list --json 输出单行 JSON，含 entries、rows（key、value、default、tip）；\n"
+           "list --quiet 文本只输出一行汇总 entries=<n>；\n"
            "get --json 输出单行 JSON，含 key、value；\n"
            "set --json 输出单行 JSON，含 key、value（写入后回读的规范值）；\n"
            "reload --json 输出单行 JSON，含 command（argv 数组）、reloaded；\n"
@@ -5036,11 +5150,16 @@ int main(int argc, char **argv) {
     }
     if (command == "list" || command == "get" || command == "set") {
         bool json = false;
+        bool quiet = false;
         std::vector<std::string> positional;
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (command == "list" && arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             if (arg.rfind("--", 0) == 0) {
@@ -5063,7 +5182,7 @@ int main(int argc, char **argv) {
             return kExitFail;
         }
         if (command == "list") {
-            return listConfig(path, std::cout, json);
+            return listConfig(path, std::cout, json, quiet);
         }
         if (command == "get") {
             return getConfig(path, positional[0], std::cout, std::cerr, json);
