@@ -70,8 +70,8 @@ void usage(std::ostream &out) {
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--keep 仅与 --backup 同用：还原前打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
            "  verify [<配对码> | --latest | --all] [--json] [--quiet] [--data-dir <根>]\n"
            "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--quiet 仅与 --all 同用：只输出汇总（文本一行 snapshots=… ok=… bad=…，JSON 省略 results 数组）；--json 输出单行 JSON\n"
-           "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
-           "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
+           "  prune [--json] [--keep <N>] [--dry-run] [--quiet] [--data-dir <根>]\n"
+           "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--quiet 只输出汇总（文本一行 kept=… removed=…，JSON 用 removed_count 计数替代 removed 数组）；--json 输出单行 JSON\n"
            "  status [--json] [--strict] [--data-dir <根>]\n"
            "                             只读汇总权重、抑制、用户词库、敲错表条数与快照数，并校验最新快照配对码（latest_ok）；--json 输出单行 JSON；--strict 在 latest_ok 为假时退 3（输出照常不变）\n"
            "  --data-dir <目录>          覆盖默认数据根（缺省平台数据目录）\n"
@@ -3123,7 +3123,8 @@ int dispatchVerify(int argc, char **argv, std::ostream &out,
 
 /// 按快照目录修改时间只留最近 keep 份，其余删掉。
 int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
-             bool dryRun, bool json, std::ostream &out, std::ostream &err) {
+             bool dryRun, bool json, std::ostream &out, std::ostream &err,
+             bool quiet = false) {
     if (keep <= 0) {
         usage(err);
         return kExitUsage;
@@ -3141,6 +3142,11 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
         return kExitFail;
     }
     if (json) {
+        if (quiet) {
+            out << "{\"keep\":" << keep << ",\"kept\":" << kept
+                << ",\"removed_count\":" << removed.size() << "}\n";
+            return kExitOk;
+        }
         out << "{\"keep\":" << keep << ",\"kept\":" << kept
             << ",\"removed\":[";
         for (std::size_t i = 0; i < removed.size(); ++i) {
@@ -3152,11 +3158,84 @@ int runPrune(int keep, const std::string &dataDir, bool hasDataDir,
         out << "]}\n";
         return kExitOk;
     }
-    for (const auto &code : removed) {
-        out << "removed=" << code << '\n';
+    if (!quiet) {
+        for (const auto &code : removed) {
+            out << "removed=" << code << '\n';
+        }
     }
     out << "kept=" << kept << " removed=" << removed.size() << '\n';
     return kExitOk;
+}
+
+/// 解析 prune 子命令参数并分派。
+int dispatchPrune(int argc, char **argv, std::ostream &out,
+                  std::ostream &err) {
+    int keep = 3;
+    bool haveDataDir = false;
+    bool dryRun = false;
+    bool json = false;
+    bool quiet = false;
+    std::string dataDir;
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        bool isKeep = false;
+        std::string keepRaw;
+        if (arg == "--dry-run") {
+            dryRun = true;
+        } else if (arg == "--json") {
+            json = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
+        } else if (arg == "--keep") {
+            if (i + 1 >= argc) {
+                usage(err);
+                return kExitUsage;
+            }
+            keepRaw = argv[++i];
+            isKeep = true;
+        } else if (arg.rfind("--keep=", 0) == 0) {
+            keepRaw = arg.substr(7);
+            isKeep = true;
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= argc) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = argv[++i];
+            haveDataDir = true;
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            haveDataDir = true;
+        } else {
+            usage(err);
+            return kExitUsage;
+        }
+        if (isKeep) {
+            if (keepRaw.empty()) {
+                usage(err);
+                return kExitUsage;
+            }
+            long long value = 0;
+            bool digitsOk = true;
+            for (char c : keepRaw) {
+                if (c < '0' || c > '9') {
+                    digitsOk = false;
+                    break;
+                }
+                value = value * 10 + (c - '0');
+                if (value > 2147483647LL) {
+                    digitsOk = false;
+                    break;
+                }
+            }
+            if (!digitsOk || value < 1) {
+                usage(err);
+                return kExitUsage;
+            }
+            keep = static_cast<int>(value);
+        }
+    }
+    return runPrune(keep, dataDir, haveDataDir, dryRun, json, out, err, quiet);
 }
 
 /// 只读汇总权重、抑制、用户词库、敲错表条数与快照；校验最新快照配对码。不建目录、不写盘。
@@ -11590,6 +11669,229 @@ int selftest() {
                 (emptyOk ? "true" : "false"));
     }
 
+    // 161. prune quiet 文本 dry-run 只输出汇总
+    {
+        const std::string root = work + "/prune-quiet-text-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 4; ++i) {
+            const std::string dir = backupsDir + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runPrune(2, root, true, true, false, out, err, true);
+        std::error_code checkEc;
+        const bool allPresent =
+            std::filesystem::is_directory(backupsDir + "/111111", checkEc) &&
+            std::filesystem::is_directory(backupsDir + "/222222", checkEc) &&
+            std::filesystem::is_directory(backupsDir + "/333333", checkEc) &&
+            std::filesystem::is_directory(backupsDir + "/444444", checkEc);
+        harness.check(
+            "prune quiet 文本 dry-run 只输出汇总",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                out.str() == "kept=2 removed=2\n" &&
+                out.str().find("removed=111111") == std::string::npos &&
+                out.str().find("removed=222222") == std::string::npos &&
+                allPresent,
+            "rc=" + std::to_string(rc) + " out=" + out.str() + " err=" +
+                err.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " allPresent=" +
+                (allPresent ? "true" : "false"));
+    }
+
+    // 162. prune quiet JSON 与不 quiet 对照
+    {
+        const std::string root = work + "/prune-quiet-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 4; ++i) {
+            const std::string dir = backupsDir + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietRc =
+            runPrune(2, root, true, true, true, quietOut, quietErr, true);
+        std::ostringstream loudOut;
+        std::ostringstream loudErr;
+        const int loudRc =
+            runPrune(2, root, true, true, true, loudOut, loudErr);
+        const bool quietOk = quietRc == kExitOk && quietErr.str().empty() &&
+            quietOut.str() ==
+                "{\"keep\":2,\"kept\":2,\"removed_count\":2}\n" &&
+            quietOut.str().find("\"removed\":") == std::string::npos;
+        const bool loudOk = loudRc == kExitOk && loudErr.str().empty() &&
+            loudOut.str() ==
+                "{\"keep\":2,\"kept\":2,\"removed\":[\"111111\",\"222222\"]}\n";
+        harness.check(
+            "prune quiet JSON 只输出计数且不 quiet 不变",
+            fixtureOk && quietOk && loudOk,
+            "fixtureOk=" + std::string(fixtureOk ? "true" : "false") +
+                " quietRc=" + std::to_string(quietRc) + " quietOut=" +
+                quietOut.str() + " quietErr=" + quietErr.str() +
+                " loudRc=" + std::to_string(loudRc) + " loudOut=" +
+                loudOut.str() + " loudErr=" + loudErr.str());
+    }
+
+    // 163. prune quiet 真实删除与空根
+    {
+        const std::string root = work + "/prune-quiet-delete-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 4; ++i) {
+            const std::string dir = backupsDir + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runPrune(2, root, true, false, false, out, err, true);
+        std::error_code checkEc;
+        const bool remainOk =
+            !std::filesystem::exists(backupsDir + "/111111", checkEc) &&
+            !std::filesystem::exists(backupsDir + "/222222", checkEc) &&
+            std::filesystem::is_directory(backupsDir + "/333333", checkEc) &&
+            std::filesystem::is_directory(backupsDir + "/444444", checkEc);
+        const std::string emptyRoot = work + "/prune-quiet-empty-root";
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = runPrune(3, emptyRoot, true, false, true, emptyOut,
+                                     emptyErr, true);
+        std::error_code emptyEc;
+        const bool backupsExists = std::filesystem::exists(
+            emptyRoot + "/learning/backups", emptyEc);
+        const bool deleteOk = fixtureOk && rc == kExitOk && err.str().empty() &&
+            out.str() == "kept=2 removed=2\n" && remainOk;
+        const bool emptyOk = emptyRc == kExitOk && emptyErr.str().empty() &&
+            emptyOut.str() == "{\"keep\":3,\"kept\":0,\"removed_count\":0}\n" &&
+            !backupsExists;
+        harness.check(
+            "prune quiet 真实删除与空根汇总",
+            deleteOk && emptyOk,
+            "fixtureOk=" + std::string(fixtureOk ? "true" : "false") +
+                " rc=" + std::to_string(rc) + " out=" + out.str() +
+                " err=" + err.str() + " remainOk=" +
+                (remainOk ? "true" : "false") + " emptyRc=" +
+                std::to_string(emptyRc) + " emptyOut=" + emptyOut.str() +
+                " emptyErr=" + emptyErr.str() + " backupsExists=" +
+                (backupsExists ? "true" : "false"));
+    }
+
+    // 164. prune --quiet 参数面
+    {
+        const std::string root = work + "/prune-quiet-args-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const char *codes[] = {"111111", "222222", "333333", "444444"};
+        bool fixtureOk = true;
+        const auto base = std::filesystem::file_time_type(
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(100000)));
+        for (int i = 0; i < 4; ++i) {
+            const std::string dir = backupsDir + "/" + codes[i];
+            fixtureOk = fixtureOk &&
+                        writeAll(dir + "/weights.tsv",
+                                 std::string("# ") + codes[i] + "\n");
+            std::error_code timeEc;
+            std::filesystem::last_write_time(
+                dir, base + std::chrono::hours(i), timeEc);
+            if (timeEc) {
+                fixtureOk = false;
+            }
+        }
+        auto callPrune = [](const std::vector<std::string> &args,
+                            std::ostream &out, std::ostream &err) {
+            std::vector<std::string> full = {"huixin-sync", "prune"};
+            full.insert(full.end(), args.begin(), args.end());
+            std::vector<char *> argv;
+            argv.reserve(full.size());
+            for (auto &item : full) {
+                argv.push_back(item.data());
+            }
+            return dispatchPrune(static_cast<int>(argv.size()), argv.data(),
+                                 out, err);
+        };
+        std::ostringstream eqOut;
+        std::ostringstream eqErr;
+        const int eqRc = callPrune({"--quiet=1"}, eqOut, eqErr);
+        std::ostringstream zeroOut;
+        std::ostringstream zeroErr;
+        const int zeroRc =
+            callPrune({"--quiet", "--keep", "0"}, zeroOut, zeroErr);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc = callPrune(
+            {"--quiet", "--quiet", "--dry-run", "--json", "--keep", "4",
+             "--data-dir=" + root},
+            okOut, okErr);
+        const std::string emptyRoot = work + "/prune-quiet-args-empty-root";
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = callPrune(
+            {"--quiet", "--data-dir=" + emptyRoot}, emptyOut, emptyErr);
+        const bool usageOk = eqRc == kExitUsage && eqOut.str().empty() &&
+            zeroRc == kExitUsage && zeroOut.str().empty() &&
+            !eqErr.str().empty() && !zeroErr.str().empty();
+        const bool okOk = okRc == kExitOk && okErr.str().empty() &&
+            okOut.str() == "{\"keep\":4,\"kept\":4,\"removed_count\":0}\n";
+        const bool emptyOk = emptyRc == kExitOk && emptyErr.str().empty() &&
+            emptyOut.str() == "kept=0 removed=0\n";
+        harness.check(
+            "prune --quiet 参数面：未知参数退 2 且组合与空根不变",
+            fixtureOk && usageOk && okOk && emptyOk,
+            "fixtureOk=" + std::string(fixtureOk ? "true" : "false") +
+                " eqRc=" + std::to_string(eqRc) + " eqOut=" + eqOut.str() +
+                " zeroRc=" + std::to_string(zeroRc) + " zeroOut=" +
+                zeroOut.str() + " okRc=" + std::to_string(okRc) +
+                " okOut=" + okOut.str() + " okErr=" + okErr.str() +
+                " emptyRc=" + std::to_string(emptyRc) + " emptyOut=" +
+                emptyOut.str() + " emptyErr=" + emptyErr.str() + " usageOk=" +
+                (usageOk ? "true" : "false") + " okOk=" +
+                (okOk ? "true" : "false") + " emptyOk=" +
+                (emptyOk ? "true" : "false"));
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -11868,70 +12170,7 @@ int main(int argc, char **argv) {
         return dispatchVerify(argc, argv, std::cout, std::cerr);
     }
     if (command == "prune") {
-        int keep = 3;
-        bool haveDataDir = false;
-        bool dryRun = false;
-        bool json = false;
-        std::string dataDir;
-        for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            bool isKeep = false;
-            std::string keepRaw;
-            if (arg == "--dry-run") {
-                dryRun = true;
-            } else if (arg == "--json") {
-                json = true;
-            } else if (arg == "--keep") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                keepRaw = argv[++i];
-                isKeep = true;
-            } else if (arg.rfind("--keep=", 0) == 0) {
-                keepRaw = arg.substr(7);
-                isKeep = true;
-            } else if (arg == "--data-dir") {
-                if (i + 1 >= argc) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                dataDir = argv[++i];
-                haveDataDir = true;
-            } else if (arg.rfind("--data-dir=", 0) == 0) {
-                dataDir = arg.substr(11);
-                haveDataDir = true;
-            } else {
-                usage(std::cerr);
-                return kExitUsage;
-            }
-            if (isKeep) {
-                if (keepRaw.empty()) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                long long value = 0;
-                bool digitsOk = true;
-                for (char c : keepRaw) {
-                    if (c < '0' || c > '9') {
-                        digitsOk = false;
-                        break;
-                    }
-                    value = value * 10 + (c - '0');
-                    if (value > 2147483647LL) {
-                        digitsOk = false;
-                        break;
-                    }
-                }
-                if (!digitsOk || value < 1) {
-                    usage(std::cerr);
-                    return kExitUsage;
-                }
-                keep = static_cast<int>(value);
-            }
-        }
-        return runPrune(keep, dataDir, haveDataDir, dryRun, json, std::cout,
-                        std::cerr);
+        return dispatchPrune(argc, argv, std::cout, std::cerr);
     }
     if (command == "status") {
         bool haveDataDir = false;
