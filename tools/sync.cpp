@@ -60,8 +60,8 @@ void usage(std::ostream &out) {
            "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--keep 仅与 --backup 同用：打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
            "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--keep <N>] [--verify]\n"
            "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--keep 仅与 --backup 同用：打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
-           "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list] [--verify]\n"
-           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）\n"
+           "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list] [--quiet] [--verify]\n"
+           "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）；--quiet 配合 --list：文本只保留计数行、JSON 省略 items 数组\n"
            "  backup [--json] [--dry-run] [--keep <N>] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--keep 打完快照后只留最近 N 份（含新快照）；--json 输出单行 JSON\n"
            "  backups [--detail] [--json] [--quiet] [--data-dir <根>]\n"
@@ -2074,7 +2074,7 @@ std::string weightJsonItem(const char *op, const DiffWeightRow &row,
 int runDiffContent(const std::string &root, bool bundle,
                    const BundleSections &sections,
                    const std::string &weightsBody, bool list, bool json,
-                   std::ostream &out, std::ostream &err) {
+                   std::ostream &out, std::ostream &err, bool quiet = false) {
     LocalWeightTable entries;
     LocalWeightTable suppressions;
     loadLocalWeightTables(root, entries, suppressions);
@@ -2160,7 +2160,7 @@ int runDiffContent(const std::string &root, bool bundle,
             << ",\"weights_bad\":" << weightsBad
             << ",\"userdict_added\":" << userdictAdded
             << ",\"typos_added\":" << typosAdded;
-        if (list) {
+        if (list && !quiet) {
             out << ",\"items\":[";
             bool first = true;
             for (const auto &item : jsonItems) {
@@ -2195,7 +2195,7 @@ int runDiffContent(const std::string &root, bool bundle,
             << " weights_same=" << weightsSame << " weights_bad=" << weightsBad
             << " userdict_added=" << userdictAdded
             << " typos_added=" << typosAdded << '\n';
-        if (list) {
+        if (list && !quiet) {
             for (const auto &line : weightLines) {
                 out << line << '\n';
             }
@@ -2212,7 +2212,7 @@ int runDiffContent(const std::string &root, bool bundle,
 
 int runDiff(const std::string &file, const std::string &code,
             const std::string &dataDir, bool hasDataDir, bool list, bool json,
-            std::ostream &out, std::ostream &err) {
+            std::ostream &out, std::ostream &err, bool quiet = false) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -2250,14 +2250,14 @@ int runDiff(const std::string &file, const std::string &code,
         weightsBody = body;
     }
     return runDiffContent(root, bundle, sections, weightsBody, list, json, out,
-                          err);
+                          err, quiet);
 }
 
 /// 从快照直接对照当前数据根预览差异，不写盘、不校验快照码。
 int runDiffFromBackup(const std::string &backupCode,
                       const std::string &dataDir, bool hasDataDir, bool list,
                       bool json, bool verify, std::ostream &out,
-                      std::ostream &err) {
+                      std::ostream &err, bool quiet = false) {
     if (backupCode != "latest" && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -2331,7 +2331,7 @@ int runDiffFromBackup(const std::string &backupCode,
     sections.userdict = filterSectionLines(userdictRaw, userdictCount);
     sections.typos = filterSectionLines(typosRaw, typosCount);
     return runDiffContent(root, true, sections, sections.weights, list, json,
-                          out, err);
+                          out, err, quiet);
 }
 
 /// diff 命令行分派：文件模式或 --from-backup 快照模式。
@@ -2345,6 +2345,7 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
     std::string dataDir;
     bool list = false;
     bool json = false;
+    bool quiet = false;
     bool verify = false;
     bool haveFromBackup = false;
     std::string fromBackup;
@@ -2384,6 +2385,8 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
             list = true;
         } else if (arg == "--json") {
             json = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
         } else if (arg == "--verify") {
             verify = true;
         } else if (arg.empty() || arg[0] == '-') {
@@ -2407,7 +2410,7 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
             return kExitUsage;
         }
         return runDiffFromBackup(fromBackup, dataDir, haveDataDir, list, json,
-                                 verify, out, err);
+                                 verify, out, err, quiet);
     }
     if (verify) {
         usage(err);
@@ -2417,7 +2420,8 @@ int runDiffCommand(const std::vector<std::string> &args, std::ostream &out,
         usage(err);
         return kExitUsage;
     }
-    return runDiff(file, code, dataDir, haveDataDir, list, json, out, err);
+    return runDiff(file, code, dataDir, haveDataDir, list, json, out, err,
+                   quiet);
 }
 
 std::string readAll(const std::string &path);
@@ -12355,6 +12359,290 @@ int selftest() {
                     std::to_string(missingRc) + " strictRc=" +
                     std::to_string(strictRc) + " strictOut=" +
                     strictOut.str());
+        }
+    }
+
+    // 173–176. diff --quiet 配合 --list 只输出汇总
+    {
+        const std::string dqDir = work + "/diff-quiet-fixture";
+        const std::string dqRoot = dqDir + "/root";
+        const std::string dqBundle = dqDir + "/bundle.txt";
+        const std::string dqBackupRoot = dqDir + "/backup-root";
+        const std::string dqEmptyRoot = dqDir + "/empty-root";
+        const std::string dqEmptyBundle = dqDir + "/empty-bundle.txt";
+
+        const std::string dqRowAdd =
+            "add\t加\t0.3000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string dqRowChanged =
+            "changed\t变\t0.5000\t3\t2\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string dqRowSame =
+            "same\t同\t0.4000\t2\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string dqLocalChanged =
+            "changed\t变\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string dqUserExisting = "已有\t词";
+        const std::string dqTypoExisting = "ycuo\t错";
+        const std::string dqUserNew = "新词\"引号\txin\\y\x01";
+        const std::string dqTypoNew = "huixn\t会心";
+
+        const std::string dqWeightsSegment =
+            dqRowAdd + dqRowChanged + dqRowSame;
+        const std::string dqUserdictSegment =
+            dqUserExisting + "\n" + dqUserNew + "\n";
+        const std::string dqTyposSegment =
+            dqTypoExisting + "\n" + dqTypoNew + "\n";
+        const std::string dqBundleRaw =
+            std::string(kBundleHeader) + "\n" + kWeightsSection + "\n" +
+            dqWeightsSegment + kUserdictSection + "\n" +
+            dqUserdictSegment + kTyposSection + "\n" + dqTyposSegment;
+        const std::string dqCode = digestOf(dqBundleRaw).code;
+        const std::string dqEmptyRaw =
+            std::string(kBundleHeader) + "\n" + kWeightsSection + "\n" +
+            kUserdictSection + "\n" + kTyposSection + "\n";
+        const std::string dqEmptyCode = digestOf(dqEmptyRaw).code;
+        const std::string dqLocalWeights =
+            std::string(kWeightsHeader) + "\n" + dqLocalChanged + dqRowSame;
+        const std::string dqSnapWeightsRaw =
+            std::string(kWeightsHeader) + "\n" + dqWeightsSegment;
+        const std::string dqSnapCode =
+            digestOf(dqSnapWeightsRaw + dqUserdictSegment +
+                     dqTyposSegment).code;
+        const std::string dqSnapDir = dqBackupRoot + "/learning/backups/" +
+                                      dqSnapCode;
+        const bool dqFixtureOk =
+            writeAll(dqBundle, dqBundleRaw) &&
+            writeAll(dqRoot + "/learning/weights.tsv", dqLocalWeights) &&
+            writeAll(dqRoot + "/userdict.txt", dqUserExisting + "\n") &&
+            writeAll(dqRoot + "/learning/typos.tsv",
+                     dqTypoExisting + "\n") &&
+            writeAll(dqEmptyBundle, dqEmptyRaw) &&
+            writeAll(dqEmptyRoot + "/learning/weights.tsv",
+                     std::string(kWeightsHeader) + "\n") &&
+            writeAll(dqEmptyRoot + "/userdict.txt", "# 注释\n") &&
+            writeAll(dqEmptyRoot + "/learning/typos.tsv", "") &&
+            writeAll(dqBackupRoot + "/learning/weights.tsv",
+                     dqLocalWeights) &&
+            writeAll(dqBackupRoot + "/userdict.txt",
+                     dqUserExisting + "\n") &&
+            writeAll(dqBackupRoot + "/learning/typos.tsv",
+                     dqTypoExisting + "\n") &&
+            writeAll(dqSnapDir + "/weights.tsv", dqSnapWeightsRaw) &&
+            writeAll(dqSnapDir + "/userdict.txt", dqUserdictSegment) &&
+            writeAll(dqSnapDir + "/typos.tsv", dqTyposSegment);
+
+        const std::string dqCountLine =
+            "weights_added=1 weights_changed=1 weights_same=1 "
+            "weights_bad=0 userdict_added=1 typos_added=1\n";
+        const std::string dqSix =
+            "{\"weights_added\":1,\"weights_changed\":1,\"weights_same\":1,"
+            "\"weights_bad\":0,\"userdict_added\":1,\"typos_added\":1}\n";
+        const std::string dqEmptySix =
+            "{\"weights_added\":0,\"weights_changed\":0,\"weights_same\":0,"
+            "\"weights_bad\":0,\"userdict_added\":0,\"typos_added\":0}\n";
+
+        std::ostringstream fullTextOut;
+        std::ostringstream fullTextErr;
+        const int fullTextRc = runDiffCommand(
+            {dqBundle, "--code", dqCode, "--list", "--data-dir", dqRoot},
+            fullTextOut, fullTextErr);
+        std::ostringstream fullJsonOut;
+        std::ostringstream fullJsonErr;
+        const int fullJsonRc = runDiffCommand(
+            {dqBundle, "--code", dqCode, "--list", "--json", "--data-dir",
+             dqRoot},
+            fullJsonOut, fullJsonErr);
+
+        // 173. 文件模式 --list --quiet 文本只留首行计数
+        {
+            std::ostringstream quietOut;
+            std::ostringstream quietErr;
+            const int quietRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--list", "--quiet", "--data-dir",
+                 dqRoot},
+                quietOut, quietErr);
+            const std::string text = fullTextOut.str();
+            const bool firstLineOk =
+                text.compare(0, dqCountLine.size(), dqCountLine) == 0;
+            const bool oneLineOk =
+                quietOut.str() == dqCountLine &&
+                quietOut.str().find('\n') == quietOut.str().size() - 1;
+            harness.check(
+                "diff --list --quiet 文本只保留首行计数",
+                dqFixtureOk && fullTextRc == kExitOk &&
+                    fullTextErr.str().empty() && firstLineOk &&
+                    quietRc == kExitOk && quietErr.str().empty() &&
+                    oneLineOk && text.size() > dqCountLine.size(),
+                "quietRc=" + std::to_string(quietRc) + " quiet=" +
+                    quietOut.str() + " quietErr=" + quietErr.str() +
+                    " fullRc=" + std::to_string(fullTextRc) + " full=" +
+                    text);
+        }
+
+        // 174. --list --json --quiet 省略 items 数组
+        {
+            std::ostringstream quietOut;
+            std::ostringstream quietErr;
+            const int quietRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--list", "--json", "--quiet",
+                 "--data-dir", dqRoot},
+                quietOut, quietErr);
+            const std::string listJson = fullJsonOut.str();
+            const auto itemsPos = listJson.find(",\"items\":");
+            const std::string stripped =
+                itemsPos == std::string::npos
+                    ? ""
+                    : listJson.substr(0, itemsPos) + "}\n";
+            std::ostringstream emptyOut;
+            std::ostringstream emptyErr;
+            const int emptyRc = runDiffCommand(
+                {dqEmptyBundle, "--code", dqEmptyCode, "--list", "--json",
+                 "--quiet", "--data-dir", dqEmptyRoot},
+                emptyOut, emptyErr);
+            std::ostringstream emptyFullOut;
+            std::ostringstream emptyFullErr;
+            const int emptyFullRc = runDiffCommand(
+                {dqEmptyBundle, "--code", dqEmptyCode, "--list", "--json",
+                 "--data-dir", dqEmptyRoot},
+                emptyFullOut, emptyFullErr);
+            const bool emptyOldKeepsItems =
+                emptyFullRc == kExitOk && emptyFullErr.str().empty() &&
+                emptyFullOut.str().find("\"items\":[]") !=
+                    std::string::npos;
+            harness.check(
+                "diff --list --json --quiet 省略 items 数组",
+                dqFixtureOk && fullJsonRc == kExitOk &&
+                    fullJsonErr.str().empty() && itemsPos != std::string::npos &&
+                    quietRc == kExitOk && quietErr.str().empty() &&
+                    quietOut.str() == dqSix &&
+                    quietOut.str() == stripped &&
+                    quietOut.str().find("\"items\"") == std::string::npos &&
+                    emptyRc == kExitOk && emptyErr.str().empty() &&
+                    emptyOut.str() == dqEmptySix && emptyOldKeepsItems,
+                "quietRc=" + std::to_string(quietRc) + " quiet=" +
+                    quietOut.str() + " quietErr=" + quietErr.str() +
+                    " stripped=" + stripped + " fullJson=" + listJson +
+                    " emptyRc=" + std::to_string(emptyRc) + " empty=" +
+                    emptyOut.str() + " emptyFull=" + emptyFullOut.str());
+        }
+
+        // 175. --from-backup latest --list --quiet 与文件模式一致且只读
+        {
+            const auto before = snapshotRoot(dqBackupRoot);
+            std::ostringstream latestOut;
+            std::ostringstream latestErr;
+            const int latestRc = runDiffCommand(
+                {"--from-backup", "latest", "--list", "--quiet", "--json",
+                 "--data-dir", dqBackupRoot},
+                latestOut, latestErr);
+            std::ostringstream fileOut;
+            std::ostringstream fileErr;
+            const int fileRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--list", "--quiet", "--json",
+                 "--data-dir", dqBackupRoot},
+                fileOut, fileErr);
+            std::ostringstream codeOut;
+            std::ostringstream codeErr;
+            const int codeRc = runDiffCommand(
+                {"--from-backup", dqSnapCode, "--list", "--quiet",
+                 "--data-dir", dqBackupRoot},
+                codeOut, codeErr);
+            std::ostringstream fileTextOut;
+            std::ostringstream fileTextErr;
+            const int fileTextRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--list", "--quiet", "--data-dir",
+                 dqBackupRoot},
+                fileTextOut, fileTextErr);
+            const auto after = snapshotRoot(dqBackupRoot);
+            harness.check(
+                "diff --from-backup --list --quiet 与文件模式一致且只读",
+                dqFixtureOk && latestRc == kExitOk &&
+                    latestErr.str().empty() && fileRc == kExitOk &&
+                    fileErr.str().empty() &&
+                    latestOut.str() == fileOut.str() &&
+                    latestOut.str() == dqSix && codeRc == kExitOk &&
+                    codeErr.str().empty() && codeOut.str() == dqCountLine &&
+                    fileTextRc == kExitOk && fileTextErr.str().empty() &&
+                    codeOut.str() == fileTextOut.str() && before == after,
+                "latestRc=" + std::to_string(latestRc) + " latest=" +
+                    latestOut.str() + " file=" + fileOut.str() +
+                    " codeRc=" + std::to_string(codeRc) + " codeOut=" +
+                    codeOut.str() + " fileText=" + fileTextOut.str());
+        }
+
+        // 176. --quiet 参数面与旧口径
+        {
+            std::ostringstream badOut;
+            std::ostringstream badErr;
+            const int badRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--quiet=1"}, badOut, badErr);
+            std::ostringstream repeatOut;
+            std::ostringstream repeatErr;
+            const int repeatRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--quiet", "--list", "--json",
+                 "--quiet", "--data-dir", dqRoot},
+                repeatOut, repeatErr);
+            std::ostringstream textOut;
+            std::ostringstream textErr;
+            const int textRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--quiet", "--data-dir", dqRoot},
+                textOut, textErr);
+            std::ostringstream plainTextOut;
+            std::ostringstream plainTextErr;
+            const int plainTextRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--data-dir", dqRoot},
+                plainTextOut, plainTextErr);
+            std::ostringstream jsonOut;
+            std::ostringstream jsonErr;
+            const int jsonRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--json", "--quiet",
+                 "--data-dir", dqRoot},
+                jsonOut, jsonErr);
+            std::ostringstream plainJsonOut;
+            std::ostringstream plainJsonErr;
+            const int plainJsonRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--json", "--data-dir", dqRoot},
+                plainJsonOut, plainJsonErr);
+            std::ostringstream wrongOut;
+            std::ostringstream wrongErr;
+            const int wrongRc = runDiffCommand(
+                {dqBundle, "--code", "999999", "--list", "--quiet",
+                 "--data-dir", dqRoot},
+                wrongOut, wrongErr);
+            std::ostringstream verifyOut;
+            std::ostringstream verifyErr;
+            const int verifyRc = runDiffCommand(
+                {dqBundle, "--code", dqCode, "--list", "--quiet", "--verify",
+                 "--data-dir", dqRoot},
+                verifyOut, verifyErr);
+            harness.check(
+                "diff --quiet 参数面与旧口径",
+                dqFixtureOk && dqCode != "999999" && badRc == kExitUsage &&
+                    badOut.str().empty() && !badErr.str().empty() &&
+                    repeatRc == kExitOk && repeatErr.str().empty() &&
+                    repeatOut.str() == dqSix && textRc == kExitOk &&
+                    textErr.str().empty() && plainTextRc == kExitOk &&
+                    plainTextErr.str().empty() &&
+                    textOut.str() == plainTextOut.str() &&
+                    textOut.str() == dqCountLine && jsonRc == kExitOk &&
+                    jsonErr.str().empty() && plainJsonRc == kExitOk &&
+                    plainJsonErr.str().empty() &&
+                    jsonOut.str() == plainJsonOut.str() &&
+                    jsonOut.str() == dqSix && wrongRc == kExitMismatch &&
+                    wrongOut.str().empty() &&
+                    wrongErr.str() == "配对码不匹配\n" &&
+                    verifyRc == kExitUsage && verifyOut.str().empty(),
+                "badRc=" + std::to_string(badRc) + " badOut=" +
+                    badOut.str() + " badErr=" + badErr.str() +
+                    " repeatRc=" + std::to_string(repeatRc) + " repeat=" +
+                    repeatOut.str() + " text=" + textOut.str() +
+                    " plainText=" + plainTextOut.str() + " json=" +
+                    jsonOut.str() + " plainJson=" + plainJsonOut.str() +
+                    " wrongRc=" + std::to_string(wrongRc) + " wrongOut=" +
+                    wrongOut.str() + " wrongErr=" + wrongErr.str() +
+                    " verifyRc=" + std::to_string(verifyRc));
         }
     }
 
