@@ -1663,7 +1663,7 @@ int learnPrune(const std::string &root, double floor, bool confirmed,
 /// 只读总览：一共学了多条、散在多少串、前 5 个串是谁。
 /// 只调 listEntries / listSuppressions，不写盘。
 int learnStats(const std::string &root, std::ostream &out,
-               std::ostream &err, bool json = false) {
+               std::ostream &err, bool json = false, bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1731,6 +1731,14 @@ int learnStats(const std::string &root, std::ostream &out,
                 << '}';
         }
         out << "]}\n";
+        return kExitOk;
+    }
+    if (quiet) {
+        out << "entries=" << positives.size()
+            << " max=" << config.maxEntries
+            << " suppress=" << suppressions.size()
+            << " bad=" << learner.badLineCount()
+            << " patterns=" << ranked.size() << '\n';
         return kExitOk;
     }
     out << "path=" << path << '\n'
@@ -1814,17 +1822,21 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "stats") {
         bool json = false;
+        bool quiet = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+                continue;
+            } else if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             std::cerr << "未知参数: " << arg << '\n';
             usage(std::cerr);
             return kExitUsage;
         }
-        return learnStats(root, std::cout, std::cerr, json);
+        return learnStats(root, std::cout, std::cerr, json, quiet);
     }
     if (command == "list") {
         long limit = -1;
@@ -4526,6 +4538,130 @@ int selftest() {
                           importedOut);
     }
 
+    // 57. learn stats --quiet 单行汇总、空表与参数面
+    {
+        const std::string root = home + "/learn-stats";
+        const std::string emptyRoot = home + "/learn-stats-empty";
+        std::error_code mkEc;
+        std::filesystem::create_directories(emptyRoot, mkEc);
+        const std::string wantQuiet =
+            "entries=6 max=2000 suppress=1 bad=0 patterns=3\n";
+        const std::string wantEmpty =
+            "entries=0 max=2000 suppress=0 bad=0 patterns=0\n";
+
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = learnStats(root, out, err, false, true);
+        const bool oneLine = splitLines(out.str()).size() == 1;
+        const bool quietOk =
+            code == kExitOk && err.str().empty() && out.str() == wantQuiet &&
+            oneLine && out.str().find("path=") == std::string::npos &&
+            out.str().find("top\t") == std::string::npos;
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainCode = learnStats(root, plainOut, plainErr);
+        const auto plainLines = splitLines(plainOut.str());
+        const bool plainOk =
+            plainCode == kExitOk && plainErr.str().empty() &&
+            plainLines.size() == 6 &&
+            plainLines[1] == "entries=6\tmax=2000\tsuppress=1\tbad=0" &&
+            plainLines[2] == "patterns=3" && quietOk;
+        harness.check("learn stats --quiet 单行汇总", plainOk, out.str());
+
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyCode =
+            learnStats(emptyRoot, emptyOut, emptyErr, false, true);
+        harness.check("learn stats --quiet 空表",
+                      emptyCode == kExitOk && emptyErr.str().empty() &&
+                          emptyOut.str() == wantEmpty,
+                      emptyOut.str());
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &outText, std::string &errText) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int exitCode =
+                runLearn(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            outText = outBuffer.str();
+            errText = errBuffer.str();
+            return exitCode;
+        };
+
+        std::string afterDir;
+        std::string afterDirErr;
+        const int afterDirCode = invoke(
+            {"stats", "--data-dir", root, "--quiet"}, afterDir, afterDirErr);
+        std::string beforeDir;
+        std::string beforeDirErr;
+        const int beforeDirCode = invoke(
+            {"stats", "--quiet", "--data-dir", root}, beforeDir,
+            beforeDirErr);
+        std::string twice;
+        std::string twiceErr;
+        const int twiceCode = invoke(
+            {"stats", "--data-dir", root, "--quiet", "--quiet"}, twice,
+            twiceErr);
+        std::string cliJsonQuiet;
+        std::string cliJsonQuietErr;
+        const int cliJsonQuietCode =
+            invoke({"stats", "--data-dir", root, "--json", "--quiet"},
+                   cliJsonQuiet, cliJsonQuietErr);
+        std::string cliJson;
+        std::string cliJsonErr;
+        const int cliJsonCode =
+            invoke({"stats", "--data-dir", root, "--json"}, cliJson,
+                   cliJsonErr);
+        std::ostringstream jsonQuietOut;
+        std::ostringstream jsonQuietErr;
+        std::ostringstream jsonPlainOut;
+        std::ostringstream jsonPlainErr;
+        const int jsonQuietCode =
+            learnStats(root, jsonQuietOut, jsonQuietErr, true, true);
+        const int jsonPlainCode =
+            learnStats(root, jsonPlainOut, jsonPlainErr, true, false);
+        const bool jsonOk =
+            jsonQuietCode == kExitOk && jsonPlainCode == kExitOk &&
+            jsonQuietErr.str().empty() && jsonPlainErr.str().empty() &&
+            jsonQuietOut.str() == jsonPlainOut.str() &&
+            jsonQuietOut.str().find("\"entries\":6") != std::string::npos &&
+            cliJsonQuietCode == kExitOk && cliJsonCode == kExitOk &&
+            cliJsonQuietErr.empty() && cliJsonErr.empty() &&
+            cliJsonQuiet == cliJson && cliJsonQuiet == jsonPlainOut.str();
+        std::string badOut;
+        std::string badErr;
+        const int badCode = invoke(
+            {"stats", "--data-dir", root, "--quiet=1"}, badOut, badErr);
+        std::string emptyCliOut;
+        std::string emptyCliErr;
+        const int emptyCliCode = invoke(
+            {"stats", "--data-dir", emptyRoot, "--quiet"}, emptyCliOut,
+            emptyCliErr);
+        const bool argsOk =
+            afterDirCode == kExitOk && afterDirErr.empty() &&
+            beforeDirCode == kExitOk && beforeDirErr.empty() &&
+            afterDir == wantQuiet && beforeDir == wantQuiet &&
+            twiceCode == kExitOk && twiceErr.empty() && twice == wantQuiet &&
+            badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            emptyCliCode == kExitOk && emptyCliErr.empty() &&
+            emptyCliOut == wantEmpty;
+        harness.check("learn stats --quiet 参数面与 --json", jsonOk && argsOk,
+                      afterDir + beforeDir + twice + cliJsonQuiet);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4547,7 +4683,7 @@ void usage(std::ostream &out) {
            "  phrase import <文件> [--path <文件>] [--json]\n"
            "  learn 各子命令可加 --data-dir <目录>（缺省用运行时的数据目录）\n"
            "  learn list [--limit N] [--quiet] [--json]\n"
-           "  learn stats [--json]（只读总览）\n"
+           "  learn stats [--quiet] [--json]（只读总览）\n"
            "  learn drop <缩写> <词> [--json]（删不到时退出码 4）\n"
            "  learn undo [--json]（回滚最近一条学习，栈空退出码 4）\n"
            "  learn history [--limit N] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
@@ -4564,6 +4700,7 @@ void usage(std::ostream &out) {
            "learn list --quiet 文本只输出汇总行 total=<n>；\n"
            "learn stats 给总条数、串数与前 5 个串，只读不写盘；\n"
            "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
+           "learn stats --quiet 文本只输出一行汇总 entries=… max=… suppress=… bad=… patterns=…；\n"
            "learn history --json 输出单行 JSON，含 depth、rows；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "learn explain --json 输出单行 JSON，含 positive、pos、sup 或 target、visible；\n"
