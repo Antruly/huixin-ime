@@ -36,6 +36,7 @@
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
 - 不改 `tools/settings.cpp`、`VERSION`、`docs/verification/b249.md` 之外的文件；不改 `--json` 输出字段；不改 `get`/`set`/`reload`/`migrate`/`phrase *`/`learn *` 的文案与行为；不改 `--help` 其它行文案；不改退出码语义（除 quiet 文本路径）。
 - 不新增外部依赖（只用标准库与现有辅助函数）。
+- 文档、注释、提交信息里不出现代理/IDE 工具名；`docs/verification/b249.md` 里不写家目录点目录绝对路径（CI lint 会查），原始输出里的临时目录路径脱敏成 `<tmp>` 或 `$XDG_CONFIG_HOME`。
 - 交付的 `--selftest` 里不得再出现本节这种把新增断言堆进大函数导致 GCC 13 -O3 编译爆炸的写法：新块用独立小 lambda / 局部变量，`g++-13 -O3 -c tools/settings.cpp` 不应比 origin/main 慢一倍以上。
 
 ## 交付物
