@@ -64,8 +64,8 @@ void usage(std::ostream &out) {
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）\n"
            "  backup [--json] [--dry-run] [--keep <N>] [--data-dir <根>]\n"
            "                             给当前三份学习表打一份快照到 learning/backups/<配对码>/；--dry-run 只预览不写盘；--keep 打完快照后只留最近 N 份（含新快照）；--json 输出单行 JSON\n"
-           "  backups [--detail] [--json] [--data-dir <根>]\n"
-           "                             列出 learning/backups/ 下的快照配对码（字典序）；--detail 逐份列出快照内 weights.tsv / userdict.txt / typos.tsv 的存在份数与总字节；--json 输出单行 JSON\n"
+           "  backups [--detail] [--json] [--quiet] [--data-dir <根>]\n"
+           "                             列出 learning/backups/ 下的快照配对码（字典序）；--detail 逐份列出快照内 weights.tsv / userdict.txt / typos.tsv 的存在份数与总字节；--quiet 只输出汇总（文本一行 backups=… latest=…，JSON 省略 codes 数组，带 --detail 时也不带 items 数组）；--json 输出单行 JSON\n"
            "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--keep <N>] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--keep 仅与 --backup 同用：还原前打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
            "  verify [<配对码> | --latest | --all] [--json] [--quiet] [--data-dir <根>]\n"
@@ -2594,7 +2594,8 @@ SnapshotStats measureSnapshotStats(const std::filesystem::path &dir) {
 
 /// 列出 learning/backups/ 下名字恰为 6 位数字的快照目录。
 int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
-               std::ostream &out, std::ostream &err, bool detail = false) {
+               std::ostream &out, std::ostream &err, bool detail = false,
+               bool quiet = false) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -2603,14 +2604,19 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
         std::filesystem::path(root) / "learning" / "backups";
     const std::vector<SnapshotEntry> snapshots = collectSnapshots(backupsDir);
     if (json) {
+        const std::string latest =
+            snapshots.empty() ? std::string("-") : snapshots.front().code;
+        if (quiet) {
+            out << "{\"backups\":" << snapshots.size() << ",\"latest\":\""
+                << latest << "\"}\n";
+            return kExitOk;
+        }
         std::vector<std::string> codes;
         codes.reserve(snapshots.size());
         for (const auto &snapshot : snapshots) {
             codes.push_back(snapshot.code);
         }
         std::sort(codes.begin(), codes.end());
-        const std::string latest =
-            snapshots.empty() ? std::string("-") : snapshots.front().code;
         out << "{\"backups\":" << codes.size() << ",\"latest\":\"" << latest
             << "\",\"codes\":[";
         for (size_t i = 0; i < codes.size(); ++i) {
@@ -2634,6 +2640,12 @@ int runBackups(const std::string &dataDir, bool hasDataDir, bool json,
             out << "]";
         }
         out << "}\n";
+        return kExitOk;
+    }
+    if (quiet) {
+        const std::string latest =
+            snapshots.empty() ? std::string("-") : snapshots.front().code;
+        out << "backups=" << snapshots.size() << " latest=" << latest << '\n';
         return kExitOk;
     }
     if (snapshots.empty()) {
@@ -2663,6 +2675,7 @@ int runBackupsCommand(const std::vector<std::string> &args,
     bool haveDataDir = false;
     bool json = false;
     bool detail = false;
+    bool quiet = false;
     std::string dataDir;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -2670,6 +2683,8 @@ int runBackupsCommand(const std::vector<std::string> &args,
             json = true;
         } else if (arg == "--detail") {
             detail = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
         } else if (arg == "--data-dir") {
             if (i + 1 >= args.size()) {
                 usage(err);
@@ -2685,7 +2700,7 @@ int runBackupsCommand(const std::vector<std::string> &args,
             return kExitUsage;
         }
     }
-    return runBackups(dataDir, haveDataDir, json, out, err, detail);
+    return runBackups(dataDir, haveDataDir, json, out, err, detail, quiet);
 }
 
 /// 把 learning/backups/<code>/ 里存在的学习表原样复制回数据根。
@@ -11890,6 +11905,201 @@ int selftest() {
                 (usageOk ? "true" : "false") + " okOk=" +
                 (okOk ? "true" : "false") + " emptyOk=" +
                 (emptyOk ? "true" : "false"));
+    }
+
+    // 165. backups --quiet 文本只输出汇总一行且 detail 不带明细
+    {
+        const std::string root = work + "/backups-quiet-text-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(backupsDir + "/900001/weights.tsv", "q-one\n") &&
+            writeAll(backupsDir + "/900002/weights.tsv", "q-two\n") &&
+            writeAll(backupsDir + "/900003/weights.tsv", "q-three\n");
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/900003", base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900001", base + std::chrono::hours(3), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900002", base + std::chrono::hours(6), timeEc);
+        const bool timeOk = !timeEc;
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietRc =
+            runBackups(root, true, false, quietOut, quietErr, false, true);
+        std::ostringstream detailOut;
+        std::ostringstream detailErr;
+        const int detailRc =
+            runBackups(root, true, false, detailOut, detailErr, true, true);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runBackups(root, true, false, plainOut, plainErr);
+        const std::string expectedQuiet = "backups=3 latest=900002\n";
+        const std::string expectedPlain = "900001\n900002\n900003\n";
+        harness.check(
+            "backups --quiet 文本只输出汇总一行且 detail 不带明细",
+            fixtureOk && timeOk && quietRc == kExitOk &&
+                quietErr.str().empty() && quietOut.str() == expectedQuiet &&
+                detailRc == kExitOk && detailErr.str().empty() &&
+                detailOut.str() == expectedQuiet &&
+                plainRc == kExitOk && plainErr.str().empty() &&
+                plainOut.str() == expectedPlain,
+            "rc=" + std::to_string(quietRc) + " out=" + quietOut.str() +
+                " err=" + quietErr.str() + " detailRc=" +
+                std::to_string(detailRc) + " detailOut=" + detailOut.str() +
+                " plainRc=" + std::to_string(plainRc) + " plainOut=" +
+                plainOut.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " timeOk=" +
+                (timeOk ? "true" : "false"));
+    }
+
+    // 166. backups --quiet JSON 只输出备份数与最新码
+    {
+        const std::string root = work + "/backups-quiet-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(backupsDir + "/900001/weights.tsv", "j-one\n") &&
+            writeAll(backupsDir + "/900002/weights.tsv", "j-two\n") &&
+            writeAll(backupsDir + "/900003/weights.tsv", "j-three\n");
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/900003", base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900001", base + std::chrono::hours(3), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900002", base + std::chrono::hours(6), timeEc);
+        const bool timeOk = !timeEc;
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietRc =
+            runBackups(root, true, true, quietOut, quietErr, false, true);
+        std::ostringstream detailOut;
+        std::ostringstream detailErr;
+        const int detailRc =
+            runBackups(root, true, true, detailOut, detailErr, true, true);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc = runBackups(root, true, true, plainOut, plainErr);
+        const std::string expectedQuiet =
+            "{\"backups\":3,\"latest\":\"900002\"}\n";
+        const std::string expectedPlain =
+            "{\"backups\":3,\"latest\":\"900002\",\"codes\":"
+            "[\"900001\",\"900002\",\"900003\"]}\n";
+        const bool quietClean =
+            quietOut.str().find("\"codes\"") == std::string::npos &&
+            quietOut.str().find("\"items\"") == std::string::npos;
+        const bool detailClean =
+            detailOut.str().find("\"items\"") == std::string::npos;
+        harness.check(
+            "backups --quiet JSON 只输出备份数与最新码",
+            fixtureOk && timeOk && quietRc == kExitOk &&
+                quietErr.str().empty() && quietOut.str() == expectedQuiet &&
+                quietClean && detailRc == kExitOk &&
+                detailErr.str().empty() &&
+                detailOut.str() == expectedQuiet && detailClean &&
+                plainRc == kExitOk && plainErr.str().empty() &&
+                plainOut.str() == expectedPlain,
+            "rc=" + std::to_string(quietRc) + " out=" + quietOut.str() +
+                " err=" + quietErr.str() + " detailRc=" +
+                std::to_string(detailRc) + " detailOut=" + detailOut.str() +
+                " plainRc=" + std::to_string(plainRc) + " plainOut=" +
+                plainOut.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " timeOk=" +
+                (timeOk ? "true" : "false") + " quietClean=" +
+                (quietClean ? "true" : "false") + " detailClean=" +
+                (detailClean ? "true" : "false"));
+    }
+
+    // 167. backups --quiet 空根汇总且不建目录
+    {
+        const std::string emptyRoot = work + "/backups-quiet-empty-root";
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc =
+            runBackups(emptyRoot, true, false, textOut, textErr, false, true);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc =
+            runBackups(emptyRoot, true, true, jsonOut, jsonErr, false, true);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc =
+            runBackups(emptyRoot, true, false, plainOut, plainErr);
+        const bool absent = !std::filesystem::exists(
+            emptyRoot + "/learning/backups");
+        harness.check(
+            "backups --quiet 空根汇总且不建目录",
+            textRc == kExitOk && textErr.str().empty() &&
+                textOut.str() == "backups=0 latest=-\n" &&
+                jsonRc == kExitOk && jsonErr.str().empty() &&
+                jsonOut.str() == "{\"backups\":0,\"latest\":\"-\"}\n" &&
+                plainRc == kExitOk && plainErr.str().empty() &&
+                plainOut.str().empty() && absent,
+            "textRc=" + std::to_string(textRc) + " textOut=" +
+                textOut.str() + " textErr=" + textErr.str() +
+                " jsonRc=" + std::to_string(jsonRc) + " jsonOut=" +
+                jsonOut.str() + " jsonErr=" + jsonErr.str() + " plainRc=" +
+                std::to_string(plainRc) + " plainOut=" + plainOut.str() +
+                " plainErr=" + plainErr.str() + " absent=" +
+                (absent ? "true" : "false"));
+    }
+
+    // 168. backups --quiet 参数面
+    {
+        const std::string root = work + "/backups-quiet-args-root";
+        const std::string backupsDir = root + "/learning/backups";
+        bool fixtureOk =
+            writeAll(backupsDir + "/900001/weights.tsv", "a-one\n") &&
+            writeAll(backupsDir + "/900002/weights.tsv", "a-two\n") &&
+            writeAll(backupsDir + "/900003/weights.tsv", "a-three\n");
+        const auto base = std::filesystem::file_time_type::clock::now() -
+            std::chrono::duration_cast<
+                std::filesystem::file_time_type::duration>(
+                std::chrono::hours(10));
+        std::error_code timeEc;
+        std::filesystem::last_write_time(backupsDir + "/900003", base,
+                                         timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900001", base + std::chrono::hours(3), timeEc);
+        std::filesystem::last_write_time(
+            backupsDir + "/900002", base + std::chrono::hours(6), timeEc);
+        const bool timeOk = !timeEc;
+        const std::string emptyRoot = work + "/backups-quiet-args-empty-root";
+        std::ostringstream badOut;
+        std::ostringstream badErr;
+        const int badRc = runBackupsCommand({"--quiet=1"}, badOut, badErr);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc = runBackupsCommand(
+            {"--quiet", "--quiet", "--json", "--data-dir=" + root}, okOut,
+            okErr);
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = runBackupsCommand(
+            {"--quiet", "--data-dir", emptyRoot}, emptyOut, emptyErr);
+        harness.check(
+            "backups --quiet 参数面：未知参数退 2 且组合与空根不变",
+            fixtureOk && timeOk && badRc == kExitUsage &&
+                badOut.str().empty() && !badErr.str().empty() &&
+                okRc == kExitOk && okErr.str().empty() &&
+                okOut.str() == "{\"backups\":3,\"latest\":\"900002\"}\n" &&
+                emptyRc == kExitOk && emptyErr.str().empty() &&
+                emptyOut.str() == "backups=0 latest=-\n",
+            "badRc=" + std::to_string(badRc) + " badOut=" + badOut.str() +
+                " badErr=" + badErr.str() + " okRc=" + std::to_string(okRc) +
+                " okOut=" + okOut.str() + " okErr=" + okErr.str() +
+                " emptyRc=" + std::to_string(emptyRc) + " emptyOut=" +
+                emptyOut.str() + " emptyErr=" + emptyErr.str() +
+                " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " timeOk=" + (timeOk ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
