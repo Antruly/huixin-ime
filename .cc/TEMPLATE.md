@@ -22,7 +22,7 @@
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`。
 - 不改 <范围外的文件>。
-- 文档、注释、提交信息里不出现代理/IDE 工具名。
+- 文档、注释、提交信息里不出现代理/IDE 工具名；文档里不写家目录点目录的绝对路径（CI lint 会查）。
 
 ## 交付物
 
