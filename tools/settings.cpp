@@ -445,7 +445,7 @@ bool validPhraseText(std::string_view text, std::string &reason) {
 void writeJsonString(std::string_view text, std::ostream &out);
 
 int phraseList(const std::string &path, std::ostream &out, std::ostream &err,
-               bool json = false) {
+               bool json = false, bool quiet = false) {
     PhraseDocument doc;
     std::string reason;
     if (!readPhraseDocument(path, doc, reason)) {
@@ -475,12 +475,20 @@ int phraseList(const std::string &path, std::ostream &out, std::ostream &err,
         out << "]}\n";
         return kExitOk;
     }
+    std::size_t entries = 0;
     for (const auto &line : doc.lines) {
         std::string key;
         std::string text;
         if (parsePhraseLine(line, key, text)) {
-            out << key << '\t' << text << '\n';
+            if (quiet) {
+                ++entries;
+            } else {
+                out << key << '\t' << text << '\n';
+            }
         }
+    }
+    if (quiet) {
+        out << "entries=" << entries << '\n';
     }
     return kExitOk;
 }
@@ -4662,6 +4670,137 @@ int selftest() {
                       afterDir + beforeDir + twice + cliJsonQuiet);
     }
 
+    // 58. phrase list --quiet 单行汇总与参数面
+    {
+        writeAll(phrases,
+                 "waijian\t外检\nyouxiang\ta\"b\\c\nbadline\n");
+        const std::string phrasesBefore = readAll(phrases);
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietCode =
+            phraseList(phrases, quietOut, quietErr, false, true);
+        const std::string quietWant = "entries=2\n";
+        const bool quietOk =
+            quietCode == kExitOk && quietErr.str().empty() &&
+            quietOut.str() == quietWant &&
+            quietOut.str().find("waijian") == std::string::npos &&
+            quietOut.str().find('\t') == std::string::npos;
+
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textCode = phraseList(phrases, textOut, textErr);
+        const std::string textWant = "waijian\t外检\nyouxiang\ta\"b\\c\n";
+        const bool textOk =
+            textCode == kExitOk && textErr.str().empty() &&
+            textOut.str() == textWant &&
+            readAll(phrases) == phrasesBefore;
+        harness.check("phrase list --quiet 单行汇总", quietOk && textOk,
+                      quietOut.str() + textOut.str());
+
+        const std::string emptyPath = home + "/phrases-empty.txt";
+        writeAll(emptyPath, "# 只有注释\n");
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyCode =
+            phraseList(emptyPath, emptyOut, emptyErr, false, true);
+        const bool emptyOk = emptyCode == kExitOk && emptyErr.str().empty() &&
+                             emptyOut.str() == "entries=0\n";
+        harness.check("phrase list --quiet 只有注释表", emptyOk,
+                      emptyOut.str() + emptyErr.str());
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "phrase"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code =
+                runPhrase(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+
+        std::string beforePathOut;
+        std::string beforePathErr;
+        const int beforePathCode =
+            invoke({"list", "--path", phrases, "--quiet"}, beforePathOut,
+                   beforePathErr);
+        std::string beforeQuietOut;
+        std::string beforeQuietErr;
+        const int beforeQuietCode =
+            invoke({"list", "--quiet", "--path", phrases}, beforeQuietOut,
+                   beforeQuietErr);
+        std::string twiceOut;
+        std::string twiceErr;
+        const int twiceCode =
+            invoke({"list", "--path", phrases, "--quiet", "--quiet"}, twiceOut,
+                   twiceErr);
+
+        std::ostringstream jsonQuietOut;
+        std::ostringstream jsonQuietErr;
+        const int jsonQuietCode =
+            phraseList(phrases, jsonQuietOut, jsonQuietErr, true, true);
+        std::ostringstream jsonPlainOut;
+        std::ostringstream jsonPlainErr;
+        const int jsonPlainCode =
+            phraseList(phrases, jsonPlainOut, jsonPlainErr, true, false);
+        std::string cliJsonQuietOut;
+        std::string cliJsonQuietErr;
+        const int cliJsonQuietCode =
+            invoke({"list", "--path", phrases, "--quiet", "--json"},
+                   cliJsonQuietOut, cliJsonQuietErr);
+        std::string cliJsonOut;
+        std::string cliJsonErr;
+        const int cliJsonCode = invoke({"list", "--path", phrases, "--json"},
+                                       cliJsonOut, cliJsonErr);
+
+        std::string badOut;
+        std::string badErr;
+        const int badCode =
+            invoke({"list", "--path", phrases, "--quiet=1"}, badOut, badErr);
+
+        const std::string absentPath = home + "/phrases-absent.txt";
+        std::error_code absentEc;
+        std::filesystem::remove(absentPath, absentEc);
+        std::string absentOut;
+        std::string absentErr;
+        const int absentCode =
+            invoke({"list", "--path", absentPath, "--quiet"}, absentOut,
+                   absentErr);
+
+        const bool argsOk =
+            beforePathCode == kExitOk && beforePathErr.empty() &&
+            beforePathOut == quietWant &&
+            beforeQuietCode == kExitOk && beforeQuietErr.empty() &&
+            beforeQuietOut == quietWant &&
+            twiceCode == kExitOk && twiceErr.empty() && twiceOut == quietWant &&
+            jsonQuietCode == kExitOk && jsonPlainCode == kExitOk &&
+            jsonQuietErr.str().empty() && jsonPlainErr.str().empty() &&
+            jsonQuietOut.str() == jsonPlainOut.str() &&
+            cliJsonQuietCode == kExitOk && cliJsonCode == kExitOk &&
+            cliJsonQuietErr.empty() && cliJsonErr.empty() &&
+            cliJsonQuietOut == cliJsonOut &&
+            cliJsonQuietOut == jsonPlainOut.str() &&
+            badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            absentCode == kExitOk && absentErr.empty() &&
+            absentOut == "entries=0\n";
+        harness.check("phrase list --quiet 参数面与 --json", argsOk,
+                      beforePathOut + beforeQuietOut + twiceOut +
+                          jsonQuietOut.str() + cliJsonQuietOut + badErr);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4676,7 +4815,7 @@ void usage(std::ostream &out) {
            "  set <名称> <值> [--json]\n"
            "  reload [--json]\n"
            "  migrate --from <目录> [--to <数据根>] [--apply] [--json]\n"
-           "  phrase list [--path <文件>] [--json]\n"
+           "  phrase list [--path <文件>] [--quiet] [--json]\n"
            "  phrase add <缩写> <内容> [--path <文件>] [--json]\n"
            "  phrase del <缩写> <内容> [--path <文件>] [--json]\n"
            "  phrase export <文件> [--path <文件>] [--json]\n"
@@ -4720,6 +4859,7 @@ void usage(std::ostream &out) {
            "learn drop --json 输出单行 JSON，含 pattern、target、removed；\n"
            "learn undo --json 输出单行 JSON，含 found，成功时附 pattern、target、removed、w；\n"
            "phrase list --json 输出单行 JSON，含 entries、rows（key、text）；\n"
+           "phrase list --quiet 文本只输出一行汇总 entries=<n>；\n"
            "phrase export --json 输出单行 JSON，含 entries 与 file；\n"
            "phrase import --json 输出单行 JSON，含 added、skipped、bad；\n"
            "phrase add --json 输出单行 JSON，含 key、text、added；\n"
@@ -4788,10 +4928,15 @@ int runPhrase(int argc, char **argv) {
     }
     if (command == "list") {
         bool json = leadingJson;
+        bool quiet = false;
         for (std::size_t i = cmdIndex + 1; i < rest.size(); ++i) {
             const std::string &arg = rest[i];
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             if (arg.rfind("--", 0) == 0) {
@@ -4802,7 +4947,7 @@ int runPhrase(int argc, char **argv) {
             usage(std::cerr);
             return kExitUsage;
         }
-        return phraseList(path, std::cout, std::cerr, json);
+        return phraseList(path, std::cout, std::cerr, json, quiet);
     }
     if (command == "add" || command == "del") {
         if (leadingJson) {
