@@ -1249,7 +1249,8 @@ int learnUndo(const std::string &root, std::ostream &out, std::ostream &err,
 
 /// 看撤销栈：先给总深度，再按回滚顺序列前 limit 条。只读，不写盘。
 int learnHistory(const std::string &root, std::size_t limit,
-                 std::ostream &out, std::ostream &err, bool json = false) {
+                 std::ostream &out, std::ostream &err, bool json = false,
+                 bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1283,6 +1284,9 @@ int learnHistory(const std::string &root, std::size_t limit,
         return kExitOk;
     }
     out << "depth=" << learner.historySize() << '\n';
+    if (quiet) {
+        return kExitOk;
+    }
     for (std::size_t i = 0; i < rows.size(); ++i) {
         std::snprintf(number, sizeof(number), "%.4f", rows[i].w);
         std::snprintf(suppressNumber, sizeof(suppressNumber), "%.4f",
@@ -1939,10 +1943,15 @@ int runLearn(int argc, char **argv) {
         long limit = 10;
         bool haveLimit = false;
         bool json = false;
+        bool quiet = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             if (arg != "--limit") {
@@ -1969,7 +1978,7 @@ int runLearn(int argc, char **argv) {
             haveLimit = true;
         }
         return learnHistory(root, static_cast<std::size_t>(limit),
-                            std::cout, std::cerr, json);
+                            std::cout, std::cerr, json, quiet);
     }
     if (command == "export" || command == "import") {
         bool json = false;
@@ -4914,6 +4923,161 @@ int selftest() {
                       cliQuietOut + cliTwiceOut + badErr + getBadErr);
     }
 
+    // 60. learn history --quiet 单行汇总与参数面
+    {
+        const std::string root = home + "/learn-history-quiet";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string journal = root + "/learning/undo.tsv";
+        const std::string stamp = isoNow();
+        writeAll(weights,
+                 "cs\t测试\t0.0800\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "wm\t我们\t0.0800\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n");
+        {
+            huixin::LearnConfig config;
+            config.dir = root;
+            config.enabled = true;
+            huixin::GlobalLearner a(config);
+            huixin::WeakSelection first;
+            first.pattern = "cs";
+            first.target = "测试";
+            first.session = 1;
+            a.noteSelection(first);
+            huixin::WeakSelection second;
+            second.pattern = "wm";
+            second.target = "我们";
+            second.session = 1;
+            a.noteSelection(second);
+            a.flush();
+        }
+        const std::string weightsBefore = readAll(weights);
+        const std::string journalBefore = readAll(journal);
+
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietCode =
+            learnHistory(root, 1, quietOut, quietErr, false, true);
+        const bool quietOk = quietCode == kExitOk && quietErr.str().empty() &&
+                             quietOut.str() == "depth=2\n" &&
+                             quietOut.str().find("#1") == std::string::npos &&
+                             quietOut.str().find("pattern=") ==
+                                 std::string::npos &&
+                             quietOut.str().find("target=") ==
+                                 std::string::npos;
+
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textCode = learnHistory(root, 1, textOut, textErr);
+        const std::string text = textOut.str();
+        const bool textOk =
+            textCode == kExitOk && textErr.str().empty() &&
+            text.rfind("depth=2\n", 0) == 0 &&
+            text.find("#1 pattern=wm target=我们") != std::string::npos;
+        const bool untouched = readAll(weights) == weightsBefore &&
+                               readAll(journal) == journalBefore;
+        harness.check("learn history --quiet 单行汇总与只读",
+                      quietOk && textOk && untouched, quietOut.str() + text);
+
+        std::ostringstream jsonQuietOut;
+        std::ostringstream jsonQuietErr;
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonQuietCode =
+            learnHistory(root, 1, jsonQuietOut, jsonQuietErr, true, true);
+        const int jsonCode = learnHistory(root, 1, jsonOut, jsonErr, true);
+        const bool jsonOk =
+            jsonQuietCode == kExitOk && jsonCode == kExitOk &&
+            jsonQuietErr.str().empty() && jsonErr.str().empty() &&
+            jsonQuietOut.str() == jsonOut.str();
+        harness.check("learn history --quiet 与 --json 逐字节相同", jsonOk,
+                      jsonQuietOut.str());
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code = main(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+
+        std::string cliQuietOut;
+        std::string cliQuietErr;
+        const int cliQuietCode = invoke(
+            {"history", "--data-dir", root, "--quiet"}, cliQuietOut,
+            cliQuietErr);
+        std::string limitFirstOut;
+        std::string limitFirstErr;
+        const int limitFirstCode = invoke(
+            {"history", "--data-dir", root, "--limit", "1", "--quiet"},
+            limitFirstOut, limitFirstErr);
+        std::string quietFirstOut;
+        std::string quietFirstErr;
+        const int quietFirstCode = invoke(
+            {"history", "--data-dir", root, "--quiet", "--limit", "1"},
+            quietFirstOut, quietFirstErr);
+        std::string twiceOut;
+        std::string twiceErr;
+        const int twiceCode = invoke(
+            {"history", "--data-dir", root, "--quiet", "--quiet"}, twiceOut,
+            twiceErr);
+        std::string cliJsonQuietOut;
+        std::string cliJsonQuietErr;
+        const int cliJsonQuietCode = invoke(
+            {"history", "--data-dir", root, "--json", "--quiet"},
+            cliJsonQuietOut, cliJsonQuietErr);
+        std::string cliJsonOut;
+        std::string cliJsonErr;
+        const int cliJsonCode = invoke(
+            {"history", "--data-dir", root, "--json"}, cliJsonOut,
+            cliJsonErr);
+        std::string badOut;
+        std::string badErr;
+        const int badCode = invoke(
+            {"history", "--data-dir", root, "--quiet=1"}, badOut, badErr);
+        std::string plainLimitOut;
+        std::string plainLimitErr;
+        const int plainLimitCode = invoke(
+            {"history", "--data-dir", root, "--limit", "1"}, plainLimitOut,
+            plainLimitErr);
+
+        const bool argsOk =
+            cliQuietCode == kExitOk && cliQuietErr.empty() &&
+            cliQuietOut == "depth=2\n" &&
+            limitFirstCode == kExitOk && limitFirstErr.empty() &&
+            limitFirstOut == "depth=2\n" &&
+            quietFirstCode == kExitOk && quietFirstErr.empty() &&
+            quietFirstOut == "depth=2\n" &&
+            limitFirstOut == quietFirstOut &&
+            twiceCode == kExitOk && twiceErr.empty() &&
+            twiceOut == "depth=2\n" &&
+            cliJsonQuietCode == kExitOk && cliJsonCode == kExitOk &&
+            cliJsonQuietErr.empty() && cliJsonErr.empty() &&
+            cliJsonQuietOut == cliJsonOut &&
+            badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            plainLimitCode == kExitOk && plainLimitErr.empty() &&
+            plainLimitOut.find("#1 pattern=wm target=我们") !=
+                std::string::npos;
+        harness.check("learn history --quiet 参数面", argsOk,
+                      cliQuietOut + limitFirstOut + twiceOut +
+                          cliJsonQuietOut + badErr + plainLimitOut);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -4938,7 +5102,7 @@ void usage(std::ostream &out) {
            "  learn stats [--quiet] [--json]（只读总览）\n"
            "  learn drop <缩写> <词> [--json]（删不到时退出码 4）\n"
            "  learn undo [--json]（回滚最近一条学习，栈空退出码 4）\n"
-           "  learn history [--limit N] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
+           "  learn history [--limit N] [--quiet] [--json]（看撤销栈，只读；第 1 条是下一次 undo 的对象）\n"
            "  learn export <文件> [--json]\n"
            "  learn import <文件> [--json]\n"
            "  learn reset [--yes] [--json]\n"
@@ -4954,6 +5118,7 @@ void usage(std::ostream &out) {
            "learn stats --json 输出单行 JSON，含 path、entries、max、suppress、bad、patterns、top；\n"
            "learn stats --quiet 文本只输出一行汇总 entries=… max=… suppress=… bad=… patterns=…；\n"
            "learn history --json 输出单行 JSON，含 depth、rows；\n"
+           "learn history --quiet 文本只输出一行汇总 depth=<n>；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "learn explain --json 输出单行 JSON，含 positive、pos、sup 或 target、visible；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
