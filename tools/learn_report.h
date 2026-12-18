@@ -34,6 +34,8 @@ struct Options {
     std::string since;
     /// 列抑制表而不是正向表。
     bool suppressed = false;
+    /// 文本只输出汇总行 total=<n>；JSON / TSV / HTML 不变。
+    bool quiet = false;
     /// 无表头的制表符输出。
     bool tsv = false;
     /// 单文件 HTML 报告的输出路径；空表示不出 HTML。
@@ -247,6 +249,7 @@ inline std::string helpText() {
            "  --source <名字>   只看该来源\n"
            "  --since <YYYY-MM-DD>  只看 last 不早于该日的条目\n"
            "  --suppressed      改列抑制条目\n"
+           "  --quiet           文本只输出汇总行 total=<n>\n"
            "  --tsv             制表符输出，列序\n"
            "                    pattern target w nEff sessions source first last\n"
            "  --json            JSON 输出（与 --tsv / --html 不能同用）\n"
@@ -374,6 +377,8 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
         } else if (arg == "--suppressed") {
             options.suppressed = true;
+        } else if (arg == "--quiet") {
+            options.quiet = true;
         } else if (arg == "--tsv") {
             options.tsv = true;
         } else if (arg == "--json") {
