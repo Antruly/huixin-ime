@@ -68,8 +68,8 @@ void usage(std::ostream &out) {
            "                             列出 learning/backups/ 下的快照配对码（字典序）；--detail 逐份列出快照内 weights.tsv / userdict.txt / typos.tsv 的存在份数与总字节；--json 输出单行 JSON\n"
            "  restore [<配对码> | --latest] [--json] [--dry-run] [--verify] [--backup] [--exact] [--keep <N>] [--data-dir <根>]\n"
            "                             把该快照里的学习表原样复制回数据根；--latest 不带码时取修改时间最新一份；--dry-run 只预览不写盘；--verify 还原前按快照内三份表重算配对码，不匹配退 3 不写盘；--backup 覆盖前先给当前学习表打快照；--exact 把快照里没有的学习表从数据根删掉；--keep 仅与 --backup 同用：还原前打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON\n"
-           "  verify [<配对码> | --latest | --all] [--json] [--data-dir <根>]\n"
-           "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--json 输出单行 JSON\n"
+           "  verify [<配对码> | --latest | --all] [--json] [--quiet] [--data-dir <根>]\n"
+           "                             只读校验快照内容与配对码是否一致（按备份内三份表重算码）；--latest 取最新一份；--all 逐份校验全部快照并汇总（任一不匹配退 3）；--quiet 仅与 --all 同用：只输出汇总（文本一行 snapshots=… ok=… bad=…，JSON 省略 results 数组）；--json 输出单行 JSON\n"
            "  prune [--json] [--keep <N>] [--dry-run] [--data-dir <根>]\n"
            "                             按快照修改时间只留最近 N 份快照（默认 3），其余删除；--dry-run 只预览不删；--json 输出单行 JSON\n"
            "  status [--json] [--strict] [--data-dir <根>]\n"
@@ -2967,7 +2967,7 @@ int runVerify(const std::string &code, bool latest,
 
 /// 只读校验全部快照并汇总。
 int runVerifyAll(const std::string &dataDir, bool hasDataDir, bool json,
-                 std::ostream &out, std::ostream &err) {
+                 std::ostream &out, std::ostream &err, bool quiet = false) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -3031,23 +3031,31 @@ int runVerifyAll(const std::string &dataDir, bool hasDataDir, bool json,
         results.push_back(std::move(result));
     }
     if (json) {
-        out << "{\"snapshots\":" << results.size() << ",\"ok\":" << ok
-            << ",\"bad\":" << bad << ",\"results\":[";
-        for (std::size_t i = 0; i < results.size(); ++i) {
-            if (i != 0) {
-                out << ',';
+        if (quiet) {
+            out << "{\"snapshots\":" << results.size() << ",\"ok\":" << ok
+                << ",\"bad\":" << bad << "}\n";
+        } else {
+            out << "{\"snapshots\":" << results.size() << ",\"ok\":" << ok
+                << ",\"bad\":" << bad << ",\"results\":[";
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                if (i != 0) {
+                    out << ',';
+                }
+                out << "{\"backup\":\"" << results[i].backup
+                    << "\",\"code\":\"" << results[i].code
+                    << "\",\"files\":" << results[i].files
+                    << ",\"bytes\":" << results[i].bytes << ",\"match\":"
+                    << (results[i].match ? "true" : "false") << '}';
             }
-            out << "{\"backup\":\"" << results[i].backup << "\",\"code\":\""
-                << results[i].code << "\",\"files\":" << results[i].files
-                << ",\"bytes\":" << results[i].bytes << ",\"match\":"
-                << (results[i].match ? "true" : "false") << '}';
+            out << "]}\n";
         }
-        out << "]}\n";
     } else {
-        for (const auto &result : results) {
-            out << "backup=" << result.backup << " code=" << result.code
-                << " files=" << result.files << " bytes=" << result.bytes
-                << " match=" << (result.match ? 1 : 0) << '\n';
+        if (!quiet) {
+            for (const auto &result : results) {
+                out << "backup=" << result.backup << " code=" << result.code
+                    << " files=" << result.files << " bytes=" << result.bytes
+                    << " match=" << (result.match ? 1 : 0) << '\n';
+            }
         }
         out << "snapshots=" << results.size() << " ok=" << ok
             << " bad=" << bad << '\n';
@@ -3064,11 +3072,14 @@ int dispatchVerify(int argc, char **argv, std::ostream &out,
     bool all = false;
     bool haveDataDir = false;
     bool json = false;
+    bool quiet = false;
     std::string dataDir;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--json") {
             json = true;
+        } else if (arg == "--quiet") {
+            quiet = true;
         } else if (arg == "--latest") {
             latest = true;
         } else if (arg == "--all") {
@@ -3095,12 +3106,13 @@ int dispatchVerify(int argc, char **argv, std::ostream &out,
         }
     }
     const int modeCount = int(all) + int(latest) + int(haveCode);
-    if (modeCount != 1 || (!all && !latest && !isSixDigits(code))) {
+    if (modeCount != 1 || (!all && !latest && !isSixDigits(code)) ||
+        (quiet && !all)) {
         usage(err);
         return kExitUsage;
     }
     if (all) {
-        return runVerifyAll(dataDir, haveDataDir, json, out, err);
+        return runVerifyAll(dataDir, haveDataDir, json, out, err, quiet);
     }
     if (latest) {
         return runVerify(std::string(), true, dataDir, haveDataDir, json, out,
@@ -11324,6 +11336,258 @@ int selftest() {
                 std::to_string(okRc) + " okOut=" + okText + " okErr=" +
                 okErr.str() + " fixtureOk=" +
                 (fixtureOk ? "true" : "false"));
+    }
+
+    // 157. verify --quiet 文本只输出汇总一行
+    {
+        const std::string root = work + "/verify-quiet-basic-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string codeA =
+            digestOf(weightsA + userdict + typos).code;
+        const std::string codeB =
+            digestOf(weightsB + userdict + typos).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        const bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int rc =
+            runVerifyAll(root, true, false, out, err, true);
+        const std::string text = out.str();
+        const bool clean = text.find("backup=") == std::string::npos &&
+            text.find("code=") == std::string::npos &&
+            text.find("match=") == std::string::npos;
+        harness.check(
+            "verify --all --quiet 文本只输出汇总一行",
+            fixtureOk && rc == kExitOk && err.str().empty() &&
+                text == "snapshots=2 ok=2 bad=0\n" && clean,
+            "rc=" + std::to_string(rc) + " out=" + text + " err=" +
+                err.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " clean=" +
+                (clean ? "true" : "false"));
+    }
+
+    // 158. verify --quiet --json 只输出汇总且不 quiet 保持 results
+    {
+        const std::string root = work + "/verify-quiet-json-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string codeA =
+            digestOf(weightsA + userdict + typos).code;
+        const std::string codeB =
+            digestOf(weightsB + userdict + typos).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        const bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietRc =
+            runVerifyAll(root, true, true, quietOut, quietErr, true);
+        const std::string quietJson = quietOut.str();
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainRc =
+            runVerifyAll(root, true, true, plainOut, plainErr, false);
+        const std::string plainJson = plainOut.str();
+        const bool quietClean =
+            quietJson.find("results") == std::string::npos;
+        const bool plainShape =
+            plainJson.find("\"results\":[{") != std::string::npos &&
+            plainJson.rfind(
+                "{\"snapshots\":2,\"ok\":2,\"bad\":0,\"results\":[", 0) ==
+                0;
+        harness.check(
+            "verify --all --quiet --json 只输出汇总且不带 results",
+            fixtureOk && quietRc == kExitOk && quietErr.str().empty() &&
+                quietJson == "{\"snapshots\":2,\"ok\":2,\"bad\":0}\n" &&
+                quietClean && plainRc == kExitOk &&
+                plainErr.str().empty() && plainShape,
+            "quietRc=" + std::to_string(quietRc) + " quietOut=" +
+                quietJson + " quietErr=" + quietErr.str() + " plainRc=" +
+                std::to_string(plainRc) + " plainOut=" + plainJson +
+                " plainErr=" + plainErr.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false") + " quietClean=" +
+                (quietClean ? "true" : "false") + " plainShape=" +
+                (plainShape ? "true" : "false"));
+    }
+
+    // 159. verify --quiet 篡改一份退 3 且汇总 bad=1
+    {
+        const std::string root = work + "/verify-quiet-tamper-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string codeA =
+            digestOf(weightsA + userdict + typos).code;
+        const std::string codeB =
+            digestOf(weightsB + userdict + typos).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        const bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos) &&
+            writeAll(backupsDir + "/910000/weights.tsv", "x\n");
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textRc =
+            runVerifyAll(root, true, false, textOut, textErr, true);
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonRc =
+            runVerifyAll(root, true, true, jsonOut, jsonErr, true);
+        harness.check(
+            "verify --all --quiet 篡改一份退 3 且汇总 bad=1",
+            fixtureOk && textRc == kExitMismatch &&
+                textErr.str().empty() &&
+                textOut.str() == "snapshots=3 ok=2 bad=1\n" &&
+                jsonRc == kExitMismatch && jsonErr.str().empty() &&
+                jsonOut.str() ==
+                    "{\"snapshots\":3,\"ok\":2,\"bad\":1}\n",
+            "textRc=" + std::to_string(textRc) + " textOut=" +
+                textOut.str() + " textErr=" + textErr.str() + " jsonRc=" +
+                std::to_string(jsonRc) + " jsonOut=" + jsonOut.str() +
+                " jsonErr=" + jsonErr.str() + " fixtureOk=" +
+                (fixtureOk ? "true" : "false"));
+    }
+
+    // 160. verify --quiet 参数面：非 --all 退 2，组合与空根不变
+    {
+        const std::string root = work + "/verify-quiet-args-root";
+        const std::string backupsDir = root + "/learning/backups";
+        const std::string weightsA =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const std::string weightsB =
+            std::string(kWeightsHeader) + "\n" +
+            "cihui\t词汇\t0.1000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-02T00:00:00\tselect\t0\n";
+        const std::string userdict = "# 注释\n会心\thuixin\n";
+        const std::string typos = "\nhuixn\t会心\n";
+        const std::string codeA =
+            digestOf(weightsA + userdict + typos).code;
+        const std::string codeB =
+            digestOf(weightsB + userdict + typos).code;
+        auto writeSnapshot = [](const std::string &dir,
+                                const std::string &weights,
+                                const std::string &dict,
+                                const std::string &typo) {
+            return writeAll(dir + "/weights.tsv", weights) &&
+                writeAll(dir + "/userdict.txt", dict) &&
+                writeAll(dir + "/typos.tsv", typo);
+        };
+        const bool fixtureOk = codeA != codeB &&
+            writeSnapshot(backupsDir + "/" + codeA, weightsA, userdict,
+                          typos) &&
+            writeSnapshot(backupsDir + "/" + codeB, weightsB, userdict,
+                          typos);
+        auto callVerify = [](const std::vector<std::string> &args,
+                             std::ostream &out, std::ostream &err) {
+            std::vector<std::string> full = {"huixin-sync", "verify"};
+            full.insert(full.end(), args.begin(), args.end());
+            std::vector<char *> argv;
+            argv.reserve(full.size());
+            for (auto &item : full) {
+                argv.push_back(item.data());
+            }
+            return dispatchVerify(static_cast<int>(argv.size()),
+                                  argv.data(), out, err);
+        };
+        std::ostringstream rcOut1;
+        std::ostringstream rcErr1;
+        const int rc1 = callVerify({"--quiet"}, rcOut1, rcErr1);
+        std::ostringstream rcOut2;
+        std::ostringstream rcErr2;
+        const int rc2 = callVerify({codeA, "--quiet"}, rcOut2, rcErr2);
+        std::ostringstream rcOut3;
+        std::ostringstream rcErr3;
+        const int rc3 = callVerify({"--latest", "--quiet"}, rcOut3, rcErr3);
+        std::ostringstream rcOut4;
+        std::ostringstream rcErr4;
+        const int rc4 =
+            callVerify({"--all", "--quiet=1"}, rcOut4, rcErr4);
+        std::ostringstream okOut;
+        std::ostringstream okErr;
+        const int okRc = callVerify(
+            {"--all", "--quiet", "--quiet", "--json", "--data-dir=" + root},
+            okOut, okErr);
+        std::ostringstream emptyOut;
+        std::ostringstream emptyErr;
+        const int emptyRc = callVerify(
+            {"--all", "--quiet", "--data-dir=" + work +
+             "/verify-quiet-empty-root"},
+            emptyOut, emptyErr);
+        const bool usageOk = rc1 == kExitUsage && rcOut1.str().empty() &&
+            rc2 == kExitUsage && rcOut2.str().empty() &&
+            rc3 == kExitUsage && rcOut3.str().empty() &&
+            rc4 == kExitUsage && rcOut4.str().empty() && !rcErr1.str().empty();
+        const bool okOk = okRc == kExitOk && okErr.str().empty() &&
+            okOut.str() == "{\"snapshots\":2,\"ok\":2,\"bad\":0}\n";
+        const bool emptyOk = emptyRc == kExitFail &&
+            emptyOut.str().empty() &&
+            emptyErr.str().find("没有可检验的快照") != std::string::npos;
+        harness.check(
+            "verify --quiet 参数面：非 --all 退 2 且组合与空根不变",
+            fixtureOk && usageOk && okOk && emptyOk,
+            "rc1=" + std::to_string(rc1) + " rc2=" +
+                std::to_string(rc2) + " rc3=" + std::to_string(rc3) +
+                " rc4=" + std::to_string(rc4) + " rcOut=" + rcOut1.str() +
+                rcOut2.str() + rcOut3.str() + rcOut4.str() + " okRc=" +
+                std::to_string(okRc) + " okOut=" + okOut.str() +
+                " okErr=" + okErr.str() + " emptyRc=" +
+                std::to_string(emptyRc) + " emptyOut=" +
+                emptyOut.str() + " emptyErr=" + emptyErr.str() +
+                " fixtureOk=" + (fixtureOk ? "true" : "false") +
+                " usageOk=" + (usageOk ? "true" : "false") + " okOk=" +
+                (okOk ? "true" : "false") + " emptyOk=" +
+                (emptyOk ? "true" : "false"));
     }
 
     std::filesystem::remove_all(work, ec);
