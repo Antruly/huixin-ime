@@ -1465,7 +1465,8 @@ struct DoctorBucket {
 /// 只读体检：conflict / truncated / mixed / bad 四档。
 /// --fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘。
 int learnDoctor(const std::string &root, bool fix, long limit,
-                std::ostream &out, std::ostream &err, bool json = false) {
+                std::ostream &out, std::ostream &err, bool json = false,
+                bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1588,9 +1589,12 @@ int learnDoctor(const std::string &root, bool fix, long limit,
         return kExitOk;
     }
 
-    const auto printBucket = [&out, limit](const char *name,
-                                           const DoctorBucket &bucket) {
+    const auto printBucket = [&out, limit, quiet](const char *name,
+                                                  const DoctorBucket &bucket) {
         out << name << '=' << bucket.count << '\n';
+        if (quiet) {
+            return;
+        }
         char number[32];
         long shown = 0;
         for (const auto &row : bucket.rows) {
@@ -2060,6 +2064,7 @@ int runLearn(int argc, char **argv) {
     if (command == "doctor") {
         bool fix = false;
         bool json = false;
+        bool quiet = false;
         long limit = 10;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
@@ -2070,6 +2075,10 @@ int runLearn(int argc, char **argv) {
             }
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             if (arg == "--limit") {
@@ -2095,7 +2104,7 @@ int runLearn(int argc, char **argv) {
             }
             limit = parsed;
         }
-        return learnDoctor(root, fix, limit, std::cout, std::cerr, json);
+        return learnDoctor(root, fix, limit, std::cout, std::cerr, json, quiet);
     }
     if (command == "explain") {
         bool json = false;
@@ -5078,6 +5087,194 @@ int selftest() {
                           cliJsonQuietOut + badErr + plainLimitOut);
     }
 
+    // 61. learn doctor --quiet 文本省略四档明细行、保留计数与参数面
+    {
+        const std::string fixture =
+            "pian\t片\t0.5000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "pian\t便\t0.4800\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t长\t0.4000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t厂\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t场\t0.1900\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t常\t0.1800\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t唱\t0.1700\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t尝\t0.1600\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t昌\t0.1500\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t畅\t0.1400\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "chang\t肠\t0.1300\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "jian\t件\t0.2000\t1\t1\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tselect\t1\n"
+            "jian\t件\t0.3000\t0\t0\t2026-01-01T00:00:00\t"
+            "2026-01-01T00:00:00\tsuppress\t0\n"
+            "broken\trow\n";
+        const std::string counts =
+            "conflict=1\ntruncated=1\nmixed=1\nbad=1\n";
+        const std::string root = home + "/learn-doctor-quiet";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights, fixture);
+        const std::string before = readAll(weights);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int quietCode =
+            learnDoctor(root, false, 10, out, err, false, true);
+        const std::string quietText = out.str();
+        const bool quietOk =
+            quietCode == kExitOk && err.str().empty() && quietText == counts &&
+            quietText.find("pian\t便") == std::string::npos &&
+            quietText.find("select") == std::string::npos;
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textCode =
+            learnDoctor(root, false, 10, textOut, textErr);
+        const bool textOk =
+            textCode == kExitOk && textErr.str().empty() &&
+            textOut.str().find("pian\t便\t0.4800\tselect") !=
+                std::string::npos;
+        const bool readonlyOk = readAll(weights) == before;
+        harness.check("learn doctor --quiet 文本只保留四档计数",
+                      quietOk && textOk && readonlyOk,
+                      quietText + textOut.str());
+
+        std::ostringstream fixOut;
+        std::ostringstream fixErr;
+        const int fixCode =
+            learnDoctor(root, true, 10, fixOut, fixErr, false, true);
+        const bool fixedOk = fixCode == kExitOk && fixErr.str().empty() &&
+                             fixOut.str() ==
+                                 "conflict=1\ntruncated=1\nmixed=1\n"
+                                 "bad=1\nfixed=3\n";
+        std::ostringstream afterOut;
+        std::ostringstream afterErr;
+        const int afterCode =
+            learnDoctor(root, false, 10, afterOut, afterErr, false, true);
+        const bool afterOk =
+            afterCode == kExitOk && afterErr.str().empty() &&
+            afterOut.str() ==
+                "conflict=0\ntruncated=0\nmixed=0\nbad=0\n";
+        harness.check("learn doctor --quiet --fix 保留 fixed 计数",
+                      fixedOk && afterOk, fixOut.str() + afterOut.str());
+
+        const std::string root2 = home + "/learn-doctor-quiet-cli";
+        writeAll(root2 + "/learning/weights.tsv", fixture);
+        std::ostringstream jsonQuietOut;
+        std::ostringstream jsonQuietErr;
+        std::ostringstream jsonOut;
+        std::ostringstream jsonErr;
+        const int jsonQuietCode =
+            learnDoctor(root2, false, 10, jsonQuietOut, jsonQuietErr, true,
+                        true);
+        const int jsonCode =
+            learnDoctor(root2, false, 10, jsonOut, jsonErr, true);
+        const bool jsonOk =
+            jsonQuietCode == kExitOk && jsonCode == kExitOk &&
+            jsonQuietErr.str().empty() && jsonErr.str().empty() &&
+            !jsonQuietOut.str().empty() &&
+            jsonQuietOut.str() == jsonOut.str();
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &outText, std::string &errText) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code = main(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            outText = outBuffer.str();
+            errText = errBuffer.str();
+            return code;
+        };
+
+        std::string cliQuietOut;
+        std::string cliQuietErr;
+        const int cliQuietCode = invoke(
+            {"doctor", "--data-dir", root2, "--quiet"}, cliQuietOut,
+            cliQuietErr);
+        std::string limitFirstOut;
+        std::string limitFirstErr;
+        const int limitFirstCode = invoke(
+            {"doctor", "--data-dir", root2, "--limit", "1", "--quiet"},
+            limitFirstOut, limitFirstErr);
+        std::string quietFirstOut;
+        std::string quietFirstErr;
+        const int quietFirstCode = invoke(
+            {"doctor", "--data-dir", root2, "--quiet", "--limit", "1"},
+            quietFirstOut, quietFirstErr);
+        std::string twiceOut;
+        std::string twiceErr;
+        const int twiceCode = invoke(
+            {"doctor", "--data-dir", root2, "--quiet", "--quiet"}, twiceOut,
+            twiceErr);
+        std::string cliJsonQuietOut;
+        std::string cliJsonQuietErr;
+        const int cliJsonQuietCode = invoke(
+            {"doctor", "--data-dir", root2, "--json", "--quiet"},
+            cliJsonQuietOut, cliJsonQuietErr);
+        std::string cliJsonOut;
+        std::string cliJsonErr;
+        const int cliJsonCode =
+            invoke({"doctor", "--data-dir", root2, "--json"}, cliJsonOut,
+                   cliJsonErr);
+        std::string badOut;
+        std::string badErr;
+        const int badCode = invoke(
+            {"doctor", "--data-dir", root2, "--quiet=1"}, badOut, badErr);
+        std::string plainLimitOut;
+        std::string plainLimitErr;
+        const int plainLimitCode = invoke(
+            {"doctor", "--data-dir", root2, "--limit", "1"}, plainLimitOut,
+            plainLimitErr);
+
+        const std::string fixRoot = home + "/learn-doctor-quiet-fix";
+        writeAll(fixRoot + "/learning/weights.tsv", fixture);
+        std::string cliFixOut;
+        std::string cliFixErr;
+        const int cliFixCode = invoke(
+            {"doctor", "--data-dir", fixRoot, "--fix", "--quiet"}, cliFixOut,
+            cliFixErr);
+
+        const bool argsOk =
+            cliQuietCode == kExitOk && cliQuietErr.empty() &&
+            cliQuietOut == counts &&
+            limitFirstCode == kExitOk && limitFirstErr.empty() &&
+            limitFirstOut == counts &&
+            quietFirstCode == kExitOk && quietFirstErr.empty() &&
+            quietFirstOut == counts && limitFirstOut == quietFirstOut &&
+            twiceCode == kExitOk && twiceErr.empty() && twiceOut == counts &&
+            cliJsonQuietCode == kExitOk && cliJsonCode == kExitOk &&
+            cliJsonQuietErr.empty() && cliJsonErr.empty() &&
+            cliJsonQuietOut == cliJsonOut &&
+            badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            plainLimitCode == kExitOk && plainLimitErr.empty() &&
+            plainLimitOut.find("pian\t便\t0.4800\tselect") !=
+                std::string::npos &&
+            cliFixCode == kExitOk && cliFixErr.empty() &&
+            cliFixOut.find("fixed=3\n") != std::string::npos;
+        harness.check("learn doctor --quiet 与 --json 及参数面",
+                      jsonOk && argsOk,
+                      cliQuietOut + limitFirstOut + twiceOut +
+                          cliJsonQuietOut + badErr + plainLimitOut + cliFixOut);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -5106,7 +5303,7 @@ void usage(std::ostream &out) {
            "  learn export <文件> [--json]\n"
            "  learn import <文件> [--json]\n"
            "  learn reset [--yes] [--json]\n"
-           "  learn doctor [--fix] [--limit N] [--json]\n"
+           "  learn doctor [--fix] [--limit N] [--quiet] [--json]\n"
            "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
            "  learn prune [--yes] [--floor F] [--json]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
@@ -5127,6 +5324,7 @@ void usage(std::ostream &out) {
            "--fix 每档只删权重最低的一条（mixed 删抑制那条），立即落盘，\n"
            "输出 fixed=<n>，没问题时 fixed=0 且退出码 0。\n"
            "learn doctor --json 输出单行 JSON，含 conflict、truncated、mixed、bad 计数，rows（bucket、pattern、target、w、source）与 fixed；\n"
+           "learn doctor --quiet 文本省略四档明细行，只保留 conflict/truncated/mixed/bad 计数；\n"
            "learn prune --json 输出单行 JSON，含 floor、below、entries、kept，rows（pattern、target、w、last）与 removed；\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
