@@ -13397,13 +13397,11 @@ int selftest() {
         std::string liveWeights = "# live b241 snap w\n";
         std::string liveUserdict = "b241su\t现行词\n";
         std::string liveTypos = "b241st\t现行错\n";
-        auto liveCode = [&]() {
-            return digestOf(liveWeights + liveUserdict + liveTypos).code;
-        };
-        std::string newCode = liveCode();
-        while (newCode == snapCode) {
+        std::string newCode =
+            digestOf(liveWeights + liveUserdict + liveTypos).code;
+        if (newCode == snapCode) {
             liveUserdict += "x";
-            newCode = liveCode();
+            newCode = digestOf(liveWeights + liveUserdict + liveTypos).code;
         }
         auto pickOld = [&](int n) {
             std::string c = "71000" + std::to_string(n);
