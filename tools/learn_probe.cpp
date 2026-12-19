@@ -655,7 +655,8 @@ private:
 void usage() {
     std::cerr << "用法: huixin-learn-probe --cases <tsv> [--dir <目录>] "
                  "[--enable 0|1] [--max-entries N]\n"
-                 "      huixin-learn-probe --scenario frequency [--dir <目录>]\n"
+                 "      huixin-learn-probe --scenario single|clean|frequency "
+                 "[--keys <串>] [--target <词>] [--dir <目录>]\n"
                  "用例内可用 max-entries <N> 改上限。\n";
 }
 
@@ -678,6 +679,531 @@ bool checkWritable(const std::filesystem::path &dir) {
     }
     std::filesystem::remove(probe, ec);
     return true;
+}
+
+long rankOf(const huixin::PinyinSession &session,
+            const std::string &text);
+
+// ---- 单次选择场景与干净口径断言 ----
+
+/// 可推进的会话虚拟时钟；GlobalLearner 用单独的系统时钟。
+struct VirtualSessionClock {
+    std::chrono::steady_clock::time_point now{};
+
+    void advance(std::chrono::milliseconds delta) { now += delta; }
+};
+
+huixin::SessionClock sessionClockOf(
+    const std::shared_ptr<VirtualSessionClock> &clock) {
+    return [clock] { return clock->now; };
+}
+
+std::string formatWeight(double value) {
+    char buffer[32] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.4f", value);
+    return buffer;
+}
+
+/// 与引擎同一套全局钩子：权重、补词、提位、抑制。
+void wireLearner(huixin::PinyinSession &session,
+                 const huixin::GlobalLearner &learner) {
+    session.setGlobalLookup([&learner](std::string_view pattern,
+                                       std::string_view target) {
+        const auto record = learner.find(std::string(pattern),
+                                         std::string(target));
+        return record ? std::min(1.0, record->w) : 0.0;
+    });
+    session.setGlobalTargets([&learner](std::string_view pattern) {
+        return learner.targets(pattern);
+    });
+    session.setGlobalPromotion([&learner](std::string_view pattern,
+                                          std::string_view target) {
+        return learner.promotionLevel(std::string(pattern),
+                                      std::string(target));
+    });
+    session.setGlobalSuppress([&learner](std::string_view pattern,
+                                         std::string_view target) {
+        return learner.suppression(std::string(pattern),
+                                   std::string(target));
+    });
+}
+
+std::string candidateBadgeAt(const huixin::PinyinSession &session,
+                             long rank) {
+    if (rank < 0 ||
+        static_cast<std::size_t>(rank) >= session.candidates().size()) {
+        return {};
+    }
+    return session.candidates()[static_cast<std::size_t>(rank)].badge;
+}
+
+std::string candidateLabelAt(const huixin::PinyinSession &session,
+                             long rank) {
+    if (rank < 0 ||
+        static_cast<std::size_t>(rank) >= session.candidates().size()) {
+        return {};
+    }
+    const auto idx = static_cast<std::size_t>(rank);
+    return huixin::candidateLabel(idx, session.candidates()[idx].badge);
+}
+
+/// 单次选择：打印 rank_before / rank_after_same / rank_after_reload、
+/// 权重 w 与本次增量，并断言标签非 ●、retop 为空。
+int runSingle(huixin::PinyinCore &core, const std::filesystem::path &dir,
+              const std::string &keys, const std::string &target) {
+    const auto caseDir = dir / "single";
+    std::error_code ec;
+    std::filesystem::remove_all(caseDir, ec);
+    std::filesystem::create_directories(caseDir, ec);
+    if (ec) {
+        std::cerr << "建目录失败: " << caseDir.string() << '\n';
+        return kExitUnavailable;
+    }
+
+    auto sysNow = parseIso("2026-12-01T00:00:00");
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = caseDir.string();
+
+    long rankBefore = -1;
+    long rankAfterSame = -1;
+    long rankAfterReload = -1;
+    std::string pattern = keys;
+    std::string badgeSame;
+    std::string labelSame;
+    std::string retopSame;
+    std::size_t retopCountSame = 0;
+    double weight = 0.0;
+    double delta = 0.0;
+    std::size_t picks = 0;
+    std::size_t sessions = 0;
+    std::string source;
+    bool recordOk = false;
+    bool labelOk = false;
+    bool reloadRecordOk = false;
+
+    {
+        huixin::GlobalLearner learner(config,
+                                      [&sysNow] { return sysNow; });
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        wireLearner(session, learner);
+        if (!session.available() || !session.type(keys)) {
+            std::cerr << "无法输入: " << keys << '\n';
+            return kExitUnavailable;
+        }
+        rankBefore = rankOf(session, target);
+        if (rankBefore < 1) {
+            std::cerr << "选前名次不在第 2 条以后，证明不了前进: "
+                      << rankBefore << '\n';
+            return kExitUnavailable;
+        }
+
+        std::string text;
+        bool complete = false;
+        if (!session.select(static_cast<std::size_t>(rankBefore), text,
+                            &complete) ||
+            text != target) {
+            std::cerr << "选择目标失败: " << target << '\n';
+            return kExitFail;
+        }
+        if (complete) {
+            session.clear();
+        }
+        if (session.tracker().pendingSelectionCount() != 1) {
+            std::cerr << "选择没有挂成待定\n";
+            return kExitFail;
+        }
+        session.tracker().settlePendingSelections(true);
+        const auto clean = session.tracker().takeCleanSelections();
+        if (clean.size() != 1 || clean.front().target != target) {
+            std::cerr << "待定选择没有转正\n";
+            return kExitFail;
+        }
+        pattern = clean.front().pattern;
+        huixin::WeakSelection weak;
+        weak.pattern = clean.front().pattern;
+        weak.target = clean.front().target;
+        weak.session = 1;
+        weak.leading = clean.front().leading;
+        weak.sibling = clean.front().sibling;
+        weak.primary = clean.front().primary;
+        learner.noteSelection(weak);
+        const auto record = learner.find(pattern, target);
+        if (record) {
+            recordOk = true;
+            weight = record->w;
+            delta = weight;
+            picks = record->picks;
+            sessions = record->sessions;
+            source = record->source;
+        }
+        learner.flush();
+
+        // 同一个会话对象再打同一个串，模拟「下次再打 cha」。
+        if (!session.type(keys)) {
+            std::cerr << "无法重新输入: " << keys << '\n';
+            return kExitFail;
+        }
+        rankAfterSame = rankOf(session, target);
+        badgeSame = candidateBadgeAt(session, rankAfterSame);
+        labelSame = candidateLabelAt(session, rankAfterSame);
+        retopSame = session.ranker().retopTarget(keys);
+        retopCountSame = session.ranker().retopCount();
+        labelOk = rankAfterSame >= 0 && rankAfterSame <= 1 &&
+                  badgeSame.find("●") == std::string::npos &&
+                  labelSame.find("●") == std::string::npos &&
+                  retopSame.empty() && retopCountSame == 0;
+    }
+
+    {
+        huixin::GlobalLearner reloaded(config,
+                                       [&sysNow] { return sysNow; });
+        const auto record = reloaded.find(pattern, target);
+        reloadRecordOk = record.has_value() && record->picks == picks &&
+                         record->sessions == sessions &&
+                         std::abs(record->w - weight) < 1e-9;
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        wireLearner(session, reloaded);
+        if (!session.available() || !session.type(keys)) {
+            std::cerr << "读盘后无法输入: " << keys << '\n';
+            return kExitFail;
+        }
+        rankAfterReload = rankOf(session, target);
+    }
+
+    const bool ok = rankBefore >= 1 && rankAfterSame >= 0 &&
+                    rankAfterSame <= 1 && rankAfterReload >= 0 &&
+                    rankAfterReload <= 1 && recordOk && reloadRecordOk &&
+                    labelOk;
+    std::cout << "case: name=single keys=" << keys
+              << " target=" << target << " rank_before=" << rankBefore
+              << " rank_after_same=" << rankAfterSame
+              << " rank_after_reload=" << rankAfterReload
+              << " w=" << formatWeight(weight)
+              << " delta=" << formatWeight(delta) << " picks=" << picks
+              << " sessions=" << sessions << " source=" << source
+              << " ok=" << (ok ? 1 : 0) << '\n';
+    check("全局提位标签非●且retop为空", labelOk,
+          "rank_after_same=" + std::to_string(rankAfterSame) +
+              " label=" + labelSame + " badge=" + badgeSame +
+              " retop_count=" + std::to_string(retopCountSame) +
+              " retop_target=" + retopSame +
+              " reload_record=" + (reloadRecordOk ? "1" : "0"));
+    return ok ? kExitOk : kExitFail;
+}
+
+/// 干净口径：待定期间退格/删除作废、5 秒结算、删后重选只学最后一个。
+/// 全局与局部都走 SessionTracker 的同一份待定队列。
+int runClean(huixin::PinyinCore &core, const std::filesystem::path &dir,
+             const std::string &keys, const std::string &target) {
+    int failures = 0;
+    int total = 0;
+    const auto report = [&failures, &total](const std::string &name, bool ok,
+                                            const std::string &detail) {
+        ++total;
+        std::printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name.c_str(),
+                    detail.c_str());
+        if (!ok) {
+            ++failures;
+        }
+    };
+    const auto freshDir = [&dir](const std::string &name) {
+        const auto path = dir / "clean" / name;
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+        return path;
+    };
+    auto sysNow = parseIso("2026-12-01T00:00:00");
+    const auto makeLearner = [&sysNow](const std::filesystem::path &root) {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = root.string();
+        return std::make_unique<huixin::GlobalLearner>(
+            config, [&sysNow] { return sysNow; });
+    };
+    const auto makeSession = [&core](const std::shared_ptr<VirtualSessionClock>
+                                          &clock,
+                                      const huixin::GlobalLearner &learner) {
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core.ime(), &core.corrector(), sessionClockOf(clock));
+        session->setLearningEnabled(true);
+        wireLearner(*session, learner);
+        return session;
+    };
+    const auto pickIndex = [&](huixin::PinyinSession &session,
+                               std::size_t index, std::string &text) {
+        bool complete = false;
+        if (!session.select(index, text, &complete)) {
+            return false;
+        }
+        if (complete) {
+            session.clear();
+        }
+        return true;
+    };
+
+    // 1. 5 秒结算：不足 5 秒不转正，满 5 秒转正。
+    {
+        auto learner = makeLearner(freshDir("settle"));
+        auto vclock = std::make_shared<VirtualSessionClock>();
+        auto session = makeSession(vclock, *learner);
+        if (!session->available() || !session->type(keys)) {
+            std::cerr << "无法输入: " << keys << '\n';
+            return kExitUnavailable;
+        }
+        const long rank = rankOf(*session, target);
+        if (rank < 1) {
+            std::cerr << "目标不在第 2 条以后: " << target << '\n';
+            return kExitUnavailable;
+        }
+        std::string text;
+        const bool picked =
+            pickIndex(*session, static_cast<std::size_t>(rank), text);
+        const bool pending0 =
+            session->tracker().pendingSelectionCount() == 1 &&
+            session->tracker().cleanSelectionCount() == 0;
+        vclock->advance(std::chrono::milliseconds(4000));
+        session->tracker().noteActivity();
+        const bool pending4 =
+            session->tracker().pendingSelectionCount() == 1 &&
+            session->tracker().cleanSelectionCount() == 0;
+        vclock->advance(std::chrono::milliseconds(1000));
+        session->tracker().noteActivity();
+        const bool settled =
+            session->tracker().pendingSelectionCount() == 0 &&
+            session->tracker().cleanSelectionCount() == 1 &&
+            session->tracker().lastCleanTarget() == target;
+        report("待定选择5秒结算", picked && pending0 && pending4 && settled,
+               "pending_0s=1 clean_0s=0 pending_4s=" +
+                   std::to_string(pending4 ? 1 : 0) +
+                   " pending_5s=0 clean_5s=" +
+                   std::to_string(session->tracker().cleanSelectionCount()) +
+                   " target=" + session->tracker().lastCleanTarget());
+    }
+
+    // 2. 退格删掉刚上屏的字：待定作废，等 5 秒也不复活；全局与局部都不记。
+    {
+        auto learner = makeLearner(freshDir("backspace"));
+        auto vclock = std::make_shared<VirtualSessionClock>();
+        auto session = makeSession(vclock, *learner);
+        if (!session->available() || !session->type(keys)) {
+            std::cerr << "无法输入: " << keys << '\n';
+            return kExitUnavailable;
+        }
+        const long rank = rankOf(*session, target);
+        if (rank < 1) {
+            std::cerr << "目标不在第 2 条以后: " << target << '\n';
+            return kExitUnavailable;
+        }
+        std::string text;
+        const bool picked =
+            pickIndex(*session, static_cast<std::size_t>(rank), text);
+        const bool pendingBefore =
+            session->tracker().pendingSelectionCount() == 1;
+        if (!session->backspace()) {
+            session->deleteCommitted(1);
+        }
+        const bool pendingAfter =
+            session->tracker().pendingSelectionCount() == 0 &&
+            session->tracker().cleanSelectionCount() == 0;
+        vclock->advance(std::chrono::milliseconds(6000));
+        session->tracker().noteActivity();
+        const auto clean = session->tracker().takeCleanSelections();
+        const bool noneAfterWait = pendingAfter && clean.empty() &&
+                                   session->tracker().cleanSelectionCount() == 0;
+        const bool globalEmpty =
+            learner->size() == 0 && !learner->find(keys, target).has_value();
+        const bool localNone =
+            session->ranker().retopCount() == 0 &&
+            session->ranker().retopTarget(keys).empty() &&
+            session->tracker().evidenceCount() == 0;
+        report("退格作废(全局)", picked && pendingBefore && noneAfterWait &&
+                                     globalEmpty,
+               "pending=0 clean=0 settle_wait=0 learner_entries=" +
+                   std::to_string(learner->size()));
+        report("退格作废(局部)", picked && pendingBefore && noneAfterWait &&
+                                     localNone,
+               "pending=0 clean=0 retop_count=" +
+                   std::to_string(session->ranker().retopCount()) +
+                   " retop_target=" + session->ranker().retopTarget(keys) +
+                   " evidence=" +
+                   std::to_string(session->tracker().evidenceCount()));
+
+        // 再干净地选一次同一个目标：退格那次不能算进重复次数。
+        if (!session->type(keys)) {
+            report("退格那次不计(全局)", false, "type 失败");
+            report("退格那次不计(局部)", false, "type 失败");
+            return kExitFail;
+        }
+        const long rank2 = rankOf(*session, target);
+        std::string text2;
+        const bool picked2 =
+            rank2 >= 1 &&
+            pickIndex(*session, static_cast<std::size_t>(rank2), text2);
+        vclock->advance(std::chrono::milliseconds(5000));
+        session->tracker().noteActivity();
+        const auto clean2 = session->tracker().takeCleanSelections();
+        const bool one = picked2 && clean2.size() == 1 &&
+                         clean2.front().target == target;
+        if (one) {
+            huixin::WeakSelection weak;
+            weak.pattern = clean2.front().pattern;
+            weak.target = clean2.front().target;
+            weak.session = 1;
+            weak.leading = clean2.front().leading;
+            weak.sibling = clean2.front().sibling;
+            weak.primary = clean2.front().primary;
+            learner->noteSelection(weak);
+        }
+        const auto record = one ? learner->find(clean2.front().pattern, target)
+                                : std::nullopt;
+        const bool globalOne =
+            record.has_value() && record->picks == 1 &&
+            record->sessions == 1;
+        const bool localOne =
+            session->ranker().retopCount() == 0 &&
+            session->ranker().retopTarget(keys).empty() &&
+            session->tracker().evidenceCount() == 0;
+        report("退格那次不计(全局)", globalOne,
+               "picks=" + std::to_string(record ? record->picks : 0) +
+                   " sessions=" +
+                   std::to_string(record ? record->sessions : 0));
+        report("退格那次不计(局部)", one && localOne,
+               "retop_count=" +
+                   std::to_string(session->ranker().retopCount()) +
+                   " retop_target=" + session->ranker().retopTarget(keys) +
+                   " evidence=" +
+                   std::to_string(session->tracker().evidenceCount()));
+    }
+
+    // 3. 删除刚上屏的字：同样作废，全局与局部都不记。
+    {
+        auto learner = makeLearner(freshDir("delete"));
+        auto vclock = std::make_shared<VirtualSessionClock>();
+        auto session = makeSession(vclock, *learner);
+        if (!session->available() || !session->type(keys)) {
+            std::cerr << "无法输入: " << keys << '\n';
+            return kExitUnavailable;
+        }
+        const long rank = rankOf(*session, target);
+        if (rank < 1) {
+            std::cerr << "目标不在第 2 条以后: " << target << '\n';
+            return kExitUnavailable;
+        }
+        std::string text;
+        const bool picked =
+            pickIndex(*session, static_cast<std::size_t>(rank), text);
+        const bool pendingBefore =
+            session->tracker().pendingSelectionCount() == 1;
+        session->deleteCommitted(1);
+        const bool pendingAfter =
+            session->tracker().pendingSelectionCount() == 0 &&
+            session->tracker().cleanSelectionCount() == 0;
+        vclock->advance(std::chrono::milliseconds(6000));
+        session->tracker().noteActivity();
+        const auto clean = session->tracker().takeCleanSelections();
+        const bool globalEmpty =
+            learner->size() == 0 && !learner->find(keys, target).has_value();
+        const bool localNone =
+            session->ranker().retopCount() == 0 &&
+            session->ranker().retopTarget(keys).empty() &&
+            session->tracker().evidenceCount() == 0;
+        report("删除作废(全局)", picked && pendingBefore && pendingAfter &&
+                                    clean.empty() && globalEmpty,
+               "pending=0 clean=0 learner_entries=" +
+                   std::to_string(learner->size()));
+        report("删除作废(局部)", picked && pendingBefore && pendingAfter &&
+                                    clean.empty() && localNone,
+               "pending=0 clean=0 retop_count=" +
+                   std::to_string(session->ranker().retopCount()) +
+                   " retop_target=" + session->ranker().retopTarget(keys) +
+                   " evidence=" +
+                   std::to_string(session->tracker().evidenceCount()));
+    }
+
+    // 4. 删后重选别的候选：只学最后上屏的那个。
+    {
+        auto learner = makeLearner(freshDir("reselect"));
+        auto vclock = std::make_shared<VirtualSessionClock>();
+        auto session = makeSession(vclock, *learner);
+        if (!session->available() || !session->type(keys)) {
+            std::cerr << "无法输入: " << keys << '\n';
+            return kExitUnavailable;
+        }
+        const long rank = rankOf(*session, target);
+        if (rank < 1) {
+            std::cerr << "目标不在第 2 条以后: " << target << '\n';
+            return kExitUnavailable;
+        }
+        std::string firstText;
+        pickIndex(*session, static_cast<std::size_t>(rank), firstText);
+        if (!session->backspace()) {
+            session->deleteCommitted(1);
+        }
+        if (!session->type(keys)) {
+            std::cerr << "无法重新输入: " << keys << '\n';
+            return kExitFail;
+        }
+        const std::size_t altIndex = rank == 1 ? 2 : 1;
+        if (altIndex >= session->candidates().size()) {
+            report("删后重选只学最后一个", false, "候选不够");
+            return kExitFail;
+        }
+        const std::string altText =
+            session->candidates()[altIndex].text;
+        std::string secondText;
+        const bool picked2 = pickIndex(*session, altIndex, secondText) &&
+                             secondText == altText && altText != target;
+        vclock->advance(std::chrono::milliseconds(5000));
+        session->tracker().noteActivity();
+        const auto clean = session->tracker().takeCleanSelections();
+        const bool onlyLast =
+            picked2 && clean.size() == 1 &&
+            clean.front().target == altText;
+        if (onlyLast) {
+            huixin::WeakSelection weak;
+            weak.pattern = clean.front().pattern;
+            weak.target = clean.front().target;
+            weak.session = 1;
+            weak.leading = clean.front().leading;
+            weak.sibling = clean.front().sibling;
+            weak.primary = clean.front().primary;
+            learner->noteSelection(weak);
+        }
+        const bool globalOnlyLast =
+            onlyLast && learner->find(keys, altText).has_value() &&
+            !learner->find(keys, target).has_value();
+        // 删后改选会被会话认定为撤回：局部只给最后上屏的新目标记证据
+        // 与置顶，旧目标既不在全局表里，也没有局部重打门 / 置顶。
+        const bool localClean =
+            !session->ranker().wasRetyped(keys, target) &&
+            session->ranker().wasRetyped(keys, altText) &&
+            session->ranker().retopTarget(keys) == altText;
+        report("删后重选只学最后一个", globalOnlyLast && localClean,
+               "clean=" + std::to_string(clean.size()) +
+                   " target=" + (clean.empty() ? std::string()
+                                               : clean.front().target) +
+                   " old_target_missing=" +
+                   std::to_string(!learner->find(keys, target).has_value()
+                                      ? 1
+                                      : 0) +
+                   " old_retyped=" +
+                   std::to_string(session->ranker().wasRetyped(keys, target)
+                                      ? 1
+                                      : 0) +
+                   " last_retyped=" +
+                   std::to_string(session->ranker().wasRetyped(keys, altText)
+                                      ? 1
+                                      : 0) +
+                   " retop=" + session->ranker().retopTarget(keys));
+    }
+
+    std::cout << "total=" << total << " pass=" << (total - failures)
+              << " fail=" << failures << '\n';
+    return failures == 0 ? kExitOk : kExitFail;
 }
 
 // ---- frequency 场景：同一 keys 反复选同一个目标，看名次 ----
@@ -864,6 +1390,8 @@ int main(int argc, char **argv) {
     std::string casesPath;
     std::string scenario;
     std::string dirArg = "build/learn-db";
+    std::string keysArg = "cha";
+    std::string targetArg = "差";
     bool enabled = false;
     std::size_t maxEntries = 2000;
 
@@ -878,6 +1406,10 @@ int main(int argc, char **argv) {
             scenario = value();
         } else if (arg == "--dir") {
             dirArg = value();
+        } else if (arg == "--keys") {
+            keysArg = value();
+        } else if (arg == "--target") {
+            targetArg = value();
         } else if (arg == "--enable") {
             const std::string flag = value();
             if (flag != "0" && flag != "1") {
@@ -913,12 +1445,18 @@ int main(int argc, char **argv) {
     std::error_code ec;
 
     if (!scenario.empty()) {
-        if (scenario != "frequency") {
+        if (scenario != "frequency" && scenario != "single" &&
+            scenario != "clean") {
             std::cerr << "未知场景: " << scenario << '\n';
             usage();
             return kExitFail;
         }
-        std::filesystem::remove_all(dir, ec);
+        if ((scenario == "single" || scenario == "clean") &&
+            (keysArg.empty() || targetArg.empty())) {
+            usage();
+            return kExitFail;
+        }
+        // 只建根，不清空：--dir 可能指到 build 根，别把构建产物删掉。
         if (!checkWritable(dir)) {
             return kExitUnavailable;
         }
@@ -930,6 +1468,12 @@ int main(int argc, char **argv) {
             return kExitUnavailable;
         }
         core.setupCorrection();
+        if (scenario == "single") {
+            return runSingle(core, dir, keysArg, targetArg);
+        }
+        if (scenario == "clean") {
+            return runClean(core, dir, keysArg, targetArg);
+        }
         return runFrequency(core, dir);
     }
 
@@ -939,7 +1483,6 @@ int main(int argc, char **argv) {
         return kExitUnavailable;
     }
 
-    std::filesystem::remove_all(dir, ec);
     if (!checkWritable(dir)) {
         return kExitUnavailable;
     }

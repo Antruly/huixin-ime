@@ -1105,13 +1105,12 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
     if (entry.source != kSelectSource) {
         return 0;
     }
+    // 一次干净选择就进前 2，不用等跨会话攒够 3 次；
+    // 跨 5 个会话继续确认后置顶。下一条仍是排序挪位，不写 retop。
     if (entry.sessions >= 5) {
         return 2;
     }
-    if (entry.sessions >= 3) {
-        return 1;
-    }
-    return 0;
+    return 1;
 }
 
 std::optional<LearnedRecord>
@@ -1129,6 +1128,7 @@ GlobalLearner::find(const std::string &pattern,
     record.w = entry.w;
     record.nEff = entry.nEff;
     record.sessions = entry.sessions;
+    record.picks = entry.picks;
     record.first = formatIso(entry.first);
     record.last = formatIso(entry.last);
     record.source = entry.source;
@@ -1149,6 +1149,7 @@ std::vector<LearnedRecord> GlobalLearner::listEntries() const {
         record.w = entry.w;
         record.nEff = entry.nEff;
         record.sessions = entry.sessions;
+        record.picks = entry.picks;
         record.first = formatIso(entry.first);
         record.last = formatIso(entry.last);
         record.source = entry.source;
@@ -1181,6 +1182,7 @@ std::vector<LearnedRecord> GlobalLearner::listSuppressions() const {
         record.w = entry.w;
         record.nEff = entry.nEff;
         record.sessions = entry.sessions;
+        record.picks = entry.picks;
         record.first = formatIso(entry.first);
         record.last = formatIso(entry.last);
         record.source = entry.source;
@@ -1224,6 +1226,7 @@ std::vector<LearnedRecord> GlobalLearner::belowFloor(double floor) const {
         record.w = w;
         record.nEff = entry.nEff;
         record.sessions = entry.sessions;
+        record.picks = entry.picks;
         record.first = formatIso(entry.first);
         record.last = formatIso(entry.last);
         record.source = entry.source;

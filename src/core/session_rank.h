@@ -350,6 +350,9 @@ public:
     /// 同串同词重复输入：给半强度正向证据，并记进同一张门。
     /// pattern 为空或 text 为空时不记。
     void noteRepeat(const std::string &pattern, const std::string &text);
+    /// 待定选择被退格 / 删除作废时清掉它的重复参照，
+    /// 作废的那次不参与后续同串同词的重复确认。
+    void forgetRepeat(std::string_view pattern, std::string_view target);
 
     /// 全局权重钩子是否接上。没接时全局项恒为 0，
     /// 「没有中文选择记录」就无从判断，调用方据此决定要不要用裸串提位。

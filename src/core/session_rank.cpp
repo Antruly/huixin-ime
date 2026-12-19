@@ -1328,6 +1328,17 @@ void SessionRanker::noteRepeat(const std::string &pattern,
     markRetyped(pattern, text);
 }
 
+void SessionRanker::forgetRepeat(std::string_view pattern,
+                                 std::string_view target) {
+    if (pattern.empty() || target.empty()) {
+        return;
+    }
+    const auto iter = lastChoice_.find(std::string(pattern));
+    if (iter != lastChoice_.end() && iter->second == target) {
+        lastChoice_.erase(iter);
+    }
+}
+
 std::size_t SessionRanker::evidenceCount() const {
     std::size_t count = 0;
     for (const auto &[text, entry] : evidence_) {
@@ -1561,6 +1572,11 @@ void SessionTracker::queueSelection(std::string_view pattern,
 
 void SessionTracker::dirtySelections() {
     // 退格、删除、放弃缓冲：这段选择作废，本次不学。
+    // 局部重复确认（贪心通道）与全局弱信号看同一份待定队列，
+    // 作废时把它的重复参照一起忘掉，两条通道都不记。
+    for (const auto &selection : pendingSelections_) {
+        ranker_.forgetRepeat(selection.pattern, selection.target);
+    }
     pendingSelections_.clear();
 }
 
