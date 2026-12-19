@@ -53,6 +53,12 @@ Qt::WindowFlags panelWindowFlags();
 /// 点击保护毫秒数：点击后这段时间内不因输入法切换而隐藏。
 constexpr qint64 kClickGuardMs = 800;
 
+/// logo 点击打开的项目主页。
+constexpr const char *kRepositoryUrl = "https://github.com/Antruly/huixin-ime";
+
+/// 面板 logo 边长（像素）。
+constexpr int kLogoPixels = 18;
+
 /// 输入法不是会心时是否该隐藏面板。
 /// 点击保护期内或拖拽中不隐藏。
 bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
@@ -134,6 +140,7 @@ private:
     QString configPath_;
     std::unique_ptr<QSettings> settings_;
     std::vector<QToolButton *> buttons_;
+    QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
 
@@ -141,6 +148,8 @@ private:
     QSocketNotifier *serverNotifier_ = nullptr;
 
     bool dragging_ = false;
+    bool logoPress_ = false;
+    QPoint logoPressGlobal_;
     QPoint dragOffset_;
     qint64 lastClickMs_ = 0;
 };

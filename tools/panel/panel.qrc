@@ -1,0 +1,5 @@
+<RCC>
+  <qresource prefix="/huixin">
+    <file alias="icons/huixin-22.png">../../assets/icons/png/huixin-22.png</file>
+  </qresource>
+</RCC>
