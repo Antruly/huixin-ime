@@ -432,7 +432,10 @@ int selftest() {
         harness.check("帮助含 --selftest",
                       code == 0 && err.empty() &&
                           contains(out,
-                                   "  --selftest        在临时目录里跑内置自检"),
+                                   "  --selftest        在临时目录里跑内置自检") &&
+                          contains(out, "配合 --version 输出单行 JSON") &&
+                          contains(out,
+                                   "配合 --json 输出单行 JSON {\"version\":\"…\"}"),
                       out + err);
     }
 
@@ -908,6 +911,106 @@ int selftest() {
                       helpOut + equalOut + equalErr);
     }
 
+    // 20. --version --json 输出裸版本号单行 JSON 且不建目录
+    {
+        const std::string conf = tempRoot + "/ver-conf";
+        const std::string data = tempRoot + "/ver-data";
+        std::error_code vxEc;
+        const std::string self =
+            std::filesystem::read_symlink("/proc/self/exe", vxEc).string();
+        const auto shellQuote = [](const std::string &text) {
+            std::string quoted = "'";
+            for (const char ch : text) {
+                if (ch == '\'') {
+                    quoted += "'\\''";
+                } else {
+                    quoted += ch;
+                }
+            }
+            quoted += "'";
+            return quoted;
+        };
+        const auto readAll = [](const std::string &path) {
+            std::ifstream input(path, std::ios::binary);
+            if (!input) {
+                return std::string();
+            }
+            return std::string((std::istreambuf_iterator<char>(input)),
+                               std::istreambuf_iterator<char>());
+        };
+        int seq = 0;
+        const auto runCli = [&](const std::string &args, std::string &outText,
+                                std::string &errText, int &code) {
+            const std::string tag = std::to_string(++seq);
+            const std::string outFile = tempRoot + "/verjson-" + tag + ".out";
+            const std::string errFile = tempRoot + "/verjson-" + tag + ".err";
+            const std::string rcFile = tempRoot + "/verjson-" + tag + ".rc";
+            std::error_code rmEc;
+            std::filesystem::remove(outFile, rmEc);
+            std::filesystem::remove(errFile, rmEc);
+            std::filesystem::remove(rcFile, rmEc);
+            const std::string cmd =
+                "env XDG_CONFIG_HOME=" + shellQuote(conf) +
+                " XDG_DATA_HOME=" + shellQuote(data) + " " +
+                shellQuote(self) + " " + args + " > " + shellQuote(outFile) +
+                " 2> " + shellQuote(errFile) + "; echo $? > " +
+                shellQuote(rcFile);
+            if (self.empty() || std::system(cmd.c_str()) == -1) {
+                return false;
+            }
+            const std::string rcText = readAll(rcFile);
+            if (rcText.empty()) {
+                return false;
+            }
+            code = std::atoi(rcText.c_str());
+            outText = readAll(outFile);
+            errText = readAll(errFile);
+            return true;
+        };
+        const std::string ver = HUIXIN_VERSION;
+        const std::string textLine = "huixin-doctor " + ver + "\n";
+        const std::string jsonLine = "{\"version\":\"" + ver + "\"}\n";
+        bool ok = !self.empty();
+        std::string detail;
+        const auto expect = [&](const std::string &label,
+                                const std::string &args, int wantCode,
+                                const std::string &wantOut,
+                                bool wantErrEmpty) {
+            std::string outText;
+            std::string errText;
+            int code = -1;
+            const bool ran = runCli(args, outText, errText, code);
+            const bool pass = ran && code == wantCode &&
+                              outText == wantOut &&
+                              (wantErrEmpty ? errText.empty()
+                                            : !errText.empty());
+            if (!pass) {
+                ok = false;
+                detail += " " + label + ":rc=" + std::to_string(code) +
+                          ",out=" + outText +
+                          ",errlen=" + std::to_string(errText.size());
+            }
+        };
+        expect("version", "--version", 0, textLine, true);
+        expect("version-json", "--version --json", 0, jsonLine, true);
+        expect("json-version", "--json --version", 0, jsonLine, true);
+        expect("version-json-quiet", "--version --json --quiet", 0, jsonLine,
+               true);
+        expect("json-dir-version",
+               "--json --dir " + shellQuote(emptyRoot) + " --version", 0,
+               jsonLine, true);
+        expect("version-json-eq", "--version --json=1", 0, textLine, true);
+        expect("version-eq", "--version=1", 2, "", false);
+        std::error_code existsEc;
+        if (std::filesystem::exists(conf, existsEc) ||
+            std::filesystem::exists(data, existsEc)) {
+            ok = false;
+            detail += " xdg-dir-created";
+        }
+        harness.check("--version --json 输出裸版本号单行 JSON 且不建目录", ok,
+                      detail);
+    }
+
     std::error_code cleanupEc;
     std::filesystem::remove_all(tempRoot, cleanupEc);
     harness.check("临时根已清理",
@@ -927,11 +1030,23 @@ int selftest() {
 } // namespace huixin::doctor
 
 int main(int argc, char **argv) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--version") {
-            std::cout << "huixin-doctor " << HUIXIN_VERSION << '\n';
-            return 0;
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            std::cout << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            std::cout << "huixin-doctor " << HUIXIN_VERSION << '\n';
+        }
+        return 0;
     }
     if (argc >= 2 && std::string(argv[1]) == "--selftest") {
         return huixin::doctor::selftest();
