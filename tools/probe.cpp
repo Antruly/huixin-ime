@@ -438,18 +438,30 @@ void printUsage(std::ostream &out) {
            "  --data-dir <dir> 用 <dir> 作 PinyinCore 的数据根（缺省用默认数据目录）\n"
            "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
            "可组合（只对 --keys 生效）\n"
-           "  --version          打版本号\n"
+           "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --selftest         在临时目录里跑内置自检\n"
            "  退出码: 0 成功，1 参数值不合法或探测失败，2 用法错误，3 词库或语言模型不可用\n";
 }
 
 int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
            Options &opts) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--version") {
-            out << "huixin-probe " << HUIXIN_VERSION << '\n';
-            return kExitOk;
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            out << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            out << "huixin-probe " << HUIXIN_VERSION << '\n';
+        }
+        return kExitOk;
     }
     bool help = false;
     bool wantSelftest = false;
@@ -730,6 +742,74 @@ int selftest(std::ostream &out) {
                       code == kExitUsage &&
                           contains(errText, "--global-lookup 只对 --keys 生效"),
                       outText + errText);
+    }
+
+    {
+        const std::string expectedJson =
+            std::string("{\"version\":\"") + HUIXIN_VERSION + "\"}\n";
+        bool ok = true;
+        std::string detail;
+        for (const auto &argv :
+             {std::vector<std::string>{"--version", "--json"},
+              std::vector<std::string>{"--json", "--version"},
+              std::vector<std::string>{"--version", "--json", "--quiet"},
+              std::vector<std::string>{"--json", "nihao", "--version"}}) {
+            std::string outText;
+            std::string errText;
+            const int code = run(argv, outText, errText);
+            if (code != kExitOk || !errText.empty() ||
+                outText != expectedJson) {
+                ok = false;
+                detail += outText + errText;
+            }
+        }
+        for (const auto &argv :
+             {std::vector<std::string>{"--version"},
+              std::vector<std::string>{"--version", "--json=1"}}) {
+            std::string outText;
+            std::string errText;
+            const int code = run(argv, outText, errText);
+            if (code != kExitOk || !errText.empty() ||
+                outText != expectedVersion) {
+                ok = false;
+                detail += outText + errText;
+            }
+        }
+        {
+            std::string outText;
+            std::string errText;
+            const int code = run({"--version=1"}, outText, errText);
+            if (code != kExitUsage || !outText.empty() || errText.empty()) {
+                ok = false;
+                detail += outText + errText;
+            }
+        }
+        const std::string verConf = tempRoot + "/ver-conf";
+        const std::string verData = tempRoot + "/ver-data";
+        const SavedEnv oldVerConf = saveEnv("XDG_CONFIG_HOME");
+        const SavedEnv oldVerData = saveEnv("XDG_DATA_HOME");
+        ::setenv("XDG_CONFIG_HOME", verConf.c_str(), 1);
+        ::setenv("XDG_DATA_HOME", verData.c_str(), 1);
+        {
+            std::string outText;
+            std::string errText;
+            const int code = run({"--version", "--json"}, outText, errText);
+            if (code != kExitOk || !errText.empty() ||
+                outText != expectedJson) {
+                ok = false;
+                detail += outText + errText;
+            }
+        }
+        std::error_code existsEc;
+        if (std::filesystem::exists(verConf, existsEc) ||
+            std::filesystem::exists(verData, existsEc)) {
+            ok = false;
+            detail += "建了目录";
+        }
+        restoreEnv("XDG_CONFIG_HOME", oldVerConf);
+        restoreEnv("XDG_DATA_HOME", oldVerData);
+        harness.check("--version --json 输出裸版本号单行 JSON 且不建目录",
+                      ok, detail);
     }
 
     std::error_code cleanupEc;
