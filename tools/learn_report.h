@@ -34,6 +34,10 @@ struct Options {
     std::string since;
     /// 列抑制表而不是正向表。
     bool suppressed = false;
+    /// 作用域：global（默认，行为与旧版一致）、app、all。
+    std::string scope = "global";
+    /// 只留该应用的条目；空表示不过滤。
+    std::string app;
     /// 文本只输出汇总行 total=<n>；JSON / TSV / HTML 不变。
     bool quiet = false;
     /// 无表头的制表符输出。
@@ -377,6 +381,37 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
         } else if (arg == "--suppressed") {
             options.suppressed = true;
+        } else if (arg == "--scope") {
+            const std::string value = valueOf("--scope");
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+            if (value != "global" && value != "app" && value != "all") {
+                error = "--scope 只能是 global|app|all: " + value;
+                return ParseStatus::Error;
+            }
+            options.scope = value;
+        } else if (arg.rfind("--scope=", 0) == 0) {
+            const std::string value = arg.substr(8);
+            if (value != "global" && value != "app" && value != "all") {
+                error = "--scope 只能是 global|app|all: " + value;
+                return ParseStatus::Error;
+            }
+            options.scope = value;
+        } else if (arg == "--app") {
+            options.app = valueOf("--app");
+            if (error.empty() && options.app.empty()) {
+                error = "--app 不能为空";
+            }
+            if (!error.empty()) {
+                return ParseStatus::Error;
+            }
+        } else if (arg.rfind("--app=", 0) == 0) {
+            options.app = arg.substr(6);
+            if (options.app.empty()) {
+                error = "--app 不能为空";
+                return ParseStatus::Error;
+            }
         } else if (arg == "--quiet") {
             options.quiet = true;
         } else if (arg == "--tsv") {
@@ -475,8 +510,15 @@ inline DataStatus inspect(const std::string &dataRoot) {
         return status;
     }
     const std::filesystem::path weights(status.path);
+    const std::filesystem::path appWeights =
+        root / "learning" / "app-weights.tsv";
     ec.clear();
-    const auto fileStatus = std::filesystem::status(weights, ec);
+    auto fileStatus = std::filesystem::status(weights, ec);
+    if (ec == std::errc::no_such_file_or_directory) {
+        // 只有应用层文件也算有学习数据；默认 global 照旧列出空表。
+        ec.clear();
+        fileStatus = std::filesystem::status(appWeights, ec);
+    }
     if (ec) {
         if (ec == std::errc::no_such_file_or_directory) {
             status.kind = DataStatus::Kind::Missing;
@@ -502,6 +544,17 @@ inline std::vector<LearnedRecord> select(const std::vector<LearnedRecord> &recor
     out.reserve(records.size());
     for (const auto &record : records) {
         if (!wanted.empty() && record.pattern != wanted) {
+            continue;
+        }
+        const std::string rowScope =
+            record.scope.empty() ? std::string("global") : record.scope;
+        if (options.scope == "app" && rowScope != "app") {
+            continue;
+        }
+        if (options.scope == "global" && rowScope != "global") {
+            continue;
+        }
+        if (!options.app.empty() && record.app != options.app) {
             continue;
         }
         if (!options.source.empty() && record.source != options.source) {
@@ -532,6 +585,12 @@ inline void writeTable(std::ostream &out,
         out << "无条目\n";
         return;
     }
+    if (options.scope == "app") {
+        detail::putLeft(out, "app", 16);
+    } else if (options.scope == "all") {
+        detail::putLeft(out, "scope", 8);
+        detail::putLeft(out, "app", 14);
+    }
     detail::putLeft(out, "pattern", kKeysWidth);
     detail::putLeft(out, "target", kTargetWidth);
     detail::putRight(out, "w", 8);
@@ -542,6 +601,14 @@ inline void writeTable(std::ostream &out,
     detail::putLeft(out, "first", 21);
     out << "last\n";
     for (const auto &record : records) {
+        if (options.scope == "app") {
+            detail::putLeft(out, record.app, 16);
+        } else if (options.scope == "all") {
+            detail::putLeft(out,
+                            record.scope.empty() ? "global" : record.scope,
+                            8);
+            detail::putLeft(out, record.app.empty() ? "-" : record.app, 14);
+        }
         detail::putLeft(out, record.pattern, kKeysWidth);
         detail::putLeft(out, record.target, kTargetWidth);
         detail::putRight(out, detail::formatW(record.w), 8);
@@ -557,8 +624,15 @@ inline void writeTable(std::ostream &out,
 /// 制表符分隔，8 列：pattern target w nEff sessions source first last。
 /// w 与盘上同口径取 4 位，便于与权重文件逐行对照。
 inline void writeTsv(std::ostream &out,
-                     const std::vector<LearnedRecord> &records) {
+                     const std::vector<LearnedRecord> &records,
+                     const std::string &scope = "global") {
     for (const auto &record : records) {
+        if (scope == "all") {
+            out << (record.scope.empty() ? "global" : record.scope) << '\t'
+                << (record.app.empty() ? "-" : record.app) << '\t';
+        } else if (scope == "app") {
+            out << record.app << '\t';
+        }
         out << record.pattern << '\t' << record.target << '\t'
             << detail::formatW(record.w, 4) << '\t' << record.nEff << '\t'
             << record.sessions << '\t' << record.source << '\t'
@@ -582,7 +656,15 @@ inline void writeJson(std::ostream &out,
             << ",\"source\":\"" << detail::escapeJson(record.source)
             << "\",\"first\":\"" << detail::escapeJson(record.first)
             << "\",\"last\":\"" << detail::escapeJson(record.last)
-            << "\"}";
+            << "\"";
+        if (!record.scope.empty()) {
+            out << ",\"scope\":\"" << detail::escapeJson(record.scope)
+                << "\"";
+        }
+        if (!record.app.empty()) {
+            out << ",\"app\":\"" << detail::escapeJson(record.app) << "\"";
+        }
+        out << "}";
     };
     const auto writeSection = [&](const std::vector<LearnedRecord> &records) {
         out << '[';

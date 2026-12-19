@@ -655,7 +655,7 @@ private:
 void usage() {
     std::cerr << "用法: huixin-learn-probe --cases <tsv> [--dir <目录>] "
                  "[--enable 0|1] [--max-entries N]\n"
-                 "      huixin-learn-probe --scenario single|clean|frequency "
+                 "      huixin-learn-probe --scenario single|clean|frequency|layers "
                  "[--keys <串>] [--target <词>] [--dir <目录>]\n"
                  "用例内可用 max-entries <N> 改上限。\n";
 }
@@ -1384,6 +1384,460 @@ int runFrequency(huixin::PinyinCore &core, const std::filesystem::path &dir) {
     return failed == 0 ? kExitOk : kExitFail;
 }
 
+// ---- layers 场景：三层系数、边际递减、连续放大、Delete 分层、优先级与重开 ----
+
+/// 与引擎同一套三层钩子：应用层 + 全局层，上下文由会话自身处理。
+void wireThreeScopes(huixin::PinyinSession &session,
+                     const huixin::GlobalLearner &learner,
+                     const std::string &app) {
+    wireLearner(session, learner);
+    session.setAppLookup([&learner, &app](std::string_view pattern,
+                                          std::string_view target) {
+        const auto record = learner.findApp(app, std::string(pattern),
+                                            std::string(target));
+        return record ? std::min(1.0, record->w) : 0.0;
+    });
+    session.setAppPromotion([&learner, &app](std::string_view pattern,
+                                             std::string_view target) {
+        return learner.promotionLevelApp(app, std::string(pattern),
+                                         std::string(target));
+    });
+}
+
+int runLayers(huixin::PinyinCore &core, const std::filesystem::path &dir) {
+    std::error_code ec;
+    const auto keys = std::string("cs");
+    const auto target = std::string("测试");
+    auto sysNow = parseIso("2026-12-01T00:00:00");
+    const auto clock = [&sysNow]() { return sysNow; };
+    std::size_t total = 0;
+    std::size_t failures = 0;
+    const auto report = [&](const std::string &line, bool ok) {
+        ++total;
+        if (!ok) {
+            ++failures;
+        }
+        std::cout << line << " ok=" << (ok ? 1 : 0) << '\n';
+    };
+
+    // 1. 三层系数。
+    huixin::LearnConfig coeffConfig;
+    coeffConfig.enabled = true;
+    coeffConfig.dir = (dir / "layers-coeff").string();
+    std::filesystem::remove_all(coeffConfig.dir, ec);
+    huixin::GlobalLearner coeffLearner(coeffConfig, clock);
+    const auto printCoeff = [&](huixin::LearnScope scope,
+                                const char *name) {
+        std::cout << "layer: scope=" << name
+                  << " step="
+                  << formatWeight(coeffLearner.layerStep(scope))
+                  << " K=" << formatWeight(coeffLearner.layerK(scope))
+                  << " w=" << formatWeight(coeffLearner.layerWeight(scope))
+                  << " wMax=" << formatWeight(coeffLearner.layerWMax(scope))
+                  << '\n';
+    };
+    printCoeff(huixin::LearnScope::Context, "context");
+    printCoeff(huixin::LearnScope::App, "app");
+    printCoeff(huixin::LearnScope::Global, "global");
+    const bool stepOrder =
+        coeffLearner.layerStep(huixin::LearnScope::Context) >
+        coeffLearner.layerStep(huixin::LearnScope::App) &&
+        coeffLearner.layerStep(huixin::LearnScope::App) >
+            coeffLearner.layerStep(huixin::LearnScope::Global);
+    const bool weightOrder =
+        coeffLearner.layerWeight(huixin::LearnScope::Context) >
+        coeffLearner.layerWeight(huixin::LearnScope::App) &&
+        coeffLearner.layerWeight(huixin::LearnScope::App) >
+            coeffLearner.layerWeight(huixin::LearnScope::Global);
+    const bool kOrder =
+        coeffLearner.layerK(huixin::LearnScope::Context) >
+        coeffLearner.layerK(huixin::LearnScope::App) &&
+        coeffLearner.layerK(huixin::LearnScope::App) >
+            coeffLearner.layerK(huixin::LearnScope::Global);
+    report("layer-order: step_ctx_gt_app_gt_global=" +
+               std::to_string(stepOrder ? 1 : 0) +
+               " w_ctx_gt_app_gt_global=" +
+               std::to_string(weightOrder ? 1 : 0) +
+               " K_ctx_gt_app_gt_global=" +
+               std::to_string(kOrder ? 1 : 0),
+           stepOrder && weightOrder && kOrder);
+
+    // 连续选择：返回每次增量与最终权重。
+    const auto learnTimes = [&](const std::string &name, int times,
+                                bool appScope, std::vector<double> &deltas,
+                                double &weight) {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = (dir / ("layers-" + name)).string();
+        std::filesystem::remove_all(config.dir, ec);
+        huixin::GlobalLearner learner(config, clock);
+        double previous = 0.0;
+        for (int i = 0; i < times; ++i) {
+            huixin::WeakSelection weak;
+            weak.pattern = keys;
+            weak.target = target;
+            weak.session = static_cast<std::uint64_t>(i + 1);
+            if (appScope) {
+                weak.app = "editor";
+            }
+            learner.noteSelection(weak);
+            const auto record = appScope
+                                    ? learner.findApp("editor", keys, target)
+                                    : learner.find(keys, target);
+            const double current = record ? record->w : 0.0;
+            deltas.push_back(current - previous);
+            previous = current;
+        }
+        weight = previous;
+        learner.flush();
+    };
+    const auto formatDeltas = [](const std::vector<double> &deltas) {
+        std::string out;
+        for (std::size_t i = 0; i < deltas.size(); ++i) {
+            if (i > 0) {
+                out += ',';
+            }
+            char buffer[32] = {};
+            std::snprintf(buffer, sizeof(buffer), "%.6f", deltas[i]);
+            out += buffer;
+        }
+        return out;
+    };
+
+    // 2. 学 1 次 vs 连续 5 次。
+    for (const bool appScope : {false, true}) {
+        const std::string scopeName = appScope ? "app" : "global";
+        std::vector<double> oneDelta;
+        double oneWeight = 0.0;
+        learnTimes(scopeName + "-one", 1, appScope, oneDelta, oneWeight);
+        std::vector<double> fiveDelta;
+        double fiveWeight = 0.0;
+        learnTimes(scopeName + "-five", 5, appScope, fiveDelta, fiveWeight);
+        const bool fifthLess = fiveDelta.size() == 5 &&
+                               fiveDelta[4] < fiveDelta[0];
+        const bool heavier = fiveWeight > oneWeight;
+        std::cout << "continuous: scope=" << scopeName
+                  << " times=1 weight=" << formatWeight(oneWeight)
+                  << " deltas=" << formatDeltas(oneDelta) << '\n';
+        std::cout << "continuous: scope=" << scopeName
+                  << " times=5 weight=" << formatWeight(fiveWeight)
+                  << " deltas=" << formatDeltas(fiveDelta) << '\n';
+        report("continuous-check: scope=" + scopeName +
+                   " d5_lt_d1=" + std::to_string(fifthLess ? 1 : 0) +
+                   " w5_gt_w1=" + std::to_string(heavier ? 1 : 0),
+               fifthLess && heavier);
+    }
+
+    // 3. 累计 10 次后单次增量 < 首次 1/4。
+    std::vector<double> tenDelta;
+    double tenWeight = 0.0;
+    learnTimes("ten", 11, false, tenDelta, tenWeight);
+    const double firstDelta = tenDelta[0];
+    const double tenthDelta = tenDelta[9];
+    const double eleventhDelta = tenDelta[10];
+    const bool decayed = tenthDelta < firstDelta / 4.0 &&
+                         eleventhDelta < firstDelta / 4.0;
+    std::cout << "decay: scope=global d1=" << formatDeltas({firstDelta})
+              << " d10=" << formatDeltas({tenthDelta})
+              << " d11=" << formatDeltas({eleventhDelta})
+              << " ratio_d10=" << formatDeltas({tenthDelta / firstDelta})
+              << " ratio_d11=" << formatDeltas({eleventhDelta / firstDelta})
+              << '\n';
+    report("decay-check: d10_lt_quarter=" +
+               std::to_string(tenthDelta < firstDelta / 4.0 ? 1 : 0) +
+               " d11_lt_quarter=" +
+               std::to_string(eleventhDelta < firstDelta / 4.0 ? 1 : 0),
+           decayed);
+
+    // 4. Delete 分层：单次与连续三次。
+    const auto trainForDelete = [&](const std::string &name) {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = (dir / ("layers-del-" + name)).string();
+        std::filesystem::remove_all(config.dir, ec);
+        auto learner = std::make_unique<huixin::GlobalLearner>(config, clock);
+        for (std::uint64_t session = 1; session <= 6; ++session) {
+            huixin::WeakSelection weak;
+            weak.pattern = keys;
+            weak.target = target;
+            weak.session = session;
+            weak.app = "editor";
+            learner->noteSelection(weak);
+        }
+        return learner;
+    };
+    {
+        auto learner = trainForDelete("single");
+        const auto appBefore = learner->findApp("editor", keys, target);
+        const auto globalBefore = learner->find(keys, target);
+        const auto r = learner->unlearn(keys, target, "editor");
+        const bool ok = appBefore && globalBefore && r.hadApp && r.hadGlobal &&
+                        r.appApplied && r.globalApplied && r.appAfter > 0.0 &&
+                        r.globalAfter > 0.0 && r.appDelta > r.globalDelta &&
+                        r.appDelta >= r.globalDelta * 10.0 &&
+                        std::abs(r.appDelta - coeffConfig.stepDelApp) < 1e-6 &&
+                        std::abs(r.globalDelta - coeffConfig.delGlobal) < 1e-6;
+        std::cout << "delete: mode=single app_before="
+                  << formatDeltas({r.appBefore})
+                  << " app_after=" << formatDeltas({r.appAfter})
+                  << " app_delta=" << formatDeltas({r.appDelta})
+                  << " global_before=" << formatDeltas({r.globalBefore})
+                  << " global_after=" << formatDeltas({r.globalAfter})
+                  << " global_delta=" << formatDeltas({r.globalDelta})
+                  << " ratio="
+                  << formatDeltas({coeffConfig.stepDelApp /
+                                   coeffConfig.delGlobal})
+                  << '\n';
+        report("delete-check: single app_gt_global_10x=" +
+                   std::to_string(r.appDelta >= r.globalDelta * 10.0 ? 1 : 0) +
+                   " nonzero=" +
+                   std::to_string(r.appAfter > 0.0 && r.globalAfter > 0.0
+                                      ? 1
+                                      : 0),
+               ok);
+    }
+    {
+        auto learner = trainForDelete("triple");
+        std::vector<huixin::UnlearnResult> rows;
+        for (int i = 0; i < 3; ++i) {
+            rows.push_back(learner->unlearn(keys, target, "editor"));
+        }
+        bool ok = rows.size() == 3;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto &r = rows[i];
+            std::cout << "delete: mode=triple hit=" << (i + 1)
+                      << " app_before=" << formatDeltas({r.appBefore})
+                      << " app_after=" << formatDeltas({r.appAfter})
+                      << " app_delta=" << formatDeltas({r.appDelta})
+                      << " global_before=" << formatDeltas({r.globalBefore})
+                      << " global_after=" << formatDeltas({r.globalAfter})
+                      << " global_delta=" << formatDeltas({r.globalDelta})
+                      << '\n';
+            ok = ok && r.appHit == i + 1 &&
+                 std::abs(r.appDelta - coeffConfig.stepDelApp /
+                                         static_cast<double>(i + 1)) < 1e-6 &&
+                 std::abs(r.globalDelta - coeffConfig.delGlobal) < 1e-6 &&
+                 r.appAfter > 0.0 && r.globalAfter > 0.0;
+        }
+        ok = ok && rows[0].appDelta > rows[1].appDelta &&
+             rows[1].appDelta > rows[2].appDelta;
+        report("delete-check: triple app_decreasing=1 global_fixed=1",
+               ok);
+    }
+
+    // 5. 分层优先级与候选标记：Context 带 1●，App/Global 不带。
+    long contextRank = -1;
+    long appRank = -1;
+    long globalRank = -1;
+    std::string contextLabel;
+    std::string appLabel;
+    std::string globalLabel;
+    std::string appBadge;
+    std::string globalBadge;
+    double contextValue = 0.0;
+    {
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        session.setContextLookup(
+            [&target](std::string_view, std::string_view candidate) {
+                return std::string(candidate) == target ? 0.88 : 0.50;
+            });
+        // 先给一段上文，上下文查询才会参与打分。
+        session.tracker().noteContext("然后");
+        session.ranker().noteRetype(keys, target);
+        if (!session.available() || !session.type(keys)) {
+            std::cerr << "layers: 无法输入 " << keys << '\n';
+            return kExitUnavailable;
+        }
+        contextRank = rankOf(session, target);
+        contextLabel = candidateLabelAt(session, contextRank);
+        if (contextRank >= 0 &&
+            static_cast<std::size_t>(contextRank) <
+                session.rankScores().size()) {
+            contextValue =
+                session.rankScores()[static_cast<std::size_t>(contextRank)]
+                    .context;
+        }
+        std::cout << "priority: scope=context keys=" << keys
+                  << " target=" << target << " rank=" << contextRank
+                  << " badge=" << candidateBadgeAt(session, contextRank)
+                  << " label=" << contextLabel
+                  << " retop=" << (session.ranker().retopTarget(keys) == target
+                                       ? 1
+                                       : 0)
+                  << '\n';
+    }
+    {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = (dir / "layers-app-only").string();
+        std::filesystem::remove_all(config.dir, ec);
+        huixin::GlobalLearner learner(config, clock);
+        for (std::uint64_t session = 1; session <= 3; ++session) {
+            huixin::WeakSelection weak;
+            weak.pattern = keys;
+            weak.target = target;
+            weak.session = session;
+            weak.app = "editor";
+            learner.noteSelection(weak);
+        }
+        // 只留应用层：撤掉全局层那条，应用桶不动。
+        learner.undo(keys, target);
+        const bool appOnly = learner.findApp("editor", keys, target).has_value() &&
+                             !learner.find(keys, target).has_value();
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        wireThreeScopes(session, learner, "editor");
+        if (!session.available() || !session.type(keys)) {
+            std::cerr << "layers: 无法输入 " << keys << '\n';
+            return kExitUnavailable;
+        }
+        appRank = rankOf(session, target);
+        appBadge = candidateBadgeAt(session, appRank);
+        appLabel = candidateLabelAt(session, appRank);
+        std::cout << "priority: scope=app keys=" << keys
+                  << " target=" << target << " rank=" << appRank
+                  << " badge=" << (appBadge.empty() ? "-" : appBadge)
+                  << " label=" << appLabel << " app_only="
+                  << (appOnly ? 1 : 0) << '\n';
+    }
+    {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = (dir / "layers-global-only").string();
+        std::filesystem::remove_all(config.dir, ec);
+        huixin::GlobalLearner learner(config, clock);
+        huixin::WeakSelection weak;
+        weak.pattern = keys;
+        weak.target = target;
+        weak.session = 1;
+        learner.noteSelection(weak);
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        wireThreeScopes(session, learner, "editor");
+        if (!session.available() || !session.type(keys)) {
+            std::cerr << "layers: 无法输入 " << keys << '\n';
+            return kExitUnavailable;
+        }
+        globalRank = rankOf(session, target);
+        globalBadge = candidateBadgeAt(session, globalRank);
+        globalLabel = candidateLabelAt(session, globalRank);
+        const bool globalOnly =
+            !learner.findApp("editor", keys, target).has_value() &&
+            learner.find(keys, target).has_value();
+        std::cout << "priority: scope=global keys=" << keys
+                  << " target=" << target << " rank=" << globalRank
+                  << " badge=" << (globalBadge.empty() ? "-" : globalBadge)
+                  << " label=" << globalLabel << " global_only="
+                  << (globalOnly ? 1 : 0) << '\n';
+    }
+    const bool contextHasDot = contextLabel.find("●") != std::string::npos;
+    const bool appHasDot = appLabel.find("●") != std::string::npos;
+    const bool globalHasDot = globalLabel.find("●") != std::string::npos;
+    const bool priorityOk =
+        contextRank == 0 && contextHasDot && !appHasDot && !globalHasDot &&
+        appRank >= 0 && globalRank >= 0 && appRank <= globalRank &&
+        contextLabel.rfind("1", 0) == 0 && !appLabel.empty() &&
+        !globalLabel.empty();
+    std::cout << "priority-order: context_rank=" << contextRank
+              << " app_rank=" << appRank << " global_rank=" << globalRank
+              << " context_dot=" << (contextHasDot ? 1 : 0)
+              << " app_dot=" << (appHasDot ? 1 : 0)
+              << " global_dot=" << (globalHasDot ? 1 : 0)
+              << " context_label=" << contextLabel
+              << " app_label=" << appLabel
+              << " global_label=" << globalLabel << '\n';
+    report("priority-check: context_gt_app_gt_global", priorityOk);
+    std::cout << "word-layer: scope=context pattern=" << keys
+              << " target=" << target << " n=1 weight="
+              << formatDeltas({contextValue})
+              << " step=" << formatWeight(coeffLearner.layerStep(
+                                huixin::LearnScope::Context))
+              << " next_delta="
+              << formatDeltas({coeffLearner.layerStep(
+                                   huixin::LearnScope::Context) / 3.0})
+              << '\n';
+
+    // 6. 单次选择后三层 n / weight / step，以及应用桶落盘重开读回。
+    {
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = (dir / "layers-word").string();
+        std::filesystem::remove_all(config.dir, ec);
+        huixin::GlobalLearner learner(config, clock);
+        huixin::WeakSelection weak;
+        weak.pattern = keys;
+        weak.target = target;
+        weak.session = 1;
+        weak.app = "editor";
+        learner.noteSelection(weak);
+        const auto appRecord = learner.findApp("editor", keys, target);
+        const auto globalRecord = learner.find(keys, target);
+        if (appRecord && globalRecord) {
+            std::cout << "word-layer: scope=app pattern=" << keys
+                      << " target=" << target << " n=" << appRecord->picks
+                      << " weight=" << formatWeight(appRecord->w)
+                      << " step=" << formatWeight(config.stepApp)
+                      << " next_delta="
+                      << formatDeltas({config.stepApp / 3.0 /
+                                       (1.0 + static_cast<double>(
+                                                  appRecord->picks) /
+                                                  config.kApp)})
+                      << '\n';
+            std::cout << "word-layer: scope=global pattern=" << keys
+                      << " target=" << target << " n=" << globalRecord->picks
+                      << " weight=" << formatWeight(globalRecord->w)
+                      << " step=" << formatWeight(config.stepGlobal)
+                      << " next_delta="
+                      << formatDeltas({config.stepGlobal / 3.0 /
+                                       (1.0 + static_cast<double>(
+                                                  globalRecord->picks) /
+                                                  config.kGlobal)})
+                      << '\n';
+        }
+        report("word-layer-check: app_gt_global_step_and_weight",
+               appRecord && globalRecord && appRecord->picks == 1 &&
+                   globalRecord->picks == 1 &&
+                   appRecord->w > globalRecord->w &&
+                   config.stepApp > config.stepGlobal);
+        learner.flush();
+        const bool appFileExists =
+            std::filesystem::exists(config.dir + "/learning/app-weights.tsv");
+        const double beforeW = appRecord ? appRecord->w : 0.0;
+        const double beforeG = globalRecord ? globalRecord->w : 0.0;
+        huixin::GlobalLearner reloaded(config, clock);
+        const auto appAgain = reloaded.findApp("editor", keys, target);
+        const auto globalAgain = reloaded.find(keys, target);
+        huixin::PinyinSession session(core.ime(), &core.corrector());
+        session.setLearningEnabled(true);
+        wireThreeScopes(session, reloaded, "editor");
+        long rankAfter = -1;
+        if (session.available() && session.type(keys)) {
+            rankAfter = rankOf(session, target);
+        }
+        const bool reloadOk =
+            appFileExists && appAgain && globalAgain &&
+            std::abs(appAgain->w - beforeW) < 1e-9 &&
+            std::abs(globalAgain->w - beforeG) < 1e-9 &&
+            std::abs(appAgain->w - config.stepApp / 3.0) < 1e-9 &&
+            rankAfter >= 0 && rankAfter <= 1;
+        std::cout << "reload: app_file=learning/app-weights.tsv exists="
+                  << (appFileExists ? 1 : 0)
+                  << " app_w_before=" << formatWeight(beforeW)
+                  << " app_w_after="
+                  << formatWeight(appAgain ? appAgain->w : 0.0)
+                  << " global_w_before=" << formatWeight(beforeG)
+                  << " global_w_after="
+                  << formatWeight(globalAgain ? globalAgain->w : 0.0)
+                  << " rank_after=" << rankAfter << '\n';
+        report("reload-check: app_bucket_reload", reloadOk);
+    }
+
+    std::cout << "total=" << total << " pass=" << (total - failures)
+              << " fail=" << failures << '\n';
+    return failures == 0 ? kExitOk : kExitFail;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1446,7 +1900,7 @@ int main(int argc, char **argv) {
 
     if (!scenario.empty()) {
         if (scenario != "frequency" && scenario != "single" &&
-            scenario != "clean") {
+            scenario != "clean" && scenario != "layers") {
             std::cerr << "未知场景: " << scenario << '\n';
             usage();
             return kExitFail;
@@ -1473,6 +1927,9 @@ int main(int argc, char **argv) {
         }
         if (scenario == "clean") {
             return runClean(core, dir, keysArg, targetArg);
+        }
+        if (scenario == "layers") {
+            return runLayers(core, dir);
         }
         return runFrequency(core, dir);
     }

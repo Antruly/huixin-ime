@@ -5,6 +5,7 @@
 
 #include "learn_report.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -81,19 +82,54 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
             << learner.path() << '\n';
         return kExitUnreadable;
     }
+    auto gatherEntries = [&learner, &options]() {
+        std::vector<huixin::LearnedRecord> rows;
+        if (options.scope == "global") {
+            rows = learner.listEntries();
+        } else if (options.scope == "app") {
+            rows = learner.listAppEntries(options.app);
+        } else {
+            rows = learner.listEntries();
+            for (auto &record : rows) {
+                record.scope = "global";
+            }
+            auto appRows = learner.listAppEntries(options.app);
+            rows.insert(rows.end(), appRows.begin(), appRows.end());
+            std::sort(rows.begin(), rows.end(),
+                      [](const huixin::LearnedRecord &a,
+                         const huixin::LearnedRecord &b) {
+                          if (a.w != b.w) {
+                              return a.w > b.w;
+                          }
+                          const std::string as =
+                              a.scope.empty() ? "global" : a.scope;
+                          const std::string bs =
+                              b.scope.empty() ? "global" : b.scope;
+                          if (as != bs) {
+                              return as < bs;
+                          }
+                          if (a.app != b.app) {
+                              return a.app < b.app;
+                          }
+                          if (a.pattern != b.pattern) {
+                              return a.pattern < b.pattern;
+                          }
+                          return a.target < b.target;
+                      });
+        }
+        return rows;
+    };
+    const auto entries = options.suppressed ? std::vector<huixin::LearnedRecord>{}
+                                            : gatherEntries();
+    const auto suppressions = learner.listSuppressions();
     if (options.json) {
-        const auto entries = learner.listEntries();
-        const auto suppressions = learner.listSuppressions();
         lr::writeJson(out, entries, suppressions, options);
         return kExitOk;
     }
-    const auto rows = options.suppressed ? learner.listSuppressions()
-                                         : learner.listEntries();
+    const auto rows = options.suppressed ? suppressions : entries;
     const auto selected = lr::select(rows, options);
     if (!options.html.empty()) {
         // HTML 两节都要，不受 --suppressed 影响。
-        const auto entries = learner.listEntries();
-        const auto suppressions = learner.listSuppressions();
         if (!lr::writeHtmlFile(options.html, entries, suppressions,
                                options)) {
             err << "huixin-learn-report: 写不了报告: " << options.html
@@ -103,7 +139,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
         return kExitOk;
     }
     if (options.tsv) {
-        lr::writeTsv(out, selected);
+        lr::writeTsv(out, selected, options.scope);
     } else if (options.quiet) {
         out << "total=" << selected.size() << '\n';
     } else {
