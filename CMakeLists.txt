@@ -568,3 +568,5 @@ set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 
 include(CPack)
+
+# 候选窗评估原型（独立构建，不进入主构建）：tools/candwin-proto/main.cpp
