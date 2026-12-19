@@ -27,7 +27,7 @@ void usage(std::ostream &out) {
            "  --toggle           切换显隐；已在运行时只通知已有实例\n"
            "  --reset-position   回到默认右下角\n"
            "  --autostart        开机自启入口，按当前输入法决定显隐\n"
-           "  --selftest         不建窗，验证配置、锁、D-Bus 与按钮映射\n"
+           "  --selftest         不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护\n"
            "  -h, --help         显示本帮助\n";
 }
 
