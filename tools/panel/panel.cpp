@@ -702,17 +702,21 @@ bool selftestLock() {
         return false;
     }
     const QString path = dir.filePath(QStringLiteral("panel.lock"));
+    const bool idleAbsent = !panelRunning(path) && !QFileInfo::exists(path);
     QLockFile first(path);
     if (!first.tryLock(0)) {
         return false;
     }
     QLockFile second(path);
     const bool blocked = !second.tryLock(0);
+    const bool runningWhileHeld = panelRunning(path);
     first.unlock();
+    const bool idleAfterUnlock = !panelRunning(path);
     QLockFile third(path);
     const bool reusable = third.tryLock(0);
     third.unlock();
-    return blocked && reusable;
+    return idleAbsent && blocked && runningWhileHeld && idleAfterUnlock &&
+           reusable;
 }
 
 QString selftestDbus() {
@@ -784,6 +788,20 @@ bool selftestClickHides() {
 
 std::string versionText() {
     return std::string("huixin-panel ") + HUIXIN_VERSION;
+}
+
+bool panelRunning(const QString &lockPath) {
+    QFileInfo info(lockPath);
+    if (!info.exists()) {
+        return false;
+    }
+    QLockFile probe(lockPath);
+    probe.setStaleLockTime(30 * 1000);
+    if (probe.tryLock(0)) {
+        probe.unlock();
+        return false;
+    }
+    return true;
 }
 
 int runSelftest() {
