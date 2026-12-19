@@ -1636,7 +1636,8 @@ int learnDoctor(const std::string &root, bool fix, long limit,
 /// 按地板清理正向表：先摊开会删什么，--yes 才真删。
 /// 干跑只用 belowFloor()，不写盘；确认后走 pruneBelow() 的原子写路径。
 int learnPrune(const std::string &root, double floor, bool confirmed,
-               std::ostream &out, std::ostream &err, bool json = false) {
+               std::ostream &out, std::ostream &err, bool json = false,
+               bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1676,10 +1677,12 @@ int learnPrune(const std::string &root, double floor, bool confirmed,
     out << "floor=" << floorText << "\tbelow=" << below.size()
         << "\tentries=" << entries << "\tkept=" << kept << '\n';
     char number[32];
-    for (std::size_t i = 0; i < top; ++i) {
-        std::snprintf(number, sizeof(number), "%.4f", below[i].w);
-        out << "D\t" << below[i].pattern << '\t' << below[i].target << '\t'
-            << number << '\t' << below[i].last << '\n';
+    if (!quiet) {
+        for (std::size_t i = 0; i < top; ++i) {
+            std::snprintf(number, sizeof(number), "%.4f", below[i].w);
+            out << "D\t" << below[i].pattern << '\t' << below[i].target
+                << '\t' << number << '\t' << below[i].last << '\n';
+        }
     }
     const std::size_t removed = confirmed ? learner.pruneBelow(floor) : 0;
     out << "removed=" << removed << '\n';
@@ -2014,15 +2017,20 @@ int runLearn(int argc, char **argv) {
     if (command == "prune") {
         bool confirmed = false;
         bool json = false;
+        bool quiet = false;
         // 默认地板与抑制表同一个：0.01。
         double floor = huixin::GlobalLearner::kSuppressFloor;
-        // --yes / --floor 最多两个；--json 是布尔项，不计入上限。
+        // --yes / --floor 最多两个；--json 与 --quiet 是布尔项，不计入上限。
         int seen = 0;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             std::string value;
             if (arg == "--json") {
                 json = true;
+                continue;
+            }
+            if (arg == "--quiet") {
+                quiet = true;
                 continue;
             }
             if (arg == "--yes") {
@@ -2061,7 +2069,8 @@ int runLearn(int argc, char **argv) {
             }
             floor = parsed;
         }
-        return learnPrune(root, floor, confirmed, std::cout, std::cerr, json);
+        return learnPrune(root, floor, confirmed, std::cout, std::cerr, json,
+                          quiet);
     }
     if (command == "doctor") {
         bool fix = false;
@@ -5410,6 +5419,167 @@ int selftest() {
                           plainOut);
     }
 
+    // 63. learn prune --quiet 省略 D 明细、--yes 照删、参数面
+    {
+        const std::string fresh = isoNow();
+        const std::string old = isoDaysAgo(400);
+        const std::string rows =
+            "pian\t片\t0.5000\t1\t1\t" + fresh + "\t" + fresh +
+            "\tselect\t1\n"
+            "pian\t便\t0.0005\t1\t1\t" + old + "\t" + old +
+            "\tselect\t1\n";
+        const std::string root = home + "/learn-prune-quiet";
+        const std::string weights = root + "/learning/weights.tsv";
+        writeAll(weights, rows);
+        const std::string before = readAll(weights);
+        const std::string summary =
+            "floor=0.0100\tbelow=1\tentries=2\tkept=1\nremoved=0\n";
+
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietCode =
+            learnPrune(root, 0.01, false, quietOut, quietErr, false, true);
+        std::ostringstream plainOut;
+        std::ostringstream plainErr;
+        const int plainCode =
+            learnPrune(root, 0.01, false, plainOut, plainErr, false);
+        const bool dryOk =
+            quietCode == kExitOk && quietErr.str().empty() &&
+            quietOut.str() == summary &&
+            quietOut.str().find("D\t") == std::string::npos &&
+            plainCode == kExitOk && plainErr.str().empty() &&
+            plainOut.str().find("D\tpian\t便\t") != std::string::npos &&
+            plainOut.str().find("removed=0\n") != std::string::npos &&
+            readAll(weights) == before;
+        harness.check("learn prune --quiet 文本只保留汇总与 removed", dryOk,
+                      quietOut.str() + plainOut.str());
+
+        const std::string root2 = home + "/learn-prune-quiet-yes";
+        const std::string weights2 = root2 + "/learning/weights.tsv";
+        writeAll(weights2, rows);
+        std::ostringstream yesOut;
+        std::ostringstream yesErr;
+        const int yesCode =
+            learnPrune(root2, 0.01, true, yesOut, yesErr, false, true);
+        huixin::LearnConfig config2;
+        config2.dir = root2;
+        config2.enabled = true;
+        huixin::GlobalLearner probe2(config2);
+        const bool yesOk =
+            yesCode == kExitOk && yesErr.str().empty() &&
+            yesOut.str() ==
+                "floor=0.0100\tbelow=1\tentries=2\tkept=1\nremoved=1\n" &&
+            yesOut.str().find("D\t") == std::string::npos &&
+            probe2.size() == 1 && probe2.find("pian", "片").has_value() &&
+            !probe2.find("pian", "便").has_value();
+        std::ostringstream againOut;
+        std::ostringstream againErr;
+        const int againCode =
+            learnPrune(root2, 0.01, true, againOut, againErr, false, true);
+        const bool againOk =
+            againCode == kExitOk && againErr.str().empty() &&
+            againOut.str() ==
+                "floor=0.0100\tbelow=0\tentries=1\tkept=1\nremoved=0\n" &&
+            againOut.str().find("D\t") == std::string::npos;
+        harness.check("learn prune --yes --quiet 真删并只保留汇总",
+                      yesOk && againOk, yesOut.str() + againOut.str());
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code = main(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+        std::string q1Out, q1Err, q2Out, q2Err, q3Out, q3Err, q4Out, q4Err,
+            jqOut, jqErr, jOut, jErr, badOut, badErr;
+        const int q1Code =
+            invoke({"prune", "--data-dir", root, "--quiet"}, q1Out, q1Err);
+        const int q2Code = invoke(
+            {"prune", "--data-dir", root, "--quiet", "--floor", "0.01"},
+            q2Out, q2Err);
+        const int q3Code = invoke(
+            {"prune", "--data-dir", root, "--floor", "0.01", "--quiet"},
+            q3Out, q3Err);
+        const int q4Code = invoke(
+            {"prune", "--data-dir", root, "--quiet", "--quiet"}, q4Out,
+            q4Err);
+        const int jqCode = invoke(
+            {"prune", "--data-dir", root, "--json", "--quiet"}, jqOut, jqErr);
+        const int jCode =
+            invoke({"prune", "--data-dir", root, "--json"}, jOut, jErr);
+        const int badCode =
+            invoke({"prune", "--data-dir", root, "--quiet=1"}, badOut, badErr);
+        const bool rootArgsOk =
+            q1Code == kExitOk && q1Err.empty() && q1Out == summary &&
+            q2Code == kExitOk && q2Err.empty() && q3Code == kExitOk &&
+            q3Err.empty() && q2Out == q3Out && q4Code == kExitOk &&
+            q4Err.empty() && q4Out == summary && jqCode == kExitOk &&
+            jqErr.empty() && jCode == kExitOk && jErr.empty() &&
+            jqOut == jOut && badCode == kExitUsage && badOut.empty() &&
+            badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            readAll(weights) == before;
+
+        const std::string root3 = home + "/learn-prune-quiet-cli-yes";
+        const std::string weights3 = root3 + "/learning/weights.tsv";
+        writeAll(weights3, rows);
+        std::string y1Out, y1Err, y2Out, y2Err, y3Out, y3Err;
+        const int y1Code = invoke(
+            {"prune", "--data-dir", root3, "--yes", "--quiet"}, y1Out, y1Err);
+        huixin::LearnConfig config3;
+        config3.dir = root3;
+        config3.enabled = true;
+        huixin::GlobalLearner probe3(config3);
+        const bool y1Ok =
+            y1Code == kExitOk && y1Err.empty() &&
+            y1Out ==
+                "floor=0.0100\tbelow=1\tentries=2\tkept=1\nremoved=1\n" &&
+            probe3.size() == 1 && probe3.find("pian", "片").has_value() &&
+            !probe3.find("pian", "便").has_value();
+        writeAll(weights3, rows);
+        const int y2Code = invoke(
+            {"prune", "--data-dir", root3, "--quiet", "--yes"}, y2Out, y2Err);
+        huixin::LearnConfig config4;
+        config4.dir = root3;
+        config4.enabled = true;
+        huixin::GlobalLearner probe4(config4);
+        const bool y2Ok =
+            y2Code == kExitOk && y2Err.empty() && y2Out == y1Out &&
+            probe4.size() == 1 && probe4.find("pian", "片").has_value() &&
+            !probe4.find("pian", "便").has_value();
+        writeAll(weights3, rows);
+        const int y3Code = invoke(
+            {"prune", "--data-dir", root3, "--yes", "--floor", "0.01",
+             "--quiet"},
+            y3Out, y3Err);
+        huixin::LearnConfig config5;
+        config5.dir = root3;
+        config5.enabled = true;
+        huixin::GlobalLearner probe5(config5);
+        const bool y3Ok =
+            y3Code == kExitOk && y3Err.empty() && y3Out == y1Out &&
+            probe5.size() == 1 && probe5.find("pian", "片").has_value() &&
+            !probe5.find("pian", "便").has_value();
+        const bool argsOk = rootArgsOk && y1Ok && y2Ok && y3Ok;
+        harness.check("learn prune --quiet 参数面与 --json", argsOk,
+                      q1Out + q2Out + q3Out + q4Out + jqOut + badErr +
+                          y1Out + y2Out + y3Out);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -5440,7 +5610,7 @@ void usage(std::ostream &out) {
            "  learn reset [--yes] [--json]\n"
            "  learn doctor [--fix] [--limit N] [--quiet] [--json]\n"
            "  learn explain <缩写> [<词>] [--quiet] [--json]（查不到时退出码 4）\n"
-           "  learn prune [--yes] [--floor F] [--json]（默认干跑，--yes 才删）\n"
+           "  learn prune [--yes] [--floor F] [--quiet] [--json]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
            "learn list 只读数据根下的 learning/weights.tsv，不改盘；\n"
@@ -5462,6 +5632,7 @@ void usage(std::ostream &out) {
            "learn doctor --json 输出单行 JSON，含 conflict、truncated、mixed、bad 计数，rows（bucket、pattern、target、w、source）与 fixed；\n"
            "learn doctor --quiet 文本省略四档明细行，只保留 conflict/truncated/mixed/bad 计数；\n"
            "learn prune --json 输出单行 JSON，含 floor、below、entries、kept，rows（pattern、target、w、last）与 removed；\n"
+           "learn prune --quiet 文本省略 D 明细行，只保留汇总行与 removed= 行；\n"
            "learn drop 删一条并立即写盘；learn export 导出全部学习数据，\n"
            "learn undo 回滚最近一条学习并立即写盘；\n"
            "learn import 按 (pattern, target) 合并导入，learn reset 清空。\n"
