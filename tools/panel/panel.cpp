@@ -231,6 +231,30 @@ void Panel::buildUi() {
         "QToolButton:hover { background: rgba(255, 255, 255, 52); }"
         "QToolButton:pressed { background: rgba(255, 255, 255, 90); }");
 
+    // 左手第一个是 logo：点一下打开项目主页，不抢焦点、不参与拖动。
+    logo_ = new QToolButton(this);
+    logo_->setObjectName(QStringLiteral("logo"));
+    logo_->setIcon(QIcon::fromTheme(QStringLiteral("huixin")));
+    if (logo_->icon().isNull()) {
+        logo_->setIcon(QIcon(QStringLiteral(
+            "/usr/share/icons/hicolor/128x128/apps/huixin.png")));
+    }
+    logo_->setIconSize(QSize(18, 18));
+    logo_->setFixedSize(22, 30);
+    logo_->setCursor(Qt::PointingHandCursor);
+    logo_->setToolTip(QStringLiteral("会心输入法 · 打开项目主页"));
+    logo_->setFocusPolicy(Qt::NoFocus);
+    logo_->setStyleSheet(QStringLiteral(
+        "QToolButton { background: transparent; border: none; padding: 0px; }"
+        "QToolButton:hover { background: rgba(255, 255, 255, 52);"
+        "  border-radius: 7px; }"));
+    connect(logo_, &QToolButton::clicked, this, [this] {
+        QDesktopServices::openUrl(
+            QUrl(QStringLiteral("https://github.com/Antruly/huixin-ime")));
+        lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    });
+    layout->addWidget(logo_);
+
     for (const auto &spec : buttonSpecs()) {
         auto *button = new QToolButton(this);
         button->setText(QString::fromUtf8(spec.label));

@@ -133,6 +133,7 @@ private:
 
     QString configPath_;
     std::unique_ptr<QSettings> settings_;
+    QToolButton *logo_ = nullptr;
     std::vector<QToolButton *> buttons_;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
