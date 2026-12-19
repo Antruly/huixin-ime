@@ -22,9 +22,9 @@ constexpr int kExitUsage = 2;
 
 void usage(std::ostream &out) {
     out << "用法: huixin-panel [选项]\n"
-           "  --version          打版本号\n"
+           "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --status           查询工具条是否在运行（running=1|0），不开窗、不需要 DISPLAY\n"
-           "  --json             配合 --status 输出单行 JSON（{\"running\":1|0}）\n"
+           "  --json             配合 --status 或 --version 输出单行 JSON\n"
            "  --show             显示工具条\n"
            "  --hide             隐藏工具条\n"
            "  --toggle           切换显隐；已在运行时只通知已有实例\n"
@@ -73,11 +73,22 @@ QString commandForMode(Mode mode) {
 } // namespace
 
 int main(int argc, char **argv) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--version") == 0) {
-            std::cout << huixin::panel::versionText() << '\n';
-            return kExitOk;
+            hasVersion = true;
+        } else if (std::strcmp(argv[i], "--json") == 0) {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            std::cout << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            std::cout << huixin::panel::versionText() << '\n';
+        }
+        return kExitOk;
     }
     huixin::panel::Options options;
     bool status = false;
