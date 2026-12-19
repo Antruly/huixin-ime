@@ -175,6 +175,7 @@ void sanitizeConfigRaw(fcitx::RawConfig &raw) {
     sanitizeBool(raw, "Punctuation");
     sanitizeBool(raw, "SmartPunctuation");
     sanitizeBool(raw, "Assoc");
+    sanitizeBool(raw, "Money");
     sanitizeBool(raw, "SmartSet");
     sanitizeShuangpin(raw);
     sanitizeBool(raw, "ShowFullPinyin");
