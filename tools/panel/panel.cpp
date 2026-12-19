@@ -3,6 +3,7 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusMessage>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -111,6 +112,25 @@ QString panelLockPath() { return cacheBaseDir() + "/huixin/panel.lock"; }
 
 QString panelSocketPath() { return cacheBaseDir() + "/huixin/panel.sock"; }
 
+Qt::WindowFlags panelWindowFlags() {
+    return Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint |
+           Qt::WindowDoesNotAcceptFocus;
+}
+
+bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
+                     qint64 lastClickMs, bool dragging) {
+    if (!autoShowEnabled || im.isEmpty() || dragging) {
+        return false;
+    }
+    if (im == QLatin1String("huixin")) {
+        return false;
+    }
+    if (nowMs - lastClickMs < kClickGuardMs) {
+        return false;
+    }
+    return true;
+}
+
 bool sendCommand(const QString &command) {
     const QByteArray path = panelSocketPath().toLocal8Bit();
     if (path.size() >= static_cast<int>(sizeof(sockaddr_un::sun_path))) {
@@ -159,8 +179,7 @@ const std::vector<Panel::ButtonSpec> &Panel::buttonSpecs() {
 
 Panel::Panel(const QString &configPath, QWidget *parent)
     : QWidget(parent), configPath_(configPath) {
-    setWindowFlags(Qt::FramelessWindowHint | Qt::Tool |
-                   Qt::WindowStaysOnTopHint);
+    setWindowFlags(panelWindowFlags());
     // 点击按钮不抢输入框焦点。
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_X11DoNotAcceptFocus, true);
@@ -251,6 +270,7 @@ void Panel::buildUi() {
 }
 
 void Panel::onButtonClicked(const QString &action) {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
     if (action == QLatin1String("huixin-hide")) {
         hidePanel();
         return;
@@ -379,7 +399,9 @@ void Panel::applyAutoShow() {
     }
     if (im == QLatin1String("huixin")) {
         showPanel();
-    } else {
+    } else if (shouldHideForIm(im, true,
+                               QDateTime::currentMSecsSinceEpoch(),
+                               lastClickMs_, dragging_)) {
         hidePanel();
     }
 }
@@ -459,7 +481,10 @@ void Panel::handleCommand(const QString &command) {
         }
     } else if (cmd == QLatin1String("auto-hide")) {
         if (autoShow()) {
-            hidePanel();
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            if (!dragging_ && now - lastClickMs_ >= kClickGuardMs) {
+                hidePanel();
+            }
         }
     } else if (cmd == QLatin1String("toggle")) {
         // 显式命令不受 AutoShow 限制。
@@ -534,6 +559,7 @@ void Panel::paintEvent(QPaintEvent *) {
 }
 
 void Panel::mousePressEvent(QMouseEvent *event) {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
     if (event->button() == Qt::LeftButton) {
         dragging_ = true;
         dragOffset_ = event->globalPos() - frameGeometry().topLeft();
@@ -738,6 +764,22 @@ bool selftestMap() {
     return actions == expected && labels.size() == 7;
 }
 
+bool selftestNoAcceptFocus() {
+    const Qt::WindowFlags flags = panelWindowFlags();
+    return flags.testFlag(Qt::WindowDoesNotAcceptFocus) &&
+           flags.testFlag(Qt::FramelessWindowHint) &&
+           flags.testFlag(Qt::Tool) &&
+           flags.testFlag(Qt::WindowStaysOnTopHint);
+}
+
+bool selftestClickHides() {
+    return !shouldHideForIm(QStringLiteral("pinyin"), true, 1000, 400,
+                            false) &&
+           shouldHideForIm(QStringLiteral("pinyin"), true, 1400, 400, false) &&
+           !shouldHideForIm(QStringLiteral("pinyin"), true, 99999, 0, true) &&
+           !shouldHideForIm(QStringLiteral("huixin"), true, 99999, 0, false);
+}
+
 } // namespace
 
 int runSelftest() {
@@ -745,13 +787,18 @@ int runSelftest() {
     const bool lockOk = selftestLock();
     const QString dbusState = selftestDbus();
     const bool mapOk = selftestMap();
+    const bool clickHidesOk = selftestClickHides();
+    const bool noAcceptFocusOk = selftestNoAcceptFocus();
     const bool dbusOk = dbusState == QLatin1String("ok") ||
                         dbusState == QLatin1String("na");
 
     std::cout << "selftest: config=" << (configOk ? "ok" : "fail")
               << " lock=" << (lockOk ? "ok" : "fail")
               << " dbus=" << dbusState.toStdString()
-              << " map=" << (mapOk ? "ok" : "fail") << "\n";
+              << " map=" << (mapOk ? "ok" : "fail")
+              << " click_hides=" << (clickHidesOk ? "0" : "1")
+              << " no_accept_focus=" << (noAcceptFocusOk ? "1" : "0")
+              << "\n";
 
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
@@ -765,7 +812,16 @@ int runSelftest() {
     if (!dbusOk) {
         std::cerr << "selftest: D-Bus 状态异常\n";
     }
-    return (configOk && lockOk && mapOk && dbusOk) ? 0 : 1;
+    if (!clickHidesOk) {
+        std::cerr << "selftest: 点击保护判定失败\n";
+    }
+    if (!noAcceptFocusOk) {
+        std::cerr << "selftest: 窗口标志失败\n";
+    }
+    return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
+            noAcceptFocusOk)
+               ? 0
+               : 1;
 }
 
 } // namespace panel

@@ -44,7 +44,18 @@ QString panelSocketPath();
 /// 向正在运行的实例发一条命令。没人在跑返回 false。
 bool sendCommand(const QString &command);
 
-/// 不建窗，验证配置、锁、D-Bus、按钮映射四项。
+/// 面板窗口标志：无边框、工具窗、置顶，且不接受焦点。
+Qt::WindowFlags panelWindowFlags();
+
+/// 点击保护毫秒数：点击后这段时间内不因输入法切换而隐藏。
+constexpr qint64 kClickGuardMs = 800;
+
+/// 输入法不是会心时是否该隐藏面板。
+/// 点击保护期内或拖拽中不隐藏。
+bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
+                     qint64 lastClickMs, bool dragging);
+
+/// 不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护。
 int runSelftest();
 
 /// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
@@ -125,6 +136,7 @@ private:
 
     bool dragging_ = false;
     QPoint dragOffset_;
+    qint64 lastClickMs_ = 0;
 };
 
 } // namespace panel
