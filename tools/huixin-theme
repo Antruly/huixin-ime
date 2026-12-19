@@ -45,15 +45,26 @@ theme_version() {
     return 1
 }
 
+has_version=0
+has_json=0
 for arg in "$@"; do
     if [ "$arg" = "--version" ]; then
-        if ! ver=$(theme_version); then
-            exit 1
-        fi
-        printf 'huixin-theme %s\n' "$ver"
-        exit 0
+        has_version=1
+    elif [ "$arg" = "--json" ]; then
+        has_json=1
     fi
 done
+if [ "$has_version" -eq 1 ]; then
+    if ! ver=$(theme_version); then
+        exit 1
+    fi
+    if [ "$has_json" -eq 1 ]; then
+        printf '{"version":"%s"}\n' "$ver"
+    else
+        printf 'huixin-theme %s\n' "$ver"
+    fi
+    exit 0
+fi
 
 theme_name=huixin
 packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast"
@@ -79,9 +90,9 @@ usage() {
   install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查四套）
   on [名字]       把全局主题切到指定主题（默认 huixin），原主题备份到 theme.prev
   off             从 theme.prev 恢复原主题
-  --json          单行 JSON 输出，五个入口都认
+  --json          单行 JSON 输出，五个入口都认；配合 --version 输出 {"version":"…"}
   --quiet         文本只输出汇总行（show/on/off 只留 theme=，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
-  --version       打版本号
+  --version       打版本号（配合 --json 输出 {"version":"…"}）
   --selftest      在临时目录里跑内置自检
   退出码: 0 成功，1 读写失败，2 用法错误或名字不认识，3 主题文件缺失，4 没有备份可恢复
 
@@ -719,6 +730,18 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     ver_err=$(cat "${ver_tmp}/st.err")
     st_check "--version 输出与不建目录" "$([ "$ver_rc" -eq 0 ] && [ "$ver_out" = "huixin-theme ${ver_expected}" ] && [ -z "$ver_err" ] && [ ! -e "${ver_tmp}/c" ] && [ ! -e "${ver_tmp}/d" ] && printf 1 || printf 0)"
     rm -rf "$ver_tmp"
+
+    # --version --json：单行 JSON，不建目录、不写盘。
+    local vj_tmp vj_rc vj_err vj_exp
+    vj_tmp=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-vjson-XXXXXX") || return 1
+    vj_exp=$(printf '{"version":"%s"}' "$ver_expected")
+    XDG_CONFIG_HOME="${vj_tmp}/conf" XDG_DATA_HOME="${vj_tmp}/data" \
+        "$ver_script" --version --json >"${selftest_tmp}/vj.out" 2>"${selftest_tmp}/vj.err"
+    vj_rc=$?
+    vj_err=$(cat "${selftest_tmp}/vj.err")
+    printf '%s\n' "$vj_exp" >"${selftest_tmp}/vj.exp"
+    st_check "--version --json 输出单行 JSON 与不写盘" "$([ "$vj_rc" -eq 0 ] && cmp -s "${selftest_tmp}/vj.exp" "${selftest_tmp}/vj.out" && [ -z "$vj_err" ] && [ -z "$(find "$vj_tmp" -mindepth 1 -print)" ] && printf 1 || printf 0)"
+    rm -rf "$vj_tmp"
 
     # --quiet 文本与 JSON 兼容
     local dark_conf qjson_same=1 qref qref_rc qref_err qout qout_rc qout_err
