@@ -71,6 +71,8 @@ struct LearnedRecord {
     double w = 0.0;
     std::size_t nEff = 0;
     std::size_t sessions = 0;
+    /// 选择信号的累计次数，1/sqrt(n) 用它。强信号不计。
+    std::size_t picks = 0;
     std::string first;
     std::string last;
     std::string source;
@@ -246,7 +248,8 @@ public:
     /// 抑制条数。只算抑制表，不影响正向表的 size()。
     std::size_t suppressCount() const;
     /// 选择的提位等级：0 不动，1 进前 2，2 置顶。
-    /// 只对弱选择按会话数晋级，强信号与迁移数据不受影响。
+    /// 普通选择首次干净选择即给 1，跨 5 个会话给 2；
+    /// 强信号与迁移数据不受影响。
     int promotionLevel(const std::string &pattern,
                        const std::string &target) const;
     /// 按 pattern 列目标，按 w 从大到小；只读内存索引，不读盘。
