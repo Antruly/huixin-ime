@@ -49,7 +49,8 @@ constexpr const char *kTyposSection = "## typos";
 
 void usage(std::ostream &out) {
     out << "用法: huixin-sync <子命令> [参数]\n"
-           "  --version                  打版本号\n"
+           "  --version                  打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
+           "  --json                     配合 --version 输出单行 JSON；各子命令的 --json 见下\n"
            "  --selftest                 在临时目录里跑内置自检\n"
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
@@ -4549,6 +4550,104 @@ bool selftestUnbundleQuietArgs(const std::string &work, std::string &detail) {
         detail += " keep-nobackup:rc=" + std::to_string(keepRc) + ",out=" +
             keepOut.str();
     }
+    return ok;
+}
+
+bool selftestVersionJson(const std::string &work, std::string &detail) {
+    std::string exe;
+    std::error_code exeEc;
+    exe = std::filesystem::read_symlink("/proc/self/exe", exeEc).string();
+    if (exeEc) {
+        exe.clear();
+    }
+    if (exe.empty()) {
+        detail = "no-exe";
+        return false;
+    }
+    std::error_code ec;
+    const auto tempBase = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        detail = "no-tmp";
+        return false;
+    }
+    std::string tmpl = (tempBase / "huixin-sync-version-XXXXXX").string();
+    std::vector<char> buffer(tmpl.begin(), tmpl.end());
+    buffer.push_back('\0');
+    if (::mkdtemp(buffer.data()) == nullptr) {
+        detail = "mkdtemp";
+        return false;
+    }
+    const std::string root(buffer.data());
+    const std::string conf = root + "/conf";
+    const std::string data = root + "/data";
+    auto exitIs = [](int sysRc, int want) {
+        return sysRc != -1 && WIFEXITED(sysRc) &&
+            WEXITSTATUS(sysRc) == want;
+    };
+    int seq = 0;
+    auto runCli = [&](const std::string &args, std::string &out,
+                      std::string &err, int &sysRc) {
+        const std::string tag = std::to_string(++seq);
+        const std::string outPath = work + "/version-json-" + tag + "-out.txt";
+        const std::string errPath = work + "/version-json-" + tag + "-err.txt";
+        const std::string cmd = "env XDG_CONFIG_HOME='" + conf +
+            "' XDG_DATA_HOME='" + data + "' '" + exe + "' " + args +
+            " > '" + outPath + "' 2> '" + errPath + "'";
+        sysRc = std::system(cmd.c_str());
+        out.clear();
+        err.clear();
+        std::error_code capEc;
+        if (std::filesystem::exists(outPath, capEc)) {
+            std::ifstream in(outPath, std::ios::binary);
+            out.assign(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+        }
+        if (std::filesystem::exists(errPath, capEc)) {
+            std::ifstream in(errPath, std::ios::binary);
+            err.assign(std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>());
+        }
+    };
+    const std::string ver = HUIXIN_VERSION;
+    const std::string textLine = "huixin-sync " + ver + "\n";
+    const std::string jsonLine = "{\"version\":\"" + ver + "\"}\n";
+    bool ok = true;
+    auto expect = [&](const std::string &label, const std::string &args,
+                      int wantRc, const std::string &wantOut,
+                      bool wantErrEmpty) {
+        std::string out;
+        std::string err;
+        int sysRc = -1;
+        runCli(args, out, err, sysRc);
+        const bool pass = exitIs(sysRc, wantRc) && out == wantOut &&
+            (wantErrEmpty ? err.empty() : !err.empty());
+        if (!pass) {
+            ok = false;
+            detail += " " + label + ":rc=" + std::to_string(sysRc) +
+                ",out=" + out + ",errlen=" + std::to_string(err.size());
+        }
+    };
+    expect("version", "--version", kExitOk, textLine, true);
+    expect("version-json", "--version --json", kExitOk, jsonLine, true);
+    expect("json-version", "--json --version", kExitOk, jsonLine, true);
+    expect("version-json-quiet", "--version --json --quiet",
+           kExitOk, jsonLine, true);
+    expect("json-diff-version", "--json diff --version",
+           kExitOk, jsonLine, true);
+    expect("version-json-eq", "--version --json=1",
+           kExitOk, textLine, true);
+    expect("version-eq", "--version=1", kExitUsage, "", false);
+    std::error_code walkEc;
+    for (std::filesystem::recursive_directory_iterator it(root, walkEc), end;
+         !walkEc && it != end; it.increment(walkEc)) {
+        ok = false;
+        detail += " leftover=" + it->path().string();
+    }
+    if (walkEc) {
+        ok = false;
+        detail += " walk=" + walkEc.message();
+    }
+    std::filesystem::remove_all(root, ec);
     return ok;
 }
 
@@ -14281,6 +14380,14 @@ int selftest() {
         harness.check("unbundle --quiet 参数面与旧口径", ok, detail);
     }
 
+    // 189. --version --json 输出裸版本号单行 JSON 且不建目录
+    {
+        std::string detail;
+        const bool ok = selftestVersionJson(work, detail);
+        harness.check("--version --json 输出裸版本号单行 JSON 且不建目录",
+                      ok, detail);
+    }
+
     std::filesystem::remove_all(work, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -14290,11 +14397,23 @@ int selftest() {
 } // namespace
 
 int main(int argc, char **argv) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--version") {
-            std::cout << "huixin-sync " << HUIXIN_VERSION << '\n';
-            return kExitOk;
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            std::cout << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            std::cout << "huixin-sync " << HUIXIN_VERSION << '\n';
+        }
+        return kExitOk;
     }
     if (argc < 2) {
         usage(std::cerr);
