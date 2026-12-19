@@ -1052,7 +1052,7 @@ int learnList(const std::string &root, long limit, std::ostream &out,
 /// 串先按权重表的旧规则去掉音节分隔符，`ji'an` 与 `jian` 命中同一组。
 int learnExplain(const std::string &root, const std::string &pattern,
                  const std::string &target, std::ostream &out,
-                 std::ostream &err, bool json = false) {
+                 std::ostream &err, bool json = false, bool quiet = false) {
     huixin::LearnConfig config;
     config.dir = root;
     config.enabled = true;
@@ -1126,16 +1126,18 @@ int learnExplain(const std::string &root, const std::string &pattern,
             << "\ttruncated=" << (truncated ? "yes" : "no")
             << '\n';
         // 两张表各按 w 降序，顺序沿用 listEntries / listSuppressions。
-        for (const auto &row : positives) {
-            std::snprintf(number, sizeof(number), "%.4f", row.w);
-            out << "P\t" << row.target << '\t' << number << '\t' << row.nEff
-                << '\t' << row.sessions << '\t' << row.first << '\t'
-                << row.last << '\t' << row.source << '\n';
-        }
-        for (const auto &row : suppressions) {
-            std::snprintf(number, sizeof(number), "%.4f", row.w);
-            out << "S\t" << row.target << '\t' << number << '\t' << row.first
-                << '\t' << row.last << '\n';
+        if (!quiet) {
+            for (const auto &row : positives) {
+                std::snprintf(number, sizeof(number), "%.4f", row.w);
+                out << "P\t" << row.target << '\t' << number << '\t'
+                    << row.nEff << '\t' << row.sessions << '\t' << row.first
+                    << '\t' << row.last << '\t' << row.source << '\n';
+            }
+            for (const auto &row : suppressions) {
+                std::snprintf(number, sizeof(number), "%.4f", row.w);
+                out << "S\t" << row.target << '\t' << number << '\t'
+                    << row.first << '\t' << row.last << '\n';
+            }
         }
         return positives.empty() && suppressions.empty() ? kExitNotFound
                                                          : kExitOk;
@@ -2108,11 +2110,15 @@ int runLearn(int argc, char **argv) {
     }
     if (command == "explain") {
         bool json = false;
+        bool quiet = false;
         std::vector<std::string> positional;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--json") {
                 json = true;
+            } else if (arg == "--quiet") {
+                quiet = true;
+                continue;
             } else if (arg.rfind("--", 0) == 0) {
                 std::cerr << "未知参数: " << arg << '\n';
                 usage(std::cerr);
@@ -2129,7 +2135,7 @@ int runLearn(int argc, char **argv) {
         const std::string target =
             positional.size() == 2 ? positional[1] : std::string();
         return learnExplain(root, positional[0], target, std::cout, std::cerr,
-                            json);
+                            json, quiet);
     }
     if (command == "reset") {
         bool confirmed = false;
@@ -5275,6 +5281,135 @@ int selftest() {
                           cliJsonQuietOut + badErr + plainLimitOut + cliFixOut);
     }
 
+    // 62. learn explain --quiet 文本只保留两行汇总与参数面
+    {
+        const std::string root = home + "/learn-explain-quiet";
+        const std::string weights = root + "/learning/weights.tsv";
+        const std::string stamp = "2026-01-01T00:00:00";
+        const std::string fresh = isoNow();
+        writeAll(weights,
+                 "pian\t便\t0.5000\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "pian\t片\t0.1200\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n"
+                     "pian\t片\t0.3000\t0\t0\t" + fresh + "\t" + fresh +
+                     "\tsuppress\t0\n"
+                     "chang\t肠\t0.1300\t1\t1\t" + stamp + "\t" + stamp +
+                     "\tselect\t1\n");
+        const std::string before = readAll(weights);
+        const std::string summary =
+            "pattern=pian\npositive=2\tsuppress=1\ttruncated=no\n";
+
+        std::ostringstream quietOut;
+        std::ostringstream quietErr;
+        const int quietCode =
+            learnExplain(root, "pian", "", quietOut, quietErr, false, true);
+        const bool quietOk =
+            quietCode == kExitOk && quietErr.str().empty() &&
+            quietOut.str() == summary &&
+            quietOut.str().find("P\t") == std::string::npos &&
+            quietOut.str().find("S\t") == std::string::npos;
+
+        std::ostringstream textOut;
+        std::ostringstream textErr;
+        const int textCode =
+            learnExplain(root, "pian", "", textOut, textErr);
+        const bool plainOk =
+            textCode == kExitOk && textErr.str().empty() &&
+            textOut.str().find("P\t便\t") != std::string::npos &&
+            textOut.str().find("S\t片\t") != std::string::npos;
+        const bool readOnly = !before.empty() && readAll(weights) == before;
+        harness.check("learn explain --quiet 文本只保留两行汇总",
+                      quietOk && plainOk && readOnly, quietOut.str());
+
+        std::ostringstream tqOut;
+        std::ostringstream tOut;
+        std::ostringstream tErr;
+        const int tqCode =
+            learnExplain(root, "pian", "片", tqOut, tErr, false, true);
+        const int tCode = learnExplain(root, "pian", "片", tOut, tErr);
+        std::ostringstream missOut;
+        const int missCode =
+            learnExplain(root, "pian", "没有", missOut, tErr, false, true);
+        std::ostringstream noneOut;
+        std::ostringstream noneErr;
+        const int noneCode =
+            learnExplain(root, "zzz", "", noneOut, noneErr, false, true);
+        const bool targetOk =
+            tqCode == kExitOk && tCode == kExitOk && tErr.str().empty() &&
+            tqOut.str() == tOut.str() && missCode == kExitNotFound &&
+            noneCode == kExitNotFound && noneErr.str().empty() &&
+            noneOut.str() ==
+                "pattern=zzz\npositive=0\tsuppress=0\ttruncated=no\n";
+        harness.check("learn explain --quiet 给词与查不到", targetOk,
+                      tqOut.str() + noneOut.str());
+
+        auto invoke = [](const std::vector<std::string> &tokens,
+                         std::string &out, std::string &err) {
+            std::vector<std::string> argvStorage = {"huixin-settings",
+                                                    "learn"};
+            argvStorage.insert(argvStorage.end(), tokens.begin(), tokens.end());
+            std::vector<char *> ptrs;
+            ptrs.reserve(argvStorage.size());
+            for (auto &token : argvStorage) {
+                ptrs.push_back(token.data());
+            }
+            std::ostringstream outBuffer;
+            std::ostringstream errBuffer;
+            std::streambuf *oldOut = std::cout.rdbuf(outBuffer.rdbuf());
+            std::streambuf *oldErr = std::cerr.rdbuf(errBuffer.rdbuf());
+            const int code = main(static_cast<int>(ptrs.size()), ptrs.data());
+            std::cout.rdbuf(oldOut);
+            std::cerr.rdbuf(oldErr);
+            out = outBuffer.str();
+            err = errBuffer.str();
+            return code;
+        };
+        std::string q1Out, q1Err, q2Out, q2Err, q3Out, q3Err, jqOut, jqErr,
+            jOut, jErr, badOut, badErr, wqOut, wqErr, wOut, wErr, plainOut,
+            plainErr;
+        const int q1Code =
+            invoke({"explain", "--data-dir", root, "pian", "--quiet"}, q1Out,
+                   q1Err);
+        const int q2Code =
+            invoke({"explain", "--data-dir", root, "--quiet", "pian"}, q2Out,
+                   q2Err);
+        const int q3Code = invoke(
+            {"explain", "--data-dir", root, "pian", "--quiet", "--quiet"},
+            q3Out, q3Err);
+        const int jqCode = invoke(
+            {"explain", "--data-dir", root, "pian", "--json", "--quiet"},
+            jqOut, jqErr);
+        const int jCode =
+            invoke({"explain", "--data-dir", root, "pian", "--json"}, jOut,
+                   jErr);
+        const int badCode = invoke(
+            {"explain", "--data-dir", root, "pian", "--quiet=1"}, badOut,
+            badErr);
+        const int wqCode = invoke(
+            {"explain", "--data-dir", root, "pian", "片", "--quiet"}, wqOut,
+            wqErr);
+        const int wCode =
+            invoke({"explain", "--data-dir", root, "pian", "片"}, wOut, wErr);
+        const int plainCode =
+            invoke({"explain", "--data-dir", root, "pian"}, plainOut,
+                   plainErr);
+        const bool argsOk =
+            q1Code == kExitOk && q1Err.empty() && q1Out == summary &&
+            q2Code == kExitOk && q2Err.empty() && q2Out == summary &&
+            q3Code == kExitOk && q3Err.empty() && q3Out == summary &&
+            jqCode == kExitOk && jqErr.empty() && jCode == kExitOk &&
+            jErr.empty() && jqOut == jOut && badCode == kExitUsage &&
+            badOut.empty() && badErr.rfind("未知参数: --quiet=1\n", 0) == 0 &&
+            wqCode == kExitOk && wqErr.empty() && wCode == kExitOk &&
+            wErr.empty() && wqOut == wOut &&
+            plainCode == kExitOk && plainErr.empty() &&
+            plainOut.find("P\t便") != std::string::npos;
+        harness.check("learn explain --quiet 参数面与 --json", argsOk,
+                      q1Out + q2Out + q3Out + jqOut + badErr + wqOut +
+                          plainOut);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -5304,7 +5439,7 @@ void usage(std::ostream &out) {
            "  learn import <文件> [--json]\n"
            "  learn reset [--yes] [--json]\n"
            "  learn doctor [--fix] [--limit N] [--quiet] [--json]\n"
-           "  learn explain <缩写> [<词>] [--json]（查不到时退出码 4）\n"
+           "  learn explain <缩写> [<词>] [--quiet] [--json]（查不到时退出码 4）\n"
            "  learn prune [--yes] [--floor F] [--json]（默认干跑，--yes 才删）\n"
            "  --selftest\n"
            "名称认 PageSize 与 page-size 两种写法。set 不自动 reload。\n"
@@ -5318,6 +5453,7 @@ void usage(std::ostream &out) {
            "learn history --quiet 文本只输出一行汇总 depth=<n>；\n"
            "learn explain 按串摊开正向与抑制两张表，给了词就只看这一对；\n"
            "learn explain --json 输出单行 JSON，含 positive、pos、sup 或 target、visible；\n"
+           "learn explain --quiet 文本只输出汇总行（pattern、positive），省略 P/S 明细行；\n"
            "  P 行是 learn list 能看到的正向条目，S 行只来自抑制表，\n"
            "learn doctor 列 conflict / truncated / mixed / bad 四档，\n"
            "每档最多 N 条明细（默认 10），只读不写盘；\n"
