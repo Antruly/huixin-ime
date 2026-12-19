@@ -41,6 +41,8 @@ QString panelConfigPath();
 QString panelLockPath();
 /// 本地 socket：$XDG_CACHE_HOME/huixin/panel.sock。
 QString panelSocketPath();
+/// 只读查询该单实例锁是否被其它实例持有（锁文件或目录不存在算没在跑，不建目录、不改文件）。
+bool panelRunning(const QString &lockPath);
 
 /// 向正在运行的实例发一条命令。没人在跑返回 false。
 bool sendCommand(const QString &command);

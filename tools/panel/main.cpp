@@ -23,6 +23,7 @@ constexpr int kExitUsage = 2;
 void usage(std::ostream &out) {
     out << "用法: huixin-panel [选项]\n"
            "  --version          打版本号\n"
+           "  --status           查询工具条是否在运行（running=1|0），不开窗、不需要 DISPLAY\n"
            "  --show             显示工具条\n"
            "  --hide             隐藏工具条\n"
            "  --toggle           切换显隐；已在运行时只通知已有实例\n"
@@ -78,10 +79,15 @@ int main(int argc, char **argv) {
         }
     }
     huixin::panel::Options options;
+    bool status = false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (std::strcmp(arg, "-h") == 0 || std::strcmp(arg, "--help") == 0) {
             options.help = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--status") == 0) {
+            status = true;
             continue;
         }
         if (std::strcmp(arg, "--selftest") == 0) {
@@ -100,6 +106,23 @@ int main(int argc, char **argv) {
         options.mode = mode;
     }
 
+    if (status && options.mode != Mode::Run) {
+        usage(std::cerr);
+        return kExitUsage;
+    }
+    if (status) {
+        if (options.help) {
+            usage(std::cout);
+            return kExitOk;
+        }
+        std::cout << "running="
+                  << (huixin::panel::panelRunning(
+                          huixin::panel::panelLockPath())
+                          ? '1'
+                          : '0')
+                  << '\n';
+        return kExitOk;
+    }
     if (options.help) {
         usage(std::cout);
         return kExitOk;
