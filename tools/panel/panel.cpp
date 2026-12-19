@@ -782,6 +782,10 @@ bool selftestClickHides() {
 
 } // namespace
 
+std::string versionText() {
+    return std::string("huixin-panel ") + HUIXIN_VERSION;
+}
+
 int runSelftest() {
     const bool configOk = selftestConfig();
     const bool lockOk = selftestLock();

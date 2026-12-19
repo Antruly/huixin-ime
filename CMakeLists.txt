@@ -480,6 +480,7 @@ add_executable(huixin-panel
 set_target_properties(huixin-panel PROPERTIES AUTOMOC ON)
 target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
 target_compile_options(huixin-panel PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-panel PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

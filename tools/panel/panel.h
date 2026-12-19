@@ -7,6 +7,7 @@
 #include <QWidget>
 
 #include <memory>
+#include <string>
 #include <vector>
 
 class QLabel;
@@ -54,6 +55,9 @@ constexpr qint64 kClickGuardMs = 800;
 /// 点击保护期内或拖拽中不隐藏。
 bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
                      qint64 lastClickMs, bool dragging);
+
+/// 版本行：huixin-panel <版本>，不带换行。
+std::string versionText();
 
 /// 不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护。
 int runSelftest();
