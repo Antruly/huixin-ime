@@ -1,5 +1,6 @@
 #include "panel.h"
 
+#include <QApplication>
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusMessage>
@@ -11,10 +12,12 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QImage>
 #include <QLabel>
 #include <QLockFile>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPixmap>
 #include <QProcess>
 #include <QScreen>
 #include <QSet>
@@ -50,6 +53,18 @@ constexpr char kControllerInterface[] = "org.fcitx.Fcitx.Controller1";
 
 /// 按钮做不到的动作在条上停留这么久，够看清一行的快捷键。
 constexpr int kToastMs = 2400;
+
+constexpr char kLogoResource[] = ":/huixin/icons/huixin-22.png";
+
+/// 面板 logo：仓库里的 22px 图标缩到 18px。
+QPixmap logoScaledPixmap() {
+    QPixmap source(QString::fromLatin1(kLogoResource));
+    if (source.isNull()) {
+        return {};
+    }
+    return source.scaled(kLogoPixels, kLogoPixels, Qt::KeepAspectRatio,
+                         Qt::SmoothTransformation);
+}
 
 QString homeDir() {
     const QByteArray home = qgetenv("HOME");
@@ -230,6 +245,19 @@ void Panel::buildUi() {
         "}"
         "QToolButton:hover { background: rgba(255, 255, 255, 52); }"
         "QToolButton:pressed { background: rgba(255, 255, 255, 90); }");
+
+    logo_ = new QLabel(this);
+    logo_->setObjectName(QStringLiteral("panelLogo"));
+    const QPixmap logoPixmap = logoScaledPixmap();
+    if (!logoPixmap.isNull()) {
+        logo_->setPixmap(logoPixmap);
+    }
+    logo_->setFixedSize(kLogoPixels, kLogoPixels);
+    logo_->setAlignment(Qt::AlignCenter);
+    logo_->setCursor(Qt::PointingHandCursor);
+    logo_->setToolTip(QStringLiteral("会心输入法 · 打开项目主页"));
+    logo_->setFocusPolicy(Qt::NoFocus);
+    layout->addWidget(logo_);
 
     for (const auto &spec : buttonSpecs()) {
         auto *button = new QToolButton(this);
@@ -561,6 +589,8 @@ void Panel::paintEvent(QPaintEvent *) {
 void Panel::mousePressEvent(QMouseEvent *event) {
     lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
     if (event->button() == Qt::LeftButton) {
+        logoPress_ = logo_ && childAt(event->pos()) == logo_;
+        logoPressGlobal_ = event->globalPos();
         dragging_ = true;
         dragOffset_ = event->globalPos() - frameGeometry().topLeft();
         event->accept();
@@ -580,8 +610,17 @@ void Panel::mouseMoveEvent(QMouseEvent *event) {
 
 void Panel::mouseReleaseEvent(QMouseEvent *event) {
     if (dragging_ && event->button() == Qt::LeftButton) {
+        const bool wasLogoPress = logoPress_;
+        logoPress_ = false;
+        const int moved =
+            (event->globalPos() - logoPressGlobal_).manhattanLength();
         dragging_ = false;
         savePosition();
+        if (wasLogoPress && moved <= QApplication::startDragDistance()) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            QDesktopServices::openUrl(
+                QUrl(QString::fromLatin1(kRepositoryUrl)));
+        }
         event->accept();
         return;
     }
@@ -776,6 +815,22 @@ bool selftestNoAcceptFocus() {
            flags.testFlag(Qt::WindowStaysOnTopHint);
 }
 
+bool selftestLogo() {
+    QImage source(QString::fromLatin1(kLogoResource));
+    if (source.isNull()) {
+        return false;
+    }
+    const QImage scaled = source.scaled(kLogoPixels, kLogoPixels,
+                                        Qt::KeepAspectRatio,
+                                        Qt::SmoothTransformation);
+    if (scaled.isNull() || scaled.width() != kLogoPixels ||
+        scaled.height() != kLogoPixels) {
+        return false;
+    }
+    return QUrl(QString::fromLatin1(kRepositoryUrl)) ==
+           QUrl(QStringLiteral("https://github.com/Antruly/huixin-ime"));
+}
+
 bool selftestClickHides() {
     return !shouldHideForIm(QStringLiteral("pinyin"), true, 1000, 400,
                             false) &&
@@ -811,6 +866,7 @@ int runSelftest() {
     const bool mapOk = selftestMap();
     const bool clickHidesOk = selftestClickHides();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
+    const bool logoOk = selftestLogo();
     const bool dbusOk = dbusState == QLatin1String("ok") ||
                         dbusState == QLatin1String("na");
 
@@ -820,6 +876,7 @@ int runSelftest() {
               << " map=" << (mapOk ? "ok" : "fail")
               << " click_hides=" << (clickHidesOk ? "0" : "1")
               << " no_accept_focus=" << (noAcceptFocusOk ? "1" : "0")
+              << " logo=" << (logoOk ? "ok" : "fail")
               << "\n";
 
     if (!configOk) {
@@ -840,8 +897,11 @@ int runSelftest() {
     if (!noAcceptFocusOk) {
         std::cerr << "selftest: 窗口标志失败\n";
     }
+    if (!logoOk) {
+        std::cerr << "selftest: logo 资源或链接失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
-            noAcceptFocusOk)
+            noAcceptFocusOk && logoOk)
                ? 0
                : 1;
 }

@@ -476,8 +476,9 @@ add_executable(huixin-panel
   tools/panel/main.cpp
   tools/panel/panel.cpp
   tools/panel/panel.h
+  tools/panel/panel.qrc
 )
-set_target_properties(huixin-panel PROPERTIES AUTOMOC ON)
+set_target_properties(huixin-panel PROPERTIES AUTOMOC ON AUTORCC ON)
 target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
 target_compile_options(huixin-panel PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-panel PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
