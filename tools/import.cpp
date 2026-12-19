@@ -37,10 +37,10 @@ struct Options {
 
 void printUsage(std::ostream &out) {
     out << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace] [--json]\n"
-        << "  --version        打版本号\n"
+        << "  --version        打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
         << "  --selftest      在临时目录里跑内置自检\n"
         << "  --data-dir <dir> 与 --to 同义，--to 优先\n"
-        << "  --json           汇总打成单行 JSON；不带则输出文本行\n"
+        << "  --json           汇总打成单行 JSON；不带则输出文本行；配合 --version 输出单行 JSON\n"
         << "退出码: 0 成功，2 用法错误或源目录不可读\n";
 }
 
@@ -501,6 +501,115 @@ int selftest() {
                       out.str() + err.str() + weightsText + ngramText);
     }
 
+    // 8. --version --json 输出裸版本号单行 JSON 且不建目录
+    {
+        std::error_code txEc;
+        const std::string root = work + "/version-json-empty";
+        std::filesystem::create_directories(root, txEc);
+        const std::string conf = root + "/ver-conf";
+        const std::string data = root + "/ver-data";
+        const std::string self =
+            std::filesystem::read_symlink("/proc/self/exe", txEc).string();
+        const auto shellQuote = [](const std::string &text) {
+            std::string quoted = "'";
+            for (const char ch : text) {
+                if (ch == '\'') {
+                    quoted += "'\\''";
+                } else {
+                    quoted += ch;
+                }
+            }
+            quoted += "'";
+            return quoted;
+        };
+        int seq = 0;
+        const auto runCli = [&](const std::string &args, std::string &outText,
+                                std::string &errText, int &code) {
+            const std::string tag = std::to_string(++seq);
+            const std::string outFile = work + "/verjson-" + tag + ".out";
+            const std::string errFile = work + "/verjson-" + tag + ".err";
+            const std::string rcFile = work + "/verjson-" + tag + ".rc";
+            std::error_code rmEc;
+            std::filesystem::remove(outFile, rmEc);
+            std::filesystem::remove(errFile, rmEc);
+            std::filesystem::remove(rcFile, rmEc);
+            const std::string cmd =
+                "env XDG_CONFIG_HOME=" + shellQuote(conf) +
+                " XDG_DATA_HOME=" + shellQuote(data) + " " +
+                shellQuote(self) + " " + args + " > " + shellQuote(outFile) +
+                " 2> " + shellQuote(errFile) + "; echo $? > " +
+                shellQuote(rcFile);
+            if (self.empty() || std::system(cmd.c_str()) == -1) {
+                return false;
+            }
+            const std::string rcText = readAll(rcFile);
+            if (rcText.empty()) {
+                return false;
+            }
+            code = std::atoi(rcText.c_str());
+            outText = readAll(outFile);
+            errText = readAll(errFile);
+            return true;
+        };
+        const std::string ver = HUIXIN_VERSION;
+        const std::string textLine = "huixin-import " + ver + "\n";
+        const std::string jsonLine = "{\"version\":\"" + ver + "\"}\n";
+        bool ok = !self.empty();
+        std::string detail;
+        const auto expect = [&](const std::string &label,
+                                const std::string &args, int wantCode,
+                                const std::string &wantOut,
+                                bool wantErrEmpty) {
+            std::string outText;
+            std::string errText;
+            int code = -1;
+            const bool ran = runCli(args, outText, errText, code);
+            const bool pass = ran && code == wantCode &&
+                              outText == wantOut &&
+                              (wantErrEmpty ? errText.empty()
+                                            : !errText.empty());
+            if (!pass) {
+                ok = false;
+                detail += " " + label + ":rc=" + std::to_string(code) +
+                          ",out=" + outText +
+                          ",errlen=" + std::to_string(errText.size());
+            }
+        };
+        expect("version", "--version", kExitOk, textLine, true);
+        expect("version-json", "--version --json", kExitOk, jsonLine, true);
+        expect("json-version", "--json --version", kExitOk, jsonLine, true);
+        expect("version-json-quiet", "--version --json --quiet", kExitOk,
+               jsonLine, true);
+        expect("json-from-version",
+               "--json --from " + shellQuote(src) + " --version", kExitOk,
+               jsonLine, true);
+        expect("version-json-eq", "--version --json=1", kExitOk, textLine,
+               true);
+        expect("version-eq", "--version=1", kExitUsage, "", false);
+        const std::string findOut = work + "/verjson-find.out";
+        std::error_code rmFindEc;
+        std::filesystem::remove(findOut, rmFindEc);
+        const std::string findCmd = "find " + shellQuote(root) +
+                                    " -mindepth 1 -print > " +
+                                    shellQuote(findOut) + " 2>&1";
+        if (std::system(findCmd.c_str()) == -1) {
+            ok = false;
+            detail += " find=fail";
+        }
+        const std::string leftovers = readAll(findOut);
+        if (!leftovers.empty()) {
+            ok = false;
+            detail += " leftover=" + leftovers;
+        }
+        if (std::filesystem::exists(conf) || std::filesystem::exists(data)) {
+            ok = false;
+            detail += " conf-or-data-created";
+        }
+        harness.check("--version --json 输出裸版本号单行 JSON 且不建目录", ok,
+                      detail);
+        std::filesystem::remove_all(root, txEc);
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -510,11 +619,23 @@ int selftest() {
 } // namespace
 
 int main(int argc, char **argv) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--version") {
-            std::cout << "huixin-import " << HUIXIN_VERSION << '\n';
-            return kExitOk;
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            std::cout << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            std::cout << "huixin-import " << HUIXIN_VERSION << '\n';
+        }
+        return kExitOk;
     }
     if (argc >= 2 && std::string(argv[1]) == "--selftest") {
         return selftest();
