@@ -74,7 +74,7 @@ constexpr std::size_t kAssocMaxHops = 2;
 constexpr std::size_t kMoneyMaxKeys = 20;
 
 /// 金额候选的可见标记。
-constexpr std::string_view kMoneyBadge = "额";
+constexpr std::string_view kMoneyBadge = "金额：";
 
 /// 会话内词对最多留这么多条，长会话不无限涨。
 constexpr std::size_t kAssocHistoryMax = 256;
@@ -975,7 +975,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
 
     // 金额大写：缓冲为空时挂这一条，序号 1，带可见标记。
     // preedit 显示用户敲的数字，上屏走 commitMoney；串不合规时只有 preedit。
-    if (!state->moneyKeys.empty() && session->empty()) {
+    if (config_.Money.value() && !state->moneyKeys.empty() && session->empty()) {
         const fcitx::Text preedit(state->moneyKeys);
         panel.setPreedit(preedit);
         panel.setClientPreedit(preedit);
@@ -1407,7 +1407,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         !keyStates.testAny(fcitx::KeyState::Ctrl) &&
         !keyStates.testAny(fcitx::KeyState::Alt) &&
         !keyStates.testAny(fcitx::KeyState::Super);
-    if (moneyPlain && session->empty() && !state->assocActive &&
+    if (config_.Money.value() && moneyPlain && session->empty() && !state->assocActive &&
         (state->moneyActive || !state->moneyKeys.empty() || moneyDigit)) {
         const auto refreshMoney = [state] {
             const auto upper = moneyUpper(state->moneyKeys);
