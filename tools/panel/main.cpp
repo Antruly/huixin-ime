@@ -22,6 +22,7 @@ constexpr int kExitUsage = 2;
 
 void usage(std::ostream &out) {
     out << "用法: huixin-panel [选项]\n"
+           "  --version          打版本号\n"
            "  --show             显示工具条\n"
            "  --hide             隐藏工具条\n"
            "  --toggle           切换显隐；已在运行时只通知已有实例\n"
@@ -70,6 +71,12 @@ QString commandForMode(Mode mode) {
 } // namespace
 
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--version") == 0) {
+            std::cout << huixin::panel::versionText() << '\n';
+            return kExitOk;
+        }
+    }
     huixin::panel::Options options;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
