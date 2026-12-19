@@ -76,11 +76,11 @@ inline std::string helpText() {
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
            "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --tsv             制表符输出，每行 节/项\\t状态\\t值 三列\n"
-           "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用\n"
+           "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用；配合 --version 输出单行 JSON\n"
            "  --quiet            人类可读与 --tsv 输出省略 ok 事实行，保留建议与结论；--json 不变\n"
            "  --crash <文件>    读一份日志找崩溃证据（segfault / SIGSEGV / terminate / 断言），不改文件\n"
            "  -h, --help        打这份帮助\n"
-           "  --version         打版本号\n"
+           "  --version         打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --selftest        在临时目录里跑内置自检\n"
            "退出码: 0 全 ok，1 崩溃日志读不了，2 用法错误，3 有 warn，4 有 fail\n";
 }
