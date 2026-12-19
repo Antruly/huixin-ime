@@ -72,7 +72,7 @@ backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [--json] [list|install [名字]|on [名字]|off]
+用法: huixin-theme [--json] [--quiet] [list|install [名字]|on [名字]|off]
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
@@ -80,6 +80,7 @@ usage() {
   on [名字]       把全局主题切到指定主题（默认 huixin），原主题备份到 theme.prev
   off             从 theme.prev 恢复原主题
   --json          单行 JSON 输出，五个入口都认
+  --quiet         文本只输出汇总行（show/on/off 只留 theme=，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
   --version       打版本号
   --selftest      在临时目录里跑内置自检
   退出码: 0 成功，1 读写失败，2 用法错误或名字不认识，3 主题文件缺失，4 没有备份可恢复
@@ -228,6 +229,7 @@ json_str() {
 }
 
 json_mode=0
+quiet_mode=0
 
 cmd_show() {
     local theme dark=false
@@ -240,7 +242,7 @@ cmd_show() {
         return 0
     fi
     printf 'theme=%s\n' "$theme"
-    if [ "$dark" = true ]; then
+    if [ "$quiet_mode" -eq 0 ] && [ "$dark" = true ]; then
         printf 'note=UseDarkTheme=True，实际按 DarkTheme 取值；需要会心主题请先关掉这一项\n'
     fi
 }
@@ -266,12 +268,14 @@ cmd_list() {
                 items+=,
             fi
             items+="{\"theme\":$(json_str "$base"),\"name\":$(json_str "$shown"),\"path\":$(json_str "${dir}/theme.conf"),\"current\":$jcur}"
-        elif [ "$base" = "$current" ]; then
-            printf 'theme=%s name=%s path=%s current=1\n' \
-                "$base" "$shown" "${dir}/theme.conf"
-        else
-            printf 'theme=%s name=%s path=%s current=0\n' \
-                "$base" "$shown" "${dir}/theme.conf"
+        elif [ "$quiet_mode" -eq 0 ]; then
+            if [ "$base" = "$current" ]; then
+                printf 'theme=%s name=%s path=%s current=1\n' \
+                    "$base" "$shown" "${dir}/theme.conf"
+            else
+                printf 'theme=%s name=%s path=%s current=0\n' \
+                    "$base" "$shown" "${dir}/theme.conf"
+            fi
         fi
         count=$((count + 1))
     done
@@ -288,7 +292,7 @@ cmd_list() {
 }
 
 cmd_install() {
-    local wanted=${1:-} names name dir file base missing=0
+    local wanted=${1:-} names name dir file base missing=0 checked=0
     local jthemes="" jfiles="" jconf_ok jok jok_all
     if [ -n "$wanted" ]; then
         names=$(resolve_theme "$wanted")
@@ -296,18 +300,19 @@ cmd_install() {
         names=$packaged_themes
     fi
     for name in $names; do
+        checked=$((checked + 1))
         dir=$(theme_dir "$name") || dir=${theme_root}/${name}
-        if [ "$json_mode" -eq 0 ]; then
+        if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
             printf 'theme-dir=%s\n' "$dir"
         fi
         jfiles=""
         if [ -r "${dir}/theme.conf" ]; then
-            if [ "$json_mode" -eq 0 ]; then
+            if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
                 printf 'theme.conf=%s ok=1\n' "${dir}/theme.conf"
             fi
             jconf_ok=true
         else
-            if [ "$json_mode" -eq 0 ]; then
+            if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
                 printf 'theme.conf=%s ok=0\n' "${dir}/theme.conf"
             fi
             jconf_ok=false
@@ -325,7 +330,7 @@ cmd_install() {
                     jok=false
                     missing=1
                 fi
-                if [ "$json_mode" -eq 0 ]; then
+                if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
                     if [ "$jok" = true ]; then
                         printf 'file=%s ok=1\n' "$base"
                     else
@@ -352,11 +357,22 @@ cmd_install() {
             jok_all=true
         fi
         printf '{"ok":%s,"themes":[%s]}\n' "$jok_all" "$jthemes"
+    elif [ "$quiet_mode" -eq 1 ]; then
+        jok_all=0
+        if [ "$missing" -eq 0 ]; then
+            jok_all=1
+        fi
+        printf 'themes=%s ok=%s\n' "$checked" "$jok_all"
     fi
     if [ "$missing" -ne 0 ]; then
         if [ "$json_mode" -eq 0 ]; then
-            printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放到 %s\n' \
-                "$theme_root"
+            if [ "$quiet_mode" -eq 1 ]; then
+                printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放到 %s\n' \
+                    "$theme_root" >&2
+            else
+                printf 'hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放到 %s\n' \
+                    "$theme_root"
+            fi
         fi
         return 3
     fi
@@ -398,6 +414,13 @@ cmd_on() {
         printf '%s\n' "$jout"
         return 0
     fi
+    if [ "$quiet_mode" -eq 1 ]; then
+        printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+        if dark_enabled; then
+            printf 'warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme\n' >&2
+        fi
+        return 0
+    fi
     printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
     printf 'config=%s\n' "$conf"
     printf 'theme-file=%s\n' "$found"
@@ -428,6 +451,10 @@ cmd_off() {
         printf '{"theme":%s,"config":%s,"restored":%s}\n' \
             "$(json_str "$(conf_value "$conf" Theme default)")" \
             "$(json_str "$conf")" "$(json_str "$prev")"
+        return 0
+    fi
+    if [ "$quiet_mode" -eq 1 ]; then
+        printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
         return 0
     fi
     printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
@@ -475,6 +502,7 @@ selftest() {
     st_err=""
     st_rc=0
     json_mode=0
+    quiet_mode=0
 
     st_check() {
         local name=$1 cond=$2
@@ -492,9 +520,21 @@ selftest() {
         local mode=$1
         shift
         json_mode=$mode
+        quiet_mode=0
         st_out=$("$@" 2>"${selftest_tmp}/st.err")
         st_rc=$?
         st_err=$(cat "${selftest_tmp}/st.err")
+    }
+
+    st_run_quiet() {
+        local mode=$1
+        shift
+        json_mode=$mode
+        quiet_mode=1
+        st_out=$("$@" 2>"${selftest_tmp}/st.err")
+        st_rc=$?
+        st_err=$(cat "${selftest_tmp}/st.err")
+        quiet_mode=0
     }
 
     fixture_conf() {
@@ -680,6 +720,95 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_check "--version 输出与不建目录" "$([ "$ver_rc" -eq 0 ] && [ "$ver_out" = "huixin-theme ${ver_expected}" ] && [ -z "$ver_err" ] && [ ! -e "${ver_tmp}/c" ] && [ ! -e "${ver_tmp}/d" ] && printf 1 || printf 0)"
     rm -rf "$ver_tmp"
 
+    # --quiet 文本与 JSON 兼容
+    local dark_conf qjson_same=1 qref qref_rc qref_err qout qout_rc qout_err
+    st_cli() {
+        st_out=$("$ver_script" "$@" 2>"${selftest_tmp}/st.err")
+        st_rc=$?
+        st_err=$(cat "${selftest_tmp}/st.err")
+    }
+    q_same() {
+        if [ "$qref" = "$qout" ] && [ "$qref_rc" = "$qout_rc" ] \
+            && [ "$qref_err" = "$qout_err" ]; then
+            return 0
+        fi
+        qjson_same=0
+        return 1
+    }
+
+    fixture_conf dark
+    st_run_quiet 0 cmd_show
+    st_check "show 深色 quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    sed -i 's/^Theme=default$/Theme=huixin/' "$conf"
+    st_run_quiet 0 cmd_list
+    st_check "list quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "count=4" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_install ink
+    st_check "install quiet 全有" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "themes=1 ok=1" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    mv "${inst_dir}/theme.conf" "${selftest_tmp}/theme.conf.bak"
+    st_run_quiet 0 cmd_install ink
+    exp="hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放到 ${theme_root}"
+    st_check "install quiet 缺 theme.conf" "$([ "$st_rc" -eq 3 ] && [ "$st_out" = "themes=1 ok=0" ] && [ "$st_err" = "$exp" ] && printf 1 || printf 0)"
+    mv "${selftest_tmp}/theme.conf.bak" "${inst_dir}/theme.conf"
+
+    fixture_conf dark
+    dark_conf=$(cat "$conf")
+    st_run_quiet 0 cmd_on ink
+    exp="warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme"
+    st_check "on deep quiet 深色" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin-ink" ] && [ "$st_err" = "$exp" ] && grep -qx 'Theme=huixin-ink' "$conf" && [ "$(cat "$backup")" = "default" ] && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_off
+    st_check "off quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=default" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$dark_conf" ] && printf 1 || printf 0)"
+
+    fixture_conf dark
+    st_cli --json
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    st_cli --json --quiet
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    st_cli --json list
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    st_cli --json --quiet list
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    fixture_conf dark
+    st_cli --json install ink
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    st_cli --json --quiet install ink
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    fixture_conf dark
+    st_cli --json on ink
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    fixture_conf dark
+    st_cli --json --quiet on ink
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    fixture_conf dark
+    st_cli on ink
+    st_cli --json off
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    fixture_conf dark
+    st_cli on ink
+    st_cli --json --quiet off
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    st_check "json --quiet 与 json 逐字节相同" "$([ "$qjson_same" -eq 1 ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    st_cli --quiet list
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    st_cli --quiet --quiet list
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    st_cli list --quiet
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    q_same
+    st_check "quiet 重复与位置无关" "$([ "$qjson_same" -eq 1 ] && [ "$qref_rc" -eq 0 ] && [ "$qref" = "count=4" ] && printf 1 || printf 0)"
+
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
 }
@@ -698,11 +827,17 @@ esac
 
 json_args=()
 for arg in "$@"; do
-    if [ "$arg" = "--json" ]; then
-        json_mode=1
-    else
-        json_args+=("$arg")
-    fi
+    case "$arg" in
+        --json)
+            json_mode=1
+            ;;
+        --quiet)
+            quiet_mode=1
+            ;;
+        *)
+            json_args+=("$arg")
+            ;;
+    esac
 done
 set -- ${json_args[@]+"${json_args[@]}"}
 
