@@ -106,12 +106,13 @@ else
     fail "usr/bin/huixin-theme 可执行" "没有执行位"
 fi
 
-# 3. 十个可执行
+# 3. 十八个可执行
 for f in huixin-replay huixin-probe huixin-session-probe \
          huixin-retop-probe huixin-unlearn-probe huixin-learn-probe \
          huixin-jianpin-probe huixin-xrep-probe \
          huixin-config-probe huixin-settings huixin-panel \
-         huixin-phrases-gui huixin-sync huixin-typos; do
+         huixin-phrases-gui huixin-sync huixin-typos \
+         huixin-dict huixin-import huixin-learn-report huixin-doctor; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else
