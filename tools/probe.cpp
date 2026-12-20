@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -190,20 +191,29 @@ int runKeys(huixin::PinyinCore &core, const std::string &keys,
     return kExitOk;
 }
 
-int runSegments(huixin::PinyinCore &core, const std::string &arg) {
-    // 串[:limit]，不写 limit 时按引擎主路径的 8 条。
-    std::string keys = arg;
-    std::size_t limit = 8;
-    const auto colon = arg.rfind(':');
-    if (colon != std::string::npos) {
-        keys = arg.substr(0, colon);
-        try {
-            limit = static_cast<std::size_t>(std::stoul(arg.substr(colon + 1)));
-        } catch (const std::exception &) {
-            std::cerr << "切法数不是数字: " << arg.substr(colon + 1) << '\n';
-            return kExitFail;
-        }
+/// 严格解析非负十进制整数：空串、符号、空白、尾随字符、溢出都返回 false。
+bool parseSegmentLimit(std::string_view text, std::size_t &limit) {
+    if (text.empty()) {
+        return false;
     }
+    constexpr std::size_t kMax = std::numeric_limits<std::size_t>::max();
+    std::size_t result = 0;
+    for (const char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const auto digit = static_cast<std::size_t>(ch - '0');
+        if (result > (kMax - digit) / 10) {
+            return false;
+        }
+        result = result * 10 + digit;
+    }
+    limit = result;
+    return true;
+}
+
+int runSegments(huixin::PinyinCore &core, const std::string &keys,
+                std::size_t limit) {
     const auto variants = core.corrector().segments(keys, limit);
     for (std::size_t i = 0; i < variants.size(); ++i) {
         std::cout << i << '\t' << variants[i].keys
@@ -372,6 +382,8 @@ struct Options {
     bool run = false;
     std::string mode;
     std::string arg;
+    std::string segmentKeys;
+    std::size_t segmentLimit = 8;
     bool globalLookup = false;
     std::string weightsDir;
     std::string dataDir;
@@ -431,6 +443,8 @@ int selftest(std::ostream &out);
 void printUsage(std::ostream &out) {
     out << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
            " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
+           "  --segments <串>[:切法数]  打印容错切分；"
+           "切法数是非负整数（省略时为 8）\n"
            "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
            "复现插件的会话条件（只对 --keys 生效）\n"
            "  --weights-table <dir>  读 <dir>/learning/weights.tsv 作真权重表，"
@@ -538,6 +552,23 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
                 err << "--keys 只接受 ASCII 按键串\n";
                 return kExitUsage;
             }
+        }
+    }
+    if (mode == "--segments") {
+        // 串[:limit]，不写 limit 时按引擎主路径的 8 条。
+        const auto colon = args[1].rfind(':');
+        if (colon == std::string::npos) {
+            opts.segmentKeys = args[1];
+            opts.segmentLimit = 8;
+        } else {
+            const std::string text = args[1].substr(colon + 1);
+            std::size_t limit = 0;
+            if (!parseSegmentLimit(text, limit)) {
+                err << "切法数不是数字: " << text << '\n';
+                return kExitFail;
+            }
+            opts.segmentKeys = args[1].substr(0, colon);
+            opts.segmentLimit = limit;
         }
     }
 
@@ -839,6 +870,85 @@ int selftest(std::ostream &out) {
         harness.check("--version --json 输出裸版本号单行 JSON 且不建目录",
                       ok, detail);
     }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:-1"}, outText, errText);
+        harness.check("--segments 切法数拒绝负数",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字: -1"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:2abc"}, outText, errText);
+        harness.check("--segments 切法数拒绝尾随字符",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字: 2abc"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:+2"}, outText, errText);
+        harness.check("--segments 切法数拒绝正号",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字: +2"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao: 2"}, outText, errText);
+        harness.check("--segments 切法数拒绝前导空格",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字:  2"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:"}, outText, errText);
+        harness.check("--segments 切法数拒绝空串",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字:"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:99999999999999999999"},
+                             outText, errText);
+        harness.check("--segments 切法数拒绝溢出",
+                      code == kExitFail && outText.empty() &&
+                          contains(errText, "切法数不是数字: 99999999999999999999"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:0"}, outText, errText);
+        harness.check("--segments 接受切法数 0",
+                      code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:2"}, outText, errText);
+        harness.check("--segments 接受切法数 2",
+                      code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--segments", "nihao:007"}, outText, errText);
+        harness.check("--segments 接受切法数前导零 007",
+                      code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
 
     std::error_code cleanupEc;
     std::filesystem::remove_all(tempRoot, cleanupEc);
@@ -875,7 +985,7 @@ int main(int argc, char **argv) {
                        opts.prof);
     }
     if (opts.mode == "--segments") {
-        return runSegments(core, opts.arg);
+        return runSegments(core, opts.segmentKeys, opts.segmentLimit);
     }
     if (opts.mode == "--cases") {
         return runCases(core, opts.arg);
