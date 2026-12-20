@@ -418,6 +418,15 @@ target_compile_definitions(huixin-dict PRIVATE
 
 install(TARGETS huixin-dict RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 用户敲错表命令行：list / add / remove。
+add_executable(huixin-typos tools/typos.cpp)
+target_link_libraries(huixin-typos PRIVATE huixin_core huixin_platform)
+target_compile_options(huixin-typos PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-typos PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+install(TARGETS huixin-typos RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 学习同步：读导出文件算配对码与 SHA-256，验码后合并进数据根；不碰网络。
 add_executable(huixin-sync tools/sync.cpp)
 target_link_libraries(huixin-sync PRIVATE huixin_core huixin_platform)
