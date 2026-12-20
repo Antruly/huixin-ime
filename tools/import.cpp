@@ -32,15 +32,18 @@ struct Options {
     std::string to;
     std::string dataDir;
     bool replace = false;
+    bool dryRun = false;
     bool json = false;
 };
 
 void printUsage(std::ostream &out) {
-    out << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace] [--json]\n"
+    out << "用法: huixin-import --from <dir> [--to <root>] [--data-dir <dir>] [--replace] [--dry-run] [--json]\n"
         << "  --version        打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
         << "  --selftest      在临时目录里跑内置自检\n"
         << "  --data-dir <dir> 与 --to 同义，--to 优先\n"
+        << "  --dry-run        只统计，不建目录、不写盘\n"
         << "  --json           汇总打成单行 JSON；不带则输出文本行；配合 --version 输出单行 JSON\n"
+        << "  同时把源 user-typos.tsv 合并进 <to>/learning/typos.tsv；--replace 只作用于权重与 ngram。\n"
         << "退出码: 0 成功，2 用法错误或源目录不可读\n";
 }
 
@@ -82,6 +85,8 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
             }
         } else if (arg == "--replace") {
             options.replace = true;
+        } else if (arg == "--dry-run") {
+            options.dryRun = true;
         } else if (arg == "--json") {
             options.json = true;
         } else if (arg == "--help" || arg == "-h") {
@@ -112,6 +117,7 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
     import.from = options.from;
     import.to = options.to;
     import.replace = options.replace;
+    import.dryRun = options.dryRun;
     huixin::importer::ImportResult result;
     std::string error;
     if (!huixin::importer::runImport(import, result, error)) {
@@ -127,13 +133,21 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
             << ",\"weights_skipped\":" << weightsSkipped
             << ",\"bad_lines\":" << result.badLines
             << ",\"ngram\":" << ngram
-            << ",\"ngram_bad_lines\":" << result.ngramBadLines << "}\n";
+            << ",\"ngram_bad_lines\":" << result.ngramBadLines
+            << ",\"typos\":" << result.typos
+            << ",\"typos_added\":" << result.typosAdded
+            << ",\"typos_skipped\":" << result.typosSkipped
+            << ",\"typos_bad_lines\":" << result.typosBadLines << "}\n";
     } else {
         out << "weights=" << weights
             << " weights_skipped=" << weightsSkipped
             << " bad_lines=" << result.badLines
             << " ngram=" << ngram
-            << " ngram_bad_lines=" << result.ngramBadLines << '\n';
+            << " ngram_bad_lines=" << result.ngramBadLines
+            << " typos=" << result.typos
+            << " typos_added=" << result.typosAdded
+            << " typos_skipped=" << result.typosSkipped
+            << " typos_bad_lines=" << result.typosBadLines << '\n';
     }
     if (!result.wroteWeights && result.words > 0) {
         err << "已有产物未覆盖；加 --replace 重写\n";
@@ -341,7 +355,7 @@ int selftest() {
         }
         const std::string wantOut =
             "weights=3 weights_skipped=0 bad_lines=1 ngram=1 "
-            "ngram_bad_lines=1\n";
+            "ngram_bad_lines=1 typos=0 typos_added=0 typos_skipped=0 typos_bad_lines=0\n";
         harness.check("首次导入计数与产物",
                       code == kExitOk && out.str() == wantOut &&
                           err.str().empty() && rowsOk && sawNihao &&
@@ -364,10 +378,10 @@ int selftest() {
                     jsonOut, jsonErr);
         const std::string wantText =
             "weights=0 weights_skipped=3 bad_lines=1 ngram=0 "
-            "ngram_bad_lines=1\n";
+            "ngram_bad_lines=1 typos=0 typos_added=0 typos_skipped=0 typos_bad_lines=0\n";
         const std::string wantJson =
             "{\"weights\":0,\"weights_skipped\":3,\"bad_lines\":1,"
-            "\"ngram\":0,\"ngram_bad_lines\":1}\n";
+            "\"ngram\":0,\"ngram_bad_lines\":1,\"typos\":0,\"typos_added\":0,\"typos_skipped\":0,\"typos_bad_lines\":0}\n";
         const std::string json = jsonOut.str();
         const std::size_t newlines =
             static_cast<std::size_t>(std::count(json.begin(), json.end(), '\n'));
@@ -399,7 +413,7 @@ int selftest() {
             skipCode == kExitOk &&
             skipOut.str() ==
                 "weights=0 weights_skipped=3 bad_lines=1 ngram=0 "
-                "ngram_bad_lines=1\n" &&
+                "ngram_bad_lines=1 typos=0 typos_added=0 typos_skipped=0 typos_bad_lines=0\n" &&
             contains(skipErr.str(), "已有产物未覆盖；加 --replace 重写") &&
             readAll(skipDst + "/learning/weights.tsv") == original;
 
@@ -426,7 +440,7 @@ int selftest() {
                           replaceCode == kExitOk &&
                           replaceOut.str() ==
                               "weights=3 weights_skipped=0 bad_lines=1 "
-                              "ngram=1 ngram_bad_lines=1\n" &&
+                              "ngram=1 ngram_bad_lines=1 typos=0 typos_added=0 typos_skipped=0 typos_bad_lines=0\n" &&
                           replaceErr.str().empty() &&
                           replaced != "MARKER\n" &&
                           splitLines(replaced).size() == 3 &&
@@ -490,7 +504,7 @@ int selftest() {
                       code == kExitOk &&
                           out.str() ==
                               "weights=1 weights_skipped=0 bad_lines=4 "
-                              "ngram=1 ngram_bad_lines=1\n" &&
+                              "ngram=1 ngram_bad_lines=1 typos=0 typos_added=0 typos_skipped=0 typos_bad_lines=0\n" &&
                           err.str().empty() &&
                           splitLines(weightsText).size() == 1 &&
                           contains(weightsText, "nihao\t你好\t1.0000") &&
@@ -608,6 +622,244 @@ int selftest() {
         harness.check("--version --json 输出裸版本号单行 JSON 且不建目录", ok,
                       detail);
         std::filesystem::remove_all(root, txEc);
+    }
+
+    // 9. 缺 user-typos.tsv 不算错，四项计数为 0
+    {
+        const std::string srcNoTypo = work + "/no-typo-src";
+        writeAll(srcNoTypo + "/user-choices.tsv", "nihao\t你好\t1\n");
+        const std::string dstNoTypo = work + "/no-typo-dst";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runArgs(
+            {"huixin-import", "--from", srcNoTypo, "--to", dstNoTypo}, out,
+            err);
+        harness.check("缺 user-typos.tsv 不算错",
+                      code == kExitOk &&
+                          out.str() ==
+                              "weights=1 weights_skipped=0 bad_lines=0 "
+                              "ngram=0 ngram_bad_lines=0 typos=0 "
+                              "typos_added=0 typos_skipped=0 "
+                              "typos_bad_lines=0\n" &&
+                          err.str().empty() &&
+                          !std::filesystem::exists(dstNoTypo +
+                                                   "/learning/typos.tsv"),
+                      out.str() + err.str());
+    }
+
+    // 10. 敲错表去重、取最大次数、同次数留先出现
+    {
+        const std::string typoSrc = work + "/typo-src";
+        writeAll(typoSrc + "/user-choices.tsv", "nihao\t你好\t9\n");
+        writeAll(typoSrc + "/user-typos.tsv",
+                 "# 注释\n"
+                 "dogn\tdong\t2\n"
+                 "dogn\tdong\t4\n"
+                 "tie\tone\t3\n"
+                 "tie\ttwo\t3\n");
+        const std::string typoDst = work + "/typo-dst";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = runArgs(
+            {"huixin-import", "--from", typoSrc, "--to", typoDst}, out, err);
+        const std::string typosText =
+            readAll(typoDst + "/learning/typos.tsv");
+        harness.check("敲错表去重与排序",
+                      code == kExitOk &&
+                          out.str() ==
+                              "weights=1 weights_skipped=0 bad_lines=0 "
+                              "ngram=0 ngram_bad_lines=0 typos=4 "
+                              "typos_added=2 typos_skipped=0 "
+                              "typos_bad_lines=0\n" &&
+                          err.str().empty() &&
+                          typosText == "dogn\tdong\ntie\tone\n",
+                      out.str() + err.str() + typosText);
+    }
+
+    // 11. 敲错表坏行只进 typos_bad_lines
+    {
+        const std::string badTypoSrc = work + "/typo-bad-src";
+        writeAll(badTypoSrc + "/user-choices.tsv", "nihao\t你好\t1\n");
+        writeAll(badTypoSrc + "/user-typos.tsv",
+                 "badcols\n"
+                 "no1\tdong\t2\n"
+                 "dogn\td0ng\t2\n"
+                 "dogn\tdong\t0\n"
+                 "dogn\tdong\tabc\n"
+                 "\tempty\t1\n"
+                 "AB\tba\t1\n"
+                 "ok\ttrue\t1\n");
+        const std::string badTypoDst = work + "/typo-bad-dst";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code =
+            runArgs({"huixin-import", "--from", badTypoSrc, "--to",
+                     badTypoDst},
+                    out, err);
+        const std::string typosText =
+            readAll(badTypoDst + "/learning/typos.tsv");
+        harness.check("敲错表坏行计数",
+                      code == kExitOk &&
+                          out.str() ==
+                              "weights=1 weights_skipped=0 bad_lines=0 "
+                              "ngram=0 ngram_bad_lines=0 typos=1 "
+                              "typos_added=1 typos_skipped=0 "
+                              "typos_bad_lines=7\n" &&
+                          err.str().empty() && typosText == "ok\ttrue\n",
+                      out.str() + err.str() + typosText);
+    }
+
+    // 12. 仅敲错表：空 choices 也照写 typos.tsv，wroteTypos 为真
+    {
+        const std::string onlyTypoSrc = work + "/only-typo-src";
+        writeAll(onlyTypoSrc + "/user-choices.tsv", "");
+        writeAll(onlyTypoSrc + "/user-typos.tsv", "xi\txu\t2\n");
+        const std::string onlyTypoDst = work + "/only-typo-dst";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code =
+            runArgs({"huixin-import", "--from", onlyTypoSrc, "--to",
+                     onlyTypoDst},
+                    out, err);
+        const bool cliOk =
+            code == kExitOk &&
+            out.str() ==
+                "weights=0 weights_skipped=0 bad_lines=0 ngram=0 "
+                "ngram_bad_lines=0 typos=1 typos_added=1 typos_skipped=0 "
+                "typos_bad_lines=0\n" &&
+            err.str().empty() &&
+            !std::filesystem::exists(onlyTypoDst + "/learning/weights.tsv") &&
+            readAll(onlyTypoDst + "/learning/typos.tsv") == "xi\txu\n";
+        huixin::importer::ImportOptions opts;
+        opts.from = onlyTypoSrc;
+        opts.to = work + "/only-typo-dst2";
+        huixin::importer::ImportResult result;
+        std::string error;
+        const bool ran = huixin::importer::runImport(opts, result, error);
+        harness.check("仅敲错表也写出且 wroteTypos=true",
+                      cliOk && ran && error.empty() && result.wroteTypos &&
+                          result.typosAdded == 1 && result.words == 0 &&
+                          result.wroteWeights == false &&
+                          readAll(work + "/only-typo-dst2/learning/typos.tsv") ==
+                              "xi\txu\n",
+                      out.str() + err.str() + error);
+    }
+
+    // 13. 合并已有目标表：原字节保留，新 from 追加在末尾
+    {
+        const std::string mergeSrc = work + "/merge-src";
+        writeAll(mergeSrc + "/user-choices.tsv", "nihao\t你好\t1\n");
+        writeAll(mergeSrc + "/user-typos.tsv",
+                 "xi\txu\t3\n"
+                 "ab\tba\t2\n");
+        const std::string mergeDst = work + "/merge-dst";
+        writeAll(mergeDst + "/learning/typos.tsv", "# 注释\nxi\txu\n");
+        std::ostringstream out1;
+        std::ostringstream err1;
+        const int code1 =
+            runArgs({"huixin-import", "--from", mergeSrc, "--to", mergeDst},
+                    out1, err1);
+        const std::string merged =
+            readAll(mergeDst + "/learning/typos.tsv");
+        const bool withNewline =
+            code1 == kExitOk &&
+            out1.str() ==
+                "weights=1 weights_skipped=0 bad_lines=0 ngram=0 "
+                "ngram_bad_lines=0 typos=2 typos_added=1 typos_skipped=1 "
+                "typos_bad_lines=0\n" &&
+            merged == "# 注释\nxi\txu\nab\tba\n";
+
+        const std::string mergeDst2 = work + "/merge-dst2";
+        writeAll(mergeDst2 + "/learning/typos.tsv", "# 注释\nxi\txu");
+        std::ostringstream out2;
+        std::ostringstream err2;
+        const int code2 =
+            runArgs({"huixin-import", "--from", mergeSrc, "--to", mergeDst2},
+                    out2, err2);
+        const std::string merged2 =
+            readAll(mergeDst2 + "/learning/typos.tsv");
+        const bool noNewline =
+            code2 == kExitOk && merged2 == "# 注释\nxi\txu\nab\tba\n";
+        harness.check("合并目标表保留原行并无换行可追加",
+                      withNewline && noNewline,
+                      out1.str() + err1.str() + out2.str() + err2.str() +
+                          merged + "|" + merged2);
+    }
+
+    // 14. --dry-run 只统计，不建目录不写盘
+    {
+        const std::string drySrc = work + "/dry-src";
+        writeAll(drySrc + "/user-choices.tsv", "nihao\t你好\t1\n");
+        writeAll(drySrc + "/user-typos.tsv", "xi\txu\t3\nab\tba\t2\n");
+        const std::string dryDst = work + "/dry-dst";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code =
+            runArgs({"huixin-import", "--from", drySrc, "--to", dryDst,
+                     "--dry-run", "--json"},
+                    out, err);
+        harness.check("--dry-run 不建目录不写盘",
+                      code == kExitOk &&
+                          out.str() ==
+                              "{\"weights\":0,\"weights_skipped\":1,"
+                              "\"bad_lines\":0,\"ngram\":0,"
+                              "\"ngram_bad_lines\":0,\"typos\":2,"
+                              "\"typos_added\":0,\"typos_skipped\":2,"
+                              "\"typos_bad_lines\":0}\n" &&
+                          err.str() == "已有产物未覆盖；加 --replace 重写\n" &&
+                          !std::filesystem::exists(dryDst),
+                      out.str() + err.str());
+    }
+
+    // 15. --replace 不清掉原有敲错表条目
+    {
+        const std::string replaceSrc = work + "/replace-typo-src";
+        writeAll(replaceSrc + "/user-choices.tsv", "nihao\t你好\t1\n");
+        writeAll(replaceSrc + "/user-typos.tsv",
+                 "old\tnew\t1\n"
+                 "new\tentry\t1\n");
+        const std::string replaceDst = work + "/replace-typo-dst";
+        writeAll(replaceDst + "/learning/typos.tsv", "old\tkeep\n");
+        writeAll(replaceDst + "/learning/weights.tsv", "MARKER\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code =
+            runArgs({"huixin-import", "--from", replaceSrc, "--to",
+                     replaceDst, "--replace"},
+                    out, err);
+        const std::string typosText =
+            readAll(replaceDst + "/learning/typos.tsv");
+        harness.check("--replace 保留原有敲错表只追加新 from",
+                      code == kExitOk &&
+                          out.str() ==
+                              "weights=1 weights_skipped=0 bad_lines=0 "
+                              "ngram=0 ngram_bad_lines=0 typos=2 "
+                              "typos_added=1 typos_skipped=1 "
+                              "typos_bad_lines=0\n" &&
+                          err.str().empty() &&
+                          typosText == "old\tkeep\nnew\tentry\n" &&
+                          readAll(replaceDst + "/learning/weights.tsv") !=
+                              "MARKER\n",
+                      out.str() + err.str() + typosText);
+    }
+
+    // 16. 全流程结束后不留 .tmp
+    {
+        bool noTmp = true;
+        std::string leftovers;
+        std::error_code walkEc;
+        for (std::filesystem::recursive_directory_iterator it(
+                 work, std::filesystem::directory_options::skip_permission_denied,
+                 walkEc),
+             end;
+             !walkEc && it != end; it.increment(walkEc)) {
+            const std::string name = it->path().filename().string();
+            if (name.find(".tmp") != std::string::npos) {
+                noTmp = false;
+                leftovers += it->path().string() + " ";
+            }
+        }
+        harness.check("learning/ 下无 .tmp 残留", noTmp, leftovers);
     }
 
     std::filesystem::remove_all(home, ec);
