@@ -5,10 +5,13 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -44,6 +47,36 @@ bool parseCount(const std::string &text, long &value) {
     }
     value = parsed;
     return true;
+}
+
+bool isLetters(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char c : text) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// 与 Corrector::parseTypoLine() 同口径拆目标表已有行。
+bool parseTypoLine(std::string_view line, std::string &from,
+                   std::string &to) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.remove_suffix(1);
+    }
+    if (line.empty() || line.front() == '#') {
+        return false;
+    }
+    const auto tab = line.find('\t');
+    if (tab == std::string_view::npos) {
+        return false;
+    }
+    from = std::string(line.substr(0, tab));
+    to = std::string(line.substr(tab + 1));
+    return isLetters(from) && isLetters(to);
 }
 
 std::string isoNow() {
@@ -162,74 +195,189 @@ bool runImport(const ImportOptions &options, ImportResult &result,
         }
     }
 
+    // 敲错表：可选，缺文件不算错。同 from 取次数最大，同次数留先出现的。
+    std::map<std::string, std::pair<std::string, long>> typos;
+    {
+        std::ifstream typoInput(std::filesystem::path(options.from) /
+                                "user-typos.tsv");
+        if (typoInput) {
+            while (std::getline(typoInput, line)) {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                if (line.empty() || line.front() == '#') {
+                    continue;
+                }
+                const auto fields = splitTabs(line);
+                long count = 0;
+                if (fields.size() < 3 || !isLetters(fields[0]) ||
+                    !isLetters(fields[1]) ||
+                    !parseCount(fields[2], count)) {
+                    ++result.typosBadLines;
+                    continue;
+                }
+                ++result.typos;
+                auto it = typos.find(fields[0]);
+                if (it == typos.end() || count > it->second.second) {
+                    typos[fields[0]] = std::make_pair(fields[1], count);
+                }
+            }
+        }
+    }
+
     result.words = rows.size();
     if (options.dryRun) {
+        result.typosSkipped = result.typos;
         return true;
     }
 
     const std::filesystem::path learning =
         std::filesystem::path(options.to) / "learning";
+    const std::filesystem::path path = learning / "weights.tsv";
+    const std::filesystem::path ngramPath = learning / "ngram.tsv";
+    const std::filesystem::path typosPath = learning / "typos.tsv";
+
+    const bool writeWeights =
+        !rows.empty() && (options.replace || !std::filesystem::exists(path));
+    // 敲错表永远只合并：目标已有 from 跳过，原字节保留。
+    std::string typosOriginal;
+    std::set<std::string> existingTypos;
+    const bool typosExists = std::filesystem::exists(typosPath);
+    if (typosExists) {
+        std::ifstream in(typosPath, std::ios::binary);
+        if (!in) {
+            error = "写不了敲错表: " + typosPath.string();
+            return false;
+        }
+        typosOriginal.assign((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+        const std::string &raw = typosOriginal;
+        std::string::size_type start = 0;
+        while (start <= raw.size()) {
+            const auto newline = raw.find('\n', start);
+            const auto end =
+                newline == std::string::npos ? raw.size() : newline;
+            std::string from;
+            std::string to;
+            if (parseTypoLine(std::string_view(raw).substr(start, end - start),
+                              from, to)) {
+                existingTypos.insert(from);
+            }
+            if (newline == std::string::npos) {
+                break;
+            }
+            start = newline + 1;
+        }
+    }
+    std::vector<std::pair<std::string, std::string>> typosToAdd;
+    for (const auto &[from, value] : typos) {
+        if (existingTypos.count(from) != 0) {
+            ++result.typosSkipped;
+        } else {
+            typosToAdd.emplace_back(from, value.first);
+        }
+    }
+    const bool writeTypos = !typosToAdd.empty();
+
+    if (!writeWeights && !writeTypos) {
+        return true;
+    }
     std::filesystem::create_directories(learning, ec);
     if (ec) {
         error = "建不出目标目录: " + learning.string();
         return false;
     }
 
-    std::string text;
-    for (const auto &[key, row] : rows) {
-        const auto best = maxCount.find(row.pattern);
-        const long max = best == maxCount.end() ? 1 : best->second;
-        const double weight =
-            static_cast<double>(row.count) / static_cast<double>(max);
-        char number[32];
-        std::snprintf(number, sizeof(number), "%.4f", weight);
-        text += row.pattern;
-        text += '\t';
-        text += row.target;
-        text += '\t';
-        text += number;
-        text += '\t';
-        text += std::to_string(row.count);
-        text += '\t';
-        // 迁移表没有会话维度；次数就是观测数，先按次数记。
-        text += std::to_string(row.count);
-        text += '\t';
-        text += now;
-        text += '\t';
-        text += now;
-        text += "\timport\n";
+    if (writeWeights) {
+        std::string text;
+        for (const auto &[key, row] : rows) {
+            const auto best = maxCount.find(row.pattern);
+            const long max = best == maxCount.end() ? 1 : best->second;
+            const double weight =
+                static_cast<double>(row.count) / static_cast<double>(max);
+            char number[32];
+            std::snprintf(number, sizeof(number), "%.4f", weight);
+            text += row.pattern;
+            text += '\t';
+            text += row.target;
+            text += '\t';
+            text += number;
+            text += '\t';
+            text += std::to_string(row.count);
+            text += '\t';
+            // 迁移表没有会话维度；次数就是观测数，先按次数记。
+            text += std::to_string(row.count);
+            text += '\t';
+            text += now;
+            text += '\t';
+            text += now;
+            text += "\timport\n";
+        }
+        std::ofstream out(path, std::ios::out | std::ios::trunc);
+        if (!out) {
+            error = "写不了权重文件: " + path.string();
+            return false;
+        }
+        out << text;
+        if (!out) {
+            error = "写权重文件失败: " + path.string();
+            return false;
+        }
+        result.wroteWeights = true;
+        if (result.ngram > 0) {
+            std::ofstream ngramOut(ngramPath, std::ios::out | std::ios::trunc);
+            if (!ngramOut) {
+                error = "写不了 ngram 文件: " + ngramPath.string();
+                return false;
+            }
+            ngramOut << ngramText;
+            if (!ngramOut) {
+                error = "写 ngram 文件失败: " + ngramPath.string();
+                return false;
+            }
+            result.wroteNgram = true;
+        }
     }
 
-    const std::filesystem::path path = learning / "weights.tsv";
-    const std::filesystem::path ngramPath = learning / "ngram.tsv";
-    if (!rows.empty()) {
-        if (options.replace || !std::filesystem::exists(path)) {
-            std::ofstream out(path, std::ios::out | std::ios::trunc);
+    if (writeTypos) {
+        std::string merged = typosOriginal;
+        if (!merged.empty() && merged.back() != '\n') {
+            merged += '\n';
+        }
+        for (const auto &[from, to] : typosToAdd) {
+            merged += from;
+            merged += '\t';
+            merged += to;
+            merged += '\n';
+        }
+        const std::filesystem::path tempPath =
+            std::filesystem::path(typosPath.string() + ".tmp." +
+                                  std::to_string(::getpid()));
+        {
+            std::ofstream out(tempPath, std::ios::out | std::ios::binary |
+                                            std::ios::trunc);
             if (!out) {
-                error = "写不了权重文件: " + path.string();
+                error = "写不了敲错表: " + typosPath.string();
                 return false;
             }
-            out << text;
+            out << merged;
+            out.flush();
             if (!out) {
-                error = "写权重文件失败: " + path.string();
+                out.close();
+                std::filesystem::remove(tempPath, ec);
+                error = "写不了敲错表: " + typosPath.string();
                 return false;
-            }
-            result.wroteWeights = true;
-            if (result.ngram > 0) {
-                std::ofstream ngramOut(ngramPath,
-                                       std::ios::out | std::ios::trunc);
-                if (!ngramOut) {
-                    error = "写不了 ngram 文件: " + ngramPath.string();
-                    return false;
-                }
-                ngramOut << ngramText;
-                if (!ngramOut) {
-                    error = "写 ngram 文件失败: " + ngramPath.string();
-                    return false;
-                }
-                result.wroteNgram = true;
             }
         }
+        std::filesystem::rename(tempPath, typosPath, ec);
+        if (ec) {
+            std::error_code rmEc;
+            std::filesystem::remove(tempPath, rmEc);
+            error = "写不了敲错表: " + typosPath.string();
+            return false;
+        }
+        result.wroteTypos = true;
+        result.typosAdded = typosToAdd.size();
     }
     return true;
 }

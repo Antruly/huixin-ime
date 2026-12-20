@@ -29,11 +29,20 @@ struct ImportResult {
     std::size_t ngram = 0;
     std::size_t badLines = 0;
     std::size_t ngramBadLines = 0;
+    /// 源敲错表有效行数（去重前）。
+    std::size_t typos = 0;
+    /// 追加进目标敲错表的条目数。
+    std::size_t typosAdded = 0;
+    /// 目标表已有同 from 而跳过的条目数。
+    std::size_t typosSkipped = 0;
+    /// 源敲错表坏行数。
+    std::size_t typosBadLines = 0;
     bool wroteWeights = false;
     bool wroteNgram = false;
+    bool wroteTypos = false;
 };
 
-/// 读源目录，按需写 <to>/learning/weights.tsv 与 ngram.tsv。
+/// 读源目录，按需写 <to>/learning/weights.tsv、ngram.tsv 与合并 typos.tsv。
 /// dryRun 只统计。失败时 error 带原因，返回 false。
 bool runImport(const ImportOptions &options, ImportResult &result,
                std::string &error);
