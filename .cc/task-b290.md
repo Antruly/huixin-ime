@@ -17,26 +17,28 @@
   - `./build/huixin-probe --segments nihao:0` → `rc=0`，stdout `count=0`；
   - `./build/huixin-probe --selftest` → 末行 `total=15 pass=15 fail=0`，`rc=0`。
 - `tools/probe.cpp`（`origin/main`）：
-  - 第 193-211 行 `runSegments()`：第 200-206 行 `try { limit = static_cast<std::size_t>(std::stoul(arg.substr(colon + 1))); } catch (...) { std::cerr << "切法数不是数字: " << arg.substr(colon + 1) << '\n'; return kExitFail; }`；
-  - 第 34-35 行 `kExitFail = 1`、`kExitUsage = 2`；
-  - 第 430-441 行 `printUsage()`：`--segments <串>[:切法数]` 只有标题行，没有切法数取值说明；
-  - 第 528-535 行 `runCliArgs()`：校验 `args.size() == 2` 与 `mode`，之后对 `--keys` 做 ASCII 校验（第 535-543 行），再设 `opts.mode` / `opts.arg`；
-  - 第 588 行起 `selftest()`，现有 15 条 `harness.check`，最后一条在 837-839 行（`--version --json 输出裸版本号单行 JSON 且不建目录`），汇总行在 848-850 行；
-  - 第 819-825 行的 `run` lambda 只调 `runCliArgs()`，不构造 `PinyinCore` —— 所以切法数校验若放在 `runSegments()` 里，selftest 的 `run()` 摸不到，必须把校验前移到 `runCliArgs()` 或抽出纯函数并同时做命令行级断言（见「要做」）。
+  - 第 193-214 行 `runSegments()`：第 200-205 行 `try { limit = static_cast<std::size_t>(std::stoul(arg.substr(colon + 1))); } catch (...) { std::cerr << "切法数不是数字: " << arg.substr(colon + 1) << '\n'; return kExitFail; }`；
+  - 第 33、35 行 `kExitFail = 1`、`kExitUsage = 2`；
+  - 第 431-446 行 `printUsage()`：`--segments <串>[:切法数]` 只有标题行，没有切法数取值说明；
+  - 第 446-572 行 `runCli()`：第 525-528 行校验 `args.size() == 2`、第 530-533 行校验 `mode`，第 535-543 行对 `--keys` 做 ASCII 校验，第 568-571 行设 `opts.mode` / `opts.arg`；`runCliArgs()`（第 574-585 行）只是把 vector 转成 argv 再调 `runCli()`；
+  - 第 588 行起 `selftest()`，现有 15 条 `harness.check`，最后一条在 839-840 行（`--version --json 输出裸版本号单行 JSON 且不建目录`），汇总行在 849-850 行；
+  - 第 625-633 行的 `run` lambda 只调 `runCliArgs()`，不构造 `PinyinCore` —— 所以切法数校验若放在 `runSegments()` 里，selftest 的 `run()` 摸不到，必须把校验前移到 `runCli()` 或抽出纯函数并同时做命令行级断言（见「要做」）。
 - 参考同类实现：`tools/session_probe.cpp`（`origin/main`）第 178-195 行 `parseNumber()`：空串返回 false、逐字符只认 `'0'..'9'`、溢出判定 `result > (maxValue - digit) / 10`，成功才写 `value`。
 
 ## 要做
 
 1. `tools/probe.cpp`：
    - 新增严格数字解析（函数名自定，例如 `parseSegmentLimit()`）：只认非空 ASCII 十进制数字 `'0'..'9'`，允许前导零与 `0`；`-`、`+`、空格、尾随字符、空串、`size_t` 溢出均返回 false，成功才写 `limit`。删掉 `std::stoul` 那段 `try/catch`。
-   - `runCliArgs()` 在 `mode == "--segments"` 分支里解析 `args[1]` 的 `:切法数` 后缀：冒号后的串严格校验失败时，向 `err` 写一行 `切法数不是数字: <原样>`（`<原样>` 就是冒号后的子串，空串时为空），`out` 不写任何内容，返回 `kExitFail`（1），**在构造 `PinyinCore` 之前返回**。写法合法时保持原有解析结果（`keys` + `limit`，无冒号时 `limit = 8`）。
+   - `runCli()` 在 `mode == "--segments"` 分支里解析 `args[1]` 的 `:切法数` 后缀：冒号后的串严格校验失败时，向 `err` 写一行 `切法数不是数字: <原样>`（`<原样>` 就是冒号后的子串，空串时为空），`out` 不写任何内容，返回 `kExitFail`（1），**在构造 `PinyinCore` 之前返回**。写法合法时保持原有解析结果（`keys` + `limit`，无冒号时 `limit = 8`）。
    - `runSegments()` 复用同一份解析结果或同一个解析函数，不再有第二条解析路径；合法输入（`ab`、`ab:0`、`ab:2`、`ab:007`）的输出格式（`0\t…\trule=…`、`count=N`）与 `rc=0` 逐字节不变。
    - `printUsage()` 的 `--segments <串>[:切法数]` 说明补一句：切法数是非负整数（省略时为 8）。
-2. `tools/probe.cpp` 的 `selftest()`：补至少 3 条断言（`total` 从 15 变 ≥18），都用现成的 `run(...)` lambda 走 `runCliArgs()`：
+2. `tools/probe.cpp` 的 `selftest()`：补至少 6 条断言（`total` 从 15 变 ≥21），都用现成的 `run(...)` lambda 走 `runCliArgs()`。未改动 main 上 `nihao:-1`、`nihao:2abc`、`nihao:+2`、`nihao: 2` 全是 `rc=0`，必须由本单改红；`nihao:` 现状已 `rc=1`，只算回归护栏：
    - `run({"--segments", "nihao:-1"}, …)` → `code == kExitFail`、`outText.empty()`、`errText` 含 `切法数不是数字: -1`；
    - `run({"--segments", "nihao:2abc"}, …)` → `code == kExitFail`、`outText.empty()`、`errText` 含 `切法数不是数字: 2abc`；
+   - `run({"--segments", "nihao:+2"}, …)` → `code == kExitFail`、`outText.empty()`、`errText` 含 `切法数不是数字: +2`；
+   - `run({"--segments", "nihao: 2"}, …)` → `code == kExitFail`、`outText.empty()`、`errText` 含 `切法数不是数字:`（原样带前导空格）；
    - `run({"--segments", "nihao:"}, …)` → `code == kExitFail`、`outText.empty()`、`errText` 含 `切法数不是数字:`；
-   - 再补一条合法值对照：`run({"--segments", "nihao:2"}, …)` → `code == kExitOk`（`runCliArgs` 成功设 `opts.run` 即可）。
+   - 合法值对照：`run({"--segments", "nihao:0"}, …)`、`run({"--segments", "nihao:2"}, …)`、`run({"--segments", "nihao:007"}, …)` → 均 `code == kExitOk`（至少各一条，`runCliArgs` 成功设 `opts.run` 即可）。
 3. `VERSION` 第三位 +1（现读后 +1，本轮预期 `0.4.18` → `0.4.19`）。
 4. 建 `docs/verification/b290.md`，按交付物给原始输出。
 
@@ -50,14 +52,14 @@
 
 ## 交付物
 
-- `--segments` 切法数逐字符严格校验（含 `--help` 说明）、selftest ≥18 条全过、`VERSION` 第三位 +1。
+- `--segments` 切法数逐字符严格校验（含 `--help` 说明）、selftest ≥21 条全过、`VERSION` 第三位 +1。
 - `docs/verification/b290.md`，必须有 `## 3. 原始输出`（PR 正文自动摘这一节）：
   - `git diff origin/main --stat`（只应含 `VERSION`、`docs/verification/b290.md`、`tools/probe.cpp`）；
   - `cat VERSION`；
   - 逐条命令的 `rc=` 与 stdout/stderr 原样输出：`--segments nihao:-1`、`--segments nihao:2abc`、`--segments nihao:`、`--segments nihao:+2`、`--segments "nihao: 2"`、`--segments nihao:99999999999999999999`（以上必须 `rc=1`、stdout 空、stderr 含 `切法数不是数字:`）；`--segments nihao:abc`（原行为保持 `rc=1`）；
   - 合法对照的 `rc=` 与 stdout：`--segments nihao:0`（`rc=0`）、`--segments nihao:2`（`rc=0`，`count=2` 或实际值）、`--segments nihao:007`（`rc=0`）、`--segments nihao`（无冒号 `rc=0`）；
   - `./build/huixin-probe --help | grep -- --segments` 的原始输出；
-  - `./build/huixin-probe --selftest` 末行 `total=<N> pass=<N> fail=0`（N ≥ 18）与新增 PASS 行；
+  - `./build/huixin-probe --selftest` 末行 `total=<N> pass=<N> fail=0`（N ≥ 21）与新增 PASS 行；
   - `./scripts/build.sh` 末尾 8 行（退出码 0）；
   - `git diff --check` 无输出。
 - `## 4. 结论` 一节逐条核对上面 1–3。
