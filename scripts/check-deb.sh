@@ -139,7 +139,7 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok theme_menu=ok skin_follow=ok logo_px=24$' "$theme_out"; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok$' "$theme_out"; then
         pass "huixin-panel --selftest（皮肤菜单/跟随/logo_px）"
     else
         fail "huixin-panel --selftest（皮肤菜单/跟随/logo_px）" "输出字段不符"

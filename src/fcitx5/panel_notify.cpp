@@ -1,10 +1,15 @@
 #include "panel_notify.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
 
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -33,6 +38,14 @@ std::string panelSocketPath() {
         return {};
     }
     return cache + "/huixin/panel.sock";
+}
+
+std::string panelPickSocketPath() {
+    const std::string cache = xdgCacheDir();
+    if (cache.empty()) {
+        return {};
+    }
+    return cache + "/huixin/panel-pick.sock";
 }
 
 void notifyPanel(const char *command) {
@@ -71,6 +84,81 @@ void notifyPanel(const char *command) {
     } catch (...) {
         // 面板是附加品，任何失败都不许带崩输入法。
     }
+}
+
+void notifyPanel(const std::string &command) {
+    notifyPanel(command.c_str());
+}
+
+int openPanelPickListener(const std::string &path) {
+    if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) {
+        return -1;
+    }
+    std::error_code ec;
+    const std::filesystem::path parent =
+        std::filesystem::path(path).parent_path();
+    if (!parent.empty()) {
+        std::filesystem::create_directories(parent, ec);
+        if (ec) {
+            return -1;
+        }
+    }
+    const int fd =
+        ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    ::unlink(path.c_str());
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+        ::listen(fd, 8) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    ::chmod(path.c_str(), 0600);
+    return fd;
+}
+
+std::string acceptPanelPickLine(int listenerFd) {
+    for (;;) {
+        const int client = ::accept(listenerFd, nullptr, nullptr);
+        if (client < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        ::fcntl(client, F_SETFD, FD_CLOEXEC);
+        timeval timeout{};
+        timeout.tv_sec = 0;
+        timeout.tv_usec = 100 * 1000;
+        ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                     sizeof(timeout));
+        std::string line;
+        char buffer[128];
+        while (line.size() < 1024) {
+            const ssize_t n = ::read(client, buffer, sizeof(buffer));
+            if (n <= 0) {
+                break;
+            }
+            line.append(buffer, static_cast<std::size_t>(n));
+            if (line.find('\n') != std::string::npos) {
+                break;
+            }
+        }
+        ::close(client);
+        while (!line.empty() &&
+               (line.back() == '\n' || line.back() == '\r' ||
+                line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            return line;
+        }
+    }
+    return {};
 }
 
 } // namespace huixin

@@ -157,7 +157,8 @@ target_compile_definitions(huixin-session-probe PRIVATE
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 # 备用候选集探针：虚拟时间驱动 SmartController，不建输入框、不睡真实时间。
-add_executable(huixin-smartset-probe tools/smartset_probe.cpp)
+add_executable(huixin-smartset-probe tools/smartset_probe.cpp
+  src/fcitx5/panel_notify.cpp)
 target_link_libraries(huixin-smartset-probe PRIVATE huixin_core huixin_platform)
 target_compile_options(huixin-smartset-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-smartset-probe PRIVATE
@@ -369,6 +370,16 @@ target_compile_definitions(huixin PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
 target_compile_options(huixin PRIVATE -Wall -Wextra)
 
 install(TARGETS huixin LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/fcitx5)
+
+# 备用集浮层插件侧探针：真实 Engine + 假输入框，断言 alt / alt_pick 与 socket。
+add_executable(huixin-smartset-panel-probe tools/smartset_panel_probe.cpp)
+target_include_directories(huixin-smartset-panel-probe PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(huixin-smartset-panel-probe PRIVATE huixin Fcitx5::Core
+                      Fcitx5::Config LibIME::Pinyin Threads::Threads)
+target_compile_options(huixin-smartset-panel-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-smartset-panel-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
 
 # 离线回放器：读 JSONL，base / session 模式要重新解码。
 add_executable(huixin-replay tools/replay.cpp)

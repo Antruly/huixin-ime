@@ -42,11 +42,16 @@ QString panelConfigPath();
 QString panelLockPath();
 /// 本地 socket：$XDG_CACHE_HOME/huixin/panel.sock。
 QString panelSocketPath();
+/// 面板回传选词的 socket：$XDG_CACHE_HOME/huixin/panel-pick.sock。
+QString panelPickSocketPath();
 /// 只读查询该单实例锁是否被其它实例持有（锁文件或目录不存在算没在跑，不建目录、不改文件）。
 bool panelRunning(const QString &lockPath);
 
 /// 向正在运行的实例发一条命令。没人在跑返回 false。
 bool sendCommand(const QString &command);
+
+/// 给插件回发 `alt_pick k`。插件没起或连接失败返回 false。
+bool sendAltPick(int index);
 
 /// 面板窗口标志：无边框、工具窗、置顶，且不接受焦点。
 Qt::WindowFlags panelWindowFlags();
@@ -91,6 +96,8 @@ struct SkinPalette {
 SkinPalette skinPaletteForTheme(const QString &theme);
 /// 读 classicui.conf 的顶层 Theme=；只读，文件不存在或没有该键返回空。
 QString readConfiguredTheme(const QString &configPath);
+
+class AltOverlay;
 
 /// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
 class Panel : public QWidget {
@@ -148,6 +155,9 @@ private:
     QString currentInputMethod() const;
     void applyAutoShow();
 
+    void applyAltMessage(const QString &payload);
+    void onAltPick(int index);
+
     void switchToHuixin();
     void openPhrases();
     void openSkinMenu();
@@ -169,6 +179,7 @@ private:
     QToolButton *skinButton_ = nullptr;
     QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
+    std::unique_ptr<AltOverlay> altOverlay_;
     QTimer *toastTimer_ = nullptr;
     QTimer *skinTimer_ = nullptr;
 

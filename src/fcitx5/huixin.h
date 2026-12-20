@@ -93,6 +93,8 @@ public:
     bool smartConfigured = false;
     /// 10 s 超时的定时器，备用模式时挂着，退回时放开。
     std::unique_ptr<fcitx::EventSourceTime> smartTimer;
+    /// 最近一次发给面板的 alt 消息是不是显示状态。
+    bool altPanelShown = false;
 
     // ---- 数字金额大写通道 ----
     /// 空缓冲时收下的数字与小数点，最长 20 字符。
@@ -147,8 +149,23 @@ public:
     void commitSmartCandidate(fcitx::InputContext *inputContext, State *state,
                               std::size_t index);
 
+    /// 把排队的面板消息立刻发出去。事件循环的 defer 与探针共用。
+    void flushPanelNotify();
+    /// 读一次 alt_pick 回传。事件循环的 IO 回调与探针共用。
+    void pollPanelPick();
+
 private:
     void updateUI(fcitx::InputContext *inputContext);
+
+    /// 备用集浮层消息：visible=false 或集为空都发隐藏。
+    /// 消息先排队，由事件循环里的 defer 发出去，keyEvent 里不做 socket IO。
+    void notifyAltPanel(fcitx::InputContext *inputContext, State *state,
+                        bool visible);
+    /// 只保留最新一条待发的面板消息，已有 defer 时不重复挂。
+    void queuePanelLine(std::string line);
+    /// 插件侧的 alt_pick 回传监听，走事件循环，不进 keyEvent。
+    void startPanelPickListener();
+    void handlePanelPickLine(std::string_view line);
 
     /// 唯一的汉字上屏出口。关闭繁体时原字节透传；
     /// 打开时按单字简转繁。ASCII、数字、标点、emoji 不变。
@@ -234,6 +251,15 @@ private:
     /// 待启动的外部程序。事件源靠 unique_ptr 存活，回调里自毁。
     std::unique_ptr<fcitx::EventSource> launchEvent_;
     std::vector<std::vector<std::string>> pendingLaunches_;
+    /// 备用集浮层的待发消息与 defer 事件源。
+    std::string pendingPanelLine_;
+    std::unique_ptr<fcitx::EventSource> panelNotifyEvent_;
+    /// 备用集浮层当前绑定给哪个输入框；点击回传时兜底用。
+    fcitx::TrackableObjectReference<fcitx::InputContext> altContext_;
+    /// 面板回传 alt_pick 用的本地监听。
+    int panelPickFd_ = -1;
+    std::unique_ptr<fcitx::EventSourceIO> panelPickEvent_;
+    std::string panelPickPath_;
 };
 
 } // namespace huixin

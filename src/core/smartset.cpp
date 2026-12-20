@@ -348,4 +348,122 @@ bool SmartController::leave() {
     return was;
 }
 
+namespace {
+
+void appendJsonString(std::string &out, std::string_view text) {
+    out.push_back('"');
+    for (const unsigned char c : text) {
+        switch (c) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (c < 0x20) {
+                static const char hex[] = "0123456789abcdef";
+                out += "\\u00";
+                out.push_back(hex[(c >> 4) & 0x0f]);
+                out.push_back(hex[c & 0x0f]);
+            } else {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+} // namespace
+
+std::string smartAltMessage(std::string_view keys, std::string_view preedit,
+                            const std::vector<SmartWord> &words,
+                            int caretX, int caretY, int caretW, int caretH,
+                            bool visible) {
+    std::string out = "alt {\"keys\":";
+    appendJsonString(out, keys);
+    out += ",\"preedit\":";
+    appendJsonString(out, preedit);
+    out += ",\"items\":[";
+    if (visible) {
+        for (std::size_t i = 0; i < words.size(); ++i) {
+            if (i > 0) {
+                out.push_back(',');
+            }
+            const std::string number = std::to_string(i + 1);
+            out += "{\"i\":";
+            out += number;
+            out += ",\"text\":";
+            appendJsonString(out, words[i].text);
+            out += ",\"label\":";
+            appendJsonString(out, std::string(kSmartBadge) + number);
+            out.push_back('}');
+        }
+    }
+    out += "],\"caret\":{\"x\":";
+    out += std::to_string(caretX);
+    out += ",\"y\":";
+    out += std::to_string(caretY);
+    out += ",\"w\":";
+    out += std::to_string(caretW);
+    out += ",\"h\":";
+    out += std::to_string(caretH);
+    out += "},\"visible\":";
+    out += visible ? "true" : "false";
+    out.push_back('}');
+    return out;
+}
+
+std::optional<int> parseAltPickCommand(std::string_view line) {
+    auto isSpace = [](char c) {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+    };
+    while (!line.empty() && isSpace(line.front())) {
+        line.remove_prefix(1);
+    }
+    while (!line.empty() && isSpace(line.back())) {
+        line.remove_suffix(1);
+    }
+    constexpr std::string_view kPrefix = "alt_pick";
+    if (line.size() <= kPrefix.size() ||
+        line.substr(0, kPrefix.size()) != kPrefix ||
+        !isSpace(line[kPrefix.size()])) {
+        return std::nullopt;
+    }
+    line.remove_prefix(kPrefix.size());
+    while (!line.empty() && isSpace(line.front())) {
+        line.remove_prefix(1);
+    }
+    if (line.empty() || line.size() > 4) {
+        return std::nullopt;
+    }
+    int value = 0;
+    for (const char c : line) {
+        if (c < '0' || c > '9') {
+            return std::nullopt;
+        }
+        value = value * 10 + (c - '0');
+    }
+    if (value <= 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
 } // namespace huixin

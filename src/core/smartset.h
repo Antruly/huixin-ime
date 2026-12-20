@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,6 +89,17 @@ inline constexpr auto kSmartIdleTrigger = std::chrono::milliseconds(3000);
 
 /// 备用模式空闲这么久自动退回主候选。
 inline constexpr auto kSmartIdleTimeout = std::chrono::milliseconds(10000);
+
+/// 备用集浮层发到面板的 socket 消息：`alt {json}`。
+/// visible=false 时 items 为空；坐标来自 InputContext::cursorRect()，
+/// 拿不到时传全 0，面板贴屏幕底部居中。
+std::string smartAltMessage(std::string_view keys, std::string_view preedit,
+                            const std::vector<SmartWord> &words,
+                            int caretX, int caretY, int caretW, int caretH,
+                            bool visible);
+
+/// 解析面板回传的 `alt_pick k`，k 从 1 起。不合法返回 nullopt。
+std::optional<int> parseAltPickCommand(std::string_view line);
 
 /// 按键串按最长优先切成音节，枚举最多 limit 种切法。
 /// 切不出音节时返回空；`zg` 这类简拼因此没有词典词形。

@@ -10,15 +10,22 @@
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
 #include "core/smartset.h"
+#include "fcitx5/panel_notify.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 namespace {
 
@@ -100,6 +107,66 @@ bool singleChar(std::string_view mark) {
         }
     }
     return chars == 1;
+}
+
+/// 在临时目录里监听面板 socket，接收一条消息；不碰真桌面。
+int listenPanelSocket(const std::string &path) {
+    std::error_code ec;
+    std::filesystem::create_directories(
+        std::filesystem::path(path).parent_path(), ec);
+    if (ec) {
+        return -1;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return -1;
+    }
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    ::unlink(path.c_str());
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+        ::listen(fd, 4) != 0) {
+        ::close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+std::string readPanelLine(int listenerFd) {
+    const int client = ::accept(listenerFd, nullptr, nullptr);
+    if (client < 0) {
+        return {};
+    }
+    std::string line;
+    char buffer[256];
+    for (;;) {
+        const ssize_t n = ::read(client, buffer, sizeof(buffer));
+        if (n <= 0) {
+            break;
+        }
+        line.append(buffer, static_cast<std::size_t>(n));
+        if (line.find('\n') != std::string::npos) {
+            break;
+        }
+    }
+    ::close(client);
+    return line;
+}
+
+std::size_t countTextItems(const std::string &message) {
+    static const std::string needle = "\"text\":";
+    std::size_t count = 0;
+    std::size_t pos = 0;
+    while ((pos = message.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
 }
 
 } // namespace
@@ -274,6 +341,56 @@ int main() {
         report("smart: idle_trigger=3000 idle=1200 set=" +
                    flag(longIdle.active()),
                !longIdle.active());
+    }
+
+    // 9. 备用集激活时发出的 socket 消息含 alt，项数与备用集一致。
+    {
+        huixin::SmartController altSmart;
+        altSmart.setLearningEnabled(true);
+        altSmart.setSources(realSources(core, session));
+        altSmart.noteAction(t0);
+        altSmart.handleUp(input, t0 + std::chrono::milliseconds(3500));
+        const std::string altPreedit = markedPreedit(altSmart, basePreedit);
+        const std::string message = huixin::smartAltMessage(
+            keys, altPreedit, altSmart.words(), 120, 240, 2, 20, true);
+        const std::filesystem::path cache = work / "cache";
+        const std::filesystem::path socketPath =
+            cache / "huixin" / "panel.sock";
+        ::setenv("XDG_CACHE_HOME", cache.c_str(), 1);
+        const int listener = listenPanelSocket(socketPath.string());
+        std::string received;
+        if (listener >= 0) {
+            huixin::notifyPanel(message);
+            received = readPanelLine(listener);
+            ::close(listener);
+            ::unlink(socketPath.c_str());
+        }
+        const std::size_t altItems = countTextItems(received);
+        const bool altOk =
+            listener >= 0 && received.rfind("alt ", 0) == 0 &&
+            received.find("alt") != std::string::npos &&
+            altItems == altSmart.words().size() && altItems > 0 &&
+            received.find("\"visible\":true") != std::string::npos &&
+            received.find("\"x\":120") != std::string::npos &&
+            received.find("\"y\":240") != std::string::npos;
+        std::printf("alt: msg=%s\n", received.c_str());
+        report("alt: socket=1 items=" + std::to_string(altItems) +
+                   " set=" + std::to_string(altSmart.words().size()) +
+                   " has_alt=1",
+               altOk);
+        const std::string hidden = huixin::smartAltMessage(
+            keys, "", {}, 0, 0, 0, 0, false);
+        report("alt: hidden visible=0 items=0",
+               hidden.rfind("alt ", 0) == 0 &&
+                   hidden.find("\"visible\":false") != std::string::npos &&
+                   hidden.find("\"items\":[]") != std::string::npos);
+        const auto pick = huixin::parseAltPickCommand("alt_pick 2");
+        report("alt: pick parse k=" +
+                   (pick ? std::to_string(*pick) : std::string("<none>")),
+               pick.has_value() && *pick == 2 &&
+                   !huixin::parseAltPickCommand("alt_pick 0").has_value() &&
+                   !huixin::parseAltPickCommand("alt_pick x").has_value() &&
+                   !huixin::parseAltPickCommand("bad").has_value());
     }
 
     std::filesystem::remove_all(work);

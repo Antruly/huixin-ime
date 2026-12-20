@@ -14,8 +14,13 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QHBoxLayout>
+#include <QFontMetrics>
 #include <QIcon>
 #include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonValue>
 #include <QLabel>
 #include <QLockFile>
 #include <QMenu>
@@ -35,10 +40,13 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include <algorithm>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -342,6 +350,319 @@ bool makeUnixListener(const QString &path, int &fd) {
 
 } // namespace
 
+
+namespace {
+
+constexpr int kAltRadius = 8;
+constexpr int kAltGap = 8;
+constexpr int kAltPadX = 12;
+constexpr int kAltPadY = 8;
+constexpr int kAltHeaderHeight = 18;
+constexpr int kAltHeaderGap = 4;
+constexpr int kAltRowHeight = 32;
+constexpr int kAltBottomMargin = 24;
+constexpr int kAltMaxWidth = 520;
+
+QColor altBackground() { return QColor(0xf4, 0xee, 0xe2); }
+QColor altBorder() { return QColor(0xd9, 0xd2, 0xc4); }
+QColor altText() { return QColor(0x1c, 0x24, 0x30); }
+QColor altSelectedBackground() { return QColor(0xef, 0xda, 0xcc); }
+QColor altAccent() { return QColor(0xc9, 0x49, 0x2f); }
+
+} // namespace
+
+/// 备用集浮层：无边框小窗，贴输入光标上方。只由 alt 消息驱动显隐。
+class AltOverlay : public QWidget {
+public:
+    explicit AltOverlay(QWidget *parent = nullptr) : QWidget(parent) {
+        setWindowFlags(Qt::FramelessWindowHint | Qt::Tool |
+                       Qt::WindowStaysOnTopHint |
+                       Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setAttribute(Qt::WA_X11DoNotAcceptFocus, true);
+        setAttribute(Qt::WA_TranslucentBackground);
+        setFocusPolicy(Qt::NoFocus);
+        setMouseTracking(true);
+        setWindowTitle(QStringLiteral("会心备用集"));
+        setCursor(Qt::ArrowCursor);
+    }
+
+    void setPickHandler(std::function<void(int)> handler) {
+        pickHandler_ = std::move(handler);
+    }
+
+    int itemCount() const { return static_cast<int>(items_.size()); }
+
+    QRect rowRect(int row) const {
+        if (row < 0 || row >= static_cast<int>(items_.size())) {
+            return {};
+        }
+        return QRect(4, rowsTop() + row * kAltRowHeight, width() - 8,
+                     kAltRowHeight - 4);
+    }
+
+    /// 点落的第 k 项（1 起）；空白或越界返回 0。
+    int itemAt(const QPoint &pos) const {
+        const QRect hit(4, rowsTop(), width() - 8,
+                        static_cast<int>(items_.size()) * kAltRowHeight);
+        if (!hit.contains(pos)) {
+            return 0;
+        }
+        const int row = (pos.y() - rowsTop()) / kAltRowHeight;
+        if (row < 0 || row >= static_cast<int>(items_.size())) {
+            return 0;
+        }
+        return items_[static_cast<std::size_t>(row)].index;
+    }
+
+    /// 解析一条 alt 消息并同步窗口。false 表示消息格式不对。
+    bool applyMessage(const QString &payload) {
+        QJsonParseError error{};
+        const QJsonDocument document =
+            QJsonDocument::fromJson(payload.toUtf8(), &error);
+        if (error.error != QJsonParseError::NoError ||
+            !document.isObject()) {
+            return false;
+        }
+        const QJsonObject root = document.object();
+        const bool visible = root.value(QStringLiteral("visible")).toBool(false);
+        if (!visible) {
+            hideOverlay();
+            return true;
+        }
+        std::vector<AltItem> items;
+        const QJsonArray array = root.value(QStringLiteral("items")).toArray();
+        for (const QJsonValue &value : array) {
+            if (!value.isObject()) {
+                continue;
+            }
+            const QJsonObject object = value.toObject();
+            const QString text = object.value(QStringLiteral("text")).toString();
+            if (text.isEmpty()) {
+                continue;
+            }
+            AltItem item;
+            item.index = object.value(QStringLiteral("i"))
+                             .toInt(static_cast<int>(items.size()) + 1);
+            if (item.index <= 0) {
+                item.index = static_cast<int>(items.size()) + 1;
+            }
+            item.text = text;
+            item.label = object.value(QStringLiteral("label")).toString();
+            if (item.label.isEmpty()) {
+                item.label = QString::number(item.index);
+            }
+            items.push_back(std::move(item));
+        }
+        if (items.empty()) {
+            hideOverlay();
+            return true;
+        }
+        keys_ = root.value(QStringLiteral("keys")).toString();
+        preedit_ = root.value(QStringLiteral("preedit")).toString();
+        header_ = preedit_.isEmpty() ? keys_ : preedit_;
+        items_ = std::move(items);
+        const QJsonObject caret =
+            root.value(QStringLiteral("caret")).toObject();
+        caret_ = QRect(caret.value(QStringLiteral("x")).toInt(0),
+                       caret.value(QStringLiteral("y")).toInt(0),
+                       caret.value(QStringLiteral("w")).toInt(0),
+                       caret.value(QStringLiteral("h")).toInt(0));
+        hasCaret_ = caret_.width() > 0 && caret_.height() > 0;
+        if (highlight_ < 0 || highlight_ >= itemCount()) {
+            highlight_ = 0;
+        }
+        updateGeometryForContent();
+        if (!isVisible()) {
+            show();
+            raise();
+        }
+        update();
+        return true;
+    }
+
+    void hideOverlay() {
+        items_.clear();
+        keys_.clear();
+        preedit_.clear();
+        header_.clear();
+        hasCaret_ = false;
+        caret_ = QRect();
+        if (isVisible()) {
+            hide();
+        }
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box(rect());
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(altBackground());
+        painter.drawRoundedRect(box, kAltRadius, kAltRadius);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(altBorder(), 1));
+        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
+                                kAltRadius, kAltRadius);
+
+        if (!header_.isEmpty()) {
+            QFont headerFont = font();
+            headerFont.setPixelSize(11);
+            painter.setFont(headerFont);
+            painter.setPen(altText());
+            const QFontMetrics metrics(headerFont);
+            const QRect headerRect(kAltPadX, kAltPadY,
+                                   width() - kAltPadX * 2, kAltHeaderHeight);
+            painter.drawText(
+                headerRect, Qt::AlignVCenter | Qt::AlignLeft,
+                metrics.elidedText(header_, Qt::ElideRight,
+                                   headerRect.width()));
+        }
+
+        QFont rowFont = font();
+        rowFont.setPixelSize(14);
+        painter.setFont(rowFont);
+        const QFontMetrics metrics(rowFont);
+        for (int i = 0; i < itemCount(); ++i) {
+            const QRect row = rowRect(i);
+            const bool selected = i == (highlight_ >= 0 ? highlight_ : 0);
+            if (selected) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(altSelectedBackground());
+                painter.drawRoundedRect(row, 6, 6);
+            }
+            const AltItem &item = items_[static_cast<std::size_t>(i)];
+            const QRect labelRect(row.left() + 8, row.top(), 34, row.height());
+            painter.setPen(altAccent());
+            painter.drawText(labelRect,
+                             Qt::AlignVCenter | Qt::AlignLeft,
+                             metrics.elidedText(item.label, Qt::ElideRight,
+                                                labelRect.width()));
+            const QRect textRect(row.left() + 46, row.top(),
+                                 row.width() - 54, row.height());
+            painter.setPen(selected ? altAccent() : altText());
+            painter.drawText(
+                textRect, Qt::AlignVCenter | Qt::AlignLeft,
+                metrics.elidedText(item.text, Qt::ElideRight,
+                                   textRect.width()));
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        int row = -1;
+        const QRect hit(4, rowsTop(), width() - 8,
+                        itemCount() * kAltRowHeight);
+        if (hit.contains(event->pos())) {
+            row = (event->pos().y() - rowsTop()) / kAltRowHeight;
+            if (row < 0 || row >= itemCount()) {
+                row = -1;
+            }
+        }
+        if (row != highlight_) {
+            highlight_ = row >= 0 ? row : 0;
+            update();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::LeftButton) {
+            const int picked = itemAt(event->pos());
+            if (picked > 0) {
+                if (pickHandler_) {
+                    pickHandler_(picked);
+                }
+                event->accept();
+                return;
+            }
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+private:
+    struct AltItem {
+        int index = 0;
+        QString text;
+        QString label;
+    };
+
+    int rowsTop() const {
+        return kAltPadY +
+               (header_.isEmpty() ? 0 : kAltHeaderHeight + kAltHeaderGap);
+    }
+
+    void updateGeometryForContent() {
+        QFont rowFont = font();
+        rowFont.setPixelSize(14);
+        const QFontMetrics metrics(rowFont);
+        int width = 176;
+        if (!header_.isEmpty()) {
+            width = std::max(width, metrics.horizontalAdvance(header_) +
+                                       kAltPadX * 2);
+        }
+        for (const AltItem &item : items_) {
+            width = std::max(
+                width, 46 + metrics.horizontalAdvance(item.text) +
+                           kAltPadX * 2);
+        }
+        width = std::min(width, kAltMaxWidth);
+        const int height =
+            kAltPadY * 2 +
+            (header_.isEmpty() ? 0 : kAltHeaderHeight + kAltHeaderGap) +
+            itemCount() * kAltRowHeight;
+        if (size() != QSize(width, height)) {
+            setFixedSize(width, height);
+        }
+        placeOverlay();
+    }
+
+    void placeOverlay() {
+        QScreen *screen = nullptr;
+        if (hasCaret_ && QGuiApplication::primaryScreen()) {
+            screen = QGuiApplication::screenAt(caret_.center());
+        }
+        if (!screen) {
+            screen = QGuiApplication::primaryScreen();
+        }
+        const QRect available =
+            screen ? screen->availableGeometry() : QRect(0, 0, 1280, 720);
+        int x = 0;
+        int y = 0;
+        if (hasCaret_) {
+            // 放在光标上方，离光标 8px；越界再夹回当前屏。
+            x = caret_.left();
+            y = caret_.top() - kAltGap - height();
+            const int maxX =
+                available.x() + std::max(0, available.width() - width());
+            const int maxY =
+                available.y() + std::max(0, available.height() - height());
+            x = qBound(available.x(), x, maxX);
+            y = qBound(available.y(), y, maxY);
+        } else {
+            // 拿不到光标坐标：贴屏幕底部居中。
+            x = available.x() +
+                (available.width() - width()) / 2;
+            y = available.y() + available.height() - height() -
+                kAltBottomMargin;
+            if (y < available.y()) {
+                y = available.y();
+            }
+        }
+        move(x, y);
+    }
+
+    QString keys_;
+    QString preedit_;
+    QString header_;
+    std::vector<AltItem> items_;
+    QRect caret_;
+    bool hasCaret_ = false;
+    int highlight_ = 0;
+    std::function<void(int)> pickHandler_;
+};
+
 QString readConfiguredTheme(const QString &configPath) {
     QFile file(configPath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -433,6 +754,10 @@ QString panelLockPath() { return cacheBaseDir() + "/huixin/panel.lock"; }
 
 QString panelSocketPath() { return cacheBaseDir() + "/huixin/panel.sock"; }
 
+QString panelPickSocketPath() {
+    return cacheBaseDir() + "/huixin/panel-pick.sock";
+}
+
 Qt::WindowFlags panelWindowFlags() {
     return Qt::FramelessWindowHint | Qt::Tool | Qt::WindowStaysOnTopHint |
            Qt::WindowDoesNotAcceptFocus;
@@ -485,6 +810,36 @@ bool sendCommand(const QString &command) {
     return false;
 }
 
+bool sendAltPick(int index) {
+    if (index <= 0) {
+        return false;
+    }
+    const QByteArray path = panelPickSocketPath().toLocal8Bit();
+    if (path.size() >= static_cast<int>(sizeof(sockaddr_un::sun_path))) {
+        return false;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, path.constData(),
+                static_cast<std::size_t>(path.size()) + 1);
+    const bool connected =
+        ::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+    if (!connected) {
+        ::close(fd);
+        return false;
+    }
+    const QByteArray data =
+        QStringLiteral("alt_pick %1\n").arg(index).toUtf8();
+    const ssize_t written =
+        ::write(fd, data.constData(), static_cast<std::size_t>(data.size()));
+    ::close(fd);
+    return written == data.size();
+}
+
 const std::vector<Panel::ButtonSpec> &Panel::buttonSpecs() {
     static const std::vector<ButtonSpec> specs = {
         {"设置", "huixin-settings"},
@@ -515,6 +870,8 @@ Panel::Panel(const QString &configPath, QWidget *parent)
     settings_ = std::make_unique<QSettings>(configPath_, QSettings::IniFormat);
 
     buildUi();
+    altOverlay_ = std::make_unique<AltOverlay>();
+    altOverlay_->setPickHandler([this](int index) { onAltPick(index); });
     applySkinFromConfig();
     relayout();
     restorePosition();
@@ -884,8 +1241,28 @@ void Panel::resetPosition() {
     showPanel();
 }
 
+void Panel::applyAltMessage(const QString &payload) {
+    if (altOverlay_) {
+        altOverlay_->applyMessage(payload);
+    }
+}
+
+void Panel::onAltPick(int index) {
+    // 点击后沿用 lastClickMs_ 防隐藏：条与浮层都不被自动收起。
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    sendAltPick(index);
+}
+
 void Panel::handleCommand(const QString &command) {
     const QString cmd = command.trimmed();
+    if (cmd == QLatin1String("alt") || cmd.startsWith(QLatin1String("alt "))) {
+        applyAltMessage(cmd.mid(3).trimmed());
+        return;
+    }
+    if (cmd.startsWith(QLatin1Char('{'))) {
+        applyAltMessage(cmd);
+        return;
+    }
     if (cmd == QLatin1String("auto-show")) {
         if (autoShow()) {
             showPanel();
@@ -936,15 +1313,14 @@ void Panel::onNewConnection() {
         ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                      sizeof(timeout));
         std::string line;
-        char buffer[64];
-        for (;;) {
+        char buffer[4096];
+        while (line.size() < 65536) {
             const ssize_t n = ::read(client, buffer, sizeof(buffer));
             if (n <= 0) {
                 break;
             }
             line.append(buffer, static_cast<std::size_t>(n));
-            if (line.find('\n') != std::string::npos ||
-                line.size() >= sizeof(buffer)) {
+            if (line.find('\n') != std::string::npos) {
                 break;
             }
         }
@@ -1311,6 +1687,135 @@ bool selftestLogo() {
            QUrl(QStringLiteral("https://github.com/Antruly/huixin-ime"));
 }
 
+bool altOverlayChecks() {
+    AltOverlay overlay;
+    const Qt::WindowFlags flags = overlay.windowFlags();
+    if (!flags.testFlag(Qt::FramelessWindowHint) ||
+        !flags.testFlag(Qt::WindowDoesNotAcceptFocus) ||
+        !overlay.testAttribute(Qt::WA_ShowWithoutActivating) ||
+        overlay.focusPolicy() != Qt::NoFocus) {
+        return false;
+    }
+    QScreen *screen = QGuiApplication::primaryScreen();
+    if (!screen) {
+        return false;
+    }
+    const QRect available = screen->availableGeometry();
+    const QRect caret(available.x() + 40, available.y() + 300, 2, 18);
+    const QString visibleMessage =
+        QStringLiteral(
+            "{\"keys\":\"jian\",\"preedit\":\"jian⌥\",\"items\":["
+            "{\"i\":1,\"text\":\"吉安\",\"label\":\"⌥1\"},"
+            "{\"i\":2,\"text\":\"济南\",\"label\":\"⌥2\"}],"
+            "\"caret\":{\"x\":%1,\"y\":%2,\"w\":%3,\"h\":%4},"
+            "\"visible\":true}")
+            .arg(caret.x())
+            .arg(caret.y())
+            .arg(caret.width())
+            .arg(caret.height());
+    if (!overlay.applyMessage(visibleMessage)) {
+        return false;
+    }
+    if (!overlay.isVisible() || overlay.itemCount() != 2) {
+        return false;
+    }
+    // 浮层在光标上方 8px。
+    if (overlay.y() + overlay.height() != caret.y() - 8) {
+        return false;
+    }
+    // 点第 2 项回调 k=2，点击后浮层不消失。
+    int picked = 0;
+    overlay.setPickHandler([&picked](int index) { picked = index; });
+    const QPoint rowCenter = overlay.rowRect(1).center();
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(rowCenter),
+                      QPointF(overlay.mapToGlobal(rowCenter)), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(&overlay, &press);
+    if (picked != 2 || !overlay.isVisible()) {
+        return false;
+    }
+    // visible:false 立即隐藏。
+    if (!overlay.applyMessage(QStringLiteral(
+            "{\"keys\":\"\",\"preedit\":\"\",\"items\":[],"
+            "\"caret\":{\"x\":0,\"y\":0,\"w\":0,\"h\":0},"
+            "\"visible\":false}"))) {
+        return false;
+    }
+    if (overlay.isVisible() || overlay.itemCount() != 0) {
+        return false;
+    }
+    // 候选清空也隐藏。
+    if (!overlay.applyMessage(QStringLiteral(
+            "{\"keys\":\"jian\",\"preedit\":\"jian⌥\",\"items\":[],"
+            "\"caret\":{\"x\":0,\"y\":0,\"w\":0,\"h\":0},"
+            "\"visible\":true}"))) {
+        return false;
+    }
+    if (overlay.isVisible()) {
+        return false;
+    }
+    // 拿不到光标坐标：贴屏幕底部居中。
+    if (!overlay.applyMessage(QStringLiteral(
+            "{\"keys\":\"jian\",\"preedit\":\"jian⌥\",\"items\":["
+            "{\"i\":1,\"text\":\"吉安\",\"label\":\"⌥1\"}],"
+            "\"caret\":{\"x\":0,\"y\":0,\"w\":0,\"h\":0},"
+            "\"visible\":true}"))) {
+        return false;
+    }
+    if (!overlay.isVisible() || overlay.itemCount() != 1) {
+        return false;
+    }
+    const int expectedX =
+        available.x() + (available.width() - overlay.width()) / 2;
+    const int expectedY = std::max(
+        available.y(),
+        available.y() + available.height() - overlay.height() - 24);
+    if (overlay.x() != expectedX || overlay.y() != expectedY) {
+        return false;
+    }
+    // 坏消息不崩、不显示。
+    overlay.hideOverlay();
+    if (overlay.applyMessage(QStringLiteral("not json"))) {
+        return false;
+    }
+    if (overlay.isVisible()) {
+        return false;
+    }
+    return true;
+}
+
+bool selftestAltOverlay() {
+    const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
+    const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
+    const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
+    const QByteArray oldDisplay = qgetenv("DISPLAY");
+    // 无 DISPLAY 也要能建窗：用 Qt 的 offscreen 平台跑。
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+    qunsetenv("DISPLAY");
+    bool ok = false;
+    {
+        std::unique_ptr<QApplication> owned;
+        if (!QCoreApplication::instance()) {
+            static int argc = 1;
+            static char arg0[] = "huixin-panel";
+            static char *argv[] = {arg0, nullptr};
+            owned = std::make_unique<QApplication>(argc, argv);
+        }
+        ok = altOverlayChecks();
+    }
+    if (hadPlatform) {
+        qputenv("QT_QPA_PLATFORM", oldPlatform);
+    } else {
+        qunsetenv("QT_QPA_PLATFORM");
+    }
+    if (hadDisplay) {
+        qputenv("DISPLAY", oldDisplay);
+    } else {
+        qunsetenv("DISPLAY");
+    }
+    return ok;
+}
+
 bool selftestClickHides() {
     return !shouldHideForIm(QStringLiteral("pinyin"), true, 1000, 400,
                             false) &&
@@ -1349,6 +1854,7 @@ int runSelftest() {
     const bool logoOk = selftestLogo();
     const bool themeMenuOk = selftestThemeMenu();
     const bool skinFollowOk = selftestSkinFollow();
+    const bool altOverlayOk = selftestAltOverlay();
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -1364,15 +1870,17 @@ int runSelftest() {
               << " theme_menu=" << (themeMenuOk ? "ok" : "fail")
               << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
               << " logo_px=" << logoPx
+              << " alt_overlay=" << (altOverlayOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
         (configOk ? 1 : 0) + (lockOk ? 1 : 0) + (dbusOk ? 1 : 0) +
         (mapOk ? 1 : 0) + (clickHidesOk ? 1 : 0) +
         (noAcceptFocusOk ? 1 : 0) + (logoOk ? 1 : 0) +
-        (themeMenuOk ? 1 : 0) + (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0);
-    const int failCount = 10 - passCount;
-    std::cout << "total=10 pass=" << passCount << " fail=" << failCount << "\n";
+        (themeMenuOk ? 1 : 0) + (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
+        (altOverlayOk ? 1 : 0);
+    const int failCount = 11 - passCount;
+    std::cout << "total=11 pass=" << passCount << " fail=" << failCount << "\n";
 
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
@@ -1404,9 +1912,12 @@ int runSelftest() {
     if (!logoPxOk) {
         std::cerr << "selftest: logo 尺寸不是 24\n";
     }
+    if (!altOverlayOk) {
+        std::cerr << "selftest: 备用集浮层失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             noAcceptFocusOk && logoOk && themeMenuOk && skinFollowOk &&
-            logoPxOk)
+            logoPxOk && altOverlayOk)
                ? 0
                : 1;
 }
