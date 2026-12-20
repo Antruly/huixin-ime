@@ -21,13 +21,13 @@
 
 ## M12 · 0.4.x 语言能力
 
-| 单 | 内容 |
-|---|---|
-| b89 | 中英混输（`hello中国` 不分段） |
-| b101 | 用户词库 txt 导入 + `huixin-dict` 工具（原 b90 编号已让给核心与宿主解耦） |
-| b91 | 简繁全局切换 |
-| b92 | 数字金额大写 |
-| b93 | 专业词库包（编程 / 医学 / 法律） |
+| 单 | 内容 | 状态 |
+|---|---|---|
+| b89 | 中英混输（`hello中国` 不分段） | 已完成；`huixin-mixed-probe` 14/14，遗留 `hello中国` 不分段未通过（见 `docs/verification/v0.4.x.md` §6） |
+| b101 | 用户词库 txt 导入 + `huixin-dict` 工具（原 b90 编号已让给核心与宿主解耦） | 已完成；`huixin-dict --selftest` 12/12，导入候选命中（见 `docs/verification/v0.4.x.md` §2.2） |
+| b91 | 简繁全局切换 | 已完成；`huixin-t2s-probe` 28/28 |
+| b92 | 数字金额大写 | 已完成；`huixin-money-probe` 21/21、`huixin-money-key-probe` 21/21 |
+| b93 | 专业词库包（编程 / 医学 / 法律） | 已完成；`huixin-profdict-probe` 41/41，三包各 2100 条 |
 
 ## M13 · 0.5.x 体验与外观
 
