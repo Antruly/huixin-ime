@@ -2,6 +2,7 @@
 
 #include "panel_notify.h"
 
+#include "core/expr_eval.h"
 #include "core/money.h"
 #include "core/platform.h"
 #include "core/punctuation.h"
@@ -91,6 +92,20 @@ void popContextTail(State *state) {
     if (!tail.empty()) {
         tail.pop_back();
     }
+}
+
+/// 取尾巴最后 count 个字符；不够 count 个返回空串。
+std::string tailSuffixChars(const std::string &tail, std::size_t count) {
+    std::size_t start = tail.size();
+    while (count > 0 && start > 0) {
+        --start;
+        while (start > 0 &&
+               (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80) {
+            --start;
+        }
+        --count;
+    }
+    return count == 0 ? tail.substr(start) : std::string();
 }
 
 /// 光标前这一行，用于判「在写代码」。只在客户端支持 surroundingText 时取。
@@ -198,10 +213,12 @@ public:
                         fcitx::Text text, bool correction,
                         const std::string &badge, std::size_t pageSize,
                         bool assoc = false, bool smart = false,
-                        bool money = false, bool vmenu = false)
+                        bool money = false, bool vmenu = false,
+                        bool calc = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
-          assoc_(assoc), smart_(smart), money_(money), vmenu_(vmenu) {
+          assoc_(assoc), smart_(smart), money_(money), vmenu_(vmenu),
+          calc_(calc) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
         // 前 9 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
         // `1. ` 不一致，但和带标记的候选同一套样式；数字键到 9，
@@ -223,6 +240,10 @@ public:
         }
         if (money_) {
             engine_->commitMoney(inputContext, state_);
+            return;
+        }
+        if (calc_) {
+            engine_->commitCalc(inputContext, state_, index_);
             return;
         }
         if (assoc_) {
@@ -248,6 +269,7 @@ private:
     bool smart_;
     bool money_;
     bool vmenu_;
+    bool calc_;
 };
 
 } // namespace
@@ -799,6 +821,9 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     state->moneyKeys.clear();
     state->moneyText.clear();
     state->moneyActive = false;
+    state->calcKeys.clear();
+    state->calcActive = false;
+    state->calcResults.clear();
     state->vmenu.reset();
     state->session()->clear();
     state->session()->resetSession();
@@ -856,6 +881,43 @@ void Engine::commitMoney(fcitx::InputContext *inputContext, State *state) {
     updateUI(inputContext);
 }
 
+void Engine::commitCalc(fcitx::InputContext *inputContext, State *state,
+                        std::size_t index) {
+    if (!state->calcActive || index >= state->calcResults.size() ||
+        state->calcKeys.empty()) {
+        return;
+    }
+    const std::string result = state->calcResults[index];
+    if (index == 0) {
+        // 1 号：在已上屏算式后面追加 `=结果`，不删原有文本。
+        inputContext->commitString(commitText(result));
+        appendContextTail(state, result);
+    } else {
+        // 2 号：删掉已上屏的算式，再写结果。
+        const std::string expr = state->calcKeys;
+        inputContext->deleteSurroundingText(
+            -static_cast<int>(expr.size()),
+            static_cast<unsigned int>(expr.size()));
+        const std::string suffix =
+            tailSuffixChars(state->contextTail, expr.size());
+        const auto normalized = normalizeArith(suffix);
+        if (normalized && *normalized == expr) {
+            state->contextTail.erase(
+                state->contextTail.size() - suffix.size());
+        }
+        inputContext->commitString(commitText(result));
+        appendContextTail(state, result);
+    }
+    // 算式候选不写学习权重，也不挂撤回 / 联想。
+    state->calcKeys.clear();
+    state->calcActive = false;
+    state->calcResults.clear();
+    state->composing = false;
+    state->hasLastCommit = false;
+    state->retractPending = false;
+    updateUI(inputContext);
+}
+
 void Engine::commitVMenuItem(fcitx::InputContext *inputContext, State *state,
                              std::size_t index) {
     if (!state->vmenu.active) {
@@ -899,6 +961,19 @@ void Engine::flushMoneyRaw(fcitx::InputContext *inputContext, State *state) {
     state->moneyKeys.clear();
     state->moneyText.clear();
     state->moneyActive = false;
+    updateUI(inputContext);
+}
+
+void Engine::flushCalcRaw(fcitx::InputContext *inputContext, State *state) {
+    if (!state->calcActive) {
+        return;
+    }
+    // 候选收起时 `=` 按字面交给应用。
+    inputContext->commitString("=");
+    appendContextTail(state, "=");
+    state->calcKeys.clear();
+    state->calcActive = false;
+    state->calcResults.clear();
     updateUI(inputContext);
 }
 
@@ -1257,6 +1332,30 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         return;
     }
 
+    // 算式计算：preedit 只显示触发的算式，候选两条（追加结果 / 替换结果）。
+    if (state->calcActive && !state->calcKeys.empty() && session->empty()) {
+        const fcitx::Text preedit(state->calcKeys);
+        panel.setPreedit(preedit);
+        panel.setClientPreedit(preedit);
+        auto list = std::make_unique<fcitx::CommonCandidateList>();
+        const std::size_t pageSize =
+            state->calcResults.empty() ? 1 : state->calcResults.size();
+        list->setPageSize(static_cast<int>(pageSize));
+        list->setSelectionKey(selectionKeys());
+        for (std::size_t i = 0; i < state->calcResults.size(); ++i) {
+            list->append<HuixinCandidateWord>(
+                this, state, i, fcitx::Text(state->calcResults[i]), false,
+                std::string(), pageSize, false, false, false, false, true);
+        }
+        list->setGlobalCursorIndex(0);
+        panel.setCandidateList(std::move(list));
+        notifyAltPanel(inputContext, state, false);
+        inputContext->updatePreedit();
+        inputContext->updateUserInterface(
+            fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
+
     // 联想：缓冲为空，只放候选，不设 preedit。选择走 commitAssoc。
     if (state->assocActive && session->empty() && !state->assocWords.empty()) {
         auto list = std::make_unique<fcitx::CommonCandidateList>();
@@ -1480,6 +1579,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         state->moneyKeys.clear();
         state->moneyText.clear();
         state->moneyActive = false;
+        state->calcKeys.clear();
+        state->calcActive = false;
+        state->calcResults.clear();
         // 快捷菜单同理，不跨会话残留。
         state->vmenu.reset();
         // 面板若还挂着上一会话的联想，立刻收掉。
@@ -1811,6 +1913,53 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
+    }
+
+    // ---- 算式计算通道 ----
+    // 算式本身不拦，正常落到应用；只有按 `=` 时读 surroundingText 尾部，
+    // 是合法算式才挂两条候选。密码框与其它通道进行中一律不介入。
+    const bool calcPlain =
+        !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super);
+    const bool calcKey =
+        key.check(FcitxKey_equal) || key.check(FcitxKey_KP_Equal);
+    bool calcFlushed = false;
+    if (state->calcActive) {
+        const int calcIndex = selectionIndex(key);
+        if (calcIndex == 0 || calcIndex == 1) {
+            commitCalc(inputContext, state,
+                       static_cast<std::size_t>(calcIndex));
+            keyEvent.filterAndAccept();
+            return;
+        }
+        // 别的键：先收起候选，把 `=` 按字面交给应用，再照常处理这一键。
+        flushCalcRaw(inputContext, state);
+        calcFlushed = true;
+    }
+    if (!calcFlushed && calcPlain && calcKey && session->empty() &&
+        !state->vmenu.active && !state->assocActive &&
+        !state->moneyActive && state->moneyKeys.empty() &&
+        !state->smart.active() && loggable(inputContext)) {
+        const auto before = lineBeforeCursor(inputContext);
+        if (before) {
+            const auto tail = arithTailBefore(*before);
+            if (tail) {
+                const auto expr = normalizeArith(*tail);
+                if (expr) {
+                    if (const auto value = evalArith(*expr)) {
+                        state->calcKeys = *expr;
+                        state->calcResults.clear();
+                        state->calcResults.push_back("=" + *value);
+                        state->calcResults.push_back(*value);
+                        state->calcActive = true;
+                        updateUI(inputContext);
+                        keyEvent.filterAndAccept();
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     // ---- 数字金额大写通道 ----

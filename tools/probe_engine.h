@@ -7,6 +7,7 @@
 
 #include "core/config.h"
 #include "core/event_log.h"
+#include "core/expr_eval.h"
 #include "core/global_learner.h"
 #include "core/key.h"
 #include "core/money.h"
@@ -202,6 +203,10 @@ struct ProbeState {
     bool moneyActive = false;
     std::string moneyText;
 
+    std::string calcKeys;
+    bool calcActive = false;
+    std::vector<std::string> calcResults;
+
     huixin::VMenuState vmenu;
 
     std::string learnApp;
@@ -214,6 +219,7 @@ public:
     void commitString(std::string_view text) {
         committed += text;
         clientOrder += text;
+        insertSurrounding(text);
     }
 
     /// 模拟 fcitx5 把未吞掉的键转给客户端。
@@ -222,8 +228,60 @@ public:
             const char ch = static_cast<char>(sym);
             forwarded.push_back(ch);
             clientOrder.push_back(ch);
+            insertSurrounding(std::string_view(&ch, 1));
         }
     }
+
+    /// 模拟客户端删除光标前 / 后的 surroundingText，并记下请求。
+    void deleteSurroundingText(int offset, unsigned int size) {
+        deletes.push_back({offset, size});
+        if (!surroundingText) {
+            return;
+        }
+        const std::size_t cursorBytes =
+            std::min(surroundingCursor, surrounding.size());
+        const std::size_t cursorChars =
+            charCount(std::string_view(surrounding).substr(0, cursorBytes));
+        const long startChar =
+            static_cast<long>(cursorChars) + offset;
+        const long endChar = startChar + static_cast<long>(size);
+        const std::size_t totalChars = charCount(surrounding);
+        if (startChar >= 0 &&
+            endChar <= static_cast<long>(totalChars)) {
+            const std::size_t startByte =
+                byteOffset(surrounding, static_cast<std::size_t>(startChar));
+            const std::size_t endByte =
+                byteOffset(surrounding, static_cast<std::size_t>(endChar));
+            surrounding.erase(startByte, endByte - startByte);
+            surroundingCursor = startByte;
+        } else {
+            surrounding.clear();
+            surroundingCursor = 0;
+        }
+    }
+
+    /// 光标前文本；surroundingText 为 false 时不可用。
+    std::string_view beforeCursor() const {
+        return std::string_view(surrounding)
+            .substr(0, std::min(surroundingCursor, surrounding.size()));
+    }
+
+    /// 探针直接摆好 surroundingText 的初始内容与光标位置（字节偏移）。
+    void setSurroundingText(std::string text,
+                            std::size_t cursor = std::string::npos) {
+        surroundingText = true;
+        surrounding = std::move(text);
+        surroundingCursor =
+            cursor == std::string::npos ? surrounding.size() : cursor;
+    }
+
+    std::string surrounding;
+    std::size_t surroundingCursor = 0;
+    struct DeleteCall {
+        int offset = 0;
+        unsigned int size = 0;
+    };
+    std::vector<DeleteCall> deletes;
 
     const std::string &committedText() const { return committed; }
 
@@ -251,6 +309,41 @@ public:
     ProbeState state;
 
 private:
+    static std::size_t charCount(std::string_view text) {
+        std::size_t count = 0;
+        for (const char ch : text) {
+            if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    static std::size_t byteOffset(const std::string &text,
+                                  std::size_t chars) {
+        std::size_t offset = 0;
+        while (chars > 0 && offset < text.size()) {
+            ++offset;
+            while (offset < text.size() &&
+                   (static_cast<unsigned char>(text[offset]) & 0xC0) == 0x80) {
+                ++offset;
+            }
+            --chars;
+        }
+        return offset;
+    }
+
+    void insertSurrounding(std::string_view text) {
+        if (!surroundingText) {
+            return;
+        }
+        if (surroundingCursor > surrounding.size()) {
+            surroundingCursor = surrounding.size();
+        }
+        surrounding.insert(surroundingCursor, text);
+        surroundingCursor += text.size();
+    }
+
     std::string committed;
     std::string forwarded;
     std::string clientOrder;
@@ -310,9 +403,12 @@ private:
     void applyConfig();
     std::string commitText(std::string_view text) const;
     void commitMoney(ProbeInputContext &context, ProbeState &state);
+    void commitCalc(ProbeInputContext &context, ProbeState &state,
+                    std::size_t index);
     void commitVMenuItem(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
     void flushMoneyRaw(ProbeInputContext &context, ProbeState &state);
+    void flushCalcRaw(ProbeInputContext &context, ProbeState &state);
     void commitCandidate(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
     void updateUI(ProbeInputContext &context, ProbeState &state);
@@ -351,6 +447,20 @@ inline void popContextTail(ProbeState &state) {
     if (!tail.empty()) {
         tail.pop_back();
     }
+}
+
+inline std::string tailSuffixChars(const std::string &tail,
+                                   std::size_t count) {
+    std::size_t start = tail.size();
+    while (count > 0 && start > 0) {
+        --start;
+        while (start > 0 &&
+               (static_cast<unsigned char>(tail[start]) & 0xC0) == 0x80) {
+            --start;
+        }
+        --count;
+    }
+    return count == 0 ? tail.substr(start) : std::string();
 }
 
 inline char digitOf(KeySym sym) {
@@ -479,6 +589,20 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
         return;
     }
 
+    if (state.calcActive && !state.calcKeys.empty() && session->empty()) {
+        context.panel.setPreedit(state.calcKeys);
+        std::vector<ProbeCandidate> items;
+        items.reserve(state.calcResults.size());
+        for (std::size_t i = 0; i < state.calcResults.size(); ++i) {
+            items.push_back({state.calcResults[i],
+                             huixin::candidateLabel(i, ""), i});
+        }
+        context.panel.setCandidates(
+            std::move(items),
+            static_cast<int>(state.calcResults.size()));
+        return;
+    }
+
     if (config_.Money.value() && !state.moneyKeys.empty() &&
         session->empty()) {
         context.panel.setPreedit(state.moneyKeys);
@@ -534,6 +658,39 @@ inline void ProbeEngine::commitMoney(ProbeInputContext &context,
     updateUI(context, state);
 }
 
+inline void ProbeEngine::commitCalc(ProbeInputContext &context,
+                                    ProbeState &state, std::size_t index) {
+    if (!state.calcActive || index >= state.calcResults.size() ||
+        state.calcKeys.empty()) {
+        return;
+    }
+    const std::string result = state.calcResults[index];
+    if (index == 0) {
+        context.commitString(commitText(result));
+        detail::appendContextTail(state, result);
+    } else {
+        const std::string expr = state.calcKeys;
+        context.deleteSurroundingText(-static_cast<int>(expr.size()),
+                                      static_cast<unsigned int>(expr.size()));
+        const std::string suffix =
+            detail::tailSuffixChars(state.contextTail, expr.size());
+        const auto normalized = huixin::normalizeArith(suffix);
+        if (normalized && *normalized == expr) {
+            state.contextTail.erase(
+                state.contextTail.size() - suffix.size());
+        }
+        context.commitString(commitText(result));
+        detail::appendContextTail(state, result);
+    }
+    state.calcKeys.clear();
+    state.calcActive = false;
+    state.calcResults.clear();
+    state.composing = false;
+    state.hasLastCommit = false;
+    state.retractPending = false;
+    updateUI(context, state);
+}
+
 inline void ProbeEngine::commitVMenuItem(ProbeInputContext &context,
                                          ProbeState &state,
                                          std::size_t index) {
@@ -578,6 +735,19 @@ inline void ProbeEngine::flushMoneyRaw(ProbeInputContext &context,
     state.moneyKeys.clear();
     state.moneyText.clear();
     state.moneyActive = false;
+    updateUI(context, state);
+}
+
+inline void ProbeEngine::flushCalcRaw(ProbeInputContext &context,
+                                      ProbeState &state) {
+    if (!state.calcActive) {
+        return;
+    }
+    context.commitString("=");
+    detail::appendContextTail(state, "=");
+    state.calcKeys.clear();
+    state.calcActive = false;
+    state.calcResults.clear();
     updateUI(context, state);
 }
 
@@ -877,6 +1047,41 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         state.composing = false;
         updateUI(context, state);
         return true;
+    }
+
+    // ---- 算式计算通道 ----
+    const bool calcKey = sym == kKeyEqual || sym == 0xffbd;
+    bool calcFlushed = false;
+    if (state.calcActive) {
+        const int calcIndex = detail::selectionIndex(sym);
+        if (calcIndex == 0 || calcIndex == 1) {
+            commitCalc(context, state, static_cast<std::size_t>(calcIndex));
+            return true;
+        }
+        flushCalcRaw(context, state);
+        calcFlushed = true;
+    }
+    if (!calcFlushed && calcKey && session->empty() &&
+        !state.vmenu.active && !state.moneyActive &&
+        state.moneyKeys.empty() && loggable(context)) {
+        if (context.surroundingText) {
+            const auto tail =
+                huixin::arithTailBefore(context.beforeCursor());
+            if (tail) {
+                const auto expr = huixin::normalizeArith(*tail);
+                if (expr) {
+                    if (const auto value = huixin::evalArith(*expr)) {
+                        state.calcKeys = *expr;
+                        state.calcResults.clear();
+                        state.calcResults.push_back("=" + *value);
+                        state.calcResults.push_back(*value);
+                        state.calcActive = true;
+                        updateUI(context, state);
+                        return true;
+                    }
+                }
+            }
+        }
     }
 
     // ---- 数字金额大写通道 ----

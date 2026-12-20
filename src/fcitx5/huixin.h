@@ -105,6 +105,14 @@ public:
     /// 本通道的候选文本；上屏时直接取它，不走拼音会话。
     std::string moneyText;
 
+    // ---- 算式计算候选 ----
+    /// 触发候选的算式文本（来自 surroundingText 尾部），preedit 显示它。
+    std::string calcKeys;
+    /// 候选窗里挂着「保留算式带结果 / 只留结果」两条。
+    bool calcActive = false;
+    /// 两条候选文本：`=<结果>` 与 `<结果>`。上屏直接取它。
+    std::vector<std::string> calcResults;
+
     // ---- v/ 快捷菜单 ----
     /// 分类层 / 条目层 + 当前分类；独立于拼音缓冲，preedit 固定显示 v/。
     VMenuState vmenu;
@@ -144,6 +152,10 @@ public:
 
     /// 金额大写候选被选中：上屏大写文本，清空数字缓冲。
     void commitMoney(fcitx::InputContext *inputContext, State *state);
+
+    /// 算式计算候选被选中：1 号追加 `=结果`，2 号删掉算式再写结果。
+    void commitCalc(fcitx::InputContext *inputContext, State *state,
+                    std::size_t index);
 
     /// v/ 快捷菜单：分类层选类进入条目层，条目层选词直接上屏。
     /// 不走拼音会话，不写学习权重，也不记事件日志。
@@ -189,6 +201,9 @@ private:
 
     /// 收掉金额通道：缓冲里的数字原样交给应用，候选窗收起。
     void flushMoneyRaw(fcitx::InputContext *inputContext, State *state);
+
+    /// 收掉算式候选：把没拦下的 `=` 按字面交给应用，候选窗收起。
+    void flushCalcRaw(fcitx::InputContext *inputContext, State *state);
 
     /// 备用集的只读数据源。按键路径只查内存，空钩子表示来源关闭。
     void configureSmart(State *state, bool allowed);
