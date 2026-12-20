@@ -466,4 +466,246 @@ std::optional<int> parseAltPickCommand(std::string_view line) {
     return value;
 }
 
+namespace {
+
+bool isPanelSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+std::string_view trimPanel(std::string_view text) {
+    while (!text.empty() && isPanelSpace(text.front())) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && isPanelSpace(text.back())) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+/// 取出 `name {...}` 里的 JSON 部分；不是该命令返回 false。
+bool panelCommandRest(std::string_view line, std::string_view name,
+                      std::string_view &rest) {
+    line = trimPanel(line);
+    if (line.size() <= name.size() ||
+        line.substr(0, name.size()) != name ||
+        !isPanelSpace(line[name.size()])) {
+        return false;
+    }
+    rest = trimPanel(line.substr(name.size() + 1));
+    return !rest.empty();
+}
+
+int hexDigit(char c) {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return -1;
+}
+
+bool parseHex4(std::string_view text, std::size_t &pos, std::uint32_t &out) {
+    if (pos + 4 > text.size()) {
+        return false;
+    }
+    std::uint32_t value = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int digit = hexDigit(text[pos + static_cast<std::size_t>(i)]);
+        if (digit < 0) {
+            return false;
+        }
+        value = (value << 4) | static_cast<std::uint32_t>(digit);
+    }
+    pos += 4;
+    out = value;
+    return true;
+}
+
+void appendUtf8(std::string &out, std::uint32_t code) {
+    if (code < 0x80) {
+        out.push_back(static_cast<char>(code));
+    } else if (code < 0x800) {
+        out.push_back(static_cast<char>(0xC0 | (code >> 6)));
+        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    } else if (code < 0x10000) {
+        out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    } else {
+        out.push_back(static_cast<char>(0xF0 | (code >> 18)));
+        out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+        out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    }
+}
+
+/// 读一个 JSON 字符串字面量，pos 指向起始引号。
+bool parseJsonStringAt(std::string_view text, std::size_t &pos,
+                       std::string &out) {
+    if (pos >= text.size() || text[pos] != '"') {
+        return false;
+    }
+    ++pos;
+    out.clear();
+    while (pos < text.size()) {
+        const char c = text[pos++];
+        if (c == '"') {
+            return true;
+        }
+        if (static_cast<unsigned char>(c) < 0x20) {
+            return false;
+        }
+        if (c != '\\') {
+            out.push_back(c);
+            continue;
+        }
+        if (pos >= text.size()) {
+            return false;
+        }
+        const char escape = text[pos++];
+        switch (escape) {
+        case '"':
+            out.push_back('"');
+            break;
+        case '\\':
+            out.push_back('\\');
+            break;
+        case '/':
+            out.push_back('/');
+            break;
+        case 'b':
+            out.push_back('\b');
+            break;
+        case 'f':
+            out.push_back('\f');
+            break;
+        case 'n':
+            out.push_back('\n');
+            break;
+        case 'r':
+            out.push_back('\r');
+            break;
+        case 't':
+            out.push_back('\t');
+            break;
+        case 'u': {
+            std::uint32_t code = 0;
+            if (!parseHex4(text, pos, code)) {
+                return false;
+            }
+            if (code >= 0xD800 && code <= 0xDBFF) {
+                // 代理对：后面必须紧跟低代理。
+                if (pos + 1 >= text.size() || text[pos] != '\\' ||
+                    text[pos + 1] != 'u') {
+                    return false;
+                }
+                pos += 2;
+                std::uint32_t low = 0;
+                if (!parseHex4(text, pos, low) || low < 0xDC00 ||
+                    low > 0xDFFF) {
+                    return false;
+                }
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+                return false;
+            }
+            appendUtf8(out, code);
+            break;
+        }
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+/// 从单层 JSON 对象里取一个字符串字段，格式不合法返回 nullopt。
+std::optional<std::string> jsonStringField(std::string_view json,
+                                           std::string_view field) {
+    json = trimPanel(json);
+    if (json.size() < 2 || json.front() != '{' || json.back() != '}') {
+        return std::nullopt;
+    }
+    std::size_t pos = 1;
+    std::optional<std::string> result;
+    for (;;) {
+        while (pos < json.size() && isPanelSpace(json[pos])) {
+            ++pos;
+        }
+        if (pos >= json.size()) {
+            return std::nullopt;
+        }
+        if (json[pos] == '}') {
+            if (pos + 1 != json.size()) {
+                return std::nullopt;
+            }
+            return result;
+        }
+        std::string key;
+        if (!parseJsonStringAt(json, pos, key)) {
+            return std::nullopt;
+        }
+        while (pos < json.size() && isPanelSpace(json[pos])) {
+            ++pos;
+        }
+        if (pos >= json.size() || json[pos] != ':') {
+            return std::nullopt;
+        }
+        ++pos;
+        while (pos < json.size() && isPanelSpace(json[pos])) {
+            ++pos;
+        }
+        std::string value;
+        if (!parseJsonStringAt(json, pos, value)) {
+            return std::nullopt;
+        }
+        if (key == field && !result) {
+            result = std::move(value);
+        }
+        while (pos < json.size() && isPanelSpace(json[pos])) {
+            ++pos;
+        }
+        if (pos >= json.size()) {
+            return std::nullopt;
+        }
+        if (json[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        if (json[pos] == '}') {
+            if (pos + 1 != json.size()) {
+                return std::nullopt;
+            }
+            return result;
+        }
+        return std::nullopt;
+    }
+}
+
+} // namespace
+
+std::optional<std::string> parsePanelCommitCommand(std::string_view line) {
+    std::string_view rest;
+    if (!panelCommandRest(line, "commit", rest)) {
+        return std::nullopt;
+    }
+    return jsonStringField(rest, "text");
+}
+
+std::optional<std::string> parsePanelKeyCommand(std::string_view line) {
+    std::string_view rest;
+    if (!panelCommandRest(line, "key", rest)) {
+        return std::nullopt;
+    }
+    auto sym = jsonStringField(rest, "sym");
+    if (!sym || sym->empty()) {
+        return std::nullopt;
+    }
+    return sym;
+}
+
 } // namespace huixin

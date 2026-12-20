@@ -108,6 +108,109 @@ QString cacheBaseDir() { return xdgDir("XDG_CACHE_HOME", ".cache"); }
 
 QString phrasesPath() { return configBaseDir() + "/huixin/phrases.txt"; }
 
+QString dataBaseDir() { return xdgDir("XDG_DATA_HOME", ".local/share"); }
+
+/// 数据文件查找顺序：安装目录、可执行文件旁的 ../share/huixin、
+/// XDG 数据目录、APPDATA 兜底、源码目录、当前目录 data/。
+QString findDataFile(const QString &name) {
+    QStringList candidates;
+#ifdef HUIXIN_DATA_DIR
+    candidates << QStringLiteral(HUIXIN_DATA_DIR) + QLatin1Char('/') + name;
+#endif
+    candidates << QStringLiteral("/usr/share/huixin/") + name;
+    const QString appDir = QCoreApplication::applicationDirPath();
+    candidates << QDir::cleanPath(appDir + QStringLiteral("/../share/huixin/") +
+                                  name);
+#ifdef HUIXIN_SOURCE_DIR
+    candidates << QStringLiteral(HUIXIN_SOURCE_DIR) + QStringLiteral("/data/") +
+                      name;
+#endif
+    candidates << dataBaseDir() + QStringLiteral("/huixin/") + name;
+    const QByteArray appData = qgetenv("APPDATA");
+    if (!appData.isEmpty()) {
+        candidates << QString::fromLocal8Bit(appData) +
+                          QStringLiteral("/huixin/") + name;
+    }
+    candidates << QStringLiteral("data/") + name;
+    for (const QString &path : candidates) {
+        if (QFileInfo(path).isReadable()) {
+            return path;
+        }
+    }
+    return {};
+}
+
+QStringList readTsvLines(const QString &path) {
+    QStringList lines;
+    QFile file(path);
+    if (path.isEmpty() || !file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return lines;
+    }
+    QString content = QString::fromUtf8(file.readAll());
+    content.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    content.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    for (const QString &line : content.split(QLatin1Char('\n'))) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        lines << line;
+    }
+    return lines;
+}
+
+/// 表情表：别名<TAB>表情<TAB>名字。选择器只需要表情一列。
+QStringList loadEmojiItems(const QString &path) {
+    QStringList items;
+    for (const QString &line : readTsvLines(path)) {
+        const QStringList fields = line.split(QLatin1Char('\t'));
+        if (fields.size() < 3) {
+            continue;
+        }
+        const QString face = fields.at(1).trimmed();
+        if (!face.isEmpty()) {
+            items << face;
+        }
+    }
+    return items;
+}
+
+/// 符号表：别名<TAB>空格分隔的符号<TAB>说明。展开成单个符号。
+QStringList loadSymbolItems(const QString &path) {
+    QStringList items;
+    for (const QString &line : readTsvLines(path)) {
+        const QStringList fields = line.split(QLatin1Char('\t'));
+        if (fields.size() < 2) {
+            continue;
+        }
+        const QStringList tokens =
+            fields.at(1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        for (const QString &token : tokens) {
+            const QString symbol = token.trimmed();
+            if (!symbol.isEmpty()) {
+                items << symbol;
+            }
+        }
+    }
+    return items;
+}
+
+/// 颜文字表：分类<TAB>文本。只取文本一列。
+QStringList loadKaomojiItems(const QString &path) {
+    QStringList items;
+    for (const QString &line : readTsvLines(path)) {
+        const QStringList fields = line.split(QLatin1Char('\t'));
+        if (fields.size() < 2) {
+            continue;
+        }
+        const QString text = fields.at(1).trimmed();
+        if (!text.isEmpty()) {
+            items << text;
+        }
+    }
+    return items;
+}
+
 QColor withAlpha(QColor color, int alpha) {
     color.setAlpha(alpha);
     return color;
@@ -371,10 +474,10 @@ QColor altAccent() { return QColor(0xc9, 0x49, 0x2f); }
 
 } // namespace
 
-/// 备用集浮层：无边框小窗，贴输入光标上方。只由 alt 消息驱动显隐。
-class AltOverlay : public QWidget {
+/// 浮层基类：无边框小窗，纸墨配色圆角 8px，不抢输入框焦点。
+class OverlayWindow : public QWidget {
 public:
-    explicit AltOverlay(QWidget *parent = nullptr) : QWidget(parent) {
+    explicit OverlayWindow(QWidget *parent = nullptr) : QWidget(parent) {
         setWindowFlags(Qt::FramelessWindowHint | Qt::Tool |
                        Qt::WindowStaysOnTopHint |
                        Qt::WindowDoesNotAcceptFocus);
@@ -383,8 +486,55 @@ public:
         setAttribute(Qt::WA_TranslucentBackground);
         setFocusPolicy(Qt::NoFocus);
         setMouseTracking(true);
-        setWindowTitle(QStringLiteral("会心备用集"));
         setCursor(Qt::ArrowCursor);
+    }
+
+    /// 贴到锚点窗口上方；上方放不下就放下方，并夹在当前屏可用区域内。
+    void placeNear(const QRect &anchor) {
+        QScreen *screen = QGuiApplication::screenAt(anchor.center());
+        if (!screen) {
+            screen = QGuiApplication::primaryScreen();
+        }
+        const QRect available =
+            screen ? screen->availableGeometry() : QRect(0, 0, 1280, 720);
+        int x = anchor.center().x() - width() / 2;
+        int y = anchor.top() - kAltGap - height();
+        if (y < available.y()) {
+            y = anchor.bottom() + kAltGap;
+        }
+        const int maxX =
+            available.x() + std::max(0, available.width() - width());
+        const int maxY =
+            available.y() + std::max(0, available.height() - height());
+        x = qBound(available.x(), x, maxX);
+        y = qBound(available.y(), y, maxY);
+        move(x, y);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        paintFrame(painter);
+    }
+
+    void paintFrame(QPainter &painter) const {
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box(rect());
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(altBackground());
+        painter.drawRoundedRect(box, kAltRadius, kAltRadius);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(altBorder(), 1));
+        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
+                                kAltRadius, kAltRadius);
+    }
+};
+
+/// 备用集浮层：无边框小窗，贴输入光标上方。只由 alt 消息驱动显隐。
+class AltOverlay : public OverlayWindow {
+public:
+    explicit AltOverlay(QWidget *parent = nullptr) : OverlayWindow(parent) {
+        setWindowTitle(QStringLiteral("会心备用集"));
     }
 
     void setPickHandler(std::function<void(int)> handler) {
@@ -497,15 +647,7 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing, true);
-        const QRectF box(rect());
-        painter.setPen(Qt::NoPen);
-        painter.setBrush(altBackground());
-        painter.drawRoundedRect(box, kAltRadius, kAltRadius);
-        painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(altBorder(), 1));
-        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
-                                kAltRadius, kAltRadius);
+        paintFrame(painter);
 
         if (!header_.isEmpty()) {
             QFont headerFont = font();
@@ -663,6 +805,504 @@ private:
     std::function<void(int)> pickHandler_;
 };
 
+/// 表情/颜文字/符号选择器：网格分页，表情页顶部分「表情 / 颜文字」两个 Tab。
+class PickerOverlay : public OverlayWindow {
+public:
+    enum class Kind { Emoji, Symbols };
+
+    explicit PickerOverlay(QWidget *parent = nullptr) : OverlayWindow(parent) {
+        setWindowTitle(QStringLiteral("会心选择器"));
+        emojiItems_ = loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv")));
+        kaomojiItems_ =
+            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv")));
+        symbolItems_ =
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+        rebuildGeometry();
+    }
+
+    void setKind(Kind kind) {
+        kind_ = kind;
+        rebuildGeometry();
+        update();
+    }
+
+    Kind kind() const { return kind_; }
+
+    void setCommitHandler(std::function<void(const QString &)> handler) {
+        commitHandler_ = std::move(handler);
+    }
+
+    int emojiCount() const { return emojiItems_.size(); }
+    int kaomojiCount() const { return kaomojiItems_.size(); }
+    int symbolCount() const { return symbolItems_.size(); }
+
+    /// 表情页签：0 表情，1 颜文字。
+    int currentTab() const { return currentTab_; }
+    void setCurrentTab(int tab) {
+        if (tab < 0 || tab > 1 || kind_ != Kind::Emoji) {
+            return;
+        }
+        currentTab_ = tab;
+        hoverIndex_ = -1;
+        rebuildGeometry();
+        update();
+    }
+
+    int pageSize() const { return spec().cols * spec().rows; }
+    int currentPage() const { return pages_[slot()]; }
+    int pageCount() const {
+        const int count = currentItems().size();
+        const int size = pageSize();
+        return std::max(1, (count + size - 1) / size);
+    }
+    int pageItemCount() const {
+        const int count = currentItems().size();
+        const int start = currentPage() * pageSize();
+        return std::max(0, std::min(pageSize(), count - start));
+    }
+    void setPage(int page) {
+        pages_[slot()] = qBound(0, page, pageCount() - 1);
+        hoverIndex_ = -1;
+        update();
+    }
+    void nextPage() { setPage(currentPage() + 1); }
+    void prevPage() { setPage(currentPage() - 1); }
+
+    QString itemText(int indexOnPage) const {
+        const QStringList &items = currentItems();
+        const int index = currentPage() * pageSize() + indexOnPage;
+        if (index < 0 || index >= items.size()) {
+            return {};
+        }
+        return items.at(index);
+    }
+
+    QRect tabRect(int tab) const {
+        if (kind_ != Kind::Emoji || tab < 0 || tab > 1) {
+            return {};
+        }
+        return QRect(kPickerPadX + tab * (kPickerTabWidth + kPickerGap),
+                     kPickerPadTop, kPickerTabWidth, kPickerTabHeight);
+    }
+    QRect cellRect(int indexOnPage) const {
+        const GridSpec spec = this->spec();
+        const int cols = spec.cols;
+        const int col = indexOnPage % cols;
+        const int row = indexOnPage / cols;
+        return QRect(kPickerPadX + col * (spec.cellW + kPickerGap),
+                     gridTop() + row * (spec.cellH + kPickerGap),
+                     spec.cellW, spec.cellH);
+    }
+    QRect prevRect() const {
+        return QRect(kPickerPadX, footerTop(), kPickerNavWidth,
+                     kPickerFooterHeight);
+    }
+    QRect nextRect() const {
+        return QRect(width() - kPickerPadX - kPickerNavWidth, footerTop(),
+                     kPickerNavWidth, kPickerFooterHeight);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        paintFrame(painter);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+
+        if (kind_ == Kind::Emoji) {
+            QFont tabFont = font();
+            tabFont.setPixelSize(12);
+            painter.setFont(tabFont);
+            const QStringList labels = {QStringLiteral("表情"),
+                                        QStringLiteral("颜文字")};
+            for (int tab = 0; tab < 2; ++tab) {
+                const QRect rect = tabRect(tab);
+                const bool active = tab == currentTab_;
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(active ? altSelectedBackground()
+                                        : QColor(0xec, 0xe5, 0xd8));
+                painter.drawRoundedRect(rect, 6, 6);
+                painter.setPen(active ? altAccent() : altText());
+                painter.drawText(rect, Qt::AlignCenter, labels.at(tab));
+            }
+        }
+
+        const GridSpec spec = this->spec();
+        QFont cellFont = font();
+        if (spec.cellW < 60) {
+            cellFont.setPixelSize(kind_ == Kind::Symbols ? 16 : 20);
+        } else {
+            cellFont.setPixelSize(11);
+        }
+        painter.setFont(cellFont);
+        const QFontMetrics metrics(cellFont);
+        const int count = pageItemCount();
+        for (int i = 0; i < count; ++i) {
+            const QRect rect = cellRect(i);
+            if (i == hoverIndex_) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(altSelectedBackground());
+                painter.drawRoundedRect(rect, 6, 6);
+            }
+            painter.setPen(altText());
+            const QString text = itemText(i);
+            if (spec.cellW < 60) {
+                painter.drawText(rect, Qt::AlignCenter, text);
+            } else {
+                painter.drawText(
+                    rect.adjusted(4, 0, -4, 0), Qt::AlignCenter,
+                    metrics.elidedText(text, Qt::ElideRight, rect.width() - 8));
+            }
+        }
+
+        QFont footerFont = font();
+        footerFont.setPixelSize(11);
+        painter.setFont(footerFont);
+        const QRect prev = prevRect();
+        const QRect next = nextRect();
+        painter.setPen(currentPage() > 0 ? altAccent()
+                                         : QColor(0xa8, 0x9f, 0x8f));
+        painter.drawText(prev, Qt::AlignCenter, QStringLiteral("上一页"));
+        painter.setPen(currentPage() + 1 < pageCount() ? altAccent()
+                                                       : QColor(0xa8, 0x9f, 0x8f));
+        painter.drawText(next, Qt::AlignCenter, QStringLiteral("下一页"));
+        painter.setPen(altText());
+        painter.drawText(QRect(prev.right() + 1, footerTop(),
+                               next.left() - prev.right() - 2,
+                               kPickerFooterHeight),
+                         Qt::AlignCenter,
+                         QStringLiteral("第 %1 / %2 页")
+                             .arg(currentPage() + 1)
+                             .arg(pageCount()));
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        const int hit = itemAt(event->pos());
+        if (hit != hoverIndex_) {
+            hoverIndex_ = hit;
+            update();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        const QPoint pos = event->pos();
+        if (kind_ == Kind::Emoji) {
+            for (int tab = 0; tab < 2; ++tab) {
+                if (tabRect(tab).contains(pos)) {
+                    setCurrentTab(tab);
+                    event->accept();
+                    return;
+                }
+            }
+        }
+        if (prevRect().contains(pos)) {
+            prevPage();
+            event->accept();
+            return;
+        }
+        if (nextRect().contains(pos)) {
+            nextPage();
+            event->accept();
+            return;
+        }
+        const int index = itemAt(pos);
+        if (index >= 0) {
+            const QString text = itemText(index);
+            if (!text.isEmpty() && commitHandler_) {
+                commitHandler_(text);
+            }
+            event->accept();
+            return;
+        }
+        QWidget::mousePressEvent(event);
+    }
+
+private:
+    struct GridSpec {
+        int cols;
+        int rows;
+        int cellW;
+        int cellH;
+    };
+
+    static constexpr int kPickerPadX = 12;
+    static constexpr int kPickerPadTop = 10;
+    static constexpr int kPickerGap = 6;
+    static constexpr int kPickerTabWidth = 72;
+    static constexpr int kPickerTabHeight = 24;
+    static constexpr int kPickerFooterHeight = 28;
+    static constexpr int kPickerNavWidth = 58;
+
+    GridSpec spec() const {
+        if (kind_ == Kind::Emoji && currentTab_ == 1) {
+            return {5, 5, 104, 34};
+        }
+        return {6, 5, 46, 40};
+    }
+
+    int slot() const {
+        if (kind_ == Kind::Symbols) {
+            return 2;
+        }
+        return currentTab_ == 1 ? 1 : 0;
+    }
+
+    const QStringList &currentItems() const {
+        if (kind_ == Kind::Symbols) {
+            return symbolItems_;
+        }
+        return currentTab_ == 1 ? kaomojiItems_ : emojiItems_;
+    }
+
+    int gridTop() const {
+        return kPickerPadTop +
+               (kind_ == Kind::Emoji ? kPickerTabHeight + kPickerGap : 0);
+    }
+
+    int footerTop() const {
+        const GridSpec grid = spec();
+        const int gridHeight =
+            grid.rows * grid.cellH + (grid.rows - 1) * kPickerGap;
+        return gridTop() + gridHeight + kPickerGap;
+    }
+
+    void rebuildGeometry() {
+        const GridSpec grid = spec();
+        const int gridWidth =
+            grid.cols * grid.cellW + (grid.cols - 1) * kPickerGap;
+        const int width = gridWidth + kPickerPadX * 2;
+        const int height = footerTop() + kPickerFooterHeight + kPickerPadTop;
+        if (size() != QSize(width, height)) {
+            setFixedSize(width, height);
+        }
+    }
+
+    int itemAt(const QPoint &pos) const {
+        const int count = pageItemCount();
+        for (int i = 0; i < count; ++i) {
+            if (cellRect(i).contains(pos)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    Kind kind_ = Kind::Emoji;
+    int currentTab_ = 0;
+    int pages_[3] = {0, 0, 0};
+    int hoverIndex_ = -1;
+    QStringList emojiItems_;
+    QStringList kaomojiItems_;
+    QStringList symbolItems_;
+    std::function<void(const QString &)> commitHandler_;
+};
+
+/// 软键盘：QWERTY 三行 + 中英 / 空格 / 退格 / 回车。
+class VirtualKeyboardOverlay : public OverlayWindow {
+public:
+    explicit VirtualKeyboardOverlay(QWidget *parent = nullptr)
+        : OverlayWindow(parent) {
+        setWindowTitle(QStringLiteral("会心软键盘"));
+        buildKeys();
+    }
+
+    void setKeyHandler(std::function<void(const QString &)> handler) {
+        keyHandler_ = std::move(handler);
+    }
+    void setCommitHandler(std::function<void(const QString &)> handler) {
+        commitHandler_ = std::move(handler);
+    }
+
+    bool englishMode() const { return englishMode_; }
+    void setEnglishMode(bool english) {
+        englishMode_ = english;
+        update();
+    }
+    int keyCount() const { return static_cast<int>(keys_.size()); }
+    QRect keyRect(const QString &id) const {
+        for (const Key &key : keys_) {
+            if (key.id == id) {
+                return key.rect;
+            }
+        }
+        return {};
+    }
+    bool hasKey(const QString &id) const { return !keyRect(id).isEmpty(); }
+    QStringList letterKeys() const {
+        QStringList letters;
+        for (const Key &key : keys_) {
+            if (key.kind == KeyKind::Letter) {
+                letters << key.id;
+            }
+        }
+        return letters;
+    }
+    QString keyIdAt(const QPoint &pos) const {
+        for (const Key &key : keys_) {
+            if (key.rect.contains(pos)) {
+                return key.id;
+            }
+        }
+        return {};
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        paintFrame(painter);
+        painter.setRenderHint(QPainter::TextAntialiasing, true);
+        for (const Key &key : keys_) {
+            QColor background(0xe9, 0xe1, 0xd2);
+            QColor foreground = altText();
+            if (key.kind == KeyKind::Lang && englishMode_) {
+                background = altAccent();
+                foreground = QColor(Qt::white);
+            }
+            if (key.id == hoverId_) {
+                background = altSelectedBackground();
+            }
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(background);
+            painter.drawRoundedRect(key.rect, 6, 6);
+            painter.setPen(QPen(altBorder(), 1));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawRoundedRect(key.rect.adjusted(0, 0, -1, -1), 6, 6);
+            QFont keyFont = font();
+            keyFont.setPixelSize(key.kind == KeyKind::Letter ? 14 : 11);
+            painter.setFont(keyFont);
+            painter.setPen(foreground);
+            painter.drawText(key.rect, Qt::AlignCenter, key.label);
+        }
+    }
+
+    void mouseMoveEvent(QMouseEvent *event) override {
+        const QString id = keyIdAt(event->pos());
+        if (id != hoverId_) {
+            hoverId_ = id;
+            update();
+        }
+        QWidget::mouseMoveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        const QString id = keyIdAt(event->pos());
+        if (id.isEmpty()) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        KeyKind kind = KeyKind::Lang;
+        for (const Key &key : keys_) {
+            if (key.id == id) {
+                kind = key.kind;
+                break;
+            }
+        }
+        switch (kind) {
+        case KeyKind::Letter:
+            if (englishMode_) {
+                if (commitHandler_) {
+                    commitHandler_(id);
+                }
+            } else if (keyHandler_) {
+                keyHandler_(id);
+            }
+            break;
+        case KeyKind::Space:
+            if (keyHandler_) {
+                keyHandler_(QStringLiteral("space"));
+            }
+            break;
+        case KeyKind::BackSpace:
+            if (keyHandler_) {
+                keyHandler_(QStringLiteral("BackSpace"));
+            }
+            break;
+        case KeyKind::Return:
+            if (keyHandler_) {
+                keyHandler_(QStringLiteral("Return"));
+            }
+            break;
+        case KeyKind::Lang:
+            englishMode_ = !englishMode_;
+            update();
+            break;
+        }
+        event->accept();
+    }
+
+private:
+    enum class KeyKind { Letter, Space, BackSpace, Return, Lang };
+    struct Key {
+        QString id;
+        QString label;
+        KeyKind kind;
+        QRect rect;
+    };
+
+    static constexpr int kKeyPad = 10;
+    static constexpr int kKeyGap = 5;
+    static constexpr int kKeyW = 34;
+    static constexpr int kKeyH = 34;
+
+    void buildKeys() {
+        keys_.clear();
+        const int width = kKeyPad * 2 + kKeyW * 10 + kKeyGap * 9;
+        const QStringList rows = {QStringLiteral("qwertyuiop"),
+                                  QStringLiteral("asdfghjkl"),
+                                  QStringLiteral("zxcvbnm")};
+        const int innerW = width - kKeyPad * 2;
+        for (int row = 0; row < rows.size(); ++row) {
+            const QString &letters = rows.at(row);
+            const int rowWidth =
+                letters.size() * kKeyW + (letters.size() - 1) * kKeyGap;
+            int x = kKeyPad + (innerW - rowWidth) / 2;
+            const int y = kKeyPad + row * (kKeyH + kKeyGap);
+            for (const QChar ch : letters) {
+                const QString id(ch);
+                keys_.push_back(
+                    Key{id, id, KeyKind::Letter,
+                        QRect(x, y, kKeyW, kKeyH)});
+                x += kKeyW + kKeyGap;
+            }
+        }
+        const int bottomY = kKeyPad + 3 * (kKeyH + kKeyGap);
+        const int specialW = 52;
+        const int spaceW = innerW - specialW * 3 - kKeyGap * 3;
+        int x = kKeyPad;
+        keys_.push_back(Key{QStringLiteral("lang"), QStringLiteral("中英"),
+                            KeyKind::Lang,
+                            QRect(x, bottomY, specialW, kKeyH)});
+        x += specialW + kKeyGap;
+        keys_.push_back(Key{QStringLiteral("space"), QStringLiteral("空格"),
+                            KeyKind::Space,
+                            QRect(x, bottomY, spaceW, kKeyH)});
+        x += spaceW + kKeyGap;
+        keys_.push_back(Key{QStringLiteral("backspace"),
+                            QStringLiteral("⌫"), KeyKind::BackSpace,
+                            QRect(x, bottomY, specialW, kKeyH)});
+        x += specialW + kKeyGap;
+        keys_.push_back(Key{QStringLiteral("return"),
+                            QStringLiteral("⏎"), KeyKind::Return,
+                            QRect(x, bottomY, specialW, kKeyH)});
+        const int height = kKeyPad * 2 + kKeyH * 4 + kKeyGap * 3;
+        setFixedSize(width, height);
+    }
+
+    std::vector<Key> keys_;
+    QString hoverId_;
+    bool englishMode_ = false;
+    std::function<void(const QString &)> keyHandler_;
+    std::function<void(const QString &)> commitHandler_;
+};
+
 QString readConfiguredTheme(const QString &configPath) {
     QFile file(configPath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -810,10 +1450,10 @@ bool sendCommand(const QString &command) {
     return false;
 }
 
-bool sendAltPick(int index) {
-    if (index <= 0) {
-        return false;
-    }
+namespace {
+
+/// 往插件回传 socket 写一行；插件没起或连接失败返回 false。
+bool sendPanelPickLine(const QByteArray &line) {
     const QByteArray path = panelPickSocketPath().toLocal8Bit();
     if (path.size() >= static_cast<int>(sizeof(sockaddr_un::sun_path))) {
         return false;
@@ -832,12 +1472,52 @@ bool sendAltPick(int index) {
         ::close(fd);
         return false;
     }
-    const QByteArray data =
-        QStringLiteral("alt_pick %1\n").arg(index).toUtf8();
+    QByteArray data = line;
+    data.append('\n');
     const ssize_t written =
         ::write(fd, data.constData(), static_cast<std::size_t>(data.size()));
     ::close(fd);
     return written == data.size();
+}
+
+QByteArray commitProtocolLine(const QString &text) {
+    QJsonObject object;
+    object.insert(QStringLiteral("text"), text);
+    const QByteArray json =
+        QJsonDocument(object).toJson(QJsonDocument::Compact);
+    return QByteArray("commit ") + json;
+}
+
+QByteArray keyProtocolLine(const QString &sym) {
+    QJsonObject object;
+    object.insert(QStringLiteral("sym"), sym);
+    const QByteArray json =
+        QJsonDocument(object).toJson(QJsonDocument::Compact);
+    return QByteArray("key ") + json;
+}
+
+} // namespace
+
+bool sendAltPick(int index) {
+    if (index <= 0) {
+        return false;
+    }
+    return sendPanelPickLine(
+        QStringLiteral("alt_pick %1").arg(index).toUtf8());
+}
+
+bool sendCommitText(const QString &text) {
+    if (text.isEmpty()) {
+        return false;
+    }
+    return sendPanelPickLine(commitProtocolLine(text));
+}
+
+bool sendPanelKey(const QString &sym) {
+    if (sym.isEmpty()) {
+        return false;
+    }
+    return sendPanelPickLine(keyProtocolLine(sym));
 }
 
 const std::vector<Panel::ButtonSpec> &Panel::buttonSpecs() {
@@ -962,18 +1642,88 @@ void Panel::onButtonClicked(const QString &action) {
         switchToHuixin();
         openPhrases();
     } else if (action == QLatin1String("huixin-symbols")) {
-        // fcitx5 5.1.22 没有跨进程触发 SimpleAction 的入口。给可见反馈，
-        // 不假装上屏了；降级办法见 docs/verification/b8.md。
-        showToast(QStringLiteral("符号：Ctrl+;"));
+        toggleSymbolPicker();
     } else if (action == QLatin1String("huixin-emoji")) {
-        showToast(QStringLiteral("表情：Ctrl+."));
+        toggleEmojiPicker();
     } else if (action == QLatin1String("huixin-fullwidth")) {
         showToast(QStringLiteral("全半：Shift+Space"));
     } else if (action == QLatin1String("huixin-vkeyboard")) {
-        showToast(QStringLiteral("键盘：请用系统软键盘快捷键"));
+        toggleVirtualKeyboard();
     } else if (action == QLatin1String("huixin-skin")) {
         openSkinMenu();
     }
+}
+
+void Panel::hidePopovers() {
+    if (pickerOverlay_ && pickerOverlay_->isVisible()) {
+        pickerOverlay_->hide();
+    }
+    if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
+        keyboardOverlay_->hide();
+    }
+}
+
+void Panel::toggleEmojiPicker() { togglePicker(true); }
+
+void Panel::toggleSymbolPicker() { togglePicker(false); }
+
+void Panel::togglePicker(bool emoji) {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    const PickerOverlay::Kind kind = emoji
+                                         ? PickerOverlay::Kind::Emoji
+                                         : PickerOverlay::Kind::Symbols;
+    if (pickerOverlay_ && pickerOverlay_->isVisible() &&
+        pickerOverlay_->kind() == kind) {
+        pickerOverlay_->hide();
+        return;
+    }
+    if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
+        keyboardOverlay_->hide();
+    }
+    if (!pickerOverlay_) {
+        pickerOverlay_ = std::make_unique<PickerOverlay>();
+        pickerOverlay_->setCommitHandler([this](const QString &text) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            sendCommitText(text);
+            // 选择器点一格就收起；软键盘才保持打开连打。
+            if (pickerOverlay_) {
+                pickerOverlay_->hide();
+            }
+        });
+    }
+    pickerOverlay_->setKind(kind);
+    pickerOverlay_->placeNear(
+        QRect(mapToGlobal(QPoint(0, 0)), size()));
+    pickerOverlay_->show();
+    pickerOverlay_->raise();
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+}
+
+void Panel::toggleVirtualKeyboard() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
+        keyboardOverlay_->hide();
+        return;
+    }
+    if (pickerOverlay_ && pickerOverlay_->isVisible()) {
+        pickerOverlay_->hide();
+    }
+    if (!keyboardOverlay_) {
+        keyboardOverlay_ = std::make_unique<VirtualKeyboardOverlay>();
+        keyboardOverlay_->setKeyHandler([this](const QString &sym) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            sendPanelKey(sym);
+        });
+        keyboardOverlay_->setCommitHandler([this](const QString &text) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            sendCommitText(text);
+        });
+    }
+    keyboardOverlay_->placeNear(
+        QRect(mapToGlobal(QPoint(0, 0)), size()));
+    keyboardOverlay_->show();
+    keyboardOverlay_->raise();
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
 }
 
 void Panel::openSkinMenu() {
@@ -1223,6 +1973,7 @@ void Panel::showPanel() {
 }
 
 void Panel::hidePanel() {
+    hidePopovers();
     hide();
     saveVisible(false);
 }
@@ -1784,7 +2535,157 @@ bool altOverlayChecks() {
     return true;
 }
 
-bool selftestAltOverlay() {
+void clickAt(QWidget *widget, const QPoint &pos) {
+    QMouseEvent press(QEvent::MouseButtonPress, QPointF(pos),
+                      QPointF(widget->mapToGlobal(pos)), Qt::LeftButton,
+                      Qt::LeftButton, Qt::NoModifier);
+    QCoreApplication::sendEvent(widget, &press);
+}
+
+bool overlayNoFocus(const OverlayWindow &window) {
+    const Qt::WindowFlags flags = window.windowFlags();
+    return flags.testFlag(Qt::FramelessWindowHint) &&
+           flags.testFlag(Qt::Tool) &&
+           flags.testFlag(Qt::WindowStaysOnTopHint) &&
+           flags.testFlag(Qt::WindowDoesNotAcceptFocus) &&
+           window.testAttribute(Qt::WA_ShowWithoutActivating) &&
+           window.focusPolicy() == Qt::NoFocus;
+}
+
+bool emojiGridChecks() {
+    PickerOverlay picker;
+    if (!overlayNoFocus(picker) || picker.emojiCount() <= 0) {
+        return false;
+    }
+    QString committed;
+    picker.setCommitHandler(
+        [&committed](const QString &text) { committed = text; });
+    picker.setKind(PickerOverlay::Kind::Emoji);
+    picker.setCurrentTab(0);
+    picker.setPage(0);
+    if (picker.pageSize() < 24 || picker.pageSize() > 30 ||
+        picker.pageItemCount() < 24) {
+        return false;
+    }
+    const QString first = picker.itemText(0);
+    clickAt(&picker, picker.cellRect(0).center());
+    if (committed != first || first.isEmpty()) {
+        return false;
+    }
+    // 翻页：下一页 → 第 2 页，上一页回第 1 页。
+    if (picker.pageCount() > 1) {
+        clickAt(&picker, picker.nextRect().center());
+        if (picker.currentPage() != 1) {
+            return false;
+        }
+        clickAt(&picker, picker.prevRect().center());
+        if (picker.currentPage() != 0) {
+            return false;
+        }
+    }
+    // 符号选择器走同一张网格：数据读入且点选回调拿到符号。
+    picker.setKind(PickerOverlay::Kind::Symbols);
+    if (picker.symbolCount() <= 0 || picker.pageSize() < 24 ||
+        picker.itemText(0).isEmpty()) {
+        return false;
+    }
+    committed.clear();
+    clickAt(&picker, picker.cellRect(0).center());
+    if (committed != picker.itemText(0)) {
+        return false;
+    }
+    // 协议行：commit / key 的 JSON 形态。
+    return commitProtocolLine(QStringLiteral("😊")).startsWith(
+               QByteArray("commit {\"text\":\"😊\"}")) &&
+           keyProtocolLine(QStringLiteral("BackSpace")) ==
+               QByteArray("key {\"sym\":\"BackSpace\"}");
+}
+
+bool kaomojiChecks() {
+    PickerOverlay picker;
+    if (!overlayNoFocus(picker) || picker.kaomojiCount() < 80) {
+        return false;
+    }
+    QString committed;
+    picker.setCommitHandler(
+        [&committed](const QString &text) { committed = text; });
+    picker.setKind(PickerOverlay::Kind::Emoji);
+    // 切到「颜文字」Tab。
+    clickAt(&picker, picker.tabRect(1).center());
+    if (picker.currentTab() != 1 || picker.pageSize() < 24 ||
+        picker.pageSize() > 30 || picker.pageItemCount() < 24) {
+        return false;
+    }
+    const QString first = picker.itemText(0);
+    clickAt(&picker, picker.cellRect(0).center());
+    if (first.isEmpty() || committed != first) {
+        return false;
+    }
+    if (picker.pageCount() > 1) {
+        clickAt(&picker, picker.nextRect().center());
+        if (picker.currentPage() != 1) {
+            return false;
+        }
+    }
+    // 切回表情 Tab。
+    clickAt(&picker, picker.tabRect(0).center());
+    return picker.currentTab() == 0 && picker.emojiCount() > 0;
+}
+
+bool vkeyboardChecks() {
+    VirtualKeyboardOverlay keyboard;
+    if (!overlayNoFocus(keyboard)) {
+        return false;
+    }
+    const QStringList letters = keyboard.letterKeys();
+    if (letters.size() != 26 || !keyboard.hasKey(QStringLiteral("space")) ||
+        !keyboard.hasKey(QStringLiteral("backspace")) ||
+        !keyboard.hasKey(QStringLiteral("return")) ||
+        !keyboard.hasKey(QStringLiteral("lang"))) {
+        return false;
+    }
+    QString keySym;
+    QString committed;
+    keyboard.setKeyHandler(
+        [&keySym](const QString &sym) { keySym = sym; });
+    keyboard.setCommitHandler(
+        [&committed](const QString &text) { committed = text; });
+
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("q")).center());
+    if (keySym != QLatin1String("q") || !committed.isEmpty()) {
+        return false;
+    }
+    keySym.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("space")).center());
+    if (keySym != QLatin1String("space")) {
+        return false;
+    }
+    keySym.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("backspace")).center());
+    if (keySym != QLatin1String("BackSpace")) {
+        return false;
+    }
+    keySym.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("return")).center());
+    if (keySym != QLatin1String("Return")) {
+        return false;
+    }
+    // 中英键切换：英文模式下字母直接 commit，不再走 keyEvent。
+    keySym.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("lang")).center());
+    if (!keyboard.englishMode()) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("q")).center());
+    if (keySym != QString() || committed != QLatin1String("q")) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("lang")).center());
+    return !keyboard.englishMode();
+}
+
+bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
+                      bool &vkeyboardOk) {
     const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
@@ -1792,7 +2693,10 @@ bool selftestAltOverlay() {
     // 无 DISPLAY 也要能建窗：用 Qt 的 offscreen 平台跑。
     qputenv("QT_QPA_PLATFORM", "offscreen");
     qunsetenv("DISPLAY");
-    bool ok = false;
+    altOk = false;
+    emojiOk = false;
+    kaomojiOk = false;
+    vkeyboardOk = false;
     {
         std::unique_ptr<QApplication> owned;
         if (!QCoreApplication::instance()) {
@@ -1801,7 +2705,10 @@ bool selftestAltOverlay() {
             static char *argv[] = {arg0, nullptr};
             owned = std::make_unique<QApplication>(argc, argv);
         }
-        ok = altOverlayChecks();
+        altOk = altOverlayChecks();
+        emojiOk = emojiGridChecks();
+        kaomojiOk = kaomojiChecks();
+        vkeyboardOk = vkeyboardChecks();
     }
     if (hadPlatform) {
         qputenv("QT_QPA_PLATFORM", oldPlatform);
@@ -1813,7 +2720,7 @@ bool selftestAltOverlay() {
     } else {
         qunsetenv("DISPLAY");
     }
-    return ok;
+    return altOk && emojiOk && kaomojiOk && vkeyboardOk;
 }
 
 bool selftestClickHides() {
@@ -1854,7 +2761,11 @@ int runSelftest() {
     const bool logoOk = selftestLogo();
     const bool themeMenuOk = selftestThemeMenu();
     const bool skinFollowOk = selftestSkinFollow();
-    const bool altOverlayOk = selftestAltOverlay();
+    bool altOverlayOk = false;
+    bool emojiGridOk = false;
+    bool kaomojiOk = false;
+    bool vkeyboardOk = false;
+    selftestOverlays(altOverlayOk, emojiGridOk, kaomojiOk, vkeyboardOk);
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -1867,6 +2778,9 @@ int runSelftest() {
               << " click_hides=" << (clickHidesOk ? "0" : "1")
               << " no_accept_focus=" << (noAcceptFocusOk ? "1" : "0")
               << " logo=" << (logoOk ? "ok" : "fail")
+              << " emoji_grid=" << (emojiGridOk ? "ok" : "fail")
+              << " kaomoji=" << (kaomojiOk ? "ok" : "fail")
+              << " vkeyboard=" << (vkeyboardOk ? "ok" : "fail")
               << " theme_menu=" << (themeMenuOk ? "ok" : "fail")
               << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
               << " logo_px=" << logoPx
@@ -1877,10 +2791,12 @@ int runSelftest() {
         (configOk ? 1 : 0) + (lockOk ? 1 : 0) + (dbusOk ? 1 : 0) +
         (mapOk ? 1 : 0) + (clickHidesOk ? 1 : 0) +
         (noAcceptFocusOk ? 1 : 0) + (logoOk ? 1 : 0) +
-        (themeMenuOk ? 1 : 0) + (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
+        (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
+        (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
+        (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
         (altOverlayOk ? 1 : 0);
-    const int failCount = 11 - passCount;
-    std::cout << "total=11 pass=" << passCount << " fail=" << failCount << "\n";
+    const int failCount = 14 - passCount;
+    std::cout << "total=14 pass=" << passCount << " fail=" << failCount << "\n";
 
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
@@ -1915,9 +2831,19 @@ int runSelftest() {
     if (!altOverlayOk) {
         std::cerr << "selftest: 备用集浮层失败\n";
     }
+    if (!emojiGridOk) {
+        std::cerr << "selftest: 表情/符号选择器失败\n";
+    }
+    if (!kaomojiOk) {
+        std::cerr << "selftest: 颜文字选择器失败\n";
+    }
+    if (!vkeyboardOk) {
+        std::cerr << "selftest: 软键盘失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
-            noAcceptFocusOk && logoOk && themeMenuOk && skinFollowOk &&
-            logoPxOk && altOverlayOk)
+            noAcceptFocusOk && logoOk && emojiGridOk && kaomojiOk &&
+            vkeyboardOk && themeMenuOk && skinFollowOk && logoPxOk &&
+            altOverlayOk)
                ? 0
                : 1;
 }
