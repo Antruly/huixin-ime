@@ -30,7 +30,7 @@ void usage(std::ostream &out) {
            "  --toggle           切换显隐；已在运行时只通知已有实例\n"
            "  --reset-position   回到默认右下角\n"
            "  --autostart        开机自启入口，按当前输入法决定显隐\n"
-           "  --selftest         不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护\n"
+           "  --selftest         不建真窗，验证配置、锁、D-Bus、按钮映射、窗口标志、点击保护与备用集浮层\n"
            "  -h, --help         显示本帮助\n"
            "退出码: 0 全过，1 运行或检查失败，2 用法错误\n";
 }

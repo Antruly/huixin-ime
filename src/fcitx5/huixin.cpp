@@ -35,6 +35,8 @@
 #include <utility>
 #include <vector>
 
+#include <unistd.h>
+
 namespace huixin {
 
 namespace {
@@ -319,12 +321,155 @@ Engine::Engine(fcitx::Instance *instance)
         FCITX_INFO() << "huixin: 全局学习已开启 " << learner_->path();
     }
     registerActions();
+    startPanelPickListener();
 }
 
 Engine::~Engine() {
+    flushPanelNotify();
+    if (panelPickEvent_) {
+        panelPickEvent_->setEnabled(false);
+        panelPickEvent_.reset();
+    }
+    if (panelPickFd_ >= 0) {
+        ::close(panelPickFd_);
+        panelPickFd_ = -1;
+    }
+    if (!panelPickPath_.empty()) {
+        ::unlink(panelPickPath_.c_str());
+        panelPickPath_.clear();
+    }
     if (actions_ && instance_) {
         actions_->unregisterAll(instance_->userInterfaceManager());
     }
+}
+
+void Engine::startPanelPickListener() {
+    const std::string path = panelPickSocketPath();
+    if (path.empty() || !instance_) {
+        return;
+    }
+    const int fd = openPanelPickListener(path);
+    if (fd < 0) {
+        return;
+    }
+    panelPickFd_ = fd;
+    panelPickPath_ = path;
+    panelPickEvent_ = instance_->eventLoop().addIOEvent(
+        fd, fcitx::IOEventFlag::In,
+        [this](fcitx::EventSourceIO *, int, fcitx::IOEventFlags) {
+            pollPanelPick();
+            return true;
+        });
+}
+
+void Engine::pollPanelPick() {
+    if (panelPickFd_ < 0) {
+        return;
+    }
+    for (;;) {
+        const std::string line = acceptPanelPickLine(panelPickFd_);
+        if (line.empty()) {
+            break;
+        }
+        handlePanelPickLine(line);
+    }
+}
+
+void Engine::handlePanelPickLine(std::string_view line) {
+    const auto picked = parseAltPickCommand(line);
+    if (!picked || !instance_) {
+        return;
+    }
+    fcitx::InputContext *inputContext =
+        instance_->inputContextManager().lastFocusedInputContext();
+    State *state =
+        inputContext ? inputContext->propertyFor(&factory_) : nullptr;
+    if (!state || !state->smart.active()) {
+        // 面板点击不抢焦点时，兜底用最近一次发出浮层消息的输入框。
+        inputContext = altContext_.get();
+        if (!inputContext) {
+            return;
+        }
+        state = inputContext->propertyFor(&factory_);
+    }
+    if (!state->smart.active()) {
+        return;
+    }
+    const std::size_t index = static_cast<std::size_t>(*picked - 1);
+    if (index >= state->smart.words().size()) {
+        return;
+    }
+    if (state->smartTimer) {
+        state->smartTimer.reset();
+    }
+    // 与 ↑ 后按数字选词同一条路径：文本、日志 index 与学习信号都一致。
+    commitSmartCandidate(inputContext, state, index);
+}
+
+void Engine::queuePanelLine(std::string line) {
+    if (line.empty()) {
+        return;
+    }
+    pendingPanelLine_ = std::move(line);
+    if (panelNotifyEvent_) {
+        return;
+    }
+    if (!instance_) {
+        notifyPanel(pendingPanelLine_);
+        pendingPanelLine_.clear();
+        return;
+    }
+    panelNotifyEvent_ = instance_->eventLoop().addDeferEvent(
+        [this](fcitx::EventSource *) {
+            flushPanelNotify();
+            return false;
+        });
+}
+
+void Engine::flushPanelNotify() {
+    if (panelNotifyEvent_) {
+        panelNotifyEvent_->setEnabled(false);
+        panelNotifyEvent_.reset();
+    }
+    std::string line = std::move(pendingPanelLine_);
+    pendingPanelLine_.clear();
+    if (!line.empty()) {
+        notifyPanel(line);
+    }
+}
+
+void Engine::notifyAltPanel(fcitx::InputContext *inputContext, State *state,
+                            bool visible) {
+    const bool show = visible && state->smart.active() &&
+                      !state->smart.words().empty();
+    if (!show) {
+        // 已经是隐藏状态就不再重复发，免得每次按键都写一条隐藏消息。
+        if (!state->altPanelShown) {
+            return;
+        }
+        state->altPanelShown = false;
+        queuePanelLine(smartAltMessage("", "", {}, 0, 0, 0, 0, false));
+        return;
+    }
+    state->altPanelShown = true;
+    altContext_ = inputContext->watch();
+    auto *session = state->session();
+    const std::string base = session->preedit();
+    const std::string preedit =
+        base.empty() ? std::string() : smartPreedit(base);
+    const fcitx::Rect &rect = inputContext->cursorRect();
+    int x = rect.left();
+    int y = rect.top();
+    int w = rect.width();
+    int h = rect.height();
+    if (rect.isEmpty()) {
+        x = 0;
+        y = 0;
+        w = 0;
+        h = 0;
+    }
+    queuePanelLine(smartAltMessage(session->keys(), preedit,
+                                   state->smart.words(), x, y, w, h, true));
 }
 
 void Engine::registerActions() {
@@ -582,6 +727,8 @@ void Engine::reset(const fcitx::InputMethodEntry &,
         state->smartTimer.reset();
     }
     inputContext->inputPanel().reset();
+    // 失焦 / 切换输入法时备用集浮层跟着收起。
+    notifyAltPanel(inputContext, state, false);
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
@@ -965,6 +1112,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         }
         list->setGlobalCursorIndex(0);
         panel.setCandidateList(std::move(list));
+        notifyAltPanel(inputContext, state, false);
         inputContext->updatePreedit();
         inputContext->updateUserInterface(
             fcitx::UserInterfaceComponent::InputPanel);
@@ -987,6 +1135,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
             list->setGlobalCursorIndex(0);
             panel.setCandidateList(std::move(list));
         }
+        notifyAltPanel(inputContext, state, false);
         inputContext->updatePreedit();
         inputContext->updateUserInterface(
             fcitx::UserInterfaceComponent::InputPanel);
@@ -1015,6 +1164,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
             }
             list->setGlobalCursorIndex(0);
             panel.setCandidateList(std::move(list));
+            notifyAltPanel(inputContext, state, true);
             inputContext->updatePreedit();
             inputContext->updateUserInterface(
                 fcitx::UserInterfaceComponent::InputPanel);
@@ -1046,6 +1196,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
         }
     }
 
+    notifyAltPanel(inputContext, state, false);
     inputContext->updatePreedit();
     inputContext->updateUserInterface(fcitx::UserInterfaceComponent::InputPanel);
 }
