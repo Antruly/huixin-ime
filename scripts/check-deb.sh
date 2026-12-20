@@ -140,7 +140,7 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok$' "$theme_out"; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok$' "$theme_out"; then
         pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）"
     else
         fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）" "输出字段不符"
@@ -168,6 +168,13 @@ if list_has "./etc/xdg/autostart/huixin-panel.desktop"; then
     pass "包含 etc/xdg/autostart/huixin-panel.desktop"
 else
     fail "包含 etc/xdg/autostart/huixin-panel.desktop" "清单里没有"
+fi
+
+# 短语编辑器要可执行，悬浮条「短语」按钮直接调它。
+if [ -x "$root_dir/usr/bin/huixin-phrases-gui" ]; then
+    pass "usr/bin/huixin-phrases-gui 可执行"
+else
+    fail "usr/bin/huixin-phrases-gui 可执行" "没有该文件或没有执行位"
 fi
 
 # 短语编辑器桌面入口，缺了应用菜单里找不到。

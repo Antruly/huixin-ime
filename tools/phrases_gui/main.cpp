@@ -101,6 +101,11 @@ struct Entry {
     std::string phrase;
 };
 
+/// 只看会写入文件的内容；exists 不算改动。
+bool sameContent(const Document &a, const Document &b) {
+    return a.finalNewline == b.finalNewline && a.lines == b.lines;
+}
+
 std::string defaultPhrasesPath() {
     const char *xdg = std::getenv("XDG_CONFIG_HOME");
     if (xdg && *xdg) {
@@ -574,7 +579,26 @@ int runSelftest() {
               ok ? "仍打文本" : "rc=" + std::to_string(rc));
     }
 
-    // 6. 单独 --json：预扫未处理，parseArgs 仍报未知参数。
+    // 6. 保存按钮门控：未改动不算脏，改一行或换行尾就算脏。
+    {
+        Document base;
+        base.lines = {"demo\t示例"};
+        base.finalNewline = true;
+        Document same = base;
+        same.exists = true;
+        Document edited = base;
+        edited.lines[0] = "demo\t改过";
+        Document tail = base;
+        tail.finalNewline = false;
+        const bool ok = sameContent(base, same) &&
+                        !sameContent(base, edited) &&
+                        !sameContent(base, tail);
+        check("dirty-gate", ok,
+              ok ? "未改动不脏，改动后才点亮保存"
+                 : "dirty 判定不符");
+    }
+
+    // 7. 单独 --json：预扫未处理，parseArgs 仍报未知参数。
     {
         std::ostringstream out;
         const char *argv[] = {"huixin-phrases-gui", "--json"};
@@ -629,12 +653,13 @@ private:
         auto *buttons = new QHBoxLayout;
         auto *addButton = new QPushButton(QStringLiteral("添加"), this);
         auto *delButton = new QPushButton(QStringLiteral("删除"), this);
-        auto *saveButton = new QPushButton(QStringLiteral("保存"), this);
+        saveButton_ = new QPushButton(QStringLiteral("保存"), this);
+        saveButton_->setEnabled(false);
         auto *importButton = new QPushButton(QStringLiteral("导入"), this);
         auto *exportButton = new QPushButton(QStringLiteral("导出"), this);
         buttons->addWidget(addButton);
         buttons->addWidget(delButton);
-        buttons->addWidget(saveButton);
+        buttons->addWidget(saveButton_);
         buttons->addStretch();
         buttons->addWidget(importButton);
         buttons->addWidget(exportButton);
@@ -665,7 +690,7 @@ private:
                 [this] { onAdd(); });
         connect(delButton, &QPushButton::clicked, this,
                 [this] { onDelete(); });
-        connect(saveButton, &QPushButton::clicked, this,
+        connect(saveButton_, &QPushButton::clicked, this,
                 [this] { onSave(); });
         connect(importButton, &QPushButton::clicked, this,
                 [this] { onImport(); });
@@ -683,15 +708,25 @@ private:
         hint_->setText(text);
     }
 
+    void updateSaveButton() {
+        if (saveButton_) {
+            saveButton_->setEnabled(!sameContent(saved_, doc_));
+        }
+    }
+
     void reloadFromDisk() {
         doc_ = Document();
         std::string reason;
         if (!loadDocument(path_, doc_, reason)) {
             setHint(QString::fromStdString(reason), true);
             refreshTable();
+            saved_ = doc_;
+            updateSaveButton();
             return;
         }
+        saved_ = doc_;
         refreshTable();
+        updateSaveButton();
     }
 
     void refreshTable() {
@@ -782,6 +817,7 @@ private:
         }
         doc_ = std::move(candidate);
         refreshTable();
+        updateSaveButton();
         phraseEdit_->clear();
         codeEdit_->clear();
         setHint(editing ? QStringLiteral("已修改，点保存写入文件")
@@ -800,6 +836,7 @@ private:
         doc_.lines.erase(doc_.lines.begin() +
                          static_cast<std::ptrdiff_t>(lineIndex));
         refreshTable();
+        updateSaveButton();
         setHint(QStringLiteral("已删除，点保存写入文件"), false);
     }
 
@@ -814,6 +851,8 @@ private:
             return;
         }
         doc_.exists = true;
+        saved_ = doc_;
+        updateSaveButton();
         setHint(QStringLiteral("已保存 %1 条").arg(static_cast<int>(entries_.size())), false);
     }
 
@@ -868,6 +907,7 @@ private:
         if (added > 0) {
             doc_ = std::move(candidate);
             refreshTable();
+            updateSaveButton();
         }
         setHint(QStringLiteral("导入: 新增 %1 跳过 %2 坏行 %3，点保存写入文件")
                     .arg(static_cast<int>(added))
@@ -898,6 +938,8 @@ private:
 
     std::string path_;
     Document doc_;
+    /// 上次读盘或保存的内容，用来判断保存按钮是否该亮。
+    Document saved_;
     std::vector<Entry> entries_;
     QLineEdit *phraseEdit_ = nullptr;
     QLineEdit *codeEdit_ = nullptr;
@@ -905,6 +947,7 @@ private:
     QTableWidget *table_ = nullptr;
     QLabel *hint_ = nullptr;
     QLabel *pathLabel_ = nullptr;
+    QPushButton *saveButton_ = nullptr;
 };
 
 } // namespace
