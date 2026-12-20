@@ -1,6 +1,6 @@
 // huixin-doctor-probe：诊断工具的离线断言。
 // 夹具只落在 build/ 下：空数据根、3 条正向 + 1 条抑制、坏行、weights.tsv
-// 是目录、weights.tsv 读不了，五套；
+// 是目录、weights.tsv 读不了、敲错表 2 好 1 坏，六套；
 // 全程在同一进程里调 doctor 的 run()，不起子进程，绝不碰用户目录。
 // 只读断言用 SHA-256 对夹具目录逐文件比对，读前读后必须一致。
 // 输出每行 PASS/FAIL\t<名字>\t<细节>，末行 total=<n> pass=<n> fail=<n>。
@@ -240,6 +240,25 @@ bool writeWeights(const std::filesystem::path &root, bool withBadRow,
     }
     if (!weights.good()) {
         reason = "夹具 weights.tsv 写失败";
+        return false;
+    }
+    return true;
+}
+
+bool writeTypos(const std::filesystem::path &root, const std::string &content,
+                std::string &reason) {
+    if (!createDirectories(root / "learning", reason)) {
+        return false;
+    }
+    std::ofstream typos(root / "learning" / "typos.tsv",
+                        std::ios::binary | std::ios::trunc);
+    if (!typos) {
+        reason = "写不了夹具 typos.tsv";
+        return false;
+    }
+    typos << content;
+    if (!typos.good()) {
+        reason = "夹具 typos.tsv 写失败";
         return false;
     }
     return true;
@@ -872,8 +891,10 @@ int main() {
     const std::filesystem::path dirCase = base / "doctor-probe-dir";
     const std::filesystem::path perm = base / "doctor-probe-perm";
     const std::filesystem::path crashDir = base / "doctor-probe-crash";
+    const std::filesystem::path typos = base / "doctor-probe-typos";
     std::error_code ec;
-    for (const auto &path : {empty, full, bad, dirCase, perm, crashDir}) {
+    for (const auto &path :
+         {empty, full, bad, dirCase, perm, crashDir, typos}) {
         std::filesystem::remove_all(path, ec);
     }
     std::string reason;
@@ -883,13 +904,16 @@ int main() {
         // weights.tsv 是目录：这里本该是文件。
         !createDirectories(dirCase / "learning" / "weights.tsv", reason) ||
         !writeWeights(perm, false, reason) ||
-        !createDirectories(crashDir, reason)) {
+        !writeTypos(perm, "xi\txu\n", reason) ||
+        !createDirectories(crashDir, reason) ||
+        !writeTypos(typos, "# 注释\nxi\txu\nnihoa\tnihao\nBADLINE\n", reason)) {
         std::fprintf(stderr, "%s\n", reason.c_str());
         return 3;
     }
-    // weights.tsv 读不了：0666 拿掉全部读位。夹具在当前用户下必须真读不了，
-    // 所以 root 下没有意义，直接判夹具不可用。
+    // weights.tsv 与 typos.tsv 读不了：0666 拿掉全部读位。夹具在当前用户下
+    // 必须真读不了，所以 root 下没有意义，直接判夹具不可用。
     const std::filesystem::path permWeights = perm / "learning" / "weights.tsv";
+    const std::filesystem::path permTypos = perm / "learning" / "typos.tsv";
     std::filesystem::permissions(permWeights, std::filesystem::perms::none,
                                  std::filesystem::perm_options::replace, ec);
     if (ec) {
@@ -897,9 +921,17 @@ int main() {
                      ec.message().c_str());
         return 3;
     }
-    if (::access(permWeights.c_str(), R_OK) == 0) {
-        std::fprintf(stderr, "夹具读位没生效（多半在以 root 跑）：%s\n",
-                     permWeights.c_str());
+    std::filesystem::permissions(permTypos, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace, ec);
+    if (ec) {
+        std::fprintf(stderr, "打不了夹具权限 %s: %s\n", permTypos.c_str(),
+                     ec.message().c_str());
+        return 3;
+    }
+    if (::access(permWeights.c_str(), R_OK) == 0 ||
+        ::access(permTypos.c_str(), R_OK) == 0) {
+        std::fprintf(stderr, "夹具读位没生效（多半在以 root 跑）：%s / %s\n",
+                     permWeights.c_str(), permTypos.c_str());
         return 3;
     }
 
@@ -954,6 +986,19 @@ int main() {
               "advice=" + std::to_string(advice) + " warn=" +
                   std::to_string(counts.warn) + " fail=" +
                   std::to_string(counts.fail));
+        const std::string emptyTyposCount =
+            findRow(tsv.out, "学习/敲错条数");
+        const std::string emptyTyposBad = findRow(tsv.out, "学习/敲错坏行");
+        check("空根敲错条数 ok 0",
+              emptyTyposCount.rfind("ok\t", 0) == 0 &&
+                  emptyTyposCount.find("0") != std::string::npos,
+              "row=" + (emptyTyposCount.empty() ? std::string("-")
+                                                : emptyTyposCount));
+        check("空根敲错坏行 ok 0",
+              emptyTyposBad.rfind("ok\t", 0) == 0 &&
+                  emptyTyposBad.find("0") != std::string::npos,
+              "row=" +
+                  (emptyTyposBad.empty() ? std::string("-") : emptyTyposBad));
     }
 
     // 2. 3 条正向 + 1 条抑制。
@@ -1074,6 +1119,22 @@ int main() {
                   permBadRow.rfind("ok\t", 0) != 0,
               "positive=" + permPositive + " | suppress=" + permSuppress +
                   " | bad=" + permBadRow);
+        const std::string permTyposCount =
+            findRow(permRun.out, "学习/敲错条数");
+        check("权限档敲错条数说读不了",
+              permTyposCount.rfind("warn\t", 0) == 0 &&
+                  permTyposCount.find("读不了") != std::string::npos,
+              "row=" + (permTyposCount.empty() ? std::string("-")
+                                               : permTyposCount));
+        const std::string permTyposAdvice =
+            findRow(permRun.out, "建议/学习/敲错条数");
+        check("权限档敲错条数建议含权限",
+              permTyposAdvice.find("权限") != std::string::npos,
+              "row=" + (permTyposAdvice.empty() ? std::string("-")
+                                                : permTyposAdvice));
+        check("权限档退出码 0 或 3",
+              permRun.exitCode == 0 || permRun.exitCode == 3,
+              "exit=" + std::to_string(permRun.exitCode));
 
         // 坏行档：现状已绿，只作防回归。
         const auto badRun = runDoctor({"--dir", bad.string(), "--tsv"});
@@ -1099,6 +1160,40 @@ int main() {
         check("权限档与坏行档建议不同",
               !permText.empty() && !badText.empty() && permText != badText,
               "perm=" + permText + " bad=" + badText);
+    }
+
+    // 3c. 敲错表：2 条合法 + 1 条坏行；建议给 huixin-typos list，只读。
+    {
+        const auto before = snapshot(typos);
+        const auto result = runDoctor({"--dir", typos.string(), "--tsv"});
+        const auto after = snapshot(typos);
+        const std::string countRow = findRow(result.out, "学习/敲错条数");
+        const std::string badRow = findRow(result.out, "学习/敲错坏行");
+        const std::string adviceRow =
+            findRow(result.out, "建议/学习/敲错坏行");
+        const auto fields = splitTabs(countRow);
+        const std::string countValue =
+            fields.size() >= 3 ? fields[2] : std::string();
+        check("敲错条数 2",
+              countRow.rfind("ok\t", 0) == 0 &&
+                  countValue.find("2") != std::string::npos &&
+                  countValue.find("3") == std::string::npos &&
+                  countValue.find("4") == std::string::npos,
+              "row=" + (countRow.empty() ? std::string("-") : countRow));
+        check("敲错坏行 warn 1",
+              badRow.rfind("warn\t", 0) == 0 &&
+                  badRow.find("1") != std::string::npos,
+              "row=" + (badRow.empty() ? std::string("-") : badRow));
+        check("敲错坏行建议含 huixin-typos list",
+              adviceRow.find("huixin-typos list") != std::string::npos &&
+                  adviceRow.find("可选文件，不用管") == std::string::npos,
+              "row=" + (adviceRow.empty() ? std::string("-") : adviceRow));
+        check("敲错夹具读前读后 SHA-256 不变", before == after,
+              "before={" + describeSnapshot(before) + "} after={" +
+                  describeSnapshot(after) + "}");
+        check("敲错夹具退出码 0 或 3",
+              result.exitCode == 0 || result.exitCode == 3,
+              "exit=" + std::to_string(result.exitCode));
     }
 
     // 4. --dir 指向普通文件：数据根不是目录，fail=1，退出码 4。
@@ -1666,7 +1761,10 @@ int main() {
     // 先把权限档夹具的读位恢复，否则 remove_all 删不掉。
     std::filesystem::permissions(permWeights, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, ec);
-    for (const auto &path : {empty, full, bad, dirCase, perm, crashDir}) {
+    std::filesystem::permissions(permTypos, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    for (const auto &path :
+         {empty, full, bad, dirCase, perm, crashDir, typos}) {
         std::filesystem::remove_all(path, ec);
     }
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,

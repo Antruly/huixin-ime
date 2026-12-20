@@ -543,11 +543,91 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
         std::filesystem::exists(weightsPath, weightsEc) && !weightsEc;
     const bool weightsUnreadable =
         learningDir && weightsPresent && ::access(weightsPath.c_str(), R_OK) != 0;
+    const auto appendTypoRows = [&]() {
+        const std::filesystem::path typosPath = learning / "typos.tsv";
+        bool present = false;
+        bool unreadable = false;
+        if (learningDir) {
+            std::error_code typosEc;
+            present = std::filesystem::exists(typosPath, typosEc);
+            if (typosEc) {
+                unreadable = true;
+            }
+        }
+        if (!present && !unreadable) {
+            rows.push_back({label, Status::Ok, "敲错条数", "0"});
+            rows.push_back({label, Status::Ok, "敲错坏行", "0"});
+            return;
+        }
+        std::size_t entries = 0;
+        std::size_t badLines = 0;
+        if (!unreadable) {
+            if (::access(typosPath.c_str(), R_OK) != 0) {
+                unreadable = true;
+            } else {
+                std::ifstream input(typosPath, std::ios::binary);
+                if (!input) {
+                    unreadable = true;
+                } else {
+                    const auto isLetters = [](std::string_view text) {
+                        if (text.empty()) {
+                            return false;
+                        }
+                        for (const char c : text) {
+                            if (c < 'a' || c > 'z') {
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+                    std::string line;
+                    while (std::getline(input, line)) {
+                        while (!line.empty() &&
+                               (line.back() == '\r' || line.back() == ' ')) {
+                            line.pop_back();
+                        }
+                        if (line.empty() || line.front() == '#') {
+                            continue;
+                        }
+                        const auto tab = line.find('\t');
+                        if (tab == std::string::npos) {
+                            ++badLines;
+                            continue;
+                        }
+                        const std::string_view from(line.data(), tab);
+                        const std::string_view to(line.data() + tab + 1,
+                                                  line.size() - tab - 1);
+                        if (isLetters(from) && isLetters(to)) {
+                            ++entries;
+                        } else {
+                            ++badLines;
+                        }
+                    }
+                    if (input.bad()) {
+                        unreadable = true;
+                    }
+                }
+            }
+        }
+        if (unreadable) {
+            rows.push_back(
+                {label, Status::Warn, "敲错条数", "0（敲错表读不了）"});
+            rows.push_back(
+                {label, Status::Warn, "敲错坏行", "未统计（敲错表读不了）"});
+            return;
+        }
+        rows.push_back(
+            {label, Status::Ok, "敲错条数", std::to_string(entries)});
+        rows.push_back({label, badLines == 0 ? Status::Ok : Status::Warn,
+                        "敲错坏行", std::to_string(badLines)});
+    };
+
     if (weightsUnreadable) {
         rows.push_back({label, Status::Warn, "正向条数", "0（学习表读不了）"});
         rows.push_back({label, Status::Warn, "抑制条数", "0（学习表读不了）"});
         rows.push_back(
             {label, Status::Warn, "坏行", "未统计（学习表读不了）"});
+        appendTypoRows();
         return;
     }
 
@@ -590,6 +670,7 @@ inline void checkLearning(const std::string &root, std::vector<Row> &rows) {
                         learningDir ? "0（学习表读不了）" : "0（没有 learning 目录）"});
         rows.push_back({label, Status::Ok, "坏行", "0"});
     }
+    appendTypoRows();
 }
 
 inline void checkDictionaries(std::vector<Row> &rows) {
@@ -785,6 +866,19 @@ inline std::string adviceFor(const Row &row, const std::string &root) {
                    "weights.tsv.bak。先别删这两份文件：把 " + learning +
                    "weights.tsv 复制出来看一眼，确认坏在哪，再把 " + learning +
                    "weights.tsv.bak 覆盖回去；留着不管的话下次写盘会重新落一份主文件";
+        }
+        if (row.item == "敲错条数" || row.item == "敲错坏行") {
+            const std::string path = learning + "typos.tsv";
+            if (row.value.find("读不了") != std::string::npos ||
+                ::access(path.c_str(), R_OK) != 0) {
+                return "这是权限问题，敲错表本身没坏：先 ls -l " + path +
+                       " 看属主和读位，读位缺就 chmod u+r " + path +
+                       "；属主不是你自己的话用 sudo chown $(id -u):$(id -g) " +
+                       path + "。修好权限后重跑本工具";
+            }
+            return "敲错表有坏行被跳过：先备份 cp " + path + " " + path +
+                   ".bak，再用 huixin-typos list 看坏行数、用 huixin-typos add "
+                   "<from> <to> 重加正确条目；不改也能继续用";
         }
         if (row.item == "ngram.tsv" || row.item == "typos.tsv") {
             return "可选文件，不用管：随包的那份在 /usr/share/huixin；"
