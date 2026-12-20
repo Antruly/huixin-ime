@@ -1,5 +1,5 @@
 // huixin-typos：用户敲错表的命令行入口。
-// list / add / remove，默认位置 <数据根>/learning/typos.tsv。
+// list / add / remove / prune，默认位置 <数据根>/learning/typos.tsv。
 // 退出码：0 成功，1 IO 失败，2 用法错误，4 找不到条目。
 
 #include "core/platform.h"
@@ -19,6 +19,8 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,6 +37,7 @@ void usage(std::ostream &out) {
            "  list [--json]              列全部条目，末尾 total=<n> bad=<m>\n"
            "  add <from> <to> [--json]   新增或原地改一条；同值已存在则不动\n"
            "  remove <from> [--json]     删掉该 from 的全部条目\n"
+           "  prune [--json]             清掉坏行与重复 from，保留最后一条；无改动不写盘\n"
            "  --data-dir <目录>          等价于 <目录>/learning/typos.tsv\n"
            "  --json                     单行 JSON 输出（各子命令）\n"
            "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
@@ -365,6 +368,70 @@ int typosRemove(const std::string &path, const std::string &from,
         out << ",\"removed\":true}\n";
     } else {
         out << "removed=1 from=" << from << '\n';
+    }
+    return kExitOk;
+}
+
+int typosPrune(const std::string &path, std::ostream &out, std::ostream &err,
+               bool json) {
+    Document doc;
+    std::string reason;
+    if (!readDocument(path, doc, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
+    // 先记下每个 from 最后一次出现的行号。
+    std::unordered_map<std::string, std::size_t> lastIndex;
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        std::string from;
+        std::string to;
+        if (parseTypoLine(doc.lines[i], from, to) == LineKind::Entry) {
+            lastIndex[from] = i;
+        }
+    }
+    std::vector<std::string> kept;
+    kept.reserve(doc.lines.size());
+    std::size_t badRemoved = 0;
+    std::size_t dupRemoved = 0;
+    std::size_t total = 0;
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        std::string from;
+        std::string to;
+        switch (parseTypoLine(doc.lines[i], from, to)) {
+            case LineKind::Skip:
+                kept.push_back(doc.lines[i]);
+                break;
+            case LineKind::Bad:
+                ++badRemoved;
+                break;
+            case LineKind::Entry:
+                if (lastIndex[from] == i) {
+                    kept.push_back(doc.lines[i]);
+                    ++total;
+                } else {
+                    ++dupRemoved;
+                }
+                break;
+        }
+    }
+    const bool changed = badRemoved != 0 || dupRemoved != 0;
+    if (changed) {
+        doc.lines = std::move(kept);
+        if (!writeDocumentAtomic(path, doc, reason)) {
+            err << reason << '\n';
+            return kExitFail;
+        }
+    }
+    if (json) {
+        out << "{\"path\":";
+        writeJsonString(path, out);
+        out << ",\"changed\":" << (changed ? "true" : "false")
+            << ",\"bad_removed\":" << badRemoved
+            << ",\"dup_removed\":" << dupRemoved << ",\"total\":" << total
+            << "}\n";
+    } else {
+        out << "changed=" << (changed ? 1 : 0) << " bad_removed=" << badRemoved
+            << " dup_removed=" << dupRemoved << " total=" << total << '\n';
     }
     return kExitOk;
 }
@@ -719,6 +786,104 @@ int selftest() {
                       out.str() + err.str());
     }
 
+    // 14. 缺文件 prune 文本且不建目录
+    {
+        const std::string dir = work + "/missing-prune-dir";
+        const std::string path = dir + "/learning/typos.tsv";
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = typosPrune(path, out, err, false);
+        std::error_code exEc;
+        const bool dirExists = std::filesystem::exists(dir, exEc);
+        harness.check("缺文件 prune 文本且不建目录",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() ==
+                              "changed=0 bad_removed=0 dup_removed=0 total=0\n" &&
+                          !dirExists,
+                      out.str() + err.str() +
+                          (dirExists ? "dir-created" : ""));
+    }
+
+    // 15. prune 坏行与重复夹具
+    {
+        const std::string dir = work + "/prune";
+        const std::string file = dir + "/typos.tsv";
+        writeAll(file,
+                 "# 注释\n"
+                 "nihoa\tnihao\n"
+                 "坏行没有制表符\n"
+                 "alpha\tbeta\n"
+                 "\n"
+                 "nihoa\tnihaoa\n"
+                 "bad\tBad!\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = typosPrune(file, out, err, false);
+        const std::string wantBody =
+            "# 注释\nalpha\tbeta\n\nnihoa\tnihaoa\n";
+        harness.check("prune 坏行与重复夹具",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() ==
+                              "changed=1 bad_removed=2 dup_removed=1 total=2\n" &&
+                          readAll(file) == wantBody &&
+                          !hasTempLeftover(dir),
+                      out.str() + err.str() + readAll(file));
+    }
+
+    // 16. prune 无改动时不写盘
+    {
+        const std::string file = work + "/prune-nochange/typos.tsv";
+        writeAll(file, "# 注释\n\nalpha\tbeta\n");
+        const std::string before = readAll(file);
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = typosPrune(file, out, err, false);
+        harness.check("prune 无改动不写盘",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() ==
+                              "changed=0 bad_removed=0 dup_removed=0 total=1\n" &&
+                          readAll(file) == before,
+                      out.str() + err.str());
+    }
+
+    // 17. prune --json 形状
+    {
+        const std::string file = work + "/prune-json/typos.tsv";
+        writeAll(file,
+                 "坏行没有制表符\n"
+                 "nihoa\tnihao\n"
+                 "nihoa\tnihaoa\n");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = typosPrune(file, out, err, true);
+        const std::string want =
+            "{\"path\":\"" + file +
+            "\",\"changed\":true,\"bad_removed\":1,\"dup_removed\":1,"
+            "\"total\":1}\n";
+        harness.check("prune --json 形状",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() == want &&
+                          readAll(file) == "nihoa\tnihaoa\n" &&
+                          !hasTempLeftover(work + "/prune-json"),
+                      out.str() + err.str());
+    }
+
+    // 18. prune 保留原文件末尾无换行
+    {
+        const std::string file = work + "/prune-no-newline/typos.tsv";
+        writeAll(file, "alpha\tbeta\n坏行没有制表符");
+        std::ostringstream out;
+        std::ostringstream err;
+        const int code = typosPrune(file, out, err, false);
+        harness.check("prune 末尾无换行不补 \\n",
+                      code == kExitOk && err.str().empty() &&
+                          out.str() ==
+                              "changed=1 bad_removed=1 dup_removed=0 total=1\n" &&
+                          readAll(file) == "alpha\tbeta" &&
+                          !hasTempLeftover(work + "/prune-no-newline"),
+                      out.str() + err.str() + readAll(file));
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -807,6 +972,13 @@ int main(int argc, char **argv) {
             return kExitUsage;
         }
         return typosRemove(path, args[0], std::cout, std::cerr, json);
+    }
+    if (command == "prune") {
+        if (!args.empty()) {
+            usage(std::cerr);
+            return kExitUsage;
+        }
+        return typosPrune(path, std::cout, std::cerr, json);
     }
     usage(std::cerr);
     return kExitUsage;
