@@ -118,9 +118,8 @@ FCITX_CONFIGURATION(
         this, "Money", "金额大写",
         false, {}, {},
         fcitx::ToolTipAnnotation(
-            "金额大写，取值 true/false；默认关。关闭时打数字一律字面输出，"
-            "不出现金额候选；打开后数字串挂一条金额候选，空格上屏大写金额、"
-            "回车输出原数字。")};
+            "兼容旧配置的金额大写开关，默认关；数字始终字面输出，不再拦截"
+            "数字键。只能通过 j/ 触发金额候选，该通道始终启用。")};
     ToolTipBool SmartSet{
         this, "SmartSet", "智能备用集",
         kCoreDefaults.SmartSet.value(), {}, {},

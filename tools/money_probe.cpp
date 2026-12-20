@@ -25,6 +25,42 @@ void report(const std::string &keys, const std::string &want) {
                 ok ? 1 : 0);
 }
 
+void reportTail(const std::string &before, const std::string &want) {
+    const auto tail = huixin::moneyTailBefore(before);
+    const std::string got = tail ? std::string(*tail) : std::string();
+    const bool ok = got == want;
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("money-tail: before=%s got=%s ok=%d\n", before.c_str(),
+                got.c_str(), ok ? 1 : 0);
+}
+
+void reportDecimal(const std::string &digits, const std::string &want) {
+    const auto value = huixin::moneyDecimal(digits);
+    const std::string got = value ? *value : std::string();
+    const bool ok = got == want;
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("money-decimal: digits=%s got=%s ok=%d\n", digits.c_str(),
+                got.c_str(), ok ? 1 : 0);
+}
+
+void reportRmb(const std::string &digits, const std::string &want) {
+    const auto value = huixin::moneyRmbUpper(digits);
+    const std::string got = value ? *value : std::string();
+    const bool ok = got == want;
+    ++gTotal;
+    if (!ok) {
+        ++gFailures;
+    }
+    std::printf("money-rmb: digits=%s got=%s ok=%d\n", digits.c_str(),
+                got.c_str(), ok ? 1 : 0);
+}
+
 } // namespace
 
 int main() {
@@ -60,6 +96,49 @@ int main() {
     };
     for (const auto &c : cases) {
         report(c.keys, c.want);
+    }
+
+    // B298：j/ 触发读光标前数字的尾部截取。
+    const std::vector<Case> tailCases = {
+        {"12.7", "12.7"},
+        {"abc12.7", "12.7"},
+        {"¥12.7", "12.7"},
+        {"￥1234.56", "1234.56"},
+        {"12.7元", ""},
+        {"12.", ""},
+        {"12.7.8", ""},
+        {".5", ""},
+        {"abc", ""},
+    };
+    for (const auto &c : tailCases) {
+        reportTail(c.keys, c.want);
+    }
+    reportTail(std::string(33, '9'), "");
+    {
+        const std::string maxTail(32, '8');
+        reportTail(maxTail, maxTail);
+    }
+
+    // B298：候选 2 两位小数、候选 3 人民币前缀大写。
+    const std::vector<Case> decimalCases = {
+        {"12.7", "¥12.70"},
+        {"1234", "¥1234.00"},
+        {"1234.56", "¥1234.56"},
+        {"00.5", "¥0.50"},
+        {"1.239", "¥1.23"},
+        {"abc", ""},
+    };
+    for (const auto &c : decimalCases) {
+        reportDecimal(c.keys, c.want);
+    }
+    const std::vector<Case> rmbCases = {
+        {"12.7", "人民币壹拾贰元柒角整"},
+        {"1234", "人民币壹仟贰佰叁拾肆元整"},
+        {"1234.56", "人民币壹仟贰佰叁拾肆元伍角陆分"},
+        {"abc", ""},
+    };
+    for (const auto &c : rmbCases) {
+        reportRmb(c.keys, c.want);
     }
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
                 gFailures);
