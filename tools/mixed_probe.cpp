@@ -63,6 +63,7 @@ int main() {
         {"mixed", "hello", "hello"},
         {"mixed", "nihaovim", "你好vim"},
         {"mixed", "vimnihao", "vim你好"},
+        {"mixed", "hellozhongguo", "hello中国"},
         {"pure", "nihao", "你好"},
         {"pure", "zhongguo", "中国"},
         {"pure", "ji'an", "吉安"},

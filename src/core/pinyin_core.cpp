@@ -1622,18 +1622,38 @@ bool PinyinSession::empty() const {
     return !context_ || context_->empty();
 }
 
-std::string PinyinSession::decodeFragment(std::string_view piece) const {
-    // 片段短，解到独立上下文，不污染 scratch_ 与解码缓存。
-    if (!ime_ || piece.empty()) {
-        return {};
+namespace {
+
+struct FragmentDecode {
+    std::string text;
+    double score = 0.0;
+};
+
+/// 片段解码首条与句子分；片段短，解到独立上下文，不污染 scratch_ 与缓存。
+FragmentDecode decodeFragmentTop(libime::PinyinIME *ime,
+                                 std::string_view piece) {
+    FragmentDecode out;
+    if (ime == nullptr || piece.empty()) {
+        return out;
     }
-    libime::PinyinContext probe(ime_.get());
+    libime::PinyinContext probe(ime);
     probe.setMaxSentenceLength(35);
     if (!probe.type(std::string(piece))) {
-        return {};
+        return out;
     }
     const auto &results = probe.candidates();
-    return results.empty() ? std::string() : results.front().toString();
+    if (results.empty()) {
+        return out;
+    }
+    out.text = results.front().toString();
+    out.score = static_cast<double>(results.front().score());
+    return out;
+}
+
+} // namespace
+
+std::string PinyinSession::decodeFragment(std::string_view piece) const {
+    return decodeFragmentTop(ime_.get(), piece).text;
 }
 
 bool PinyinSession::mixedSplit(std::string_view keys, MixedSplit &out) const {
@@ -1676,22 +1696,43 @@ bool PinyinSession::mixedSplit(std::string_view keys, MixedSplit &out) const {
             return true;
         }
     }
-    // 2. 英文前缀 + 最长合法拼音后缀：`vimnihao` → vim + 你好。
+    // 2. 英文前缀 + 合法拼音后缀：`vimnihao` → vim + 你好。
     //    后缀至少 3 个字母，英文前缀同样要过片段判定。
-    for (std::size_t start = kMinSplitEnglish;
-         start + kMinPinyinFragment <= lower.size(); ++start) {
-        const std::string_view head = std::string_view(lower).substr(0, start);
-        const std::string_view rest = std::string_view(lower).substr(start);
-        if (!isEnglishFragment(head) || !splitsAsPinyin(rest)) {
-            continue;
+    //    多个切分都成立时，不能只取最短英文前缀：`hellozhongguo`
+    //    的 `hel` + `lozhongguo` 也能拼成拼音。逐个解后缀，按「单位键
+    //    解码分」（首条句子分 / 后缀字母数）取最高；同分保留更短前缀。
+    if (lower.size() >= kMinSplitEnglish + kMinPinyinFragment) {
+        bool found = false;
+        double bestQuality = 0.0;
+        std::size_t bestStart = 0;
+        std::string bestText;
+        for (std::size_t start = kMinSplitEnglish;
+             start + kMinPinyinFragment <= lower.size(); ++start) {
+            const std::string_view head =
+                std::string_view(lower).substr(0, start);
+            const std::string_view rest = std::string_view(lower).substr(start);
+            if (!isEnglishFragment(head) || !splitsAsPinyin(rest)) {
+                continue;
+            }
+            const FragmentDecode decoded =
+                decodeFragmentTop(ime_.get(), rest);
+            if (decoded.text.empty()) {
+                continue;
+            }
+            const double quality =
+                decoded.score / static_cast<double>(rest.size());
+            if (!found || quality > bestQuality) {
+                found = true;
+                bestQuality = quality;
+                bestStart = start;
+                bestText = decoded.text;
+            }
         }
-        const std::string text = decodeFragment(rest);
-        if (text.empty()) {
-            continue;
+        if (found) {
+            out.text = std::string(raw.substr(0, bestStart));
+            out.text.append(bestText);
+            return true;
         }
-        out.text = std::string(raw.substr(0, start));
-        out.text.append(text);
-        return true;
     }
     // 3. 整串英文：整段切不出合法拼音、也不是「拼音只差一点 / 形似简拼」。
     //    后者（`vde`、`din`、`hev`、`sjtu`、`wmde`、`zgdm`）留给纠错与缩写。
