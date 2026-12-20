@@ -48,6 +48,28 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err) {
     }
 
     const std::string root = lr::resolveDataRoot(options);
+    if (options.typos) {
+        const auto table = lr::readTypos(root);
+        if (table.state == lr::TypoTable::State::Unreadable) {
+            err << "huixin-learn-report: 读不了敲错表 " << table.path;
+            if (!table.reason.empty()) {
+                err << ": " << table.reason;
+            }
+            err << '\n';
+            return kExitUnreadable;
+        }
+        if (options.json) {
+            lr::writeTyposJson(out, table, options);
+        } else if (options.tsv) {
+            lr::writeTyposTsv(out, table, options);
+        } else if (options.quiet) {
+            out << "total=" << table.entries.size() << " bad=" << table.bad
+                << '\n';
+        } else {
+            lr::writeTyposTable(out, table, options);
+        }
+        return kExitOk;
+    }
     const auto status = lr::inspect(root);
     if (status.kind == lr::DataStatus::Kind::Unreadable) {
         err << "huixin-learn-report: " << status.reason << '\n';
@@ -878,6 +900,96 @@ int selftest() {
             std::filesystem::remove_all(conf, txEc);
             std::filesystem::remove_all(data, txEc);
         }
+    }
+
+    // 22. --typos 只读敲错表：夹具只有 typos.tsv，没有 weights.tsv
+    const std::string typoRoot = home + "/typos-root";
+    const std::string typoPath = typoRoot + "/learning/typos.tsv";
+    writeAll(typoPath, "# c\n\nabc\tdef\nbadline\nxyz\tuvw\nabc\tghi\n");
+
+    // 22a. --quiet 计数与坏行
+    {
+        std::string out;
+        std::string err;
+        const int code =
+            cli({"--typos", "--dir", typoRoot, "--quiet"}, out, err);
+        harness.check("--typos --quiet 计数与坏行",
+                      code == kExitOk && err.empty() &&
+                          out == "total=3 bad=1\n",
+                      out + err);
+    }
+
+    // 22b. JSON 不依赖 weights.tsv，保留顺序与重复
+    {
+        std::string out;
+        std::string err;
+        const int code = cli({"--typos", "--dir", typoRoot, "--json"}, out,
+                             err);
+        const std::string want =
+            "{\"path\":\"" + typoPath +
+            "\",\"entries\":[{\"from\":\"abc\",\"to\":\"def\"},"
+            "{\"from\":\"xyz\",\"to\":\"uvw\"},"
+            "{\"from\":\"abc\",\"to\":\"ghi\"}],"
+            "\"total\":3,\"bad\":1}\n";
+        harness.check("--typos --json 不依赖 weights 且保序",
+                      code == kExitOk && err.empty() && out == want,
+                      out + err);
+    }
+
+    // 22c. TSV 与 --limit 截断
+    {
+        std::string out;
+        std::string err;
+        const int code = cli(
+            {"--typos", "--dir", typoRoot, "--tsv", "--limit", "2"}, out, err);
+        harness.check("--typos --tsv --limit 截断",
+                      code == kExitOk && err.empty() &&
+                          out == "abc\tdef\nxyz\tuvw\n",
+                      out + err);
+    }
+
+    // 22d. 空根当 0 条，且不建 learning 目录
+    {
+        const std::string emptyRoot = home + "/typos-empty";
+        std::error_code dirEc;
+        std::filesystem::create_directories(emptyRoot, dirEc);
+        std::string out;
+        std::string err;
+        const int code =
+            cli({"--typos", "--dir", emptyRoot, "--quiet"}, out, err);
+        const bool clean =
+            !std::filesystem::exists(emptyRoot + "/learning");
+        harness.check("--typos 空根不建目录",
+                      code == kExitOk && err.empty() &&
+                          out == "total=0 bad=0\n" && clean,
+                      out + err + (clean ? "" : " learning-created"));
+    }
+
+    // 22e. --typos 与 --pattern 互斥退 2
+    {
+        std::string out;
+        std::string err;
+        const int code = cli(
+            {"--typos", "--dir", typoRoot, "--pattern", "nihao"}, out, err);
+        const auto lines = splitLines(err);
+        harness.check("--typos 与 --pattern 互斥退 2",
+                      code == kExitUsage && out.empty() && !lines.empty() &&
+                          lines.front() ==
+                              "huixin-learn-report: --typos 不能与 --pattern 同用",
+                      out + err);
+    }
+
+    // 22f. --typos 与 --html 互斥且不写文件
+    {
+        const std::string htmlPath = home + "/typos-mutex.html";
+        std::string out;
+        std::string err;
+        const int code = cli(
+            {"--typos", "--dir", typoRoot, "--html", htmlPath}, out, err);
+        const bool absent = !std::filesystem::exists(htmlPath);
+        harness.check("--typos 与 --html 互斥不写文件",
+                      code == kExitUsage && out.empty() && absent,
+                      out + err + (absent ? "" : " html-created"));
     }
 
     std::filesystem::remove_all(home, ec);

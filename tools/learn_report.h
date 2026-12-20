@@ -12,11 +12,13 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace huixin::learn_report {
@@ -34,6 +36,8 @@ struct Options {
     std::string since;
     /// 列抑制表而不是正向表。
     bool suppressed = false;
+    /// 改列用户敲错表，只读 <root>/learning/typos.tsv。
+    bool typos = false;
     /// 作用域：global（默认，行为与旧版一致）、app、all。
     std::string scope = "global";
     /// 只留该应用的条目；空表示不过滤。
@@ -245,7 +249,7 @@ inline std::string escapeJson(std::string_view text) {
 
 inline std::string helpText() {
     return "用法: huixin-learn-report [选项] [键串]\n"
-           "  只读列出学习权重，不改盘、不建目录。\n"
+           "  只读列出学习权重或敲错表，不改盘、不建目录。\n"
            "  --dir <路径>      数据根；缺省用运行时的数据目录\n"
            "  --data-dir <路径>  与 --dir 同义，--dir 优先\n"
            "  --limit <N>       最多列几条，默认 20，0 表示不限\n"
@@ -253,6 +257,7 @@ inline std::string helpText() {
            "  --source <名字>   只看该来源\n"
            "  --since <YYYY-MM-DD>  只看 last 不早于该日的条目\n"
            "  --suppressed      改列抑制条目\n"
+           "  --typos           改列用户敲错表（与筛选/HTML 选项不能同用）\n"
            "  --quiet           文本只输出汇总行 total=<n>\n"
            "  --tsv             制表符输出，列序\n"
            "                    pattern target w nEff sessions source first last\n"
@@ -272,6 +277,7 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
     error.clear();
     bool sawPattern = false;
     bool sawDir = false;
+    bool sawScope = false;
     std::string positional;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
@@ -381,7 +387,10 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
         } else if (arg == "--suppressed") {
             options.suppressed = true;
+        } else if (arg == "--typos") {
+            options.typos = true;
         } else if (arg == "--scope") {
+            sawScope = true;
             const std::string value = valueOf("--scope");
             if (!error.empty()) {
                 return ParseStatus::Error;
@@ -392,6 +401,7 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             }
             options.scope = value;
         } else if (arg.rfind("--scope=", 0) == 0) {
+            sawScope = true;
             const std::string value = arg.substr(8);
             if (value != "global" && value != "app" && value != "all") {
                 error = "--scope 只能是 global|app|all: " + value;
@@ -444,6 +454,28 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
         }
     }
     options.pattern = positional;
+    if (options.typos) {
+        std::string conflict;
+        if (options.suppressed) {
+            conflict = "--suppressed";
+        } else if (sawPattern) {
+            conflict = "--pattern";
+        } else if (!options.source.empty()) {
+            conflict = "--source";
+        } else if (!options.since.empty()) {
+            conflict = "--since";
+        } else if (sawScope) {
+            conflict = "--scope";
+        } else if (!options.app.empty()) {
+            conflict = "--app";
+        } else if (!options.html.empty()) {
+            conflict = "--html";
+        }
+        if (!conflict.empty()) {
+            error = "--typos 不能与 " + conflict + " 同用";
+            return ParseStatus::Error;
+        }
+    }
     if (options.tsv && !options.html.empty()) {
         error = "--tsv 与 --html 不能同时使用";
         return ParseStatus::Error;
@@ -571,6 +603,203 @@ inline std::vector<LearnedRecord> select(const std::vector<LearnedRecord> &recor
         out.push_back(record);
     }
     return out;
+}
+
+/// 用户敲错表的一条：from 是敲错的键串，to 是应改成的目标。
+struct TypoEntry {
+    std::string from;
+    std::string to;
+};
+
+/// 敲错表只读视图。
+struct TypoTable {
+    enum class State { Ready, Missing, Unreadable };
+    State state = State::Missing;
+    /// <root>/learning/typos.tsv 路径。
+    std::string path;
+    /// 全部合格条目，保留盘上顺序与重复 from。
+    std::vector<TypoEntry> entries;
+    /// 坏行数。
+    std::size_t bad = 0;
+    /// Unreadable 时的原因。
+    std::string reason;
+};
+
+namespace detail {
+
+/// 只认 a–z，与引擎 parseTypoLine() 同口径。
+inline bool isTypoLetters(std::string_view text) {
+    if (text.empty()) {
+        return false;
+    }
+    for (const char ch : text) {
+        if (ch < 'a' || ch > 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+enum class TypoLineKind { Skip, Bad, Entry };
+
+/// 与引擎 parseTypoLine() 同口径：去行尾 \r 与空格，跳过空行与 # 注释，
+/// 按第一个 \t 拆两列，两列都只收非空 a–z。
+inline TypoLineKind parseTypoLine(std::string_view line, std::string &from,
+                                  std::string &to) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.remove_suffix(1);
+    }
+    if (line.empty() || line.front() == '#') {
+        return TypoLineKind::Skip;
+    }
+    const auto tab = line.find('\t');
+    if (tab == std::string_view::npos) {
+        return TypoLineKind::Bad;
+    }
+    from = std::string(line.substr(0, tab));
+    to = std::string(line.substr(tab + 1));
+    return isTypoLetters(from) && isTypoLetters(to) ? TypoLineKind::Entry
+                                                    : TypoLineKind::Bad;
+}
+
+} // namespace detail
+
+/// 读 <dataRoot>/learning/typos.tsv；不存在当空表，不建目录、不写盘。
+inline TypoTable readTypos(const std::string &dataRoot) {
+    TypoTable table;
+    if (dataRoot.empty()) {
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "找不到数据目录，给 --dir";
+        return table;
+    }
+    const std::filesystem::path root(dataRoot);
+    const std::filesystem::path typosPath = root / "learning" / "typos.tsv";
+    table.path = typosPath.string();
+    std::error_code ec;
+    const auto rootStatus = std::filesystem::status(root, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            table.state = TypoTable::State::Missing;
+            return table;
+        }
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "读不了数据根 " + dataRoot + ": " + ec.message();
+        return table;
+    }
+    if (!std::filesystem::is_directory(rootStatus)) {
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "数据根不是目录: " + dataRoot;
+        return table;
+    }
+    ec.clear();
+    const auto fileStatus = std::filesystem::status(typosPath, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory) {
+            table.state = TypoTable::State::Missing;
+            return table;
+        }
+        table.state = TypoTable::State::Unreadable;
+        table.reason = ec.message();
+        return table;
+    }
+    if (!std::filesystem::exists(fileStatus)) {
+        table.state = TypoTable::State::Missing;
+        return table;
+    }
+    if (!std::filesystem::is_regular_file(fileStatus)) {
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "不是普通文件";
+        return table;
+    }
+    std::ifstream in(typosPath, std::ios::binary);
+    if (!in) {
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "打不开文件";
+        return table;
+    }
+    std::string content((std::istreambuf_iterator<char>(in)),
+                        std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        table.state = TypoTable::State::Unreadable;
+        table.reason = "读取失败";
+        return table;
+    }
+    table.state = TypoTable::State::Ready;
+    std::size_t start = 0;
+    while (start < content.size()) {
+        const std::size_t newline = content.find('\n', start);
+        std::string_view line;
+        if (newline == std::string::npos) {
+            line = std::string_view(content).substr(start);
+            start = content.size();
+        } else {
+            line = std::string_view(content).substr(start, newline - start);
+            start = newline + 1;
+        }
+        std::string from;
+        std::string to;
+        const auto kind = detail::parseTypoLine(line, from, to);
+        if (kind == detail::TypoLineKind::Entry) {
+            table.entries.push_back({std::move(from), std::move(to)});
+        } else if (kind == detail::TypoLineKind::Bad) {
+            ++table.bad;
+        }
+    }
+    return table;
+}
+
+/// --limit 只截断列出的条目，不影响总数。
+inline std::size_t shownTypoCount(const TypoTable &table,
+                                  const Options &options) {
+    if (options.limit == 0 || options.limit >= table.entries.size()) {
+        return table.entries.size();
+    }
+    return options.limit;
+}
+
+/// 敲错表默认文本：首行路径，表头 from / to，末行 total=<n> bad=<m>。
+inline void writeTyposTable(std::ostream &out, const TypoTable &table,
+                            const Options &options) {
+    out << "敲错表: " << table.path << '\n';
+    if (table.entries.empty()) {
+        out << "无条目\n";
+    } else {
+        detail::putLeft(out, "from", kKeysWidth);
+        out << "to\n";
+        const std::size_t shown = shownTypoCount(table, options);
+        for (std::size_t i = 0; i < shown; ++i) {
+            detail::putLeft(out, table.entries[i].from, kKeysWidth);
+            out << table.entries[i].to << '\n';
+        }
+    }
+    out << "total=" << table.entries.size() << " bad=" << table.bad << '\n';
+}
+
+/// 敲错表 TSV：每行 from\tto，无表头、无末行。
+inline void writeTyposTsv(std::ostream &out, const TypoTable &table,
+                          const Options &options) {
+    const std::size_t shown = shownTypoCount(table, options);
+    for (std::size_t i = 0; i < shown; ++i) {
+        out << table.entries[i].from << '\t' << table.entries[i].to << '\n';
+    }
+}
+
+/// 敲错表 JSON：path / entries / total / bad，entries 按 limit 截断。
+inline void writeTyposJson(std::ostream &out, const TypoTable &table,
+                           const Options &options) {
+    const std::size_t shown = shownTypoCount(table, options);
+    out << "{\"path\":\"" << detail::escapeJson(table.path)
+        << "\",\"entries\":[";
+    for (std::size_t i = 0; i < shown; ++i) {
+        if (i > 0) {
+            out << ',';
+        }
+        out << "{\"from\":\"" << detail::escapeJson(table.entries[i].from)
+            << "\",\"to\":\"" << detail::escapeJson(table.entries[i].to)
+            << "\"}";
+    }
+    out << "],\"total\":" << table.entries.size() << ",\"bad\":" << table.bad
+        << "}\n";
 }
 
 /// 定宽表：w / nEff / sessions 右对齐，其余左对齐。
