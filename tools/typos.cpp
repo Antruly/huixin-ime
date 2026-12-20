@@ -1,5 +1,6 @@
 // huixin-typos：用户敲错表的命令行入口。
-// list / add / remove / prune，默认位置 <数据根>/learning/typos.tsv。
+// list / add / remove / prune，默认位置 <数据根>/learning/typos.tsv，
+// 可用 --path 覆盖。
 // 退出码：0 成功，1 IO 失败，2 用法错误，4 找不到条目。
 
 #include "core/platform.h"
@@ -38,7 +39,8 @@ void usage(std::ostream &out) {
            "  add <from> <to> [--json]   新增或原地改一条；同值已存在则不动\n"
            "  remove <from> [--json]     删掉该 from 的全部条目\n"
            "  prune [--json]             清掉坏行与重复 from，保留最后一条；无改动不写盘\n"
-           "  --data-dir <目录>          等价于 <目录>/learning/typos.tsv\n"
+           "  --path <文件>              覆盖默认位置 <数据根>/learning/typos.tsv\n"
+           "  --data-dir <目录>          等价于 <目录>/learning/typos.tsv（--path 优先）\n"
            "  --json                     单行 JSON 输出（各子命令）\n"
            "退出码: 0 成功，1 IO 失败，2 用法错误，4 找不到条目\n";
 }
@@ -436,9 +438,52 @@ int typosPrune(const std::string &path, std::ostream &out, std::ostream &err,
     return kExitOk;
 }
 
-/// 校验 --data-dir 并确定最终表路径；--data-dir 优先于环境变量。
-int resolvePath(std::string &path, const std::string &dataDir,
-                std::ostream &err) {
+/// 从子命令后的参数里摘出 --path / --data-dir / --json，其余进 args。
+int parseOptions(const std::vector<std::string> &tokens, std::string &path,
+                 std::string &dataDir, bool &json,
+                 std::vector<std::string> &args, std::ostream &err) {
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::string &arg = tokens[i];
+        if (arg == "--json") {
+            json = true;
+        } else if (arg == "--path") {
+            if (i + 1 >= tokens.size() || tokens[i + 1].empty()) {
+                usage(err);
+                return kExitUsage;
+            }
+            path = tokens[++i];
+        } else if (arg.rfind("--path=", 0) == 0) {
+            path = arg.substr(7);
+            if (path.empty()) {
+                usage(err);
+                return kExitUsage;
+            }
+        } else if (arg == "--data-dir") {
+            if (i + 1 >= tokens.size() || tokens[i + 1].empty()) {
+                usage(err);
+                return kExitUsage;
+            }
+            dataDir = tokens[++i];
+        } else if (arg.rfind("--data-dir=", 0) == 0) {
+            dataDir = arg.substr(11);
+            if (dataDir.empty()) {
+                usage(err);
+                return kExitUsage;
+            }
+        } else {
+            args.push_back(arg);
+        }
+    }
+    return kExitOk;
+}
+
+/// 校验路径参数并确定最终表路径；--path 优先于 --data-dir。
+int resolvePath(std::string &path, const std::string &explicitPath,
+                const std::string &dataDir, std::ostream &err) {
+    if (!explicitPath.empty()) {
+        path = explicitPath;
+        return kExitOk;
+    }
     std::string root = dataDir;
     if (root.empty()) {
         root = huixin::platform::dataDir();
@@ -758,7 +803,7 @@ int selftest() {
         std::string chosen;
         std::ostringstream resolveErr;
         const int code =
-            resolvePath(chosen, root, resolveErr);
+            resolvePath(chosen, "", root, resolveErr);
         const std::string environmentDefault =
             huixin::platform::dataDir() + "/learning/typos.tsv";
         const bool envOk =
@@ -884,6 +929,69 @@ int selftest() {
                       out.str() + err.str() + readAll(file));
     }
 
+    // 19. --path 优先于 --data-dir，且直接作为表文件路径
+    {
+        const std::string chosenPath = work + "/custom/t.tsv";
+        const std::string otherRoot = work + "/other-root";
+        const auto parseResolve = [&](const std::vector<std::string> &tokens,
+                                      std::string &resolved, int &code) {
+            std::string parsedPath;
+            std::string parsedDataDir;
+            bool parsedJson = false;
+            std::vector<std::string> parsedArgs;
+            std::ostringstream parseErr;
+            const int parseCode =
+                parseOptions(tokens, parsedPath, parsedDataDir, parsedJson,
+                             parsedArgs, parseErr);
+            std::ostringstream resolveErr;
+            const int resolveCode = resolvePath(
+                resolved, parsedPath, parsedDataDir, resolveErr);
+            code = parseCode == kExitOk ? resolveCode : parseCode;
+            return parseCode == kExitOk && parseErr.str().empty() &&
+                   parsedArgs.empty() && parsedDataDir == otherRoot &&
+                   resolveCode == kExitOk && resolveErr.str().empty();
+        };
+        std::string spaced;
+        std::string equals;
+        int spacedCode = -1;
+        int equalsCode = -1;
+        const bool spacedOk =
+            parseResolve({"--data-dir", otherRoot, "--path", chosenPath},
+                         spaced, spacedCode);
+        const bool equalsOk = parseResolve(
+            {"--path=" + chosenPath, "--data-dir=" + otherRoot}, equals,
+            equalsCode);
+        harness.check("--path 优先于 --data-dir",
+                      spacedOk && equalsOk && spacedCode == kExitOk &&
+                          equalsCode == kExitOk && spaced == chosenPath &&
+                          equals == chosenPath,
+                      spaced + " " + equals);
+    }
+
+    // 20. --path 空值或缺少值退 2
+    {
+        const auto usageError = [](const std::vector<std::string> &tokens) {
+            std::string parsedPath;
+            std::string parsedDataDir;
+            bool parsedJson = false;
+            std::vector<std::string> parsedArgs;
+            std::ostringstream parseErr;
+            const int code =
+                parseOptions(tokens, parsedPath, parsedDataDir, parsedJson,
+                             parsedArgs, parseErr);
+            return code == kExitUsage &&
+                   parseErr.str().find("用法") != std::string::npos;
+        };
+        const bool emptyEquals = usageError({"--path="});
+        const bool missingValue = usageError({"--path"});
+        const bool emptyValue = usageError({"--path", ""});
+        harness.check("--path 空值或缺少值退 2",
+                      emptyEquals && missingValue && emptyValue,
+                      std::string("emptyEq=") + (emptyEquals ? "1" : "0") +
+                          " missing=" + (missingValue ? "1" : "0") +
+                          " emptyArg=" + (emptyValue ? "1" : "0"));
+    }
+
     std::filesystem::remove_all(home, ec);
     std::cout << "total=" << harness.total << " pass=" << harness.pass
               << " fail=" << harness.fail << '\n';
@@ -923,32 +1031,22 @@ int main(int argc, char **argv) {
     if (command == "--selftest") {
         return selftest();
     }
-    // --data-dir / --json 可出现在子命令之后任意位置；先摘掉它们和值。
+    // --path / --data-dir / --json 可出现在子命令之后任意位置。
+    std::vector<std::string> tokens;
+    tokens.reserve(argc > 2 ? static_cast<std::size_t>(argc - 2) : 0);
+    for (int i = 2; i < argc; ++i) {
+        tokens.emplace_back(argv[i]);
+    }
+    std::string explicitPath;
     std::string dataDir;
     bool json = false;
     std::vector<std::string> args;
-    for (int i = 2; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg == "--json") {
-            json = true;
-        } else if (arg == "--data-dir") {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
-                usage(std::cerr);
-                return kExitUsage;
-            }
-            dataDir = argv[++i];
-        } else if (arg.rfind("--data-dir=", 0) == 0) {
-            dataDir = arg.substr(11);
-            if (dataDir.empty()) {
-                usage(std::cerr);
-                return kExitUsage;
-            }
-        } else {
-            args.push_back(arg);
-        }
+    if (parseOptions(tokens, explicitPath, dataDir, json, args,
+                     std::cerr) != kExitOk) {
+        return kExitUsage;
     }
     std::string path;
-    if (resolvePath(path, dataDir, std::cerr) != kExitOk) {
+    if (resolvePath(path, explicitPath, dataDir, std::cerr) != kExitOk) {
         return kExitFail;
     }
 
