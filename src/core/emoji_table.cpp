@@ -1,5 +1,6 @@
 #include "emoji_table.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -63,12 +64,24 @@ void appendTo(Table &table, std::string_view alias, std::string_view value,
     ++count;
 }
 
+/// 菜单展示序列：按出现顺序收一条，重复的跳过。
+void rememberUnique(std::vector<std::string> &list, std::string_view value) {
+    if (value.empty()) {
+        return;
+    }
+    if (std::find(list.begin(), list.end(), value) != list.end()) {
+        return;
+    }
+    list.emplace_back(value);
+}
+
 /// 安装目录优先，开发树兜底；都没有返回空串。
-std::string findDataFile(const char *name) {
+std::string findDataFile(std::string_view name) {
+    const std::string fileName(name);
 #ifdef HUIXIN_DATA_DIR
     {
         const std::filesystem::path installed =
-            std::filesystem::path(HUIXIN_DATA_DIR) / name;
+            std::filesystem::path(HUIXIN_DATA_DIR) / fileName;
         std::error_code ec;
         if (std::filesystem::is_regular_file(installed, ec) && !ec) {
             return installed.string();
@@ -77,7 +90,7 @@ std::string findDataFile(const char *name) {
 #endif
     {
         const std::filesystem::path local =
-            std::filesystem::path("data") / name;
+            std::filesystem::path("data") / fileName;
         std::error_code ec;
         if (std::filesystem::is_regular_file(local, ec) && !ec) {
             return local.string();
@@ -86,7 +99,7 @@ std::string findDataFile(const char *name) {
 #ifdef HUIXIN_SOURCE_DIR
     {
         const std::filesystem::path source =
-            std::filesystem::path(HUIXIN_SOURCE_DIR) / "data" / name;
+            std::filesystem::path(HUIXIN_SOURCE_DIR) / "data" / fileName;
         std::error_code ec;
         if (std::filesystem::is_regular_file(source, ec) && !ec) {
             return source.string();
@@ -97,6 +110,10 @@ std::string findDataFile(const char *name) {
 }
 
 } // namespace
+
+std::string defaultDataFile(std::string_view name) {
+    return findDataFile(name);
+}
 
 std::string defaultEmojiPath() { return findDataFile("emoji.tsv"); }
 
@@ -151,7 +168,10 @@ bool EmojiTable::loadContent(std::string_view content, bool symbolsOnly) {
                 if (value.empty()) {
                     continue;
                 }
-                appendTo(symbols_, alias, value, symbolCount_);
+                if (!alias.empty()) {
+                    appendTo(symbols_, alias, value, symbolCount_);
+                    rememberUnique(symbolValues_, value);
+                }
                 any = true;
             }
             if (!any || alias.empty()) {
@@ -173,7 +193,9 @@ bool EmojiTable::loadContent(std::string_view content, bool symbolsOnly) {
                 appendTo(emoji_, alias, face, count_);
                 any = true;
             }
-            if (!any) {
+            if (any) {
+                rememberUnique(emojiValues_, face);
+            } else {
                 ++badLines_;
             }
         }

@@ -198,10 +198,10 @@ public:
                         fcitx::Text text, bool correction,
                         const std::string &badge, std::size_t pageSize,
                         bool assoc = false, bool smart = false,
-                        bool money = false)
+                        bool money = false, bool vmenu = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
-          assoc_(assoc), smart_(smart), money_(money) {
+          assoc_(assoc), smart_(smart), money_(money), vmenu_(vmenu) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
         // 前 9 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
         // `1. ` 不一致，但和带标记的候选同一套样式；数字键到 9，
@@ -217,6 +217,10 @@ public:
     }
 
     void select(fcitx::InputContext *inputContext) const override {
+        if (vmenu_) {
+            engine_->commitVMenuItem(inputContext, state_, index_);
+            return;
+        }
         if (money_) {
             engine_->commitMoney(inputContext, state_);
             return;
@@ -243,6 +247,7 @@ private:
     bool assoc_;
     bool smart_;
     bool money_;
+    bool vmenu_;
 };
 
 } // namespace
@@ -794,6 +799,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     state->moneyKeys.clear();
     state->moneyText.clear();
     state->moneyActive = false;
+    state->vmenu.reset();
     state->session()->clear();
     state->session()->resetSession();
     state->resetLogState();
@@ -847,6 +853,40 @@ void Engine::commitMoney(fcitx::InputContext *inputContext, State *state) {
     state->moneyKeys.clear();
     state->moneyText.clear();
     state->moneyActive = false;
+    updateUI(inputContext);
+}
+
+void Engine::commitVMenuItem(fcitx::InputContext *inputContext, State *state,
+                             std::size_t index) {
+    if (!state->vmenu.active) {
+        return;
+    }
+    if (!state->vmenu.entries) {
+        if (index >= static_cast<std::size_t>(kVMenuCategoryCount)) {
+            return;
+        }
+        state->vmenu.entries = true;
+        state->vmenu.category = static_cast<int>(index);
+        const PhraseTable *phrases = phrases_.enabled() ? &phrases_ : nullptr;
+        state->vmenu.items = vmenuItems(state->vmenu.category,
+                                        *core_.kaomoji(), core_.emoji(),
+                                        phrases, platform::systemNow());
+        updateUI(inputContext);
+        return;
+    }
+    if (index >= state->vmenu.items.size()) {
+        return;
+    }
+    const std::string text = state->vmenu.items[index];
+    if (!text.empty()) {
+        inputContext->commitString(commitText(text));
+        appendContextTail(state, text);
+    }
+    // 快捷菜单上屏不是选词学习信号：不记权重、不写日志、不挂撤回。
+    state->vmenu.reset();
+    state->composing = false;
+    state->hasLastCommit = false;
+    state->retractPending = false;
     updateUI(inputContext);
 }
 
@@ -1185,6 +1225,38 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
     auto &panel = inputContext->inputPanel();
     panel.reset();
 
+    // v/ 快捷菜单：preedit 固定显示 v/，分类层 5 项常驻一页，
+    // 条目层按 PageSize 分页；两份都走同一套候选组件。
+    if (state->vmenu.active) {
+        const fcitx::Text preedit("v/");
+        panel.setPreedit(preedit);
+        panel.setClientPreedit(preedit);
+        auto list = std::make_unique<fcitx::CommonCandidateList>();
+        const std::vector<std::string> *texts = nullptr;
+        std::size_t pageSize = 5;
+        if (state->vmenu.entries) {
+            pageSize = static_cast<std::size_t>(session->pageSize());
+            texts = &state->vmenu.items;
+        } else {
+            texts = &vmenuCategoryLabels();
+            pageSize = texts->size();
+        }
+        list->setPageSize(static_cast<int>(pageSize));
+        list->setSelectionKey(selectionKeys());
+        for (std::size_t i = 0; i < texts->size(); ++i) {
+            list->append<HuixinCandidateWord>(
+                this, state, i, fcitx::Text((*texts)[i]), false,
+                std::string(), pageSize, false, false, false, true);
+        }
+        list->setGlobalCursorIndex(0);
+        panel.setCandidateList(std::move(list));
+        notifyAltPanel(inputContext, state, false);
+        inputContext->updatePreedit();
+        inputContext->updateUserInterface(
+            fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
+
     // 联想：缓冲为空，只放候选，不设 preedit。选择走 commitAssoc。
     if (state->assocActive && session->empty() && !state->assocWords.empty()) {
         auto list = std::make_unique<fcitx::CommonCandidateList>();
@@ -1408,6 +1480,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         state->moneyKeys.clear();
         state->moneyText.clear();
         state->moneyActive = false;
+        // 快捷菜单同理，不跨会话残留。
+        state->vmenu.reset();
         // 面板若还挂着上一会话的联想，立刻收掉。
         updateUI(inputContext);
     }
@@ -1656,6 +1730,88 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     const bool logging = eventLog_.enabled() && loggable(inputContext);
+
+    // ---- v/ 快捷菜单 ----
+    // 单打 v 照常走拼音；缓冲恰好是 v 时再按 / 才进菜单。
+    // 菜单是独立状态，不进拼音缓冲，也不写日志与学习权重。
+    if (state->vmenu.active) {
+        if (key.check(FcitxKey_Escape)) {
+            if (state->vmenu.entries) {
+                // 条目层退一层回分类层。
+                state->vmenu.entries = false;
+                state->vmenu.category = -1;
+                state->vmenu.items.clear();
+                updateUI(inputContext);
+            } else {
+                state->vmenu.reset();
+                session->clear();
+                state->composing = false;
+                updateUI(inputContext);
+            }
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (key.check(FcitxKey_BackSpace)) {
+            // 逐步删 v/：先删 /，剩下拼音 v；再删 v 回空。
+            state->vmenu.reset();
+            session->clear();
+            state->composing = false;
+            session->type("v");
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        {
+            auto candidateList = inputContext->inputPanel().candidateList();
+            const bool prevKey = key.check(FcitxKey_minus) ||
+                                 key.check(FcitxKey_Prior);
+            const bool nextKey = key.check(FcitxKey_equal) ||
+                                 key.check(FcitxKey_Next);
+            if (prevKey || nextKey) {
+                if (candidateList && !candidateList->empty()) {
+                    if (auto *pageable = candidateList->toPageable()) {
+                        if (prevKey && pageable->hasPrev()) {
+                            pageable->prev();
+                        } else if (nextKey && pageable->hasNext()) {
+                            pageable->next();
+                        }
+                    }
+                }
+                inputContext->updateUserInterface(
+                    fcitx::UserInterfaceComponent::InputPanel);
+                keyEvent.filterAndAccept();
+                return;
+            }
+            const int vmenuIndex = selectionIndex(key);
+            if (vmenuIndex >= 0) {
+                if (candidateList && !candidateList->empty() &&
+                    vmenuIndex < candidateList->size()) {
+                    candidateList->candidate(vmenuIndex).select(inputContext);
+                }
+                keyEvent.filterAndAccept();
+                return;
+            }
+        }
+        // 菜单内其它键一律吞掉，不落进应用，也不污染拼音缓冲。
+        keyEvent.filterAndAccept();
+        return;
+    }
+    const bool vmenuPlain =
+        !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super);
+    if (vmenuPlain && !session->empty() && session->keys() == "v" &&
+        (key.check(FcitxKey_slash) || key.check(FcitxKey_KP_Divide))) {
+        state->vmenu.reset();
+        state->vmenu.active = true;
+        state->vmenu.entries = false;
+        state->vmenu.category = -1;
+        session->clear();
+        state->composing = false;
+        updateUI(inputContext);
+        keyEvent.filterAndAccept();
+        return;
+    }
 
     // ---- 数字金额大写通道 ----
     // 空缓冲、没联想时数字与 `.` 收进独立缓冲，候选窗只挂一条大写。

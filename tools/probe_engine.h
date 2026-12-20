@@ -51,6 +51,7 @@ inline constexpr KeySym kKeyKPDecimal = 0xffae;
 inline constexpr KeySym kKeyApostrophe = 0x27;
 inline constexpr KeySym kKeyComma = 0x2c;
 inline constexpr KeySym kKeyMinus = 0x2d;
+inline constexpr KeySym kKeySlash = 0x2f;
 inline constexpr KeySym kKeyPeriod = 0x2e;
 inline constexpr KeySym kKeyColon = 0x3a;
 inline constexpr KeySym kKeySemicolon = 0x3b;
@@ -201,6 +202,8 @@ struct ProbeState {
     bool moneyActive = false;
     std::string moneyText;
 
+    huixin::VMenuState vmenu;
+
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;
     bool learnSeen = false;
@@ -262,7 +265,7 @@ struct ProbeLogGuard {
 
 class ProbeEngine {
 public:
-    ProbeEngine() : eventLog_(false) {
+    ProbeEngine() : phrases_(huixin::defaultPhrasesPath()), eventLog_(false) {
         core_.setupCorrection();
         const std::string dir = huixin::platform::configDir();
         if (!dir.empty()) {
@@ -307,6 +310,8 @@ private:
     void applyConfig();
     std::string commitText(std::string_view text) const;
     void commitMoney(ProbeInputContext &context, ProbeState &state);
+    void commitVMenuItem(ProbeInputContext &context, ProbeState &state,
+                         std::size_t index);
     void flushMoneyRaw(ProbeInputContext &context, ProbeState &state);
     void commitCandidate(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
@@ -322,6 +327,7 @@ private:
     huixin::PinyinCore core_;
     huixin::CoreConfig config_;
     std::string configPath_;
+    huixin::PhraseTable phrases_;
     huixin::EventLog eventLog_;
     std::unique_ptr<huixin::GlobalLearner> learner_;
     bool envLearning_ = false;
@@ -448,6 +454,31 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
     auto *session = state.session();
     context.panel.reset();
 
+    if (state.vmenu.active) {
+        context.panel.setPreedit("v/");
+        std::vector<ProbeCandidate> items;
+        std::size_t pageSize = 5;
+        if (state.vmenu.entries) {
+            pageSize = static_cast<std::size_t>(session->pageSize());
+            for (std::size_t i = 0; i < state.vmenu.items.size(); ++i) {
+                const std::size_t position = pageSize > 0 ? i % pageSize : i;
+                items.push_back({state.vmenu.items[i],
+                                 huixin::candidateLabel(position, ""), i});
+            }
+        } else {
+            const auto &labels = huixin::vmenuCategoryLabels();
+            pageSize = labels.size();
+            for (std::size_t i = 0; i < labels.size(); ++i) {
+                const std::size_t position = pageSize > 0 ? i % pageSize : i;
+                items.push_back({labels[i],
+                                 huixin::candidateLabel(position, ""), i});
+            }
+        }
+        context.panel.setCandidates(std::move(items),
+                                    static_cast<int>(pageSize));
+        return;
+    }
+
     if (config_.Money.value() && !state.moneyKeys.empty() &&
         session->empty()) {
         context.panel.setPreedit(state.moneyKeys);
@@ -500,6 +531,41 @@ inline void ProbeEngine::commitMoney(ProbeInputContext &context,
     state.moneyKeys.clear();
     state.moneyText.clear();
     state.moneyActive = false;
+    updateUI(context, state);
+}
+
+inline void ProbeEngine::commitVMenuItem(ProbeInputContext &context,
+                                         ProbeState &state,
+                                         std::size_t index) {
+    if (!state.vmenu.active) {
+        return;
+    }
+    if (!state.vmenu.entries) {
+        if (index >= static_cast<std::size_t>(huixin::kVMenuCategoryCount)) {
+            return;
+        }
+        state.vmenu.entries = true;
+        state.vmenu.category = static_cast<int>(index);
+        const huixin::PhraseTable *phrases =
+            phrases_.enabled() ? &phrases_ : nullptr;
+        state.vmenu.items = huixin::vmenuItems(
+            state.vmenu.category, *core_.kaomoji(), core_.emoji(), phrases,
+            huixin::platform::systemNow());
+        updateUI(context, state);
+        return;
+    }
+    if (index >= state.vmenu.items.size()) {
+        return;
+    }
+    const std::string text = state.vmenu.items[index];
+    if (!text.empty()) {
+        context.commitString(commitText(text));
+        detail::appendContextTail(state, text);
+    }
+    state.vmenu.reset();
+    state.composing = false;
+    state.hasLastCommit = false;
+    state.retractPending = false;
     updateUI(context, state);
 }
 
@@ -755,6 +821,63 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         state.punctPending = false;
     }
     const bool loggingNow = eventLog_.enabled() && loggable(context);
+
+    // ---- v/ 快捷菜单 ----
+    if (state.vmenu.active) {
+        if (sym == kKeyEscape) {
+            if (state.vmenu.entries) {
+                state.vmenu.entries = false;
+                state.vmenu.category = -1;
+                state.vmenu.items.clear();
+                updateUI(context, state);
+            } else {
+                state.vmenu.reset();
+                session->clear();
+                state.composing = false;
+                updateUI(context, state);
+            }
+            return true;
+        }
+        if (sym == kKeyBackSpace) {
+            state.vmenu.reset();
+            session->clear();
+            state.composing = false;
+            session->type("v");
+            updateUI(context, state);
+            return true;
+        }
+        const bool prevKey = sym == kKeyMinus || sym == kKeyPrior;
+        const bool nextKey = sym == kKeyEqual || sym == kKeyNext;
+        if (prevKey || nextKey) {
+            if (prevKey && context.panel.hasPrev()) {
+                context.panel.prev();
+            } else if (nextKey && context.panel.hasNext()) {
+                context.panel.next();
+            }
+            return true;
+        }
+        const int vmenuIndex = detail::selectionIndex(sym);
+        if (vmenuIndex >= 0) {
+            if (vmenuIndex < context.panel.size()) {
+                const auto *candidate = context.panel.candidate(vmenuIndex);
+                if (candidate) {
+                    commitVMenuItem(context, state, candidate->globalIndex);
+                }
+            }
+            return true;
+        }
+        return true;
+    }
+    if (!session->empty() && session->keys() == "v" && sym == kKeySlash) {
+        state.vmenu.reset();
+        state.vmenu.active = true;
+        state.vmenu.entries = false;
+        state.vmenu.category = -1;
+        session->clear();
+        state.composing = false;
+        updateUI(context, state);
+        return true;
+    }
 
     // ---- 数字金额大写通道 ----
     const bool moneyDigit = detail::digitOf(sym) != 0;

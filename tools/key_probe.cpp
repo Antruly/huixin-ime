@@ -10,6 +10,8 @@
 
 #include "probe_engine.h"
 
+#include "core/vmenu.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -513,6 +515,158 @@ int main() {
                   stickyLetter == ":" && stickyCjk == "；",
               "digit=" + stickyDigit + " tail=" + stickyDigitTail +
                   " letter=" + stickyLetter + " cjk=" + stickyCjk);
+
+        // 11. v/ 快捷菜单：分类 5 项、颜文字、选词上屏、单 v 不进、Esc 与退格退出。
+        huixin::KaomojiTable kaomoji;
+        kaomoji.load(huixin::defaultKaomojiPath());
+        const std::string firstKaomoji =
+            kaomoji.texts().empty() ? std::string() : kaomoji.texts().front();
+
+        // 单打 v：不进菜单，仍是拼音缓冲与拼音候选。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->vmenu.reset();
+        typeWord(engine, inputContext, "v");
+        const bool vAloneInactive = !state->vmenu.active;
+        const std::string vPreedit = inputContext.panel.preedit();
+        const std::string vFirst = candidateText(inputContext, 0);
+        const int vVisible = inputContext.panel.size();
+        check("vmenu single v stays pinyin",
+              vAloneInactive && vPreedit == "v" && vFirst != "颜文字" &&
+                  vVisible >= 1,
+              "active=" + flag(state->vmenu.active) + " preedit=" + vPreedit +
+                  " visible=" + std::to_string(vVisible) + " first=" + vFirst);
+
+        // v 再按 /：分类层 5 项，preedit 显示 v/。
+        const bool slashFiltered =
+            press(engine, inputContext, probe::kKeySlash);
+        std::string labels;
+        for (int i = 0; i < inputContext.panel.size(); ++i) {
+            if (!labels.empty()) {
+                labels += "/";
+            }
+            labels += candidateText(inputContext, i);
+        }
+        check("vmenu categories",
+              slashFiltered && state->vmenu.active &&
+                  !state->vmenu.entries &&
+                  inputContext.panel.preedit() == "v/" &&
+                  inputContext.panel.size() == 5 &&
+                  labels == "颜文字/表情/特殊符号/短语/常用日期",
+              "filtered=" + flag(slashFiltered) +
+                  " active=" + flag(state->vmenu.active) +
+                  " preedit=" + inputContext.panel.preedit() +
+                  " labels=" + labels);
+
+        // 选 1 进颜文字层：首条等于 kaomoji.tsv 第一行文本，每页按 PageSize。
+        const bool categoryFiltered =
+            press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string kaomojiFirst = candidateText(inputContext, 0);
+        const std::string kaomojiPreedit = inputContext.panel.preedit();
+        check("vmenu kaomoji layer",
+              categoryFiltered && state->vmenu.active &&
+                  state->vmenu.entries && state->vmenu.category == 0 &&
+                  !firstKaomoji.empty() && kaomojiFirst == firstKaomoji &&
+                  kaomojiPreedit == "v/" && inputContext.panel.size() == 5,
+              "first=" + kaomojiFirst + " expected=" + firstKaomoji +
+                  " page=" + std::to_string(inputContext.panel.size()) +
+                  " preedit=" + kaomojiPreedit);
+
+        // - / = 翻页：下一页首条变化，翻回首页复原。
+        const bool nextFiltered =
+            press(engine, inputContext, probe::kKeyEqual);
+        const std::string secondPageFirst = candidateText(inputContext, 0);
+        const bool prevFiltered =
+            press(engine, inputContext, probe::kKeyMinus);
+        const std::string firstPageAgain = candidateText(inputContext, 0);
+        check("vmenu paging",
+              nextFiltered && prevFiltered && secondPageFirst != kaomojiFirst &&
+                  firstPageAgain == kaomojiFirst,
+              "page1_first=" + secondPageFirst + " back=" + firstPageAgain);
+
+        // 再按 1：直接 commitString 第一条颜文字并退出菜单。
+        const bool commitFiltered =
+            press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string committed = inputContext.take();
+        check("vmenu commit",
+              commitFiltered && committed == firstKaomoji &&
+                  !state->vmenu.active && inputContext.panel.empty() &&
+                  state->contextTail == firstKaomoji,
+              "committed=" + committed + " active=" +
+                  flag(state->vmenu.active) + " tail=" + state->contextTail);
+
+        // Esc：分类层退出，清掉 v/ 与候选，键被吞掉。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->vmenu.reset();
+        typeWord(engine, inputContext, "v");
+        press(engine, inputContext, probe::kKeySlash);
+        const bool escExit = press(engine, inputContext, probe::kKeyEscape);
+        check("vmenu esc exit",
+              escExit && !state->vmenu.active && inputContext.panel.empty() &&
+                  inputContext.panel.preedit().empty(),
+              "filtered=" + flag(escExit) + " active=" +
+                  flag(state->vmenu.active) +
+                  " preedit=" + inputContext.panel.preedit());
+
+        // Esc：条目层先退回分类层，再退出。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->vmenu.reset();
+        typeWord(engine, inputContext, "v");
+        press(engine, inputContext, probe::kKeySlash);
+        press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const bool escLayer = press(engine, inputContext, probe::kKeyEscape);
+        const bool backToCategories =
+            state->vmenu.active && !state->vmenu.entries &&
+            inputContext.panel.preedit() == "v/" &&
+            candidateText(inputContext, 0) == "颜文字" &&
+            inputContext.panel.size() == 5;
+        const bool escAgain =
+            press(engine, inputContext, probe::kKeyEscape);
+        check("vmenu esc backs a layer",
+              escLayer && backToCategories && escAgain &&
+                  !state->vmenu.active && inputContext.panel.empty(),
+              "layer_ok=" + flag(backToCategories) + " exit_active=" +
+                  flag(state->vmenu.active));
+
+        // 退格逐步删 v/：先回拼音 v，再删空退出，第三次交还应用。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->vmenu.reset();
+        typeWord(engine, inputContext, "v");
+        press(engine, inputContext, probe::kKeySlash);
+        const bool bsFirst =
+            press(engine, inputContext, probe::kKeyBackSpace);
+        const std::string afterFirst = inputContext.panel.preedit();
+        const bool firstLeftMenu = !state->vmenu.active;
+        const bool bsSecond =
+            press(engine, inputContext, probe::kKeyBackSpace);
+        const std::string afterSecond = inputContext.panel.preedit();
+        const bool emptyPanel = inputContext.panel.empty();
+        const bool bsThird =
+            press(engine, inputContext, probe::kKeyBackSpace);
+        check("vmenu backspace clears v/",
+              bsFirst && firstLeftMenu && afterFirst == "v" && bsSecond &&
+                  afterSecond.empty() && emptyPanel && !bsThird,
+              "first=" + afterFirst + " second=" + afterSecond +
+                  " empty=" + flag(emptyPanel) +
+                  " third_filtered=" + flag(bsThird));
+
+        // 密码框照常可用：不写日志，不碰学习，上屏到当前输入框。
+        probe::ProbeInputContext passwordContext;
+        passwordContext.password = true;
+        typeWord(engine, passwordContext, "v");
+        press(engine, passwordContext, probe::kKeySlash);
+        press(engine, passwordContext,
+              static_cast<huixin::KeySym>('1'));
+        press(engine, passwordContext,
+              static_cast<huixin::KeySym>('1'));
+        const std::string passwordOut = passwordContext.take();
+        check("vmenu password works",
+              passwordOut == firstKaomoji &&
+                  !passwordContext.state.vmenu.active,
+              "committed=" + passwordOut);
     }
     // Engine 已析构：日志线程刷完并停掉。
 

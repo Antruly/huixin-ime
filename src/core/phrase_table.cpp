@@ -52,6 +52,7 @@ PhraseTable::PhraseTable(std::string path) : path_(std::move(path)) {
 
 void PhraseTable::clear() {
     table_.clear();
+    values_.clear();
     count_ = 0;
     badLines_ = 0;
 }
@@ -137,6 +138,7 @@ void PhraseTable::load(std::string_view content) {
             continue;
         }
         table_[std::string(key)].emplace_back(value);
+        values_.emplace_back(value);
         ++count_;
     }
 }

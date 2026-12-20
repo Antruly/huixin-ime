@@ -35,6 +35,16 @@ public:
     /// 坏行条数，探针打印用。
     std::size_t badLines() const { return badLines_; }
 
+    /// 表情表里出现过的表情文本，按文件顺序去重保首条。
+    /// v/ 快捷菜单的「表情」分类直接取它。
+    const std::vector<std::string> &emojiValues() const { return emojiValues_; }
+
+    /// 符号表里出现过的符号，按文件顺序去重保首条。
+    /// v/ 快捷菜单的「特殊符号」分类直接取它。
+    const std::vector<std::string> &symbolValues() const {
+        return symbolValues_;
+    }
+
 private:
     /// 只接受 string_view 查询，按键路径上不用为 keys 复制一份。
     struct TransparentHash {
@@ -60,9 +70,12 @@ private:
     std::size_t badLines_ = 0;
     Table emoji_;
     Table symbols_;
+    std::vector<std::string> emojiValues_;
+    std::vector<std::string> symbolValues_;
 };
 
 /// 安装目录优先，开发树兜底；都没有返回空串。
+std::string defaultDataFile(std::string_view name);
 std::string defaultEmojiPath();
 std::string defaultSymbolsPath();
 

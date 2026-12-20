@@ -9,6 +9,7 @@
 #include "session_rank.h"
 #include "shuangpin.h"
 #include "user_dict.h"
+#include "vmenu.h"
 
 #include <chrono>
 #include <cstddef>
@@ -144,6 +145,9 @@ public:
     /// 表情/符号表，启动时读一次；文件缺失时表为空。
     const EmojiTable *emoji() const { return &emoji_; }
 
+    /// 颜文字表，启动时读一次；文件缺失时表为空。
+    const KaomojiTable *kaomoji() const { return &kaomoji_; }
+
     /// 用户手写词库，构造时读一次 `<数据根>/userdict.txt`。
     /// 文件不存在时为空表，enabled() 为 false。
     const UserDict &userDict() const { return userdict_; }
@@ -163,6 +167,7 @@ private:
     AbbrevIndex abbrevIndex_;
     LearnedAbbrevStats learnedStats_;
     EmojiTable emoji_;
+    KaomojiTable kaomoji_;
     UserDict userdict_;
     ProfDict profdict_;
 };
