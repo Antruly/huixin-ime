@@ -28,7 +28,7 @@
    - 判定顺序：`rc != 0` → `record_fail "$tool --version --json" "rc=$rc"`；stderr 非空 → `record_fail "$tool --version --json" "stderr 非空"`；输出不符 → `record_fail "$tool --version --json" "输出不符: ${got:-<空>}"`；输出多于一行 → `record_fail "$tool --version --json" "输出不是一行"`；否则 `record_pass "$tool --version --json ($got)"`。
 4. 缺失与不可执行两个分支（`:78-84`、`:85-91`）各补一条 `record_fail "$tool --version --json" "缺少二进制"` / `"不可执行"`，与新增断言配对。
 5. 除上述外，既有 4 条断言（`--version` / `--selftest` / `--help` / 未知参数）的判定口径与通过文案逐字不变。
-6. 改后 `bash scripts/check-cli-selftest.sh` 末行应为 `total=55 pass=55 fail=0`（11 个工具 × 5 项），且输出里有 11 行 `PASS huixin-phrases-gui ...`（含 `PASS huixin-phrases-gui --version (huixin-phrases-gui <新版本>)` 与 `PASS huixin-phrases-gui --version --json ({"version":"<新版本>"})`）。
+6. 改后 `bash scripts/check-cli-selftest.sh` 末行应为 `total=55 pass=55 fail=0`（11 个工具 × 5 项），且输出里有 5 行 `PASS huixin-phrases-gui ...`（含 `PASS huixin-phrases-gui --version (huixin-phrases-gui <新版本>)` 与 `PASS huixin-phrases-gui --version --json ({"version":"<新版本>"})`）。
 7. `VERSION` 第三位 +1（`0.4.12` → `0.4.13`）。
 
 ## 不许
