@@ -59,7 +59,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake libboost-dev libimecore-dev \
-            libimepinyin-dev libime-data libime-data-language-model
+            libimepinyin-dev libime-data libime-data-language-model \
+            libfcitx5utils-dev
       - name: 跨平台编译闸门
         run: scripts/check-core-only.sh
 
