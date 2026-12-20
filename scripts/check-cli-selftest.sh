@@ -167,10 +167,10 @@ for tool in "${tools[@]}"; do
             fi
         fi
         if [ "$tool" = "huixin-panel" ]; then
-            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok$' "$out_file"; then
-                record_pass "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px）"
+            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok$' "$out_file"; then
+                record_pass "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui）"
             else
-                record_fail "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px）" "字段缺失或旧字段变化"
+                record_fail "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui）" "字段缺失或旧字段变化"
             fi
         fi
     fi

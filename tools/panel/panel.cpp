@@ -33,6 +33,7 @@
 #include <QSet>
 #include <QSettings>
 #include <QSocketNotifier>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
 #include <QTimer>
@@ -1814,6 +1815,11 @@ void Panel::checkExternalThemeChange() {
 }
 
 void Panel::openPhrases() {
+    // 优先弹短语编辑器的表单窗口；找不到可执行文件再退回文本编辑。
+    if (QProcess::startDetached(QStringLiteral("huixin-phrases-gui"),
+                                QStringList())) {
+        return;
+    }
     const QString path = phrasesPath();
     QDir().mkpath(QFileInfo(path).absolutePath());
     if (!QFile::exists(path)) {
@@ -1824,6 +1830,7 @@ void Panel::openPhrases() {
         file.close();
     }
     QDesktopServices::openUrl(QUrl::fromLocalFile(path));
+    showToast(QStringLiteral("未找到短语编辑器，已用文本方式打开"));
 }
 
 void Panel::switchToHuixin() {
@@ -2318,6 +2325,26 @@ bool selftestMap() {
     return actions == expected && labels.size() == 8;
 }
 
+bool selftestPhrasesGui() {
+    // 已安装时在 PATH；从构建目录直接跑时在可执行文件旁边。
+    // 自检不建 QCoreApplication，用 /proc/self/exe 找自身位置。
+    const QFileInfo selfExe(QStringLiteral("/proc/self/exe"));
+    if (selfExe.exists()) {
+        const QString target = selfExe.canonicalFilePath();
+        if (!target.isEmpty()) {
+            const QString sibling =
+                QFileInfo(target).absolutePath() +
+                QStringLiteral("/huixin-phrases-gui");
+            if (QFileInfo(sibling).isExecutable()) {
+                return true;
+            }
+        }
+    }
+    return !QStandardPaths::findExecutable(
+                QStringLiteral("huixin-phrases-gui"))
+                .isEmpty();
+}
+
 bool selftestThemeMenu() {
     bool hasSkinButton = false;
     for (const auto &spec : Panel::buttonSpecs()) {
@@ -2761,6 +2788,7 @@ int runSelftest() {
     const bool logoOk = selftestLogo();
     const bool themeMenuOk = selftestThemeMenu();
     const bool skinFollowOk = selftestSkinFollow();
+    const bool phrasesGuiOk = selftestPhrasesGui();
     bool altOverlayOk = false;
     bool emojiGridOk = false;
     bool kaomojiOk = false;
@@ -2785,6 +2813,7 @@ int runSelftest() {
               << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
               << " logo_px=" << logoPx
               << " alt_overlay=" << (altOverlayOk ? "ok" : "fail")
+              << " phrases_gui=" << (phrasesGuiOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
@@ -2794,9 +2823,10 @@ int runSelftest() {
         (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
         (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
         (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
-        (altOverlayOk ? 1 : 0);
-    const int failCount = 14 - passCount;
-    std::cout << "total=14 pass=" << passCount << " fail=" << failCount << "\n";
+        (altOverlayOk ? 1 : 0) + (phrasesGuiOk ? 1 : 0);
+    const int failCount = 15 - passCount;
+    std::cout << "total=15 pass=" << passCount << " fail=" << failCount
+              << "\n";
 
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
@@ -2840,10 +2870,13 @@ int runSelftest() {
     if (!vkeyboardOk) {
         std::cerr << "selftest: 软键盘失败\n";
     }
+    if (!phrasesGuiOk) {
+        std::cerr << "selftest: 短语编辑器不可用\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             noAcceptFocusOk && logoOk && emojiGridOk && kaomojiOk &&
             vkeyboardOk && themeMenuOk && skinFollowOk && logoPxOk &&
-            altOverlayOk)
+            altOverlayOk && phrasesGuiOk)
                ? 0
                : 1;
 }

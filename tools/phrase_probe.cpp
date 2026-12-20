@@ -157,6 +157,51 @@ bool checkSession(huixin::PinyinCore &core, const std::string &path) {
     return ok;
 }
 
+/// 会话层热重载：同一个表与会话，改文件并拨 mtime 刷新后新短语立刻能选出。
+bool checkSessionReload(huixin::PinyinCore &core, const std::string &path) {
+    if (!core.available()) {
+        std::cout << "session-reload: unavailable\n";
+        return false;
+    }
+    if (!writeFile(path, "gsid\t旧的短语\n")) {
+        return false;
+    }
+    huixin::PhraseTable table(path);
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    session.setPhrases(&table, table.generation());
+    if (!session.type("gsid")) {
+        return false;
+    }
+    const auto &before = session.candidates();
+    const bool hadOld = !before.empty() && before.front().text == "旧的短语";
+    if (!writeFile(path, "gsid\t旧的短语\ngsid\t新加的短语\n")) {
+        return false;
+    }
+    bumpMtime(path);
+    table.refreshIfChanged();
+    session.setPhrases(&table, table.generation());
+    const auto &after = session.candidates();
+    bool hit = false;
+    std::string first = after.empty() ? "-" : after.front().text;
+    for (const auto &candidate : after) {
+        if (candidate.text == "新加的短语" && candidate.badge == "短语" &&
+            candidate.phrase) {
+            hit = true;
+            break;
+        }
+    }
+    std::string chosen;
+    bool complete = false;
+    const bool selectOk = hit && session.select(0, chosen, &complete) &&
+                          complete && chosen == "旧的短语";
+    const bool ok = hadOld && hit && selectOk;
+    std::cout << "session-reload: before=" << boolText(hadOld)
+              << " hit=" << boolText(hit) << " first=" << first
+              << " chosen=" << chosen << " complete=" << boolText(complete)
+              << '\n';
+    return ok;
+}
+
 /// 热重载的持有语义：没被引用的临时刷新不改变已持有的表，
 /// 已持有的表调 refreshIfChanged 仍保持原 generation（文件没变）。
 bool checkDeferLifetime(const std::string &path) {
@@ -266,6 +311,9 @@ int main(int argc, char **argv) {
     huixin::PinyinCore core;
     const bool sessionOk = checkSession(core, path);
     check("session", sessionOk, core.available() ? "ok" : "无词库");
+    const bool sessionReloadOk = checkSessionReload(core, path);
+    check("session-reload", sessionReloadOk,
+          core.available() ? "改文件后无需重启即命中" : "无词库");
     if (!core.available()) {
         ::unlink(path.c_str());
         std::printf("total=%d pass=%d fail=%d\n", gTotal,
