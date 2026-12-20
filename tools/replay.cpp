@@ -543,7 +543,7 @@ void printUsage(std::ostream &out = std::cerr) {
                  "       huixin-replay --report-diff <a.tsv> <b.tsv>"
                  " [--col full_rank|base_rank|session_rank]\n"
                  "       huixin-replay --report-diff-selftest\n"
-                 "  --version          打版本号\n"
+                 "  --version          打版本号（--version --json 打单行 JSON {\"version\":\"…\"}）\n"
                  "  --selftest         在临时目录里跑内置自检\n"
                  "退出码: 0 正常，1 审计或自检失败，2 用法错误或打不开日志/报表文件\n";
 }
@@ -3614,11 +3614,23 @@ int runSelftest(std::ostream &out, std::ostream &err);
 /// 返回 >=0 表示已处理完、直接作为退出码；返回 kContinueReplay 交给 main 回放。
 int runCli(int argc, char **argv, Options &options, std::ostream &out,
            std::ostream &err) {
+    bool hasVersion = false;
+    bool hasJson = false;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--version") {
-            out << "huixin-replay " << HUIXIN_VERSION << '\n';
-            return 0;
+        const std::string arg(argv[i]);
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
         }
+    }
+    if (hasVersion) {
+        if (hasJson) {
+            out << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+        } else {
+            out << "huixin-replay " << HUIXIN_VERSION << '\n';
+        }
+        return 0;
     }
     bool hasSelftest = false;
     for (int i = 1; i < argc; ++i) {
@@ -3678,6 +3690,8 @@ int runSelftest(std::ostream &out, std::ostream &err) {
     };
     const std::string versionLine =
         std::string("huixin-replay ") + HUIXIN_VERSION + "\n";
+    const std::string versionJsonLine =
+        std::string("{\"version\":\"") + HUIXIN_VERSION + "\"}\n";
 
     {
         const CliRun r = invoke({"--version"});
@@ -3689,6 +3703,28 @@ int runSelftest(std::ostream &out, std::ostream &err) {
         const CliRun r = invoke({"--bogus", "--version"});
         rep.check("--version 优先于非法参数",
                   r.status == 0 && r.out == versionLine && r.err.empty(),
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r1 = invoke({"--version", "--json"});
+        const CliRun r2 = invoke({"--json", "--version"});
+        const bool ok = r1.status == 0 && r1.out == versionJsonLine &&
+            r1.err.empty() && r2.status == 0 && r2.out == versionJsonLine &&
+            r2.err.empty();
+        rep.check("--version --json 输出单行 JSON", ok,
+                  "status=" + std::to_string(r1.status) + "/" +
+                      std::to_string(r2.status));
+    }
+    {
+        const CliRun r = invoke({"--version", "--json=1"});
+        rep.check("--version --json=1 仍打文本",
+                  r.status == 0 && r.out == versionLine && r.err.empty(),
+                  "status=" + std::to_string(r.status));
+    }
+    {
+        const CliRun r = invoke({"--version=1"});
+        rep.check("--version=1 未知参数退 2",
+                  r.status == 2 && r.out.empty() && !r.err.empty(),
                   "status=" + std::to_string(r.status));
     }
     {
