@@ -41,9 +41,11 @@ huixin-theme --version  # 打版本号
 fcitx5 -rd
 ```
 
-`huixin-theme` 只写你配置里的一行 `Theme=`，不会重启输入法，也不会碰
-输入法列表、快捷键这些设置。第一次 `on` 时它会把原来的主题名记到
-`~/.config/huixin/theme.prev`，`off` 就是按那份记录恢复。
+`huixin-theme` 只写你配置里的顶层 `Theme=` 与 `Font=`（`on` 同时写
+`Font=Sans Bold 10`），不会重启输入法，也不会碰输入法列表、快捷键这些设置。
+第一次 `on` 时它会把原来的主题名与字体记到
+`~/.local/share/huixin/theme.prev`，`off` 就是按那份记录把两行都恢复。
+（旧位置 `~/.config/huixin/theme.prev` 里的单行主题名仍能读，也会自动迁移。）
 
 如果 `huixin-theme` 提示 `UseDarkTheme=True`，说明 fcitx5 开着「跟随系统深色」，
 这时实际用的是 `DarkTheme` 里的主题。到 fcitx5 配置工具里关掉这一项，
@@ -78,16 +80,74 @@ huixin-theme on contrast    # 再切到 huixin-contrast
 huixin-theme off            # 回到切换前的那套
 ```
 
-连续 `on` 不会覆盖备份：`theme.prev` 记的始终是第一次切换之前的主题。
+连续 `on` 不会覆盖备份：`theme.prev` 记的始终是第一次切换之前的主题与字体。
 `install` 不带名字会一次检查四套，带上名字只查那一套：
 
 ```bash
 huixin-theme install ink
 ```
 
+### 默认皮肤与还原
+
+现在装完 `huixin-ime` 包，postinst 会在用户没有显式设过别的主题时自动启用
+默认皮肤「纸墨朱印」：
+
+- 把 `~/.config/fcitx5/conf/classicui.conf` 的顶层写成 `Theme=huixin` 与
+  `Font=Sans Bold 10`；
+- 写之前先用 `huixin-theme setup` 把原来的 `Theme=` 与 `Font=` 存到
+  `~/.local/share/huixin/theme.prev`；
+- 如果配置里已经有 `Theme=` 且不是 `huixin`（例如 `Theme=default`），直接跳过，
+  不覆盖用户自己的选择，也不建备份；
+- 不动 `AccentColorField` 等其它键；不重启输入法。
+- 手动跑 `huixin-theme install`（或 `huixin-theme setup`）也会走同一套逻辑，
+  已有不同 `Theme=` 时同样跳过。
+
+`theme.prev` 就是两行键值对，缺失的原值留空：
+
+```ini
+Theme=default
+Font=Sans 10
+```
+
+还原有两种办法：
+
+```bash
+huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
+```
+
+或者在悬浮工具条的「肤」菜单里点「还原原主题」。`off` 之后要
+`fcitx5 -r -d` 才会让候选窗换回来；被备份成空值的键会从配置里删掉。
+如果只想临时手动改回去：把 `theme.prev` 里的两行抄回
+`~/.config/fcitx5/conf/classicui.conf`，再执行 `fcitx5 -r -d`。
+
+### 悬浮条切换
+
+`huixin-panel` 悬浮工具条会跟随当前主题换肤：启动时和运行中每秒读一次
+`classicui.conf` 的顶层 `Theme=`（只读不写），按主题名映射底色、文字、
+描边、悬停色、强调色和 logo：
+
+| 当前主题 | 悬浮条配色 |
+|---|---|
+| `huixin` | 象牙底 `#F4EEE2`、墨字 `#1C2430`、深色 logo |
+| `huixin-ink` | 深底 `#1C2027`、宣纸字 `#E8E3D9` |
+| `huixin-ivory` | 浅底 `#FAF7F0`、墨字 `#2B3442` |
+| `huixin-contrast` | 从该主题 `theme.conf` 的 `[InputPanel]` `NormalColor` 与 `Background Color` 读取 |
+| 其它/读不到 | 沿用深色兜底样式 |
+
+点工具条上的「肤」按钮弹出皮肤菜单：
+
+- 四套会心主题各一项，当前主题打勾；点一项会调用
+  `huixin-theme on <名字>`，成功后立即换肤，toast 显示「已切换：会心·墨」；
+- 「还原原主题」调用 `huixin-theme off`；
+- 「重启输入法」才执行 `fcitx5 -r -d`，切主题不会自动重启输入法；
+- 菜单打开期间不会因输入法切换把工具条藏掉。
+
+菜单里的操作只改 `classicui.conf`，面板自己会跟着重绘；候选窗本身仍要
+`fcitx5 -r -d`（或点「重启输入法」）后才换色。
+
 ### JSON 输出
 
-`--json` 可放在子命令前后任意位置，五个入口输出单行 JSON（键序固定、字段间无空格）。
+`--json` 可放在子命令前后任意位置，各入口输出单行 JSON（键序固定、字段间无空格）。
 出错时 stdout 为空，stderr 与退出码同文本模式。
 
 | 命令 | 一行输出样例 |
@@ -95,9 +155,10 @@ huixin-theme install ink
 | `huixin-theme --json` | `{"theme":"huixin","use_dark_theme":false}` |
 | `huixin-theme list --json` | `{"count":4,"themes":[{"theme":"huixin","name":"Huixin","path":"/usr/share/fcitx5/themes/huixin/theme.conf","current":true},…]}` |
 | `huixin-theme install ink --json` | `{"ok":true,"themes":[{"theme":"huixin-ink","theme_dir":"/usr/share/fcitx5/themes/huixin-ink","theme_conf":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","conf_ok":true,"files":[{"name":"arrow.svg","ok":true},…]}]}` |
-| `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","prev":"default"}` |
-| `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default"}` |
-| `huixin-theme --version` | `huixin-theme 0.3.41` |
+| `huixin-theme setup --json` | `{"theme":"huixin","font":"Sans Bold 10","config":"~/.config/fcitx5/conf/classicui.conf","backup":"~/.local/share/huixin/theme.prev","changed":true,"skipped":false}` |
+| `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","font":"Sans Bold 10","prev":"default","prev_font":"Sans 10"}` |
+| `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default","font":"Sans 10","restored_font":"Sans 10"}` |
+| `huixin-theme --version` | `huixin-theme 0.4.22` |
 
 ## 3. 改颜色
 
@@ -165,6 +226,8 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
   再把 `Theme=` 改回 `default`。
 - 脚本改了 `Theme=` 却像没生效：确认改的是当前用户的
   `~/.config/fcitx5/conf/classicui.conf`，并且执行过 `fcitx5 -rd`。
+- 想退回安装前的主题与字体：`huixin-theme off`；备份文件在
+  `~/.local/share/huixin/theme.prev`，格式是 `Theme=…`、`Font=…` 两行。
 
 更细的配色常量（墨 `#2B3442`、象牙 `#F4EEE2`、朱砂 `#C9492F`）见
 `docs/BRAND.md`。比例建议墨 70% / 象牙 25% / 朱砂 5%，朱砂别用多。
