@@ -225,6 +225,10 @@ public:
     void setGlobalLookup(GlobalLookup lookup) {
         ranker_.setGlobalLookup(std::move(lookup));
     }
+    /// 应用层权重查询，透传给排序器；默认空。
+    void setAppLookup(AppLookup lookup) {
+        ranker_.setAppLookup(std::move(lookup));
+    }
     /// 全局抑制查询，透传给排序器；默认空。
     void setGlobalSuppress(GlobalSuppress lookup) {
         ranker_.setGlobalSuppress(std::move(lookup));
@@ -260,6 +264,10 @@ public:
     /// 全局提位查询，透传给排序器；默认空。
     void setGlobalPromotion(GlobalPromotion promotion) {
         ranker_.setGlobalPromotion(std::move(promotion));
+    }
+    /// 应用层提位查询，透传给排序器；默认空。
+    void setAppPromotion(AppPromotion promotion) {
+        ranker_.setAppPromotion(std::move(promotion));
     }
     /// 重打置顶有效时长（秒），透传给排序器；0 关闭。
     /// 变了才让候选缓存失效：按键路径每键都会调它。

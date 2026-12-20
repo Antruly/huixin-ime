@@ -459,7 +459,8 @@ void Engine::settleLearning(State *state) {
     }
     // 分次选词的整串：正常路径在每次上屏时已经入表，这里兜底清空。
     for (const auto &assembly : state->session()->tracker().takeAssemblies()) {
-        learner_->noteAssembly(assembly.pattern, assembly.target);
+        learner_->noteAssembly(assembly.pattern, assembly.target,
+                               state->learnApp);
     }
     auto signals = state->session()->tracker().takeStrongSignals();
     if (!signals.empty()) {
@@ -470,6 +471,7 @@ void Engine::settleLearning(State *state) {
             edge.pattern = signal.pattern;
             edge.target = signal.target;
             edge.source = signal.source;
+            edge.app = state->learnApp;
             edges.push_back(std::move(edge));
         }
         learner_->endSession(edges);
@@ -486,6 +488,7 @@ void Engine::settleLearning(State *state) {
         weak.leading = selection.leading;
         weak.sibling = selection.sibling;
         weak.primary = selection.primary;
+        weak.app = state->learnApp;
         learner_->noteSelection(weak);
     }
 }
@@ -697,7 +700,8 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         // 分次选词拼出的整串立即入表：同串下次输入第一条就是它。
         for (const auto &assembly :
              state->session()->tracker().takeAssemblies()) {
-            learner_->noteAssembly(assembly.pattern, assembly.target);
+            learner_->noteAssembly(assembly.pattern, assembly.target,
+                                   inputContext->program());
         }
         // 上一次上屏的待定选择在这次上屏时已转正：取走记入权重。
         // 强信号仍等到会话结束再结算，这里只动弱信号。
@@ -710,6 +714,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
             weak.leading = selection.leading;
             weak.sibling = selection.sibling;
             weak.primary = selection.primary;
+            weak.app = inputContext->program();
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();
@@ -843,6 +848,7 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
             weak.leading = selection.leading;
             weak.sibling = selection.sibling;
             weak.primary = selection.primary;
+            weak.app = inputContext->program();
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();
@@ -1246,6 +1252,29 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         // w 是 log10 量级，wMax 默认 1.0。
         return std::min(1.0, record->w);
     });
+    // 应用层权重：按当前应用查桶，只查内存；应用为空时恒为 0。
+    session->setAppLookup([this, state](std::string_view pattern,
+                                        std::string_view target) {
+        if (!learner_ || !learner_->enabled() || state->learnApp.empty()) {
+            return 0.0;
+        }
+        const auto record = learner_->findApp(state->learnApp,
+                                              std::string(pattern),
+                                              std::string(target));
+        if (!record) {
+            return 0.0;
+        }
+        return std::min(1.0, record->w);
+    });
+    session->setAppPromotion([this, state](std::string_view pattern,
+                                           std::string_view target) {
+        if (!learner_ || !learner_->enabled() || state->learnApp.empty()) {
+            return 0;
+        }
+        return learner_->promotionLevelApp(state->learnApp,
+                                           std::string(pattern),
+                                           std::string(target));
+    });
     // 候选补齐：只查内存索引，不读盘、不复制整张表。
     session->setGlobalTargets([this](std::string_view pattern) {
         if (!learner_ || !learner_->enabled()) {
@@ -1272,24 +1301,25 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                                      std::string(target));
     });
     // 撤销入口：只写内存与待写队列，落盘走学习器自己的节流。
-    session->setUnlearnHook([this](std::string_view pattern,
-                                   std::string_view target) {
+    session->setUnlearnHook([this, state](std::string_view pattern,
+                                          std::string_view target) {
         if (!learner_ || !learner_->enabled()) {
             return;
         }
-        learner_->unlearn(std::string(pattern), std::string(target));
+        learner_->unlearn(std::string(pattern), std::string(target),
+                          state->learnApp);
     });
     // 当场纠正：重打 / 撤回改选按强信号入表，重开应用后仍生效。
     // 撤回改选带被否掉的旧词：给它记一条抑制，只降位不删除。
     // 与撤销一样只写内存，落盘走节流。
-    session->setCorrectionHook([this](std::string_view pattern,
-                                      std::string_view target,
-                                      std::string_view rejected) {
+    session->setCorrectionHook([this, state](std::string_view pattern,
+                                             std::string_view target,
+                                             std::string_view rejected) {
         if (!learner_ || !learner_->enabled()) {
             return;
         }
         learner_->noteCorrection(std::string(pattern), std::string(target),
-                                 std::string(rejected));
+                                 std::string(rejected), state->learnApp);
     });
 
     const auto &key = keyEvent.key();

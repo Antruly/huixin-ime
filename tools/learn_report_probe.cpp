@@ -245,6 +245,24 @@ bool writeFixture(const std::filesystem::path &root, std::string &reason) {
         reason = "夹具 undo.tsv 写失败";
         return false;
     }
+    // 应用层桶独立文件：editor 两条、browser 一条。
+    std::ofstream app(root / "learning" / "app-weights.tsv",
+                      std::ios::binary | std::ios::trunc);
+    if (!app) {
+        reason = "写不了夹具 app-weights.tsv";
+        return false;
+    }
+    app << "# huixin-app-weights v1\n"
+        << "editor\tzg\t中国\t0.4500\t4\t3\t2026-12-01T09:00:00\t"
+           "2026-12-10T10:00:00\tselect\t4\n"
+        << "editor\tcs\t测试\t0.2500\t2\t1\t2026-12-02T09:00:00\t"
+           "2026-12-09T10:00:00\tselect\t2\n"
+        << "browser\tzg\t中国\t0.7000\t5\t4\t2026-12-01T09:00:00\t"
+           "2026-12-10T10:00:00\tselect\t5\n";
+    if (!app.good()) {
+        reason = "夹具 app-weights.tsv 写失败";
+        return false;
+    }
     return true;
 }
 
@@ -258,6 +276,63 @@ void runListChecks(huixin::GlobalLearner &learner,
     const auto entries = learner.listEntries();
     check("正向条目数", entries.size() == 5,
           "size=" + std::to_string(entries.size()));
+    const auto appEntries = learner.listAppEntries();
+    check("应用层条目数", appEntries.size() == 3,
+          "size=" + std::to_string(appEntries.size()));
+    const auto editorEntries = learner.listAppEntries("editor");
+    check("--app editor 过滤", editorEntries.size() == 2 &&
+                                  editorEntries.front().app == "editor" &&
+                                  editorEntries.front().scope == "app",
+          "size=" + std::to_string(editorEntries.size()));
+    Options appOptions;
+    appOptions.scope = "app";
+    appOptions.app = "editor";
+    const auto appFiltered =
+        huixin::learn_report::select(appEntries, appOptions);
+    check("--scope app --app editor",
+          appFiltered.size() == 2 && appFiltered.front().app == "editor",
+          "size=" + std::to_string(appFiltered.size()));
+    Options allOptions;
+    allOptions.scope = "all";
+    auto combined = entries;
+    for (auto row : appEntries) {
+        combined.push_back(std::move(row));
+    }
+    const auto allFiltered =
+        huixin::learn_report::select(combined, allOptions);
+    check("--scope all 含两层", allFiltered.size() == 8,
+          "size=" + std::to_string(allFiltered.size()));
+    Options globalOptions;
+    const auto globalFiltered =
+        huixin::learn_report::select(combined, globalOptions);
+    check("默认只列 global 层", globalFiltered.size() == 5,
+          "size=" + std::to_string(globalFiltered.size()));
+    {
+        std::ostringstream scoped;
+        huixin::learn_report::writeTsv(scoped, appFiltered, "app");
+        const auto scopedLines = splitLines(scoped.str());
+        const auto firstFields = scopedLines.empty()
+                                     ? std::vector<std::string>{}
+                                     : splitTabs(scopedLines.front());
+        check("--scope app TSV 首列为 app",
+              scopedLines.size() == 2 && firstFields.size() == 9 &&
+                  firstFields.front() == "editor",
+              "lines=" + std::to_string(scopedLines.size()) +
+                  " cols=" + std::to_string(firstFields.size()));
+    }
+    {
+        std::ostringstream unchanged;
+        huixin::learn_report::writeTsv(unchanged, entries);
+        const auto lines = splitLines(unchanged.str());
+        bool eightColumns = !lines.empty();
+        for (const auto &line : lines) {
+            if (splitTabs(line).size() != 8) {
+                eightColumns = false;
+            }
+        }
+        check("默认 TSV 仍为 8 列", eightColumns,
+              "lines=" + std::to_string(lines.size()));
+    }
     check("坏行=0", learner.badLineCount() == 0,
           "bad=" + std::to_string(learner.badLineCount()));
     check("首条权重最大",
@@ -707,6 +782,35 @@ void runArgsChecks() {
         parse({"--json", "--html", "x"}, jsonHtml, error);
     check("--json 与 --html 冲突报错",
           jsonHtmlStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options scopeApp;
+    const auto scopeAppStatus =
+        parse({"--scope", "app", "--app", "editor"}, scopeApp, error);
+    check("解析 --scope app --app editor",
+          scopeAppStatus == ParseStatus::Ok && scopeApp.scope == "app" &&
+              scopeApp.app == "editor",
+          "scope=" + scopeApp.scope + " app=" + scopeApp.app);
+
+    Options scopeAll;
+    const auto scopeAllStatus =
+        parse({"--scope=all"}, scopeAll, error);
+    check("解析 --scope=all",
+          scopeAllStatus == ParseStatus::Ok && scopeAll.scope == "all",
+          "scope=" + scopeAll.scope);
+
+    Options scopeBad;
+    const auto scopeBadStatus =
+        parse({"--scope", "bogus"}, scopeBad, error);
+    check("--scope 非法值报错",
+          scopeBadStatus == ParseStatus::Error && !error.empty(),
+          "error=" + error);
+
+    Options appEmpty;
+    const auto appEmptyStatus = parse({"--app="}, appEmpty, error);
+    check("--app= 空串报错",
+          appEmptyStatus == ParseStatus::Error &&
+              error == "--app 不能为空",
           "error=" + error);
 }
 

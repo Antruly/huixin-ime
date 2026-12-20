@@ -35,6 +35,7 @@
 #include <fcitx/instance.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -222,31 +223,91 @@ void runGlobal(const std::filesystem::path &root) {
                false);
         return;
     }
-    // 攒够跨会话选择：得到正向权重，提位等级到 2。
+    const auto fmt = [](double value, int digits) {
+        char buffer[32] = {};
+        std::snprintf(buffer, sizeof(buffer), "%.*f", digits, value);
+        return std::string(buffer);
+    };
+    // 攒够跨会话选择：全局层与应用层都有正向权重。
     for (std::uint64_t session = 1; session <= 6; ++session) {
         huixin::WeakSelection selection;
         selection.pattern = "zg";
         selection.target = "中国";
         selection.session = session;
+        selection.app = "editor";
         learner.noteSelection(selection);
     }
-    const auto beforeRecord = learner.find("zg", "中国");
-    const bool hadWeight = beforeRecord.has_value();
+    const auto beforeGlobal = learner.find("zg", "中国");
+    const auto beforeApp = learner.findApp("editor", "zg", "中国");
+    const bool hadWeight = beforeGlobal.has_value();
+    const bool hadApp = beforeApp.has_value();
     const int levelBefore = learner.promotionLevel("zg", "中国");
-    const auto result = learner.unlearn("zg", "中国");
-    const auto afterRecord = learner.find("zg", "中国");
+    const int levelAppBefore = learner.promotionLevelApp("editor", "zg", "中国");
+    // 连续三次 Delete：应用层首击最重，之后 /2、/3；全局层固定微调。
+    std::vector<huixin::UnlearnResult> results;
+    for (int hit = 0; hit < 3; ++hit) {
+        results.push_back(learner.unlearn("zg", "中国", "editor"));
+    }
+    const auto afterGlobal = learner.find("zg", "中国");
+    const auto afterApp = learner.findApp("editor", "zg", "中国");
     const double suppression = learner.suppression("zg", "中国");
     const int levelAfter = learner.promotionLevel("zg", "中国");
     report("unlearn: global keys=zg word=中国 had_weight=" +
                std::to_string(hadWeight ? 1 : 0) + " suppressed=" +
-               std::to_string(result.suppressed ? 1 : 0) +
-               " weight_after=" + (afterRecord ? "1" : "0") +
-               " suppress=" + std::to_string(suppression) +
+               std::to_string(results.front().suppressed ? 1 : 0) +
+               " weight_after=" + (afterGlobal ? "1" : "0") +
+               " suppress=" + fmt(suppression, 4) +
                " level_before=" + std::to_string(levelBefore) +
                " level_after=" + std::to_string(levelAfter),
-           hadWeight && result.hadWeight && !afterRecord &&
-               result.suppressed && suppression > 0.0 && levelBefore > 0 &&
-               levelAfter == 0);
+           hadWeight && results.front().hadWeight &&
+               results.front().hadApp && results.front().hadGlobal &&
+               results.front().appApplied && results.front().globalApplied &&
+               afterGlobal.has_value() && afterGlobal->w > 0.0 &&
+               afterGlobal->w < beforeGlobal->w && afterApp.has_value() &&
+               afterApp->w > 0.0 && afterApp->w < beforeApp->w &&
+               results.front().suppressed && suppression > 0.0 &&
+               levelBefore > 0 && levelAppBefore > 0);
+    for (std::size_t i = 0; i < results.size(); ++i) {
+        const auto &row = results[i];
+        const bool ok =
+            row.hadApp == (hadApp && beforeApp->w > 0.0) &&
+            row.hadGlobal == (hadWeight && beforeGlobal->w > 0.0) &&
+            row.appHit == i + 1 && row.appAfter > 0.0 &&
+            row.globalAfter > 0.0 &&
+            row.appDelta > row.globalDelta &&
+            row.appDelta > 0.0 && row.globalDelta > 0.0;
+        report("unlearn: delete hit=" + std::to_string(i + 1) +
+                   " app_before=" + fmt(row.appBefore, 6) +
+                   " app_after=" + fmt(row.appAfter, 6) +
+                   " app_delta=" + fmt(row.appDelta, 6) +
+                   " global_before=" + fmt(row.globalBefore, 6) +
+                   " global_after=" + fmt(row.globalAfter, 6) +
+                   " global_delta=" + fmt(row.globalDelta, 6),
+               ok);
+    }
+    const double appD1 = results[0].appDelta;
+    const double appD2 = results[1].appDelta;
+    const double appD3 = results[2].appDelta;
+    const double gD1 = results[0].globalDelta;
+    const double gD2 = results[1].globalDelta;
+    const double gD3 = results[2].globalDelta;
+    const bool layered =
+        appD1 > appD2 && appD2 > appD3 &&
+        std::abs(appD1 - config.stepDelApp) < 1e-6 &&
+        std::abs(appD2 - config.stepDelApp / 2.0) < 1e-6 &&
+        std::abs(appD3 - config.stepDelApp / 3.0) < 1e-6 &&
+        std::abs(gD1 - config.delGlobal) < 1e-6 &&
+        std::abs(gD2 - config.delGlobal) < 1e-6 &&
+        std::abs(gD3 - config.delGlobal) < 1e-6 &&
+        config.stepDelApp >= config.delGlobal * 10.0;
+    report("unlearn: layered app_d1=" + fmt(appD1, 6) +
+               " app_d2=" + fmt(appD2, 6) +
+               " app_d3=" + fmt(appD3, 6) +
+               " global_d1=" + fmt(gD1, 6) +
+               " global_d2=" + fmt(gD2, 6) +
+               " global_d3=" + fmt(gD3, 6) +
+               " ratio=" + fmt(config.stepDelApp / config.delGlobal, 1),
+           layered);
 
     // 抑制不是永久拉黑：30 天后按半衰期减半。
     systemNow += std::chrono::hours(24 * 30);

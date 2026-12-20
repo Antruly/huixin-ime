@@ -153,6 +153,8 @@ GlobalLearner::GlobalLearner(LearnConfig config, SystemClock now)
         return;
     }
     path_ = std::filesystem::path(config_.dir) / "learning" / "weights.tsv";
+    appPath_ = std::filesystem::path(config_.dir) / "learning" /
+               "app-weights.tsv";
     journalPath_ = std::filesystem::path(config_.dir) / "learning" / "undo.tsv";
     if (!config_.enabled) {
         return;
@@ -209,8 +211,17 @@ std::size_t GlobalLearner::clear() {
                 ++removed;
             }
         }
+        for (const auto &[key, entry] : appEntries_) {
+            if (entry.w > 0.0) {
+                ++removed;
+            }
+        }
         entries_.clear();
         suppress_.clear();
+        appEntries_.clear();
+        appByPattern_.clear();
+        appDeleteStreak_.clear();
+        syncedAppDisk_.clear();
         // 历史也跟着清：表都空了，再回滚只会把删掉的旧条目放回来。
         history_.clear();
         commits_ = 0;
@@ -229,6 +240,12 @@ std::size_t GlobalLearner::clear() {
         std::filesystem::remove(path_.string() + ".tmp", ec);
         // 备份一并删：留着它下次读盘会回退，等于清了个寂寞。
         std::filesystem::remove(path_.string() + ".bak", ec);
+    }
+    if (!appPath_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(appPath_, ec);
+        std::filesystem::remove(appPath_.string() + ".tmp", ec);
+        std::filesystem::remove(appPath_.string() + ".bak", ec);
     }
     if (!journalPath_.empty()) {
         std::error_code ec;
@@ -302,7 +319,7 @@ void GlobalLearner::noteCommit() {
         return;
     }
     commits_ = 0;
-    if (entries_.empty() && suppress_.empty()) {
+    if (entries_.empty() && suppress_.empty() && appEntries_.empty()) {
         return;
     }
     // 只置脏、不在这里写盘：按键路径上的撤销与选择都靠这个节流落盘。
@@ -372,8 +389,9 @@ void GlobalLearner::flush() {
         return;
     }
     std::unique_lock<std::mutex> lock(mutex_);
-    if (!hasRowsLocked() && suppress_.empty() &&
-        !std::filesystem::exists(path_)) {
+    if (!hasRowsLocked() && suppress_.empty() && appEntries_.empty() &&
+        !std::filesystem::exists(path_) &&
+        (appPath_.empty() || !std::filesystem::exists(appPath_))) {
         // 一条都没学到，也没落过盘：不建文件。
         return;
     }
@@ -554,7 +572,8 @@ GlobalLearner::ImportStats GlobalLearner::load(std::string_view text) {
 }
 
 UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
-                                     const std::string &target) {
+                                     const std::string &target,
+                                     const std::string &app) {
     UnlearnResult result;
     if (!enabled_ || pattern.empty() || target.empty()) {
         return result;
@@ -562,14 +581,46 @@ UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string key = entryKey(pattern, target);
-    // 改表前先记旧状态：正向清零与新建抑制都在这一步的回滚范围内。
+    // 改表前先记旧状态：降权与新建抑制都在这一步的回滚范围内。
     pushSnapshotLocked(key, pattern, target);
-    // 有正向权重就清零：撤完之后同串再打，它回到没学过的位置。
-    if (const auto iter = entries_.find(key); iter != entries_.end()) {
-        result.hadWeight = iter->second.w > 0.0;
-        entries_.erase(iter);
+    // 应用层：首次扣最多，连续按 stepDelApp / 1、/ 2、/ 3… 递减。
+    if (!app.empty()) {
+        const std::string appKey = app + "\t" + key;
+        if (const auto iter = appEntries_.find(appKey);
+            iter != appEntries_.end() && iter->second.w > 0.0) {
+            Entry &entry = iter->second;
+            const std::size_t hit = ++appDeleteStreak_[appKey];
+            const double dec = config_.stepDelApp / static_cast<double>(hit);
+            result.hadApp = true;
+            result.appHit = hit;
+            result.appBefore = entry.w;
+            // 地板兜底，一击不清零；权重不会越扣越高。
+            const double floor = std::min(entry.w, config_.delFloorApp);
+            entry.w = std::min(entry.w, std::max(floor, entry.w - dec));
+            entry.last = now;
+            entry.decayedAt = now;
+            result.appAfter = entry.w;
+            result.appDelta = result.appBefore - result.appAfter;
+            result.appApplied = result.appDelta > 0.0;
+        }
     }
-    // 没有可撤销的正向权重，或撤完仍不放心：写一条抑制。
+    // 全局层：固定微调 delGlobal，不受连击次数影响，地板兜底不清零。
+    if (const auto iter = entries_.find(key);
+        iter != entries_.end() && iter->second.w > 0.0) {
+        Entry &entry = iter->second;
+        result.hadGlobal = true;
+        result.globalBefore = entry.w;
+        const double floor = std::min(entry.w, config_.delFloorGlobal);
+        entry.w = std::min(entry.w,
+                           std::max(floor, entry.w - config_.delGlobal));
+        entry.last = now;
+        entry.decayedAt = now;
+        result.globalAfter = entry.w;
+        result.globalDelta = result.globalBefore - result.globalAfter;
+        result.globalApplied = result.globalDelta > 0.0;
+    }
+    result.hadWeight = result.hadApp || result.hadGlobal;
+    // 写一条抑制：会话撤销与两层降权一起让候选让位。
     // 抑制是同一个半衰期下的普通条目，不是永久拉黑。
     auto &slot = suppress_[key];
     if (slot.pattern.empty()) {
@@ -588,6 +639,7 @@ UnlearnResult GlobalLearner::unlearn(const std::string &pattern,
     slot.sessions = 0;
     result.suppressed = true;
     rebuildIndexLocked();
+    rebuildAppIndexLocked();
     // 写盘走原有节流：按键路径上只置脏，后台线程按提交次数/等待刷盘。
     requestWriteLocked();
     return result;
@@ -610,24 +662,52 @@ double GlobalLearner::suppression(const std::string &pattern,
     return std::clamp(w, 0.0, 1.0);
 }
 
+double GlobalLearner::selectionDelta(
+    double step, double K, std::size_t n, double windowSeconds,
+    std::chrono::system_clock::time_point now,
+    std::chrono::system_clock::time_point last, std::size_t &streak) {
+    const double gap =
+        last.time_since_epoch().count() == 0
+            ? -1.0
+            : std::chrono::duration<double>(now - last).count();
+    if (gap >= 0.0 && gap <= windowSeconds) {
+        ++streak;
+    } else {
+        streak = 1;
+    }
+    const double amplify = static_cast<double>(std::min<std::size_t>(streak, 3)) /
+                          3.0;
+    const double k = K > 0.0 ? K : 1.0;
+    return step * amplify / (1.0 + static_cast<double>(n) / k);
+}
+
 void GlobalLearner::recordSelectionLocked(std::string_view pattern,
                                           std::string_view target,
                                           std::uint64_t session,
                                           std::string_view leading,
                                           double ratio,
-                                          std::string_view source) {
+                                          std::string_view source,
+                                          const std::string &app) {
     const auto now = currentTime();
-    const std::string key = entryKey(pattern, target);
-    // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
-    pushSnapshotLocked(key, std::string(pattern), std::string(target));
-    // 撤销后重新选择、重新拼装：抑制到此为止。
-    // 否则用户刚改回来，第一条仍被压下去。
-    suppress_.erase(key);
-    auto [iter, fresh] = entries_.try_emplace(key);
+    const std::string baseKey = entryKey(pattern, target);
+    const std::string key =
+        app.empty() ? baseKey : app + "\t" + baseKey;
+    auto &table = app.empty() ? entries_ : appEntries_;
+    if (app.empty()) {
+        // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
+        pushSnapshotLocked(key, std::string(pattern), std::string(target));
+        // 撤销后重新选择、重新拼装：抑制到此为止。
+        suppress_.erase(key);
+    } else {
+        // 重新选择同一个应用层的词，连续 Delete 的连击链到此为止。
+        appDeleteStreak_.erase(key);
+    }
+    auto [iter, fresh] = table.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {
         entry.pattern = stripKeySeparators(pattern);
         entry.target = std::string(target);
+        entry.app = app;
         entry.first = now;
         entry.decayedAt = now;
     } else {
@@ -639,6 +719,9 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
             entry.w *= std::pow(0.5, days / config_.halfLifeDays);
         }
         entry.decayedAt = now;
+        if (entry.app.empty() && !app.empty()) {
+            entry.app = app;
+        }
     }
     // 同一会话同一对只算一次，重开应用才算新会话。
     if (!entry.hasSession || entry.lastSession != session) {
@@ -646,6 +729,15 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
         entry.lastSession = session;
         ++entry.sessions;
     }
+    // 第 n+1 次增量 = step / (1 + n / K) * 连续系数；n 是本次之前累计次数。
+    const std::size_t n = entry.picks;
+    const double step = app.empty() ? config_.stepGlobal : config_.stepApp;
+    const double K = app.empty() ? config_.kGlobal : config_.kApp;
+    const double wMax = app.empty() ? config_.wMaxGlobal : config_.wMaxApp;
+    const double delta =
+        ratio * selectionDelta(step, K, n, config_.consecutiveWindowSeconds,
+                               now, entry.lastPick, entry.streak);
+    entry.lastPick = now;
     ++entry.picks;
     ++entry.nEff;
     entry.last = now;
@@ -657,10 +749,11 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
         (entry.source == "sibling" && source == kSelectSource)) {
         entry.source = std::string(source);
     }
-    // 第 n 次增量按 1/sqrt(n) 收缩，刷次数刷不出线性权重。
-    const double delta = ratio * config_.etaSelect /
-                         std::sqrt(static_cast<double>(entry.picks));
-    entry.w = std::min(config_.wMax, entry.w + delta);
+    entry.w = std::min(wMax, entry.w + delta);
+    if (!app.empty()) {
+        // 应用层不做简拼降权抑制，那一条留在全局层统一处理。
+        return;
+    }
     // 简拼键下选了后面的条目：同一简拼键下给原第 1 名记一条抑制。
     // 幅度是正向增量的一半，只压「下次不轻易占第一」，不清零；
     // 只写这个简拼键，别的键（含该词的全拼键）一条都不动。
@@ -693,27 +786,42 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string sibling = stripKeySeparators(selection.sibling);
+    // 三层录制：上下文由会话排序器处理，这里写应用层与全局层。
+    // 应用名非空时同一选择也记进应用层桶，速率更快、互不串应用。
     if (selection.primary) {
         recordSelectionLocked(selection.pattern, selection.target,
                               selection.session, selection.leading);
+        if (!selection.app.empty()) {
+            recordSelectionLocked(selection.pattern, selection.target,
+                                  selection.session, selection.leading, 1.0,
+                                  "select", selection.app);
+        }
     }
     // 全拼键的同一次选择转记到首字母串：全拼 → 简拼单向增强。
     // 只有调用方明确给出 sibling 才转记（引擎在真实选词时填），
     // 直接构造 WeakSelection 的老调用方行为不变。
-    // 增量乘 kSiblingRatio，按同一口径 1/sqrt(n) 收缩，同会话只计一次。
+    // 增量乘 kSiblingRatio，按同一口径边际递减，同会话只计一次。
     // 来源列记 sibling：跨表示授过权的目标在简拼键下优先级高于普通选择。
     if (!sibling.empty() && sibling != stripKeySeparators(selection.pattern)) {
         recordSelectionLocked(sibling, selection.target, selection.session,
                               std::string_view(), kSiblingRatio, "sibling");
+        if (!selection.app.empty()) {
+            recordSelectionLocked(sibling, selection.target,
+                                  selection.session, std::string_view(),
+                                  kSiblingRatio, "sibling", selection.app);
+        }
     }
     applyPatternCapLocked();
     applyCapLocked();
+    applyAppCapsLocked();
     rebuildIndexLocked();
+    rebuildAppIndexLocked();
     requestWriteLocked();
 }
 
 void GlobalLearner::noteAssembly(const std::string &pattern,
-                                 const std::string &target) {
+                                 const std::string &target,
+                                 const std::string &app) {
     if (!enabled_ || pattern.empty() || target.empty()) {
         return;
     }
@@ -751,15 +859,48 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     if (delta > 0.0) {
         entry.w = std::min(config_.wMax, entry.w + delta);
     }
+    if (!app.empty()) {
+        const std::string appKey = app + "\t" + entryKey(pattern, target);
+        appDeleteStreak_.erase(appKey);
+        auto [appIter, appFresh] = appEntries_.try_emplace(appKey);
+        Entry &appEntry = appIter->second;
+        if (appFresh) {
+            appEntry.pattern = stripKeySeparators(pattern);
+            appEntry.target = target;
+            appEntry.app = app;
+            appEntry.first = now;
+            appEntry.decayedAt = now;
+        } else {
+            const double days =
+                std::chrono::duration<double>(now - appEntry.decayedAt)
+                    .count() / 86400.0;
+            if (appEntry.w > 0.0 && days > 0.0) {
+                appEntry.w *= std::pow(0.5, days / config_.halfLifeDays);
+            }
+            appEntry.decayedAt = now;
+        }
+        appEntry.source = "assemble";
+        ++appEntry.nEff;
+        ++appEntry.sessions;
+        appEntry.last = now;
+        const double appDelta =
+            config_.etaStrong * (1.0 - appEntry.w / config_.wMaxApp);
+        if (appDelta > 0.0) {
+            appEntry.w = std::min(config_.wMaxApp, appEntry.w + appDelta);
+        }
+    }
     applyPatternCapLocked();
     applyCapLocked();
+    applyAppCapsLocked();
     rebuildIndexLocked();
+    rebuildAppIndexLocked();
     requestWriteLocked();
 }
 
 void GlobalLearner::noteCorrection(const std::string &pattern,
                                    const std::string &target,
-                                   const std::string &rejected) {
+                                   const std::string &rejected,
+                                   const std::string &app) {
     if (!enabled_ || pattern.empty() || target.empty()) {
         return;
     }
@@ -818,8 +959,40 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
         slot.nEff = 0;
         slot.sessions = 0;
     }
+    if (!app.empty()) {
+        const std::string appKey = app + "\t" + key;
+        appDeleteStreak_.erase(appKey);
+        auto [appIter, appFresh] = appEntries_.try_emplace(appKey);
+        Entry &appEntry = appIter->second;
+        if (appFresh) {
+            appEntry.pattern = stripKeySeparators(pattern);
+            appEntry.target = target;
+            appEntry.app = app;
+            appEntry.first = now;
+            appEntry.decayedAt = now;
+        } else {
+            const double days =
+                std::chrono::duration<double>(now - appEntry.decayedAt)
+                    .count() / 86400.0;
+            if (appEntry.w > 0.0 && days > 0.0) {
+                appEntry.w *= std::pow(0.5, days / config_.halfLifeDays);
+            }
+            appEntry.decayedAt = now;
+        }
+        appEntry.source = "retype";
+        ++appEntry.nEff;
+        ++appEntry.sessions;
+        appEntry.last = now;
+        const double appDelta =
+            config_.etaStrong * (1.0 - appEntry.w / config_.wMaxApp);
+        if (appDelta > 0.0) {
+            appEntry.w = std::min(config_.wMaxApp, appEntry.w + appDelta);
+        }
+    }
     // 记下这次当场纠正：同一会话结束结算时不再算一遍。
     corrected_.insert(key);
+    applyAppCapsLocked();
+    rebuildAppIndexLocked();
     requestWriteLocked();
 }
 
@@ -980,8 +1153,56 @@ void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
         entry.w = std::min(config_.wMax, entry.w + delta);
         wrote = true;
     }
+    // 应用层强信号：同一条 edge 带 app 时同步写入应用桶。
+    std::unordered_set<std::string> seenApp;
+    for (const auto &edge : edges) {
+        if (edge.app.empty() || edge.pattern.empty() ||
+            edge.target.empty()) {
+            continue;
+        }
+        const std::string appKey =
+            edge.app + "\t" + entryKey(edge.pattern, edge.target);
+        if (!seenApp.insert(appKey).second) {
+            continue;
+        }
+        auto [iter, fresh] = appEntries_.try_emplace(appKey);
+        Entry &entry = iter->second;
+        if (fresh) {
+            entry.pattern = stripKeySeparators(edge.pattern);
+            entry.target = edge.target;
+            entry.app = edge.app;
+            entry.first = now;
+            entry.decayedAt = now;
+        } else {
+            const double days =
+                std::chrono::duration<double>(now - entry.decayedAt).count() /
+                86400.0;
+            if (entry.w > 0.0 && days > 0.0) {
+                entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+            }
+            entry.decayedAt = now;
+        }
+        ++entry.nEff;
+        ++entry.sessions;
+        entry.last = now;
+        if (isWeakSource(entry.source) &&
+            !isWeakSource(edge.source)) {
+            entry.source = edge.source;
+        } else if (entry.source.empty()) {
+            entry.source = edge.source;
+        }
+        const double eta =
+            isWeakSource(edge.source) ? config_.etaWeak : config_.etaStrong;
+        const double delta = eta * (1.0 - entry.w / config_.wMaxApp);
+        if (delta > 0.0) {
+            entry.w = std::min(config_.wMaxApp, entry.w + delta);
+            wrote = true;
+        }
+    }
     applyCapLocked();
+    applyAppCapsLocked();
     rebuildIndexLocked();
+    rebuildAppIndexLocked();
     // 本会话的纠正已经结清：清掉标记，下一段会话仍可正常结算。
     corrected_.clear();
     if (wrote) {
@@ -996,6 +1217,20 @@ void GlobalLearner::decay(std::chrono::system_clock::time_point now) {
     std::lock_guard<std::mutex> lock(mutex_);
     bool changed = false;
     for (auto &[key, entry] : entries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        const double days =
+            std::chrono::duration<double>(now - entry.decayedAt).count() /
+            86400.0;
+        if (days <= 0.0) {
+            continue;
+        }
+        entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+        entry.decayedAt = now;
+        changed = true;
+    }
+    for (auto &[key, entry] : appEntries_) {
         if (entry.w <= 0.0) {
             continue;
         }
@@ -1029,6 +1264,7 @@ void GlobalLearner::decay(std::chrono::system_clock::time_point now) {
     }
     if (changed) {
         rebuildIndexLocked();
+        rebuildAppIndexLocked();
         requestWriteLocked();
     }
 }
@@ -1073,6 +1309,56 @@ GlobalLearner::undoHistory(std::size_t limit) const {
 }
 
 std::string GlobalLearner::path() const { return path_.string(); }
+
+std::string GlobalLearner::appPath() const { return appPath_.string(); }
+
+double GlobalLearner::layerStep(LearnScope scope) const {
+    switch (scope) {
+    case LearnScope::Context:
+        return config_.stepCtx;
+    case LearnScope::App:
+        return config_.stepApp;
+    case LearnScope::Global:
+        return config_.stepGlobal;
+    }
+    return config_.stepGlobal;
+}
+
+double GlobalLearner::layerK(LearnScope scope) const {
+    switch (scope) {
+    case LearnScope::Context:
+        return config_.kCtx;
+    case LearnScope::App:
+        return config_.kApp;
+    case LearnScope::Global:
+        return config_.kGlobal;
+    }
+    return config_.kGlobal;
+}
+
+double GlobalLearner::layerWeight(LearnScope scope) const {
+    switch (scope) {
+    case LearnScope::Context:
+        return config_.wCtx;
+    case LearnScope::App:
+        return config_.wApp;
+    case LearnScope::Global:
+        return config_.wGlobal;
+    }
+    return config_.wGlobal;
+}
+
+double GlobalLearner::layerWMax(LearnScope scope) const {
+    switch (scope) {
+    case LearnScope::Context:
+        return config_.wMaxCtx;
+    case LearnScope::App:
+        return config_.wMaxApp;
+    case LearnScope::Global:
+        return config_.wMaxGlobal;
+    }
+    return config_.wMaxGlobal;
+}
 
 std::size_t GlobalLearner::suppressCount() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1199,6 +1485,130 @@ std::vector<LearnedRecord> GlobalLearner::listSuppressions() const {
                   return a.target < b.target;
               });
     return out;
+}
+
+std::optional<LearnedRecord>
+GlobalLearner::findApp(const std::string &app, const std::string &pattern,
+                       const std::string &target) const {
+    if (app.empty()) {
+        return std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = app + "\t" + entryKey(pattern, target);
+    const auto iter = appEntries_.find(key);
+    if (iter == appEntries_.end() || iter->second.w <= 0.0) {
+        return std::nullopt;
+    }
+    const Entry &entry = iter->second;
+    LearnedRecord record;
+    record.pattern = entry.pattern;
+    record.target = entry.target;
+    record.w = entry.w;
+    record.nEff = entry.nEff;
+    record.sessions = entry.sessions;
+    record.picks = entry.picks;
+    record.first = formatIso(entry.first);
+    record.last = formatIso(entry.last);
+    record.source = entry.source;
+    record.scope = "app";
+    record.app = entry.app;
+    return record;
+}
+
+std::vector<std::string>
+GlobalLearner::targetsForApp(const std::string &app,
+                             std::string_view pattern) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> out;
+    const auto iter =
+        appByPattern_.find(app + "\t" + stripKeySeparators(pattern));
+    if (iter == appByPattern_.end()) {
+        return out;
+    }
+    for (const auto &key : iter->second) {
+        const auto entry = appEntries_.find(key);
+        if (entry == appEntries_.end() || entry->second.w <= 0.0) {
+            continue;
+        }
+        out.push_back(entry->second.target);
+    }
+    return out;
+}
+
+int GlobalLearner::promotionLevelApp(const std::string &app,
+                                     const std::string &pattern,
+                                     const std::string &target) const {
+    if (app.empty()) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string key = app + "\t" + entryKey(pattern, target);
+    const auto iter = appEntries_.find(key);
+    if (iter == appEntries_.end() || iter->second.w <= 0.0) {
+        return 0;
+    }
+    const Entry &entry = iter->second;
+    if (entry.source == "assemble") {
+        return 2;
+    }
+    if (entry.source == "retype" || entry.source == "retract") {
+        return entry.sessions >= 2 ? 2 : 1;
+    }
+    if (entry.source == "sibling") {
+        return entry.sessions >= 2 ? 2 : 1;
+    }
+    if (entry.source != kSelectSource) {
+        return 0;
+    }
+    // 应用层比全局更快：一次干净选择进前 2，跨 3 个会话置顶。
+    if (entry.sessions >= 3) {
+        return 2;
+    }
+    return 1;
+}
+
+std::vector<LearnedRecord>
+GlobalLearner::listAppEntries(const std::string &app) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<LearnedRecord> out;
+    for (const auto &[key, entry] : appEntries_) {
+        (void)key;
+        if (entry.w <= 0.0 || (!app.empty() && entry.app != app)) {
+            continue;
+        }
+        LearnedRecord record;
+        record.pattern = entry.pattern;
+        record.target = entry.target;
+        record.w = entry.w;
+        record.nEff = entry.nEff;
+        record.sessions = entry.sessions;
+        record.picks = entry.picks;
+        record.first = formatIso(entry.first);
+        record.last = formatIso(entry.last);
+        record.source = entry.source;
+        record.scope = "app";
+        record.app = entry.app;
+        out.push_back(std::move(record));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const LearnedRecord &a, const LearnedRecord &b) {
+                  if (a.w != b.w) {
+                      return a.w > b.w;
+                  }
+                  if (a.app != b.app) {
+                      return a.app < b.app;
+                  }
+                  if (a.pattern != b.pattern) {
+                      return a.pattern < b.pattern;
+                  }
+                  return a.target < b.target;
+              });
+    return out;
+}
+
+std::string GlobalLearner::dumpApp() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return appSnapshotLocked();
 }
 
 std::vector<LearnedRecord> GlobalLearner::belowFloor(double floor) const {
@@ -1408,6 +1818,50 @@ bool GlobalLearner::reload() {
             source = '\0';
         }
     }
+    // 应用层桶独立文件 learning/app-weights.tsv；不存在当空表。
+    std::unordered_map<std::string, Entry> appEntries;
+    std::size_t appBad = 0;
+    if (!appPath_.empty()) {
+        std::ifstream appInput(appPath_);
+        std::string line;
+        while (std::getline(appInput, line)) {
+            if (!line.empty() && line.back() == '\r') {
+                line.pop_back();
+            }
+            if (line.empty() || line.front() == '#') {
+                continue;
+            }
+            Entry entry;
+            if (!parseAppRowLocked(line, entry)) {
+                ++appBad;
+                continue;
+            }
+            const std::string key =
+                entry.app + "\t" + entryKey(entry.pattern, entry.target);
+            auto [iter, fresh] = appEntries.try_emplace(key, Entry{});
+            if (fresh) {
+                iter->second = std::move(entry);
+                continue;
+            }
+            Entry &kept = iter->second;
+            if (entry.nEff > kept.nEff) {
+                kept.nEff = entry.nEff;
+                kept.picks = entry.picks;
+            }
+            kept.sessions = std::max(kept.sessions, entry.sessions);
+            kept.w = std::max(kept.w, entry.w);
+            if (isWeakSource(kept.source) && !isWeakSource(entry.source)) {
+                kept.source = entry.source;
+            }
+            if (entry.first < kept.first) {
+                kept.first = entry.first;
+            }
+            if (entry.last > kept.last) {
+                kept.last = entry.last;
+                kept.decayedAt = entry.last;
+            }
+        }
+    }
     std::deque<Snapshot> journal = loadJournal();
     std::string fallbackDisk;
     if (source == 'b') {
@@ -1422,18 +1876,22 @@ bool GlobalLearner::reload() {
         std::lock_guard<std::mutex> lock(mutex_);
         entries_ = std::move(main.entries);
         suppress_ = std::move(main.suppress);
+        appEntries_ = std::move(appEntries);
+        appDeleteStreak_.clear();
         // 撤销栈跟着权重一起换：读回盘上最新的快照，旧快照没有意义了。
         history_ = std::move(journal);
-        badLines_ = main.bad;
+        badLines_ = main.bad + appBad;
         loadSource_ = source;
         fellBack_ = source == 'b';
         fallbackDisk_ = std::move(fallbackDisk);
         commits_ = 0;
         corrected_.clear();
         rebuildIndexLocked();
+        rebuildAppIndexLocked();
         // 读盘成功：以这次读到的规范正文为同步基线。读不出的坏行也记下，
         // 它们是本机已知的行，合并时不再当作外部新增。
         syncedDisk_ = snapshotLocked();
+        syncedAppDisk_ = appSnapshotLocked();
         syncedBad_ = std::move(main.badLines);
     }
     return true;
@@ -1480,6 +1938,77 @@ void GlobalLearner::rebuildIndexLocked() {
     }
 }
 
+void GlobalLearner::rebuildAppIndexLocked() {
+    appByPattern_.clear();
+    for (const auto &[key, entry] : appEntries_) {
+        if (entry.w <= 0.0) {
+            continue;
+        }
+        appByPattern_[entry.app + "\t" + entry.pattern].push_back(key);
+    }
+    for (auto &[key, keys] : appByPattern_) {
+        (void)key;
+        std::sort(keys.begin(), keys.end(),
+                  [this](const std::string &a, const std::string &b) {
+                      const Entry &ea = appEntries_.at(a);
+                      const Entry &eb = appEntries_.at(b);
+                      if (ea.w != eb.w) {
+                          return ea.w > eb.w;
+                      }
+                      return ea.target < eb.target;
+                  });
+    }
+}
+
+void GlobalLearner::applyAppCapsLocked() {
+    std::unordered_map<std::string, std::vector<std::string>> groups;
+    for (const auto &[key, entry] : appEntries_) {
+        if (entry.w > 0.0) {
+            groups[entry.app + "\t" + entry.pattern].push_back(key);
+        }
+    }
+    const std::size_t limit = config_.maxTargetsPerPattern;
+    for (auto &[group, keys] : groups) {
+        (void)group;
+        if (keys.size() <= limit) {
+            continue;
+        }
+        std::sort(keys.begin(), keys.end(),
+                  [this](const std::string &a, const std::string &b) {
+                      const Entry &ea = appEntries_.at(a);
+                      const Entry &eb = appEntries_.at(b);
+                      if (ea.w != eb.w) {
+                          return ea.w > eb.w;
+                      }
+                      return ea.last > eb.last;
+                  });
+        for (std::size_t i = limit; i < keys.size(); ++i) {
+            appEntries_.erase(keys[i]);
+        }
+    }
+    // 应用层总条目上限与全局一致，按 last 淘汰最旧的。
+    if (appEntries_.size() > config_.maxEntries) {
+        std::vector<std::pair<std::chrono::system_clock::time_point,
+                              std::string>>
+            live;
+        for (const auto &[key, entry] : appEntries_) {
+            if (entry.w > 0.0) {
+                live.emplace_back(entry.last, key);
+            }
+        }
+        if (live.size() > config_.maxEntries) {
+            std::sort(live.begin(), live.end(),
+                      [](const auto &a, const auto &b) {
+                          return a.first < b.first;
+                      });
+            const std::size_t excess = live.size() - config_.maxEntries;
+            for (std::size_t i = 0; i < excess; ++i) {
+                appEntries_.erase(live[i].second);
+            }
+        }
+    }
+}
+
 void GlobalLearner::run() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
@@ -1497,16 +2026,21 @@ void GlobalLearner::run() {
         // 「本地删除」，下一轮就被删掉。
         const std::string local = snapshotLocked();
         std::string text = mergeWithDiskLocked(local);
+        const std::string appLocal = appSnapshotLocked();
         std::string journal = journalLocked();
         lock.unlock();
         // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
         writeJournal(journal);
         const bool wrote = writeFile(text);
+        const bool appWrote = writeAppFile(appLocal);
         lock.lock();
         if (wrote) {
             syncedDisk_ = local;
             fellBack_ = false;
             fallbackDisk_.clear();
+        }
+        if (appWrote) {
+            syncedAppDisk_ = appLocal;
         }
         writing_ = false;
         cv_.notify_all();
@@ -1539,6 +2073,87 @@ std::string GlobalLearner::serializeEntry(const Entry &entry) {
     out += std::to_string(entry.picks);
     out += '\n';
     return out;
+}
+
+std::string GlobalLearner::serializeAppEntry(const Entry &entry) {
+    std::string out;
+    char number[32];
+    std::snprintf(number, sizeof(number), "%.4f", entry.w);
+    out += entry.app;
+    out += '\t';
+    out += entry.pattern;
+    out += '\t';
+    out += entry.target;
+    out += '\t';
+    out += number;
+    out += '\t';
+    out += std::to_string(entry.nEff);
+    out += '\t';
+    out += std::to_string(entry.sessions);
+    out += '\t';
+    out += formatIso(entry.first);
+    out += '\t';
+    out += formatIso(entry.last);
+    out += '\t';
+    out += entry.source;
+    out += '\t';
+    out += std::to_string(entry.picks);
+    out += '\n';
+    return out;
+}
+
+std::string GlobalLearner::serializeAppTable(
+    const std::unordered_map<std::string, Entry> &table) {
+    std::string out;
+    std::vector<const Entry *> rows;
+    rows.reserve(table.size());
+    for (const auto &[key, entry] : table) {
+        (void)key;
+        if (entry.w > 0.0) {
+            rows.push_back(&entry);
+        }
+    }
+    std::sort(rows.begin(), rows.end(),
+              [](const Entry *a, const Entry *b) {
+                  if (a->app != b->app) {
+                      return a->app < b->app;
+                  }
+                  if (a->pattern != b->pattern) {
+                      return a->pattern < b->pattern;
+                  }
+                  return a->target < b->target;
+              });
+    for (const Entry *entry : rows) {
+        out += serializeAppEntry(*entry);
+    }
+    return out;
+}
+
+bool GlobalLearner::parseAppRowLocked(const std::string &line,
+                                      Entry &entry) const {
+    const auto fields = splitTabs(line);
+    // app pattern target w nEff sessions first last source picks
+    if (fields.size() != 10) {
+        return false;
+    }
+    entry = Entry{};
+    entry.app = fields[0];
+    entry.pattern = stripKeySeparators(fields[1]);
+    entry.target = fields[2];
+    try {
+        entry.w = std::stod(fields[3]);
+        entry.nEff = static_cast<std::size_t>(std::stoull(fields[4]));
+        entry.sessions = static_cast<std::size_t>(std::stoull(fields[5]));
+        entry.picks = static_cast<std::size_t>(std::stoull(fields[9]));
+    } catch (...) {
+        return false;
+    }
+    entry.first = parseIso(fields[6]);
+    entry.last = parseIso(fields[7]);
+    entry.decayedAt = entry.last;
+    entry.source = fields[8];
+    return !entry.app.empty() && !entry.pattern.empty() &&
+           !entry.target.empty() && entry.w > 0.0;
 }
 
 std::string GlobalLearner::serializeTable(
@@ -1574,6 +2189,10 @@ std::string GlobalLearner::serializeTables(
 
 std::string GlobalLearner::snapshotLocked() const {
     return serializeTables(entries_, suppress_);
+}
+
+std::string GlobalLearner::appSnapshotLocked() const {
+    return "# huixin-app-weights v1\n" + serializeAppTable(appEntries_);
 }
 
 bool GlobalLearner::parseRowLocked(const std::string &line,
@@ -1964,18 +2583,22 @@ bool GlobalLearner::writeFileAt(const std::filesystem::path &target,
 
 void GlobalLearner::writeNow() {
     std::string text;
+    std::string appText;
     std::string journal;
     std::string local;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         local = snapshotLocked();
         text = mergeWithDiskLocked(local);
+        appText = appSnapshotLocked();
         journal = journalLocked();
         dirty_ = false;
+        syncedAppDisk_ = appText;
     }
     // 先写撤销栈再写权重：两份文件各自原子，顺序固定。
     writeJournal(journal);
     const bool wrote = writeFile(text);
+    writeAppFile(appText);
     std::lock_guard<std::mutex> lock(mutex_);
     if (wrote) {
         // 基线取本地正文，理由同 run()。
@@ -1983,6 +2606,21 @@ void GlobalLearner::writeNow() {
         fellBack_ = false;
         fallbackDisk_.clear();
     }
+}
+
+bool GlobalLearner::writeAppFile(const std::string &text) {
+    if (appPath_.empty()) {
+        return false;
+    }
+    // 正文只有头行且盘上也没有文件时不建空文件。
+    const auto firstNewline = text.find('\n');
+    const bool emptyBody =
+        firstNewline == std::string::npos ||
+        firstNewline + 1 >= text.size();
+    if (emptyBody && !std::filesystem::exists(appPath_)) {
+        return true;
+    }
+    return writeFileAt(appPath_, text, true);
 }
 
 bool GlobalLearner::writeJournal(const std::string &text) {

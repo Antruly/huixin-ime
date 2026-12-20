@@ -114,6 +114,8 @@ struct RankedIndex {
     double source = 0.0;
     double session = 0.0;
     double penalty = 0.0;
+    /// 应用层权重查询给出的加成，已归一化到 [0,1]。
+    double app = 0.0;
     /// 全局权重查询给出的加成，已归一化到 [0,1]。
     double global = 0.0;
     /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
@@ -155,6 +157,14 @@ using ContextPredict =
 /// 只给跨会话累计到一定次数的干净选择用；权重本身太小，
 /// 单靠打分压不过基础序。
 using GlobalPromotion =
+    std::function<int(std::string_view pattern, std::string_view target)>;
+
+/// 应用层权重查询：(pattern, target) → [0,1]，由当前应用桶提供。
+using AppLookup =
+    std::function<double(std::string_view pattern, std::string_view target)>;
+
+/// 应用层提位等级：0 不动，1 进前 2，2 置顶。
+using AppPromotion =
     std::function<int(std::string_view pattern, std::string_view target)>;
 
 /// 词级 bigram：前词 → 后词 → 次数。只读，加载后不再改。
@@ -305,9 +315,16 @@ public:
     void setContextLookup(ContextLookup lookup);
     /// 全局提位。空函数时不提位。
     void setGlobalPromotion(GlobalPromotion promotion);
+    /// 应用层权重查询。空函数时应用项为 0。
+    void setAppLookup(AppLookup lookup);
+    /// 应用层提位。空函数时不提位；只调排序，不写 retop、不带 ●。
+    void setAppPromotion(AppPromotion promotion);
     /// 全局项权重，默认 kGlobalWeight。
     void setGlobalWeight(double weight);
     double globalWeight() const { return globalWeight_; }
+    /// 应用项权重，默认 kAppWeight。
+    void setAppWeight(double weight);
+    double appWeight() const { return appWeight_; }
 
     /// 重打置顶有效时长（秒）。0 表示关闭，只走加权。默认 90。
     void setRetopSeconds(int seconds);
@@ -364,6 +381,8 @@ public:
     /// 取 0.50：全局表把首条记得更重时，0.35 压不住目标；
     /// 抬到 0.50 后 holdout 首选 +10 条，full 侧逐行无变差。
     static constexpr double kGlobalWeight = 0.50;
+    /// 应用项权重：插在上下文（1.70）与全局（0.50）之间。
+    static constexpr double kAppWeight = 0.75;
     /// 撤销后的抑制权重。量级与全局项相同：词典首条与次条的基础分
     /// 通常只差 0.05 左右，0.35 足以把它挤出第一位，又不会压下整页。
     /// 抑制值本身随时间按半衰期衰减，不是永久拉黑。
@@ -400,10 +419,13 @@ private:
 
     SessionClock clock_;
     GlobalLookup globalLookup_;
+    AppLookup appLookup_;
     GlobalSuppress globalSuppress_;
     ContextLookup contextLookup_;
     GlobalPromotion globalPromotion_;
+    AppPromotion appPromotion_;
     double globalWeight_ = kGlobalWeight;
+    double appWeight_ = kAppWeight;
     int retopSeconds_ = kRetopSecondsDefault;
     std::unordered_map<std::string, Evidence> evidence_;
     /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。

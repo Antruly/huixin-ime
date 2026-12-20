@@ -916,8 +916,20 @@ void SessionRanker::setGlobalPromotion(GlobalPromotion promotion) {
     globalPromotion_ = std::move(promotion);
 }
 
+void SessionRanker::setAppLookup(AppLookup lookup) {
+    appLookup_ = std::move(lookup);
+}
+
+void SessionRanker::setAppPromotion(AppPromotion promotion) {
+    appPromotion_ = std::move(promotion);
+}
+
 void SessionRanker::setGlobalWeight(double weight) {
     globalWeight_ = std::clamp(weight, 0.0, 1.0);
+}
+
+void SessionRanker::setAppWeight(double weight) {
+    appWeight_ = std::clamp(weight, 0.0, 1.0);
 }
 
 void SessionRanker::setRetopSeconds(int seconds) {
@@ -1063,6 +1075,19 @@ std::vector<RankedIndex> SessionRanker::rank(
     const std::string patternText(pattern);
     const std::string retop = retopTarget(patternText);
     // 会话证据或全局权重，二者都没有时不动顺序。
+    // 三层打分：上下文 > 应用 > 全局；应用与全局只调排序，不设 retop。
+    std::vector<double> apps(items.size(), 0.0);
+    bool anyApp = false;
+    if (appLookup_) {
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const double value =
+                std::clamp(appLookup_(pattern, items[i].text), 0.0, 1.0);
+            apps[i] = value;
+            if (value > 0.0) {
+                anyApp = true;
+            }
+        }
+    }
     // 全局值先算一遍：排序前要据此决定是否短路，主循环复用同一份。
     std::vector<double> globals(items.size(), 0.0);
     bool anyGlobal = false;
@@ -1130,8 +1155,8 @@ std::vector<RankedIndex> SessionRanker::rank(
             }
         }
     }
-    const bool anySignal = anyEvidence || anyGlobal || anyContext ||
-                           anySuppress;
+    const bool anySignal = anyEvidence || anyApp || anyGlobal ||
+                           anyContext || anySuppress;
 
     // 置顶目标在候选里才生效；不在就退回加权排序，绝不造候选。
     std::size_t retopIndex = items.size();
@@ -1177,23 +1202,27 @@ std::vector<RankedIndex> SessionRanker::rank(
             }
             ranked.penalty = 1.0 - std::exp(-kLambda * negative);
         }
+        ranked.app = apps[i];
         ranked.global = globals[i];
         ranked.context = contexts[i];
         ranked.suppress = suppresses[i];
         // 学习表有这条目标、本轮没撤销也没刚撤回：基础分往补词落位靠，
         // 靠多少按学习权重线性折算，权重弱的只垫一点。
         // 判据是学习表，不是键串或词形，任何串走同一条。
-        if (ranked.global > 0.0 && ranked.suppress <= 0.0 &&
-            ranked.penalty <= 0.0 && ranked.base < learnedBase) {
+        if ((ranked.app > 0.0 || ranked.global > 0.0) &&
+            ranked.suppress <= 0.0 && ranked.penalty <= 0.0 &&
+            ranked.base < learnedBase) {
             ranked.base += (learnedBase - ranked.base) *
-                           std::min(1.0, ranked.global);
+                           std::min(1.0, std::max(ranked.app,
+                                                  ranked.global));
         }
         ranked.retop = i == retopIndex;
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
-                       globalWeight_ * ranked.global +
-                       kContextWeight * ranked.context -
+                       kContextWeight * ranked.context +
+                       appWeight_ * ranked.app +
+                       globalWeight_ * ranked.global -
                        kSuppressWeight * ranked.suppress;
         out.push_back(ranked);
     }
@@ -1227,8 +1256,8 @@ std::vector<RankedIndex> SessionRanker::rank(
     // 否则保持基础顺序，免得只靠来源占比把候选顶上去。
     // 有抑制项时不再退回基础序：撤销的目的就是让第一条让出来。
     if (!anySuppress && !out.empty() && out.front().session <= 0.0 &&
-        out.front().global <= 0.0 && out.front().context <= 0.0 &&
-        out.front().baseIndex != 0) {
+        out.front().app <= 0.0 && out.front().global <= 0.0 &&
+        out.front().context <= 0.0 && out.front().baseIndex != 0) {
         std::stable_sort(out.begin(), out.end(),
                          [](const RankedIndex &a, const RankedIndex &b) {
                              return a.baseIndex < b.baseIndex;
@@ -1239,18 +1268,34 @@ std::vector<RankedIndex> SessionRanker::rank(
     // 本次会话里被惩罚过的（刚撤回）不提，免得把用户否掉的目标顶回去；
     // 全局抑制里的旧目标同理：撤回改选否掉的那个词仍有正向权重，
     // 但它已被用户明确否掉，不该再占置顶名额，留给纠正后的目标。
-    if (globalPromotion_) {
+    if (appPromotion_ || globalPromotion_) {
         std::size_t pick = out.size();
         int best = 0;
-        for (std::size_t i = 0; i < out.size(); ++i) {
-            if (out[i].penalty > 0.0 || out[i].suppress > 0.0) {
-                continue;
+        // 应用层优先于全局层；两层都只挪位，不写 retop、不带 ●。
+        if (appPromotion_) {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                if (out[i].penalty > 0.0 || out[i].suppress > 0.0) {
+                    continue;
+                }
+                const int level = appPromotion_(
+                    pattern, items[out[i].baseIndex].text);
+                if (level > best) {
+                    best = level;
+                    pick = i;
+                }
             }
-            const int level = globalPromotion_(
-                pattern, items[out[i].baseIndex].text);
-            if (level > best) {
-                best = level;
-                pick = i;
+        }
+        if (best == 0 && globalPromotion_) {
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                if (out[i].penalty > 0.0 || out[i].suppress > 0.0) {
+                    continue;
+                }
+                const int level = globalPromotion_(
+                    pattern, items[out[i].baseIndex].text);
+                if (level > best) {
+                    best = level;
+                    pick = i;
+                }
             }
         }
         const std::size_t targetPos =

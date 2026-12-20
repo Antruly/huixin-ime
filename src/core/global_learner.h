@@ -19,7 +19,11 @@
 
 namespace huixin {
 
-/// 全局学习参数，默认值与 docs/PLAN.md §4.3 一致。
+/// 学习作用域：上下文（会话贪心/重打）> 应用（按程序分桶）> 全局。
+enum class LearnScope { Context, App, Global };
+
+/// 全局学习参数，默认值与 docs/PLAN.md §4.3 一致；
+/// 三层权重、边际递减与 Delete 分层降权的口径见 docs/learning.md。
 struct LearnConfig {
     bool enabled = false;
     /// 数据根目录；权重落在 <dir>/learning/weights.tsv。
@@ -38,6 +42,34 @@ struct LearnConfig {
     double etaSelect = 0.004;
     /// 每个 keys 下最多保留几个选择目标。
     std::size_t maxTargetsPerPattern = 8;
+
+    // ---- 三层学习系数（docs/learning.md 有完整公式）----
+    /// 三层单次增量起点：step_ctx > step_app > step_global。
+    double stepCtx = 0.30;
+    double stepApp = 0.06;
+    double stepGlobal = 0.012;
+    /// 边际递减常数：第 n+1 次增量 = step / (1 + n / K)。
+    /// K_ctx > K_app > K_global。
+    double kCtx = 1.0;
+    double kApp = 0.75;
+    double kGlobal = 0.5;
+    /// 三层在最终得分里的权重：w_ctx > w_app > w_global。
+    double wCtx = 1.70;
+    double wApp = 0.75;
+    double wGlobal = 0.50;
+    /// 各层权重封顶。
+    double wMaxCtx = 1.0;
+    double wMaxApp = 1.0;
+    double wMaxGlobal = 1.0;
+    /// 短窗口内连续选择放大：k 次乘 min(k,3)/3。
+    double consecutiveWindowSeconds = 300.0;
+    /// Delete 分层降权：应用首次扣 stepDelApp，连击按 /1、/2、/3 递减；
+    /// 全局每次固定扣 delGlobal，不受连击影响。
+    double stepDelApp = 0.01;
+    double delGlobal = 0.0005;
+    /// 降权地板：一击不清零。
+    double delFloorApp = 0.001;
+    double delFloorGlobal = 0.0005;
 };
 
 /// 一条会话信号。pattern 是当次解码用的键串。
@@ -45,6 +77,8 @@ struct LearnedEdge {
     std::string pattern;
     std::string target;
     std::string source; // retract / split / retype
+    /// 应用名（inputContext->program()）；空表示只记全局层。
+    std::string app;
 };
 
 /// 一次干净的选择。弱信号，按次数累计，同一会话同一对只计一次。
@@ -62,6 +96,8 @@ struct WeakSelection {
     /// false 表示只转记 sibling，pattern 本身不进正向表。全拼键第 1 条的
     /// 选择走这一档：本键「默认选择不学」不变，简拼键照样拿到权重。
     bool primary = true;
+    /// 应用名（inputContext->program()）；非空时同时写入应用层。
+    std::string app;
 };
 
     /// 一条已学到的权重，probe 断言用。
@@ -76,14 +112,32 @@ struct LearnedRecord {
     std::string first;
     std::string last;
     std::string source;
+    /// 条目所在作用域："global" 或 "app"；全局默认列表留空保持旧输出。
+    std::string scope;
+    /// 应用层条目的应用名；全局条目为空。
+    std::string app;
 };
 
 /// 候选上按 Delete 的撤销结果。probe 断言与展示层反馈都用它。
 struct UnlearnResult {
-    /// (pattern, target) 原本是否有学习权重；有就清零。
+    /// 原本是否有学习权重（应用层或全局层任一为正）。
     bool hadWeight = false;
-    /// 清零之后是否补了一条抑制权重。
+    /// 是否写了一条抑制权重。
     bool suppressed = false;
+    /// 应用层降权前后与本次扣减；app 为空或没有应用条目时 applied=false。
+    bool hadApp = false;
+    bool appApplied = false;
+    double appBefore = 0.0;
+    double appAfter = 0.0;
+    double appDelta = 0.0;
+    /// 全局层降权前后与本次扣减；没有正向条目时 applied=false。
+    bool hadGlobal = false;
+    bool globalApplied = false;
+    double globalBefore = 0.0;
+    double globalAfter = 0.0;
+    double globalDelta = 0.0;
+    /// 这是该 (app, pattern, target) 连续第几次 Delete（应用层用 1/n 递减）。
+    std::size_t appHit = 0;
 };
 
 /// 回滚最近一条学习的结果。栈空时 found=false，内存与盘都不动。
@@ -150,13 +204,15 @@ public:
     void noteSelection(const WeakSelection &selection);
     /// 同一次输入分多次选词拼出的整串。权重按强信号记，
     /// 下次同 keys 直接提位；立即落盘，重开应用也还在。
-    void noteAssembly(const std::string &pattern, const std::string &target);
+    void noteAssembly(const std::string &pattern, const std::string &target,
+                      const std::string &app = {});
     /// 用户当场纠正（退格重打 / 撤回改选）的目标。按强信号记，
     /// 立即入表并请求落盘：一次纠正重开应用后也要还在，不等会话结算。
     /// rejected 非空且不同于 target 时，给旧目标记一条抑制（source=suppress）：
     /// 撤回改选明确否掉了它，只降位、不删除，下次同串它仍在候选里。
     void noteCorrection(const std::string &pattern, const std::string &target,
-                        const std::string &rejected = {});
+                        const std::string &rejected = {},
+                        const std::string &app = {});
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -178,6 +234,29 @@ public:
     void decay(std::chrono::system_clock::time_point now);
     /// 条目数（w > 0 的条数）。
     std::size_t size() const;
+    /// 三层系数（docs/learning.md）：步长、边际递减常数、打分权重、封顶。
+    double layerStep(LearnScope scope) const;
+    double layerK(LearnScope scope) const;
+    double layerWeight(LearnScope scope) const;
+    double layerWMax(LearnScope scope) const;
+    /// 应用层权重文件的绝对路径。
+    std::string appPath() const;
+    /// 查应用层一条，probe 与引擎打分用。
+    std::optional<LearnedRecord> findApp(const std::string &app,
+                                         const std::string &pattern,
+                                         const std::string &target) const;
+    /// 按 app + pattern 列应用层目标，按 w 降序。
+    std::vector<std::string> targetsForApp(const std::string &app,
+                                           std::string_view pattern) const;
+    /// 应用层提位等级：一次干净选择进前 2，跨 3 个会话置顶。
+    int promotionLevelApp(const std::string &app,
+                          const std::string &pattern,
+                          const std::string &target) const;
+    /// 列出全部应用层正向条目，按 w 降序；app 非空时只留该应用。
+    /// 记录里的 scope 记 "app"，app 记应用名。
+    std::vector<LearnedRecord> listAppEntries(const std::string &app = {}) const;
+    /// 应用层正文（不含头行），dump 与测试用。
+    std::string dumpApp() const;
     /// 撤销栈当前深度，probe 断言用；只读内存。
     std::size_t historySize() const;
     /// 撤销栈前 limit 条，按回滚顺序：第 1 条是下一次 undo 的对象。
@@ -227,7 +306,8 @@ public:
     /// 有正向权重就清零；没有就写一条抑制权重（source=suppress），
     /// 抑制也走同一套半衰期衰减，不是永久拉黑。写盘走原有节流。
     UnlearnResult unlearn(const std::string &pattern,
-                          const std::string &target);
+                          const std::string &target,
+                          const std::string &app = {});
     /// 该 (pattern, target) 当前的抑制强度 [0,1]；没有返回 0。
     /// 抑制同样先按半衰期衰减到此刻再返回。
     double suppression(const std::string &pattern,
@@ -273,6 +353,11 @@ private:
         /// 上次计入的会话序号；同一会话重复选择不再加增量。
         std::uint64_t lastSession = 0;
         bool hasSession = false;
+        /// 应用层条目的应用名；全局条目为空。
+        std::string app;
+        /// 短窗口连续选择：上次选择时刻与当前连击次数。
+        std::chrono::system_clock::time_point lastPick{};
+        std::size_t streak = 0;
     };
 
     /// 一次修改前该 key 的旧状态。正向表与抑制表各存一份原值。
@@ -319,6 +404,14 @@ private:
     bool writeFileAt(const std::filesystem::path &target,
                      const std::string &text, bool backup = true);
     void writeNow();
+    std::string appSnapshotLocked() const;
+    bool parseAppRowLocked(const std::string &line, Entry &entry) const;
+    static std::string serializeAppEntry(const Entry &entry);
+    static std::string
+    serializeAppTable(const std::unordered_map<std::string, Entry> &table);
+    void rebuildAppIndexLocked();
+    void applyAppCapsLocked();
+    bool writeAppFile(const std::string &text);
     void applyCapLocked();
     /// 每个 keys 下最多留 maxTargetsPerPattern 个目标，按权重淘汰。
     void applyPatternCapLocked();
@@ -337,12 +430,25 @@ private:
                                std::uint64_t session,
                                std::string_view leading,
                                double ratio = 1.0,
-                               std::string_view source = "select");
+                               std::string_view source = "select",
+                               const std::string &app = {});
+    /// 一次选择的增量：step / (1 + n / K) * min(k,3)/3。
+    /// n 是本次之前的累计次数 picks，k 是短窗口内连续次数。
+    static double selectionDelta(double step, double K, std::size_t n,
+                                 double windowSeconds,
+                                 std::chrono::system_clock::time_point now,
+                                 std::chrono::system_clock::time_point last,
+                                 std::size_t &streak);
+    /// 强信号（拼装/纠正/会话结算）写进给定表；app 非空时 chain 也会写应用层。
+    void applyStrongLocked(Entry &entry, double eta, double wMax,
+                           std::chrono::system_clock::time_point now);
     static constexpr std::size_t kUndoDepth = 32;
 
     LearnConfig config_;
     SystemClock now_;
     std::filesystem::path path_;
+    /// 应用层权重文件：learning/app-weights.tsv。
+    std::filesystem::path appPath_;
     /// 撤销栈落盘路径，与 weights.tsv 同目录。
     std::filesystem::path journalPath_;
     mutable std::mutex mutex_;
@@ -352,6 +458,14 @@ private:
     /// （find / targets / promotionLevel）永远看不到它们；落盘同一张表，
     /// source 列记 suppress。
     std::unordered_map<std::string, Entry> suppress_;
+    /// 应用层正向条目，键为 app + '\t' + entryKey(pattern,target)。
+    std::unordered_map<std::string, Entry> appEntries_;
+    /// app + '\t' + pattern → 应用层条目 key，按 w 降序。
+    std::unordered_map<std::string, std::vector<std::string>> appByPattern_;
+    /// 上次成功读写的应用层正文，写盘判重用。
+    std::string syncedAppDisk_;
+    /// 应用层连续 Delete 计数：app + '\t' + entryKey → 连击次数。
+    std::unordered_map<std::string, std::size_t> appDeleteStreak_;
     /// pattern → 该 pattern 下的条目 key，按 w 降序。载入与增删后重建，查询只读。
     std::unordered_map<std::string, std::vector<std::string>> byPattern_;
     /// 最近若干次改表的旧状态，undoLast 从尾部弹。
