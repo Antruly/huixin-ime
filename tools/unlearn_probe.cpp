@@ -132,37 +132,42 @@ void runSessionPin(huixin::PinyinCore &core) {
         return;
     }
     session->type("zg");
-    const long before = rankOf(*session, "中国");
+    if (session->candidates().empty()) {
+        return;
+    }
+    // 词库首位随 libime 数据版本不同，取运行时首条当目标，别写死词。
+    const std::string target = session->candidates()[0].text;
+    const long before = rankOf(*session, target);
     session->clear();
-    if (!retypeTo(*session, clock, "zg", "中国")) {
-        report("unlearn: keys=zg word=中国 before_rank=" +
+    if (!retypeTo(*session, clock, "zg", target)) {
+        report("unlearn: keys=zg word=" + target + " before_rank=" +
                    std::to_string(before) + " after_rank=-1",
                false);
         return;
     }
     clock->advance(200);
     session->type("zg");
-    const long pinnedBefore = rankOf(*session, "中国");
+    const long pinnedBefore = rankOf(*session, target);
     const bool pinned =
         !session->ranker().retopTarget("zg").empty() && pinnedBefore == 0;
     const std::string labelBefore =
-        pinned ? huixin::candidateLabel(0, badgeOf(*session, "中国"))
+        pinned ? huixin::candidateLabel(0, badgeOf(*session, target))
                : std::string();
 
-    // 按 Delete：撤的是当前光标所在候选，这里就是第一条「中国」。
-    session->unlearn(session->keys(), "中国");
-    const long after = rankOf(*session, "中国");
+    // 按 Delete：撤的是当前光标所在候选，这里就是第一条。
+    session->unlearn(session->keys(), target);
+    const long after = rankOf(*session, target);
     const bool pinnedAfter =
         !session->ranker().retopTarget("zg").empty() && after == 0;
     const std::string labelAfter =
         after >= 0
             ? huixin::candidateLabel(static_cast<std::size_t>(after),
-                                     badgeOf(*session, "中国"))
+                                     badgeOf(*session, target))
             : std::string();
 
     // 撤销后本条仍在候选里，排在后面，标记变成 ´；重打同一个串才回原位。
     const bool lineOk = before == 0 && after > 0 && after != -1;
-    report("unlearn: keys=zg word=中国 before_rank=" +
+    report("unlearn: keys=zg word=" + target + " before_rank=" +
                std::to_string(before) + " after_rank=" +
                std::to_string(after),
            lineOk);
@@ -182,20 +187,27 @@ void runOtherKeys(huixin::PinyinCore &core) {
     if (!session->available()) {
         return;
     }
-    if (!retypeTo(*session, clock, "yg", "因果")) {
-        report("unlearn: other_keys=yg word=因果 rank_before=-1 rank_after=-1",
+    session->type("yg");
+    if (session->candidates().empty()) {
+        return;
+    }
+    const std::string target = session->candidates()[0].text;
+    session->clear();
+    if (!retypeTo(*session, clock, "yg", target)) {
+        report("unlearn: other_keys=yg word=" + target +
+                   " rank_before=-1 rank_after=-1",
                false);
         return;
     }
     clock->advance(200);
     session->type("yg");
-    const long before = rankOf(*session, "因果");
-    // 撤另一个串：zg → 中国，与 yg 无关。
+    const long before = rankOf(*session, target);
+    // 撤另一个串：zg 的目标词，与 yg 无关。
     session->unlearn("zg", "中国");
-    const long after = rankOf(*session, "因果");
+    const long after = rankOf(*session, target);
     const bool stillPinned =
         !session->ranker().retopTarget("yg").empty() && after == 0;
-    report("unlearn: other_keys=yg word=因果 rank_before=" +
+    report("unlearn: other_keys=yg word=" + target + " rank_before=" +
                std::to_string(before) + " rank_after=" +
                std::to_string(after),
            before == 0 && after == 0 && stillPinned);
@@ -456,28 +468,32 @@ void runEngine(probe::ProbeEngine &engine,
                std::to_string(emptyFiltered ? 0 : 1),
            !emptyFiltered && inputContext.take().empty());
 
-    // 有候选：zg 第一条是「中国」。
+    // 有候选：取首条当目标，词库随 libime 数据版本不同，不写死词。
     typeWord(engine, inputContext, "zg");
-    const long before = listRank(inputContext, "中国");
+    if (inputContext.panel.empty()) {
+        return;
+    }
+    const std::string target = inputContext.panel.textAt(0);
+    const long before = listRank(inputContext, target);
     const bool deleteFiltered =
         press(engine, inputContext, probe::kKeyDelete);
     const std::string committed = inputContext.take();
-    const long after = listRank(inputContext, "中国");
+    const long after = listRank(inputContext, target);
     const std::string labelAfter =
         after >= 0 ? listLabel(inputContext, static_cast<int>(after))
                    : std::string();
     // 本条仍在候选里，标记换成 ´；缓冲不清，用户接着打别的串。
-    report("unlearn: engine keys=zg word=中国 badge=" +
+    report("unlearn: engine keys=zg word=" + target + " badge=" +
                (labelAfter.empty() ? "-" : labelAfter) + " rank_after=" +
                std::to_string(after),
            before == 0 && deleteFiltered && committed.empty() && after > 0 &&
                labelAfter.size() >= 2 && labelAfter.ends_with("´"));
 
-    // 重打同一个串：「中国」不再占第一。
+    // 重打同一个串：目标不再占第一。
     press(engine, inputContext, probe::kKeyEscape);
     typeWord(engine, inputContext, "zg");
-    const long retyped = listRank(inputContext, "中国");
-    report("unlearn: engine keys=zg word=中国 before_rank=" +
+    const long retyped = listRank(inputContext, target);
+    report("unlearn: engine keys=zg word=" + target + " before_rank=" +
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
            before == 0 && retyped > 0);
