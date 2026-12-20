@@ -10,6 +10,7 @@
 #include "core/pinyin_core.h"
 
 #include "core/platform.h"
+#include "probe_engine.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -442,7 +443,8 @@ int selftest(std::ostream &out);
 
 void printUsage(std::ostream &out) {
     out << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
-           " | --cases <tsv> | --dict-lookup <词>[,<词>...]\n"
+           " | --cases <tsv> | --dict-lookup <词>[,<词>...] | --calc\n"
+           "  --calc            跑算式计算候选的引擎级断言\n"
            "  --segments <串>[:切法数]  打印容错切分；"
            "切法数是非负整数（省略时为 8）\n"
            "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
@@ -535,6 +537,11 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
             continue;
         }
         args.push_back(arg);
+    }
+    if (args.size() == 1 && args[0] == "--calc") {
+        opts.mode = "--calc";
+        opts.run = true;
+        return kExitOk;
     }
     if (args.size() != 2) {
         printUsage(err);
@@ -1035,6 +1042,364 @@ int selftest(std::ostream &out) {
     return harness.fail == 0 ? kExitOk : kExitFail;
 }
 
+int runCalc(std::ostream &out) {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+    const auto check = [&](const std::string &name, bool ok,
+                           const std::string &detail) {
+        ++total;
+        if (ok) {
+            ++pass;
+        } else {
+            ++fail;
+        }
+        out << (ok ? "PASS" : "FAIL") << '\t' << name << '\t' << detail
+            << '\n';
+    };
+
+    // 全部 XDG 目录指向临时目录，不读也不写用户的配置、数据与缓存。
+    const std::filesystem::path work =
+        std::filesystem::temp_directory_path() / "huixin-probe-calc";
+    std::filesystem::remove_all(work);
+    const std::filesystem::path configHome = work / "config";
+    const std::filesystem::path dataHome = work / "data";
+    const std::filesystem::path cacheHome = work / "cache";
+    std::filesystem::create_directories(configHome);
+    std::filesystem::create_directories(dataHome);
+    std::filesystem::create_directories(cacheHome);
+    ::setenv("XDG_CONFIG_HOME", configHome.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", cacheHome.c_str(), 1);
+
+    probe::ProbeEngine engine;
+    probe::RawConfig raw;
+    // 算式里的括号与符号按 ASCII 直通，测试的是算式通道本身。
+    raw["Punctuation"] = "False";
+    raw["Money"] = "False";
+    engine.setConfig(raw);
+
+    const auto press = [](probe::ProbeEngine &eng,
+                          probe::ProbeInputContext &ctx,
+                          huixin::KeySym sym) {
+        const bool filtered = eng.keyEvent(ctx, sym);
+        if (!filtered) {
+            ctx.forwardKey(sym);
+        }
+        return filtered;
+    };
+    const auto type = [&](probe::ProbeEngine &eng,
+                          probe::ProbeInputContext &ctx,
+                          const std::string &keys) {
+        for (const char ch : keys) {
+            press(eng, ctx,
+                  static_cast<huixin::KeySym>(
+                      static_cast<unsigned char>(ch)));
+        }
+    };
+    const auto fresh = [] {
+        probe::ProbeInputContext ctx;
+        ctx.setSurroundingText("");
+        return ctx;
+    };
+    const auto cands = [](probe::ProbeInputContext &ctx) {
+        std::string out = "[";
+        for (int i = 0; i < ctx.panel.size(); ++i) {
+            if (i > 0) {
+                out += ",";
+            }
+            out += ctx.panel.textAt(i);
+        }
+        out += "]";
+        return out;
+    };
+
+    // 1. 打 12+12：直接落到应用，无候选；再按 = 弹两条。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+12");
+        check("type 12+12 goes to surrounding", ctx.surrounding == "12+12",
+              "surrounding=" + ctx.surrounding);
+        check("type 12+12 has no candidates",
+              ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.panel.preedit().empty(),
+              "panel=" + std::to_string(ctx.panel.size()) +
+                  " preedit=" + ctx.panel.preedit());
+        ctx.takeClientOrder();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("equals shows two candidates",
+              filtered && ctx.panel.size() == 2 &&
+                  ctx.panel.textAt(0) == "=24" &&
+                  ctx.panel.textAt(1) == "24" &&
+                  ctx.panel.labelAt(0) == "1" &&
+                  ctx.panel.labelAt(1) == "2" && ctx.state.calcActive &&
+                  ctx.state.calcKeys == "12+12" &&
+                  ctx.panel.preedit() == "12+12" &&
+                  ctx.surrounding == "12+12" && ctx.take().empty(),
+              "candidates=" + cands(ctx) +
+                  " labels=" + ctx.panel.labelAt(0) + ctx.panel.labelAt(1) +
+                  " preedit=" + ctx.panel.preedit() +
+                  " surrounding=" + ctx.surrounding);
+        const bool filtered1 =
+            press(engine, ctx, static_cast<huixin::KeySym>('1'));
+        const std::string committed = ctx.take();
+        check("candidate 1 appends =24",
+              filtered1 && committed == "=24" &&
+                  ctx.surrounding == "12+12=24" && ctx.panel.empty() &&
+                  !ctx.state.calcActive && !ctx.state.hasLastCommit,
+              "commit=" + committed + " surrounding=" + ctx.surrounding);
+    }
+
+    // 2. 候选 2：删掉算式再写结果。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+12");
+        ctx.takeClientOrder();
+        press(engine, ctx, probe::kKeyEqual);
+        ctx.take();
+        ctx.deletes.clear();
+        const bool filtered2 =
+            press(engine, ctx, static_cast<huixin::KeySym>('2'));
+        const std::string committed = ctx.take();
+        std::string del = "none";
+        if (ctx.deletes.size() == 1) {
+            del = std::to_string(ctx.deletes[0].offset) + "," +
+                  std::to_string(ctx.deletes[0].size);
+        }
+        check("candidate 2 replaces expression",
+              filtered2 && committed == "24" && ctx.deletes.size() == 1 &&
+                  ctx.deletes[0].offset == -5 && ctx.deletes[0].size == 5 &&
+                  ctx.surrounding == "24" && ctx.panel.empty() &&
+                  !ctx.state.calcActive && !ctx.state.hasLastCommit,
+              "delete=" + del + " commit=" + committed +
+                  " surrounding=" + ctx.surrounding);
+    }
+
+    // 3. 括号与优先级：(3+5)*2= → 16。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "(3+5)*2");
+        check("paren expression lands in surrounding",
+              ctx.surrounding == "(3+5)*2",
+              "surrounding=" + ctx.surrounding);
+        press(engine, ctx, probe::kKeyEqual);
+        check("paren expression candidates",
+              ctx.panel.size() == 2 && ctx.panel.textAt(0) == "=16" &&
+                  ctx.panel.textAt(1) == "16",
+              "candidates=" + cands(ctx));
+    }
+
+    // 4. 除不尽保留 4 位小数去尾零。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "10/3");
+        press(engine, ctx, probe::kKeyEqual);
+        check("10/3 rounds to 3.3333",
+              ctx.panel.size() == 2 && ctx.panel.textAt(0) == "=3.3333" &&
+                  ctx.panel.textAt(1) == "3.3333",
+              "candidates=" + cands(ctx));
+        auto ctx2 = fresh();
+        type(engine, ctx2, "10%3");
+        press(engine, ctx2, probe::kKeyEqual);
+        check("10%3 takes remainder",
+              ctx2.panel.size() == 2 && ctx2.panel.textAt(0) == "=1" &&
+                  ctx2.panel.textAt(1) == "1",
+              "candidates=" + cands(ctx2));
+    }
+
+    // 5. 除零不出候选，= 字面输出。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "5/0");
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        const std::string forwarded = ctx.takeForwarded();
+        check("5/0 has no candidates and equals literal",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.take().empty() && forwarded == "=" &&
+                  ctx.surrounding == "5/0=",
+              "filtered=" + std::to_string(filtered) + " candidates=" +
+                  cands(ctx) + " forwarded=" + forwarded +
+                  " surrounding=" + ctx.surrounding);
+    }
+
+    // 6. surroundingText 为空 / 不可用：不出候选，= 字面输出。
+    {
+        auto ctx = fresh();
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        const std::string forwarded = ctx.takeForwarded();
+        check("empty surrounding equals literal",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.take().empty() && forwarded == "=" &&
+                  ctx.surrounding == "=",
+              "candidates=" + cands(ctx) + " forwarded=" + forwarded +
+                  " surrounding=" + ctx.surrounding);
+    }
+    {
+        probe::ProbeInputContext ctx;
+        ctx.surrounding = "12+12";
+        ctx.surroundingCursor = ctx.surrounding.size();
+        ctx.surroundingText = false;
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        const std::string forwarded = ctx.takeForwarded();
+        check("unavailable surrounding equals literal",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.take().empty() && forwarded == "=",
+              "candidates=" + cands(ctx) + " forwarded=" + forwarded);
+    }
+
+    // 7. 不完整 / 非法算式：不出候选不崩，= 字面输出。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12++");
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        const std::string forwarded = ctx.takeForwarded();
+        check("12++ has no candidates",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.take().empty() && forwarded == "=" &&
+                  ctx.surrounding == "12++=",
+              "candidates=" + cands(ctx) + " forwarded=" + forwarded +
+                  " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+");
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("12+ has no candidates",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.takeForwarded() == "=",
+              "candidates=" + cands(ctx) + " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "123");
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("123 has no candidates",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.takeForwarded() == "=",
+              "candidates=" + cands(ctx) + " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh();
+        ctx.setSurroundingText("abc");
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("abc has no candidates",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.takeForwarded() == "=" &&
+                  ctx.surrounding == "abc=",
+              "candidates=" + cands(ctx) + " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh();
+        const std::string longExpr = std::string(63, '1') + "+1";
+        ctx.setSurroundingText(longExpr);
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("overlong expression has no candidates",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.takeForwarded() == "=",
+              "len=" + std::to_string(longExpr.size()) + " candidates=" +
+                  cands(ctx));
+    }
+
+    // 8. 负结果。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "3-5");
+        press(engine, ctx, probe::kKeyEqual);
+        check("3-5 gives -2",
+              ctx.panel.size() == 2 && ctx.panel.textAt(0) == "=-2" &&
+                  ctx.panel.textAt(1) == "-2",
+              "candidates=" + cands(ctx));
+    }
+
+    // 9. Esc / 继续打别的：收起候选，= 字面输出。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+12");
+        press(engine, ctx, probe::kKeyEqual);
+        const bool filtered = press(engine, ctx, probe::kKeyEscape);
+        const std::string committed = ctx.take();
+        check("escape flushes literal equals",
+              !filtered && committed == "=" && ctx.panel.empty() &&
+                  !ctx.state.calcActive && ctx.surrounding == "12+12=",
+              "commit=" + committed + " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+12");
+        press(engine, ctx, probe::kKeyEqual);
+        ctx.takeForwarded();
+        const bool filtered =
+            press(engine, ctx, static_cast<huixin::KeySym>('+'));
+        const std::string committed = ctx.take();
+        const std::string forwarded = ctx.takeForwarded();
+        check("other key flushes literal equals",
+              !filtered && committed == "=" && forwarded == "+" &&
+                  ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.surrounding == "12+12=+",
+              "commit=" + committed + " forwarded=" + forwarded +
+                  " surrounding=" + ctx.surrounding);
+    }
+
+    // 10. 密码框不介入。
+    {
+        auto ctx = fresh();
+        ctx.password = true;
+        type(engine, ctx, "12+12");
+        ctx.takeForwarded();
+        const bool filtered = press(engine, ctx, probe::kKeyEqual);
+        check("password field skips calc",
+              !filtered && ctx.panel.empty() && !ctx.state.calcActive &&
+                  ctx.take().empty() && ctx.takeForwarded() == "=" &&
+                  ctx.surrounding == "12+12=",
+              "candidates=" + cands(ctx) + " surrounding=" + ctx.surrounding);
+    }
+
+    // 11. 默认中文标点下的全角括号也认；2 号按字符数删掉整个算式。
+    {
+        probe::RawConfig punctRaw;
+        punctRaw["Punctuation"] = "True";
+        punctRaw["SmartPunctuation"] = "True";
+        punctRaw["Money"] = "False";
+        engine.setConfig(punctRaw);
+        auto ctx = fresh();
+        type(engine, ctx, "(3+5)*2");
+        check("fullwidth parens land in surrounding",
+              ctx.surrounding == "（3+5）*2",
+              "surrounding=" + ctx.surrounding);
+        press(engine, ctx, probe::kKeyEqual);
+        check("fullwidth parens candidates",
+              ctx.panel.size() == 2 && ctx.panel.textAt(0) == "=16" &&
+                  ctx.panel.textAt(1) == "16",
+              "candidates=" + cands(ctx));
+        ctx.take();
+        ctx.takeClientOrder();
+        ctx.deletes.clear();
+        const bool filtered2 =
+            press(engine, ctx, static_cast<huixin::KeySym>('2'));
+        const std::string committed = ctx.take();
+        std::string del = "none";
+        if (ctx.deletes.size() == 1) {
+            del = std::to_string(ctx.deletes[0].offset) + "," +
+                  std::to_string(ctx.deletes[0].size);
+        }
+        check("fullwidth parens candidate 2 replaces",
+              filtered2 && committed == "16" && ctx.deletes.size() == 1 &&
+                  ctx.deletes[0].offset == -7 && ctx.deletes[0].size == 7 &&
+                  ctx.surrounding == "16" && ctx.panel.empty(),
+              "delete=" + del + " commit=" + committed +
+                  " surrounding=" + ctx.surrounding);
+    }
+
+    std::filesystem::remove_all(work);
+    out << "total=" << total << " pass=" << pass << " fail=" << fail << '\n';
+    return fail == 0 ? kExitOk : kExitFail;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1044,6 +1409,9 @@ int main(int argc, char **argv) {
     const int cliCode = runCli(argc, argv, std::cout, std::cerr, opts);
     if (!opts.run) {
         return cliCode;
+    }
+    if (opts.mode == "--calc") {
+        return runCalc(std::cout);
     }
 
     // 词库/模型缺了什么都不用往下走。

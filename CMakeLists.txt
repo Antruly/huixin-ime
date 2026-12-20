@@ -74,6 +74,8 @@ add_library(huixin_core STATIC
   src/core/emoji_table.h
   src/core/event_log.cpp
   src/core/event_log.h
+  src/core/expr_eval.cpp
+  src/core/expr_eval.h
   src/core/fuzzy.cpp
   src/core/fuzzy.h
   src/core/global_learner.cpp
