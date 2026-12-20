@@ -879,6 +879,13 @@ int runSelftest() {
               << " logo=" << (logoOk ? "ok" : "fail")
               << "\n";
 
+    const int passCount = (configOk ? 1 : 0) + (lockOk ? 1 : 0) +
+                          (dbusOk ? 1 : 0) + (mapOk ? 1 : 0) +
+                          (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
+                          (logoOk ? 1 : 0);
+    const int failCount = 7 - passCount;
+    std::cout << "total=7 pass=" << passCount << " fail=" << failCount << "\n";
+
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
     }

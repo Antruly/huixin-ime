@@ -31,7 +31,8 @@ void usage(std::ostream &out) {
            "  --reset-position   回到默认右下角\n"
            "  --autostart        开机自启入口，按当前输入法决定显隐\n"
            "  --selftest         不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护\n"
-           "  -h, --help         显示本帮助\n";
+           "  -h, --help         显示本帮助\n"
+           "退出码: 0 全过，1 运行或检查失败，2 用法错误\n";
 }
 
 /// 解析失败返回 false，mode 不动。
