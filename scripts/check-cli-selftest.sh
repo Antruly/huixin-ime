@@ -144,6 +144,35 @@ for tool in "${tools[@]}"; do
         else
             record_pass "$tool --selftest ($last)"
         fi
+
+        # 关键工具的 --selftest 还要覆盖本单新增断言与字段。
+        if [ "$tool" = "huixin-theme" ]; then
+            missing=""
+            for expect in \
+                $'PASS\tsetup 干净配置写 Theme 与 Font' \
+                $'PASS\tsetup 备份原值正确' \
+                $'PASS\tsetup 已有不同 Theme 不覆盖' \
+                $'PASS\ton 写 Theme 与 Font 并保留其它键与段序' \
+                $'PASS\toff 恢复 Theme 与 Font' \
+                $'PASS\t备份文件内容正确（Theme 与 Font 两键）'; do
+                if ! grep -Fqx -- "$expect" "$out_file"; then
+                    missing=$expect
+                    break
+                fi
+            done
+            if [ -z "$missing" ]; then
+                record_pass "huixin-theme 新断言（Theme+Font 写入/还原/不覆盖/备份）"
+            else
+                record_fail "huixin-theme 新断言（Theme+Font 写入/还原/不覆盖/备份）" "缺少: $missing"
+            fi
+        fi
+        if [ "$tool" = "huixin-panel" ]; then
+            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok theme_menu=ok skin_follow=ok logo_px=24$' "$out_file"; then
+                record_pass "huixin-panel 新字段（theme_menu/skin_follow/logo_px）"
+            else
+                record_fail "huixin-panel 新字段（theme_menu/skin_follow/logo_px）" "字段缺失或旧字段变化"
+            fi
+        fi
     fi
 
     # --help：rc=0，stdout 首行以「用法: 」开头，含退出码行，stderr 为空。

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QColor>
 #include <QPoint>
 #include <QString>
 #include <QStringList>
@@ -57,7 +58,7 @@ constexpr qint64 kClickGuardMs = 800;
 constexpr const char *kRepositoryUrl = "https://github.com/Antruly/huixin-ime";
 
 /// 面板 logo 边长（像素）。
-constexpr int kLogoPixels = 18;
+constexpr int kLogoPixels = 24;
 
 /// 输入法不是会心时是否该隐藏面板。
 /// 点击保护期内或拖拽中不隐藏。
@@ -67,8 +68,29 @@ bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
 /// 版本行：huixin-panel <版本>，不带换行。
 std::string versionText();
 
-/// 不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志与点击保护。
+/// 不建窗，验证配置、锁、D-Bus、按钮映射、窗口标志、点击保护与皮肤跟随。
 int runSelftest();
+
+/// 跟当前 fcitx5 主题配套的悬浮条配色。
+struct SkinPalette {
+    QColor background;
+    QColor border;
+    QColor text;
+    QColor accent;
+    QColor buttonBackground;
+    QColor buttonHover;
+    QColor buttonPressed;
+    QColor toastBackground;
+    QColor toastForeground;
+    QColor toastBorder;
+    bool lightBackground = false;
+    bool isFallback = true;
+};
+
+/// 按主题名映射配色；未知或读不到时返回深色兜底。
+SkinPalette skinPaletteForTheme(const QString &theme);
+/// 读 classicui.conf 的顶层 Theme=；只读，文件不存在或没有该键返回空。
+QString readConfiguredTheme(const QString &configPath);
 
 /// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
 class Panel : public QWidget {
@@ -92,7 +114,7 @@ public:
     /// 另一实例或引擎通过 socket 发来的命令。
     void handleCommand(const QString &command);
 
-    /// 七个按钮的文字与动作名，自检也读这张表。
+    /// 八个按钮的文字与动作名，自检也读这张表。
     struct ButtonSpec {
         const char *label;
         const char *action;
@@ -128,6 +150,10 @@ private:
 
     void switchToHuixin();
     void openPhrases();
+    void openSkinMenu();
+    void applySkinFromConfig();
+    void applySkin(const QString &theme, const SkinPalette &palette);
+    void checkExternalThemeChange();
     /// 按钮做不到的动作在条上给一句可见反馈，不静默。
     void showToast(const QString &text);
 
@@ -140,9 +166,15 @@ private:
     QString configPath_;
     std::unique_ptr<QSettings> settings_;
     std::vector<QToolButton *> buttons_;
+    QToolButton *skinButton_ = nullptr;
     QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
     QTimer *toastTimer_ = nullptr;
+    QTimer *skinTimer_ = nullptr;
+
+    SkinPalette palette_;
+    QString currentTheme_;
+    bool menuOpen_ = false;
 
     int serverFd_ = -1;
     QSocketNotifier *serverNotifier_ = nullptr;

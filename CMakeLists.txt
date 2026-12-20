@@ -469,7 +469,9 @@ add_executable(huixin-panel
 set_target_properties(huixin-panel PROPERTIES AUTOMOC ON AUTORCC ON)
 target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
 target_compile_options(huixin-panel PRIVATE -Wall -Wextra)
-target_compile_definitions(huixin-panel PRIVATE HUIXIN_VERSION="${PROJECT_VERSION}")
+target_compile_definitions(huixin-panel PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
@@ -553,6 +555,8 @@ set(CPACK_DEBIAN_PACKAGE_DEPENDS
     "fcitx5 (>= 5.0.0), libfcitx5config6, libfcitx5core7, libimepinyin0, libimecore0, libime-data, libime-data-language-model, libqt5widgets5, libqt5dbus5")
 set(CPACK_DEBIAN_PACKAGE_RECOMMENDS "fcitx5-config-qt")
 set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/Antruly/huixin-ime")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_CURRENT_SOURCE_DIR}/data/debian/postinst")
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
 

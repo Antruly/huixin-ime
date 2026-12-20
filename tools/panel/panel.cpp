@@ -1,6 +1,9 @@
 #include "panel.h"
 
+#include <QAction>
 #include <QApplication>
+#include <QCoreApplication>
+#include <QCursor>
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QDBusMessage>
@@ -15,8 +18,10 @@
 #include <QImage>
 #include <QLabel>
 #include <QLockFile>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPen>
 #include <QPixmap>
 #include <QProcess>
 #include <QScreen>
@@ -54,11 +59,13 @@ constexpr char kControllerInterface[] = "org.fcitx.Fcitx.Controller1";
 /// 按钮做不到的动作在条上停留这么久，够看清一行的快捷键。
 constexpr int kToastMs = 2400;
 
-constexpr char kLogoResource[] = ":/huixin/icons/huixin-22.png";
+constexpr char kLogoResource[] = ":/huixin/icons/huixin-24.png";
+constexpr char kMonoLogoResource[] = ":/huixin/icons/huixin-mono-24.png";
+constexpr char kLegacyLogoResource[] = ":/huixin/icons/huixin-22.png";
 
-/// 面板 logo：仓库里的 22px 图标缩到 18px。
-QPixmap logoScaledPixmap() {
-    QPixmap source(QString::fromLatin1(kLogoResource));
+/// 面板 logo：仓库里的图标缩到 kLogoPixels。
+QPixmap logoScaledPixmap(const QString &resource) {
+    QPixmap source(resource);
     if (source.isNull()) {
         return {};
     }
@@ -85,9 +92,223 @@ QString xdgDir(const char *variable, const char *fallback) {
 
 QString configBaseDir() { return xdgDir("XDG_CONFIG_HOME", ".config"); }
 
+QString classicUiConfigPath() {
+    return configBaseDir() + QStringLiteral("/fcitx5/conf/classicui.conf");
+}
+
 QString cacheBaseDir() { return xdgDir("XDG_CACHE_HOME", ".cache"); }
 
 QString phrasesPath() { return configBaseDir() + "/huixin/phrases.txt"; }
+
+QColor withAlpha(QColor color, int alpha) {
+    color.setAlpha(alpha);
+    return color;
+}
+
+SkinPalette fallbackPalette() {
+    SkinPalette p;
+    p.background = QColor(26, 26, 30, 235);
+    p.border = QColor(255, 255, 255, 55);
+    p.text = QColor(0xf4, 0xf4, 0xf5);
+    p.accent = QColor(0xc9, 0x49, 0x2f);
+    p.buttonBackground = QColor(255, 255, 255, 18);
+    p.buttonHover = QColor(255, 255, 255, 52);
+    p.buttonPressed = QColor(255, 255, 255, 90);
+    p.toastBackground = QColor(26, 26, 30, 235);
+    p.toastForeground = QColor(0xf4, 0xf4, 0xf5);
+    p.toastBorder = QColor(255, 255, 255, 55);
+    p.lightBackground = false;
+    p.isFallback = true;
+    return p;
+}
+
+SkinPalette lightPalette(const QColor &background, const QColor &border,
+                         const QColor &text, const QColor &accent) {
+    SkinPalette p;
+    p.background = background;
+    p.border = border;
+    p.text = text;
+    p.accent = accent;
+    p.buttonBackground = withAlpha(text, 12);
+    p.buttonHover = withAlpha(text, 26);
+    p.buttonPressed = withAlpha(text, 46);
+    p.toastBackground = text;
+    p.toastForeground = background;
+    p.toastBorder = accent;
+    p.lightBackground = true;
+    p.isFallback = false;
+    return p;
+}
+
+SkinPalette darkPalette(const QColor &background, const QColor &border,
+                        const QColor &text, const QColor &accent) {
+    SkinPalette p;
+    p.background = background;
+    p.border = border;
+    p.text = text;
+    p.accent = accent;
+    p.buttonBackground = QColor(255, 255, 255, 18);
+    p.buttonHover = withAlpha(text, 26);
+    p.buttonPressed = withAlpha(text, 51);
+    p.toastBackground = QColor(15, 17, 21, 240);
+    p.toastForeground = text;
+    p.toastBorder = accent;
+    p.lightBackground = false;
+    p.isFallback = false;
+    return p;
+}
+
+QString themeConfPath(const QString &theme) {
+    const QStringList candidates = {
+        xdgDir("XDG_DATA_HOME", ".local/share") +
+            QStringLiteral("/fcitx5/themes/%1/theme.conf").arg(theme),
+        QStringLiteral("/usr/share/fcitx5/themes/%1/theme.conf").arg(theme),
+#ifdef HUIXIN_SOURCE_DIR
+        QStringLiteral(HUIXIN_SOURCE_DIR) +
+            QStringLiteral("/data/themes/%1/theme.conf").arg(theme)
+#endif
+    };
+    for (const QString &path : candidates) {
+        if (QFileInfo(path).isReadable()) {
+            return path;
+        }
+    }
+    return {};
+}
+
+QString themeConfValue(const QString &path, const QString &section,
+                       const QString &key) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    const QStringList lines =
+        QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+    QString current;
+    for (QString line : lines) {
+        line.remove(QLatin1Char('\r'));
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1Char('[')) &&
+            trimmed.endsWith(QLatin1Char(']'))) {
+            current = trimmed.mid(1, trimmed.size() - 2).trimmed();
+            continue;
+        }
+        if (current != section) {
+            continue;
+        }
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq < 0 || line.left(eq).trimmed() != key) {
+            continue;
+        }
+        QString value = line.mid(eq + 1).trimmed();
+        if (value.size() >= 2 && value.startsWith(QLatin1Char('"')) &&
+            value.endsWith(QLatin1Char('"'))) {
+            value = value.mid(1, value.size() - 2);
+        }
+        return value;
+    }
+    return {};
+}
+
+QString logoResourceFor(const SkinPalette &palette) {
+    if (palette.lightBackground) {
+        if (QFile::exists(QString::fromLatin1(kMonoLogoResource))) {
+            return QString::fromLatin1(kMonoLogoResource);
+        }
+        if (QFile::exists(QStringLiteral(":/huixin/icons/huixin-16.png"))) {
+            return QStringLiteral(":/huixin/icons/huixin-16.png");
+        }
+        if (QFile::exists(QString::fromLatin1(kLogoResource))) {
+            return QString::fromLatin1(kLogoResource);
+        }
+    }
+    if (QFile::exists(QString::fromLatin1(kLogoResource))) {
+        return QString::fromLatin1(kLogoResource);
+    }
+    return QString::fromLatin1(kLegacyLogoResource);
+}
+
+QString colorCss(const QColor &color) {
+    if (color.alpha() == 255) {
+        return color.name(QColor::HexRgb);
+    }
+    return QStringLiteral("rgba(%1, %2, %3, %4)")
+        .arg(color.red())
+        .arg(color.green())
+        .arg(color.blue())
+        .arg(color.alpha());
+}
+
+QString buttonStyle(const SkinPalette &palette) {
+    return QStringLiteral(
+               "QToolButton {"
+               "  color: %1;"
+               "  background: %2;"
+               "  border: none;"
+               "  border-radius: 7px;"
+               "  font-size: 11px;"
+               "  padding: 0px;"
+               "}"
+               "QToolButton:hover { background: %3; }"
+               "QToolButton:pressed { background: %4; }")
+        .arg(colorCss(palette.text))
+        .arg(colorCss(palette.buttonBackground))
+        .arg(colorCss(palette.buttonHover))
+        .arg(colorCss(palette.buttonPressed));
+}
+
+QString toastStyle(const SkinPalette &palette) {
+    return QStringLiteral(
+               "QLabel {"
+               "  color: %1;"
+               "  background: %2;"
+               "  border: 1px solid %3;"
+               "  border-radius: 14px;"
+               "  font-size: 12px;"
+               "}")
+        .arg(colorCss(palette.toastForeground))
+        .arg(colorCss(palette.toastBackground))
+        .arg(colorCss(palette.toastBorder));
+}
+
+struct SkinMenuEntry {
+    const char *theme;
+    const char *label;
+};
+
+const std::vector<SkinMenuEntry> &skinMenuEntries() {
+    static const std::vector<SkinMenuEntry> entries = {
+        {"huixin", "会心·纸墨"},
+        {"huixin-ink", "会心·墨"},
+        {"huixin-ivory", "会心·象牙"},
+        {"huixin-contrast", "会心·高对比"},
+    };
+    return entries;
+}
+
+QString themeToolPath() {
+    const QString local = QCoreApplication::applicationDirPath() +
+                          QStringLiteral("/huixin-theme");
+    if (QFileInfo(local).isExecutable()) {
+        return local;
+    }
+    return QStringLiteral("huixin-theme");
+}
+
+bool runThemeTool(const QStringList &args) {
+    QProcess process;
+    process.start(themeToolPath(), args);
+    if (!process.waitForStarted(1500)) {
+        return false;
+    }
+    if (!process.waitForFinished(3000)) {
+        process.kill();
+        process.waitForFinished(500);
+        return false;
+    }
+    return process.exitStatus() == QProcess::NormalExit &&
+           process.exitCode() == 0;
+}
 
 /// Qt 版的非阻塞 accept：listener 放进事件循环，不轮询。
 bool makeUnixListener(const QString &path, int &fd) {
@@ -120,6 +341,91 @@ bool makeUnixListener(const QString &path, int &fd) {
 }
 
 } // namespace
+
+QString readConfiguredTheme(const QString &configPath) {
+    QFile file(configPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    const QStringList lines =
+        QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+    bool inSection = false;
+    QString found;
+    for (QString line : lines) {
+        line.remove(QLatin1Char('\r'));
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1Char('['))) {
+            inSection = true;
+            continue;
+        }
+        if (inSection) {
+            continue;
+        }
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq < 0 || line.left(eq).trimmed() != QLatin1String("Theme")) {
+            continue;
+        }
+        QString value = line.mid(eq + 1).trimmed();
+        if (value.size() >= 2 && value.startsWith(QLatin1Char('"')) &&
+            value.endsWith(QLatin1Char('"'))) {
+            value = value.mid(1, value.size() - 2);
+        }
+        found = value;
+    }
+    return found;
+}
+
+SkinPalette skinPaletteForTheme(const QString &theme) {
+    if (theme == QLatin1String("huixin")) {
+        return lightPalette(QColor(QStringLiteral("#F4EEE2")),
+                            QColor(QStringLiteral("#D9D2C4")),
+                            QColor(QStringLiteral("#1C2430")),
+                            QColor(QStringLiteral("#C9492F")));
+    }
+    if (theme == QLatin1String("huixin-ink")) {
+        return darkPalette(QColor(QStringLiteral("#1C2027")),
+                           QColor(QStringLiteral("#2B3442")),
+                           QColor(QStringLiteral("#E8E3D9")),
+                           QColor(QStringLiteral("#C9492F")));
+    }
+    if (theme == QLatin1String("huixin-ivory")) {
+        return lightPalette(QColor(QStringLiteral("#FAF7F0")),
+                            QColor(QStringLiteral("#D9D2C4")),
+                            QColor(QStringLiteral("#2B3442")),
+                            QColor(QStringLiteral("#C9492F")));
+    }
+    if (theme == QLatin1String("huixin-contrast")) {
+        const QString path = themeConfPath(theme);
+        if (path.isEmpty()) {
+            return fallbackPalette();
+        }
+        const QColor background(
+            themeConfValue(path, QStringLiteral("InputPanel/Background"),
+                           QStringLiteral("Color")));
+        const QColor text(themeConfValue(path, QStringLiteral("InputPanel"),
+                                         QStringLiteral("NormalColor")));
+        if (!background.isValid() || !text.isValid()) {
+            return fallbackPalette();
+        }
+        QColor border(themeConfValue(path,
+                                     QStringLiteral("InputPanel/Background"),
+                                     QStringLiteral("BorderColor")));
+        if (!border.isValid()) {
+            border = text;
+        }
+        QColor accent(themeConfValue(path,
+                                     QStringLiteral("InputPanel/Highlight"),
+                                     QStringLiteral("Color")));
+        if (!accent.isValid()) {
+            accent = QColor(QStringLiteral("#C9492F"));
+        }
+        if (background.lightness() > 128) {
+            return lightPalette(background, border, text, accent);
+        }
+        return darkPalette(background, border, text, accent);
+    }
+    return fallbackPalette();
+}
 
 QString panelConfigPath() { return configBaseDir() + "/huixin/panel.conf"; }
 
@@ -187,6 +493,7 @@ const std::vector<Panel::ButtonSpec> &Panel::buttonSpecs() {
         {"全半", "huixin-fullwidth"},
         {"键盘", "huixin-vkeyboard"},
         {"短语", "huixin-phrases"},
+        {"肤", "huixin-skin"},
         {"×", "huixin-hide"},
     };
     return specs;
@@ -208,9 +515,17 @@ Panel::Panel(const QString &configPath, QWidget *parent)
     settings_ = std::make_unique<QSettings>(configPath_, QSettings::IniFormat);
 
     buildUi();
+    applySkinFromConfig();
     relayout();
     restorePosition();
     wireDbus();
+
+    // 外部改了 classicui.conf 的 Theme=（例如另一处跑 huixin-theme on）也要换肤。
+    skinTimer_ = new QTimer(this);
+    skinTimer_->setInterval(1000);
+    connect(skinTimer_, &QTimer::timeout, this,
+            &Panel::checkExternalThemeChange);
+    skinTimer_->start();
 }
 
 Panel::~Panel() {
@@ -233,25 +548,9 @@ void Panel::buildUi() {
     layout->setContentsMargins(0, 0, 0, 0);
     layout->setSpacing(4);
 
-    // 按钮文字就是图标；不引图标主题之外的新资源。
-    const QString style = QStringLiteral(
-        "QToolButton {"
-        "  color: #f4f4f5;"
-        "  background: rgba(255, 255, 255, 18);"
-        "  border: none;"
-        "  border-radius: 7px;"
-        "  font-size: 11px;"
-        "  padding: 0px;"
-        "}"
-        "QToolButton:hover { background: rgba(255, 255, 255, 52); }"
-        "QToolButton:pressed { background: rgba(255, 255, 255, 90); }");
-
+    // 按钮文字就是图标；不引图标主题之外的新资源。样式随皮肤在 applySkin 里设。
     logo_ = new QLabel(this);
     logo_->setObjectName(QStringLiteral("panelLogo"));
-    const QPixmap logoPixmap = logoScaledPixmap();
-    if (!logoPixmap.isNull()) {
-        logo_->setPixmap(logoPixmap);
-    }
     logo_->setFixedSize(kLogoPixels, kLogoPixels);
     logo_->setAlignment(Qt::AlignCenter);
     logo_->setCursor(Qt::PointingHandCursor);
@@ -265,9 +564,11 @@ void Panel::buildUi() {
         button->setToolTip(QString::fromUtf8(spec.label));
         button->setFixedSize(38, 30);
         button->setCursor(Qt::PointingHandCursor);
-        button->setStyleSheet(style);
         button->setFocusPolicy(Qt::NoFocus);
         const QString action = QString::fromLatin1(spec.action);
+        if (action == QLatin1String("huixin-skin")) {
+            skinButton_ = button;
+        }
         connect(button, &QToolButton::clicked, this,
                 [this, action] { onButtonClicked(action); });
         layout->addWidget(button);
@@ -280,14 +581,6 @@ void Panel::buildUi() {
     toast_->setAlignment(Qt::AlignCenter);
     toast_->setAttribute(Qt::WA_TransparentForMouseEvents);
     toast_->setFocusPolicy(Qt::NoFocus);
-    toast_->setStyleSheet(QStringLiteral(
-        "QLabel {"
-        "  color: #f4f4f5;"
-        "  background: rgba(26, 26, 30, 235);"
-        "  border: 1px solid rgba(255, 255, 255, 55);"
-        "  border-radius: 14px;"
-        "  font-size: 12px;"
-        "}"));
     toast_->hide();
     // 必须进外层布局：隐藏时布局不算它，显示后 adjustSize 才会把条增高。
     outer->addWidget(toast_);
@@ -321,6 +614,95 @@ void Panel::onButtonClicked(const QString &action) {
         showToast(QStringLiteral("全半：Shift+Space"));
     } else if (action == QLatin1String("huixin-vkeyboard")) {
         showToast(QStringLiteral("键盘：请用系统软键盘快捷键"));
+    } else if (action == QLatin1String("huixin-skin")) {
+        openSkinMenu();
+    }
+}
+
+void Panel::openSkinMenu() {
+    menuOpen_ = true;
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    QMenu menu(this);
+    menu.setAttribute(Qt::WA_ShowWithoutActivating, true);
+    const QString current = readConfiguredTheme(classicUiConfigPath());
+    for (const auto &entry : skinMenuEntries()) {
+        const QString theme = QString::fromLatin1(entry.theme);
+        const QString label = QString::fromUtf8(entry.label);
+        QAction *action = menu.addAction(label);
+        action->setCheckable(true);
+        action->setChecked(theme == current);
+        connect(action, &QAction::triggered, this, [this, theme, label] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (runThemeTool({QStringLiteral("on"), theme})) {
+                applySkinFromConfig();
+                showToast(QStringLiteral("已切换：") + label);
+            } else {
+                showToast(QStringLiteral("切换失败：") + label);
+            }
+        });
+    }
+    menu.addSeparator();
+    QAction *restore = menu.addAction(QStringLiteral("还原原主题"));
+    connect(restore, &QAction::triggered, this, [this] {
+        lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+        if (runThemeTool({QStringLiteral("off")})) {
+            applySkinFromConfig();
+            showToast(QStringLiteral("已还原原主题"));
+        } else {
+            showToast(QStringLiteral("没有可还原的原主题"));
+        }
+    });
+    menu.addSeparator();
+    QAction *hint = menu.addAction(QStringLiteral("切换后需重启输入法生效"));
+    hint->setEnabled(false);
+    QAction *restart = menu.addAction(QStringLiteral("重启输入法"));
+    connect(restart, &QAction::triggered, this, [this] {
+        lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+        QProcess::startDetached(QStringLiteral("fcitx5"),
+                                {QStringLiteral("-r"), QStringLiteral("-d")});
+        showToast(QStringLiteral("已请求重启输入法"));
+    });
+    if (skinButton_) {
+        menu.exec(skinButton_->mapToGlobal(QPoint(0, skinButton_->height())));
+    } else {
+        menu.exec(QCursor::pos());
+    }
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    menuOpen_ = false;
+}
+
+void Panel::applySkinFromConfig() {
+    const QString theme = readConfiguredTheme(classicUiConfigPath());
+    applySkin(theme, skinPaletteForTheme(theme));
+}
+
+void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
+    palette_ = palette;
+    currentTheme_ = theme;
+    const QString style = buttonStyle(palette_);
+    for (QToolButton *button : buttons_) {
+        if (button) {
+            button->setStyleSheet(style);
+        }
+    }
+    if (logo_) {
+        logo_->clear();
+        const QPixmap pixmap = logoScaledPixmap(logoResourceFor(palette_));
+        if (!pixmap.isNull()) {
+            logo_->setPixmap(pixmap);
+        }
+        logo_->setFixedSize(kLogoPixels, kLogoPixels);
+    }
+    if (toast_) {
+        toast_->setStyleSheet(toastStyle(palette_));
+    }
+    update();
+}
+
+void Panel::checkExternalThemeChange() {
+    const QString theme = readConfiguredTheme(classicUiConfigPath());
+    if (theme != currentTheme_) {
+        applySkinFromConfig();
     }
 }
 
@@ -427,7 +809,8 @@ void Panel::applyAutoShow() {
     }
     if (im == QLatin1String("huixin")) {
         showPanel();
-    } else if (shouldHideForIm(im, true,
+    } else if (!menuOpen_ &&
+               shouldHideForIm(im, true,
                                QDateTime::currentMSecsSinceEpoch(),
                                lastClickMs_, dragging_)) {
         hidePanel();
@@ -510,7 +893,7 @@ void Panel::handleCommand(const QString &command) {
     } else if (cmd == QLatin1String("auto-hide")) {
         if (autoShow()) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            if (!dragging_ && now - lastClickMs_ >= kClickGuardMs) {
+            if (!dragging_ && !menuOpen_ && now - lastClickMs_ >= kClickGuardMs) {
                 hidePanel();
             }
         }
@@ -578,10 +961,10 @@ void Panel::paintEvent(QPaintEvent *) {
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.setPen(Qt::NoPen);
-    painter.setBrush(QColor(26, 26, 30, 235));
+    painter.setBrush(palette_.background);
     painter.drawRoundedRect(rect(), 14, 14);
     painter.setBrush(Qt::NoBrush);
-    painter.setPen(QColor(255, 255, 255, 55));
+    painter.setPen(QPen(palette_.border, 1));
     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5),
                             14, 14);
 }
@@ -780,10 +1163,10 @@ QString selftestDbus() {
 
 bool selftestMap() {
     const auto &specs = Panel::buttonSpecs();
-    if (specs.size() != 7) {
+    if (specs.size() != 8) {
         return false;
     }
-    // B7 的六个动作名加面板自己的隐藏。
+    // B7 的六个动作名加面板自己的皮肤与隐藏。
     const QSet<QString> expected = {
         QStringLiteral("huixin-settings"),
         QStringLiteral("huixin-symbols"),
@@ -791,6 +1174,7 @@ bool selftestMap() {
         QStringLiteral("huixin-fullwidth"),
         QStringLiteral("huixin-vkeyboard"),
         QStringLiteral("huixin-phrases"),
+        QStringLiteral("huixin-skin"),
         QStringLiteral("huixin-hide"),
     };
     QSet<QString> actions;
@@ -804,7 +1188,103 @@ bool selftestMap() {
         actions.insert(action);
         labels.insert(label);
     }
-    return actions == expected && labels.size() == 7;
+    return actions == expected && labels.size() == 8;
+}
+
+bool selftestThemeMenu() {
+    bool hasSkinButton = false;
+    for (const auto &spec : Panel::buttonSpecs()) {
+        if (QLatin1String(spec.action) == QLatin1String("huixin-skin")) {
+            hasSkinButton = !QString::fromUtf8(spec.label).isEmpty();
+            break;
+        }
+    }
+    if (!hasSkinButton) {
+        return false;
+    }
+    const auto &entries = skinMenuEntries();
+    if (entries.size() != 4) {
+        return false;
+    }
+    const QSet<QString> expectedThemes = {
+        QStringLiteral("huixin"),
+        QStringLiteral("huixin-ink"),
+        QStringLiteral("huixin-ivory"),
+        QStringLiteral("huixin-contrast"),
+    };
+    QSet<QString> themes;
+    QSet<QString> labels;
+    for (const auto &entry : entries) {
+        const QString theme = QString::fromLatin1(entry.theme);
+        const QString label = QString::fromUtf8(entry.label);
+        if (theme.isEmpty() || label.isEmpty()) {
+            return false;
+        }
+        themes.insert(theme);
+        labels.insert(label);
+    }
+    return themes == expectedThemes && labels.size() == 4;
+}
+
+bool selftestSkinFollow() {
+    // 四套主题名都能映射到一份配色。
+    const SkinPalette huixin = skinPaletteForTheme(QStringLiteral("huixin"));
+    const SkinPalette ink = skinPaletteForTheme(QStringLiteral("huixin-ink"));
+    const SkinPalette ivory =
+        skinPaletteForTheme(QStringLiteral("huixin-ivory"));
+    const SkinPalette contrast =
+        skinPaletteForTheme(QStringLiteral("huixin-contrast"));
+    if (huixin.isFallback || ink.isFallback || ivory.isFallback ||
+        contrast.isFallback) {
+        return false;
+    }
+    if (huixin.background != QColor(QStringLiteral("#F4EEE2")) ||
+        huixin.text != QColor(QStringLiteral("#1C2430")) ||
+        !huixin.lightBackground) {
+        return false;
+    }
+    if (ink.background != QColor(QStringLiteral("#1C2027")) ||
+        ink.text != QColor(QStringLiteral("#E8E3D9")) ||
+        ink.lightBackground) {
+        return false;
+    }
+    if (ivory.background != QColor(QStringLiteral("#FAF7F0")) ||
+        ivory.text != QColor(QStringLiteral("#2B3442")) ||
+        !ivory.lightBackground) {
+        return false;
+    }
+    // 高对比主题从 theme.conf 读背景与文字色，不是写死的。
+    if (contrast.background != QColor(QStringLiteral("#000000")) ||
+        contrast.text != QColor(QStringLiteral("#FFFFFF")) ||
+        contrast.lightBackground) {
+        return false;
+    }
+    // 未知主题或读不到主题名时回落深色，不崩。
+    const SkinPalette fallback =
+        skinPaletteForTheme(QStringLiteral("no-such-theme"));
+    const SkinPalette empty = skinPaletteForTheme(QString());
+    if (!fallback.isFallback || !empty.isFallback ||
+        fallback.background != empty.background) {
+        return false;
+    }
+    // 只读 classicui.conf 的顶层 Theme=，不管段内同名键。
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString path = dir.filePath(QStringLiteral("classicui.conf"));
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    file.write("Theme=huixin-ink\nFont=Sans Bold 10\n\n[General]\n"
+               "Theme=huixin-ivory\n");
+    file.close();
+    if (readConfiguredTheme(path) != QLatin1String("huixin-ink")) {
+        return false;
+    }
+    return readConfiguredTheme(dir.filePath(QStringLiteral("missing.conf")))
+               .isEmpty();
 }
 
 bool selftestNoAcceptFocus() {
@@ -867,6 +1347,10 @@ int runSelftest() {
     const bool clickHidesOk = selftestClickHides();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
     const bool logoOk = selftestLogo();
+    const bool themeMenuOk = selftestThemeMenu();
+    const bool skinFollowOk = selftestSkinFollow();
+    const int logoPx = kLogoPixels;
+    const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
                         dbusState == QLatin1String("na");
 
@@ -877,14 +1361,18 @@ int runSelftest() {
               << " click_hides=" << (clickHidesOk ? "0" : "1")
               << " no_accept_focus=" << (noAcceptFocusOk ? "1" : "0")
               << " logo=" << (logoOk ? "ok" : "fail")
+              << " theme_menu=" << (themeMenuOk ? "ok" : "fail")
+              << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
+              << " logo_px=" << logoPx
               << "\n";
 
-    const int passCount = (configOk ? 1 : 0) + (lockOk ? 1 : 0) +
-                          (dbusOk ? 1 : 0) + (mapOk ? 1 : 0) +
-                          (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
-                          (logoOk ? 1 : 0);
-    const int failCount = 7 - passCount;
-    std::cout << "total=7 pass=" << passCount << " fail=" << failCount << "\n";
+    const int passCount =
+        (configOk ? 1 : 0) + (lockOk ? 1 : 0) + (dbusOk ? 1 : 0) +
+        (mapOk ? 1 : 0) + (clickHidesOk ? 1 : 0) +
+        (noAcceptFocusOk ? 1 : 0) + (logoOk ? 1 : 0) +
+        (themeMenuOk ? 1 : 0) + (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0);
+    const int failCount = 10 - passCount;
+    std::cout << "total=10 pass=" << passCount << " fail=" << failCount << "\n";
 
     if (!configOk) {
         std::cerr << "selftest: 配置读写失败\n";
@@ -907,8 +1395,18 @@ int runSelftest() {
     if (!logoOk) {
         std::cerr << "selftest: logo 资源或链接失败\n";
     }
+    if (!themeMenuOk) {
+        std::cerr << "selftest: 皮肤菜单失败\n";
+    }
+    if (!skinFollowOk) {
+        std::cerr << "selftest: 皮肤跟随失败\n";
+    }
+    if (!logoPxOk) {
+        std::cerr << "selftest: logo 尺寸不是 24\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
-            noAcceptFocusOk && logoOk)
+            noAcceptFocusOk && logoOk && themeMenuOk && skinFollowOk &&
+            logoPxOk)
                ? 0
                : 1;
 }

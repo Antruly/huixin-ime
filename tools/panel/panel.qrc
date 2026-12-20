@@ -1,5 +1,8 @@
 <RCC>
   <qresource prefix="/huixin">
+    <file alias="icons/huixin-16.png">../../assets/icons/png/huixin-16.png</file>
     <file alias="icons/huixin-22.png">../../assets/icons/png/huixin-22.png</file>
+    <file alias="icons/huixin-24.png">../../assets/icons/png/huixin-24.png</file>
+    <file alias="icons/huixin-mono-24.png">../../assets/icons/png/huixin-mono-24.png</file>
   </qresource>
 </RCC>

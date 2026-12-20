@@ -4,15 +4,16 @@
 #   huixin-theme                打印当前 fcitx5 全局主题名
 #   huixin-theme list           列出可用的会心主题
 #   huixin-theme install [名字] 检查主题文件，列出路径与文件
-#   huixin-theme on [名字]      全局主题切到指定主题，原主题记到 theme.prev
-#   huixin-theme off            按 theme.prev 恢复原主题
-#   huixin-theme --json ...     五个入口都输出单行 JSON（--json 可放任意位置）
+#   huixin-theme setup          安装后首次启用：没设过主题时写 Theme=huixin + Font=Sans Bold 10
+#   huixin-theme on [名字]      全局主题切到指定主题并写 Font=Sans Bold 10，原值记到 theme.prev
+#   huixin-theme off            按 theme.prev 恢复 Theme= 与 Font=
+#   huixin-theme --json ...     各入口都输出单行 JSON（--json 可放任意位置）
 #   huixin-theme --selftest     在临时目录里跑内置自检
 #
 # 名字别名：ink→huixin-ink、ivory→huixin-ivory、contrast→huixin-contrast，
 # 其它名字原样当目录名。不带名字时 on / install 用 huixin。
 #
-# 只改 classicui.conf 里的 Theme= 一行，不碰其它键。
+# 只改 classicui.conf 里的顶层 Theme= 与 Font= 两行，不碰其它键。
 # 本脚本不重启输入法，不调用 fcitx5 / dpkg / apt / systemctl；
 # 改完按提示自己执行 fcitx5 -rd。
 #
@@ -67,6 +68,7 @@ if [ "$has_version" -eq 1 ]; then
 fi
 
 theme_name=huixin
+theme_font='Sans Bold 10'
 packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast"
 if [ -n "${HUIXIN_THEME_ROOT:-}" ]; then
     theme_root=$HUIXIN_THEME_ROOT
@@ -79,36 +81,40 @@ config_home=${XDG_CONFIG_HOME:-${HOME}/.config}
 data_home=${XDG_DATA_HOME:-${HOME}/.local/share}
 user_theme_root=${data_home}/fcitx5/themes
 conf=${config_home}/fcitx5/conf/classicui.conf
-backup=${config_home}/huixin/theme.prev
+backup=${data_home}/huixin/theme.prev
+legacy_backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [--json] [--quiet] [list|install [名字]|on [名字]|off]
+用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off]
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
-  install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查四套）
-  on [名字]       把全局主题切到指定主题（默认 huixin），原主题备份到 theme.prev
-  off             从 theme.prev 恢复原主题
-  --json          单行 JSON 输出，五个入口都认；配合 --version 输出 {"version":"…"}
-  --quiet         文本只输出汇总行（show/on/off 只留 theme=，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
+  install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查四套）；
+                  通过后顺手启用默认皮肤（已有不同 Theme= 时跳过）
+  setup           首次启用默认皮肤：没设过别的主题时写 Theme=huixin 与 Font=Sans Bold 10，
+                  原值备份到 theme.prev；已有不同 Theme= 时跳过不覆盖
+  on [名字]       切到指定主题（默认 huixin）并写 Font=Sans Bold 10，原值备份到 theme.prev
+  off             从 theme.prev 恢复 Theme= 与 Font=
+  --json          单行 JSON 输出，各入口都认；配合 --version 输出 {"version":"…"}
+  --quiet         文本只输出汇总行（show/on/off/setup 只留关键行，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
   --version       打版本号（配合 --json 输出 {"version":"…"}）
   --selftest      在临时目录里跑内置自检
   退出码: 0 成功，1 读写失败，2 用法错误或名字不认识，3 主题文件缺失，4 没有备份可恢复
 
 名字可用 ink / ivory / contrast，即 huixin-ink / huixin-ivory / huixin-contrast。
+theme.prev 在 ~/.local/share/huixin/theme.prev，格式为 Theme=… 与 Font=… 两行。
 EOF
 }
 
-# 读一个顶层键。文件不存在或没有该键时给默认值。
+# 读一个顶层键的原始值；键不存在或文件不存在时输出空。
 # 只认顶层键；同名的段内键不会被读到。
-conf_value() {
-    local file=$1 key=$2 fallback=$3
+file_key_raw() {
+    local file=$1 key=$2
     if [ ! -f "$file" ]; then
-        printf '%s\n' "$fallback"
         return 0
     fi
-    awk -v k="$key" -v d="$fallback" '
+    awk -v k="$key" '
         /^[ \t]*\[/ { in_section = 1 }
         !in_section && $0 ~ "^[ \t]*" k "[ \t]*=" {
             v = $0
@@ -116,36 +122,145 @@ conf_value() {
             sub(/[ \t\r]+$/, "", v)
             gsub(/^"|"$/, "", v)
             found = v
+            seen = 1
         }
-        END { if (found != "") print found; else print d }
+        END { if (seen) print found }
     ' "$file"
 }
 
-# 只改 Theme= 一行。原有其它键、注释、段顺序一律保留。
+# 读一个顶层键。文件不存在、没有该键或值为空时给默认值。
+conf_value() {
+    local file=$1 key=$2 fallback=$3 value
+    value=$(file_key_raw "$file" "$key")
+    if [ -n "$value" ]; then
+        printf '%s\n' "$value"
+    else
+        printf '%s\n' "$fallback"
+    fi
+}
+
+# 一次写顶层 Theme= 与 Font=。值为空表示删掉该键。
+# 原有其它键、注释、段顺序一律保留；
 # 原来没有该键时插在第一个段头之前；没有段就追加到文件末尾。
-write_theme() {
-    local value=$1 tmp dir
+write_theme_font() {
+    local tv=$1 fv=$2 tmp dir
+    if [ -z "$tv" ] && [ -z "$fv" ] && [ ! -f "$conf" ]; then
+        return 0
+    fi
     dir=$(dirname "$conf")
     mkdir -p "$dir" || return 1
     tmp=$(mktemp "${dir}/.classicui.conf.XXXXXX") || return 1
     if [ -f "$conf" ]; then
-        awk -v v="$value" '
-            BEGIN { emitted = 0 }
+        awk -v tv="$tv" -v fv="$fv" '
+            BEGIN { emitted_theme = 0; emitted_font = 0; in_section = 0 }
             /^[ \t]*\[/ {
-                if (!emitted) { print "Theme=" v; emitted = 1 }
+                if (!in_section) {
+                    in_section = 1
+                    if (!emitted_theme && tv != "") {
+                        print "Theme=" tv
+                        emitted_theme = 1
+                    }
+                    if (!emitted_font && fv != "") {
+                        print "Font=" fv
+                        emitted_font = 1
+                    }
+                }
             }
-            /^[ \t]*Theme[ \t]*=/ {
-                if (!emitted) { print "Theme=" v; emitted = 1 }
+            !in_section && /^[ \t]*Theme[ \t]*=/ {
+                if (!emitted_theme) {
+                    if (tv != "") print "Theme=" tv
+                    emitted_theme = 1
+                }
+                next
+            }
+            !in_section && /^[ \t]*Font[ \t]*=/ {
+                if (!emitted_font) {
+                    if (fv != "") print "Font=" fv
+                    emitted_font = 1
+                }
                 next
             }
             { print }
-            END { if (!emitted) print "Theme=" v }
+            END {
+                if (!in_section) {
+                    if (!emitted_theme && tv != "") {
+                        print "Theme=" tv
+                        emitted_theme = 1
+                    }
+                    if (!emitted_font && fv != "") {
+                        print "Font=" fv
+                        emitted_font = 1
+                    }
+                }
+            }
         ' "$conf" >"$tmp" || { rm -f "$tmp"; return 1; }
     else
-        printf 'Theme=%s\n' "$value" >"$tmp" || { rm -f "$tmp"; return 1; }
+        : >"$tmp" || { rm -f "$tmp"; return 1; }
+        if [ -n "$tv" ]; then
+            printf 'Theme=%s\n' "$tv" >>"$tmp" || { rm -f "$tmp"; return 1; }
+        fi
+        if [ -n "$fv" ]; then
+            printf 'Font=%s\n' "$fv" >>"$tmp" || { rm -f "$tmp"; return 1; }
+        fi
     fi
     cat "$tmp" >"$conf" || { rm -f "$tmp"; return 1; }
     rm -f "$tmp"
+}
+
+# 备份文件：新路径优先，没有就看旧的 ~/.config/huixin/theme.prev。
+backup_path() {
+    if [ -f "$backup" ]; then
+        printf '%s\n' "$backup"
+    elif [ -f "$legacy_backup" ]; then
+        printf '%s\n' "$legacy_backup"
+    fi
+}
+
+# 备份是否是新格式（含 Theme= 行）。
+backup_is_new_format() {
+    local file=$1
+    grep -q '^[ \t]*Theme[ \t]*=' "$file"
+}
+
+# 新格式按 Theme= / Font= 读；旧格式只有第一行主题名。
+backup_theme_value() {
+    local file=$1
+    if backup_is_new_format "$file"; then
+        file_key_raw "$file" Theme
+    else
+        sed -n '1{s/^[[:space:]]*//;s/[[:space:]]*$//;p;}' "$file"
+    fi
+}
+
+write_backup() {
+    local tv=$1 fv=$2 tmp dir
+    dir=$(dirname "$backup")
+    mkdir -p "$dir" || return 1
+    tmp=$(mktemp "${dir}/.theme.prev.XXXXXX") || return 1
+    printf 'Theme=%s\nFont=%s\n' "$tv" "$fv" >"$tmp" || { rm -f "$tmp"; return 1; }
+    mv "$tmp" "$backup" || { rm -f "$tmp"; return 1; }
+}
+
+# 只在没有有效备份时写：第一次切换前的 Theme= 与 Font=。
+# 旧的单行备份迁移成两键格式，主题名沿用旧值。
+ensure_backup() {
+    local file orig_theme orig_font
+    file=$(backup_path)
+    if [ -n "$file" ] && [ -s "$file" ]; then
+        if [ "$file" = "$legacy_backup" ]; then
+            orig_theme=$(backup_theme_value "$file")
+            orig_font=$(file_key_raw "$conf" Font)
+            write_backup "$orig_theme" "$orig_font"
+            return $?
+        fi
+        return 0
+    fi
+    orig_theme=$(file_key_raw "$conf" Theme)
+    if [ -z "$orig_theme" ]; then
+        orig_theme=default
+    fi
+    orig_font=$(file_key_raw "$conf" Font)
+    write_backup "$orig_theme" "$orig_font"
 }
 
 # 别名换成真实目录名；其余名字原样返回。
@@ -387,11 +502,68 @@ cmd_install() {
         fi
         return 3
     fi
+    # 主题文件齐了顺手启用默认皮肤；已有不同主题时 cmd_setup 内部会跳过。
+    cmd_setup >/dev/null 2>&1 || true
     return 0
 }
 
+# 安装后首次启用默认皮肤。只在用户没显式设过别的主题时写。
+cmd_setup() {
+    local cur_theme cur_font changed=0 bfile jbackup
+    cur_theme=$(file_key_raw "$conf" Theme)
+    if [ -n "$cur_theme" ] && [ "$cur_theme" != "$theme_name" ]; then
+        cur_font=$(file_key_raw "$conf" Font)
+        if [ "$json_mode" -eq 1 ]; then
+            printf '{"theme":%s,"font":%s,"config":%s,"backup":"","changed":false,"skipped":true}\n' \
+                "$(json_str "$cur_theme")" "$(json_str "$cur_font")" "$(json_str "$conf")"
+        elif [ "$quiet_mode" -eq 1 ]; then
+            printf 'changed=0 skipped=1\n'
+        else
+            printf 'theme=%s\n' "$cur_theme"
+            printf 'font=%s\n' "$cur_font"
+            printf 'config=%s\n' "$conf"
+            printf 'skipped=1\n'
+            printf 'hint=已有显式主题 %s，未覆盖；要改请用 huixin-theme on\n' "$cur_theme"
+        fi
+        return 0
+    fi
+    ensure_backup || return 1
+    cur_font=$(file_key_raw "$conf" Font)
+    if [ "$cur_theme" != "$theme_name" ] || [ "$cur_font" != "$theme_font" ]; then
+        write_theme_font "$theme_name" "$theme_font" || return 1
+        changed=1
+    fi
+    cur_theme=$(conf_value "$conf" Theme default)
+    cur_font=$(file_key_raw "$conf" Font)
+    bfile=$(backup_path)
+    if [ "$json_mode" -eq 1 ]; then
+        if [ -n "$bfile" ]; then
+            jbackup=$(json_str "$bfile")
+        else
+            jbackup='""'
+        fi
+        printf '{"theme":%s,"font":%s,"config":%s,"backup":%s,"changed":%s,"skipped":false}\n' \
+            "$(json_str "$cur_theme")" "$(json_str "$cur_font")" "$(json_str "$conf")" \
+            "$jbackup" "$([ "$changed" -eq 1 ] && printf true || printf false)"
+        return 0
+    fi
+    if [ "$quiet_mode" -eq 1 ]; then
+        printf 'changed=%s\n' "$changed"
+        return 0
+    fi
+    printf 'theme=%s\n' "$cur_theme"
+    printf 'font=%s\n' "$cur_font"
+    printf 'config=%s\n' "$conf"
+    if [ -n "$bfile" ]; then
+        printf 'backup=%s\n' "$bfile"
+    fi
+    printf 'changed=%s\n' "$changed"
+    printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+}
+
 cmd_on() {
-    local wanted=${1:-$theme_name} name found current dir
+    local wanted=${1:-$theme_name} name found dir
+    local cur_theme cur_font bfile bprev bprev_font
     name=$(resolve_theme "$wanted")
     if ! found=$(theme_file "$name"); then
         if dir=$(theme_dir "$name"); then
@@ -404,19 +576,28 @@ cmd_on() {
         printf 'hint=可选：list\n' >&2
         return 2
     fi
-    current=$(conf_value "$conf" Theme default)
-    # 只在第一次切换时记原值，连续 on 不覆盖备份。
-    if [ "$current" != "$name" ]; then
-        dir=$(dirname "$backup")
-        mkdir -p "$dir" || return 1
-        printf '%s\n' "$current" >"$backup" || return 1
+    # 写入前备份原值；只在第一次切换时记，连续 on 不覆盖。
+    ensure_backup || return 1
+    write_theme_font "$name" "$theme_font" || return 1
+    cur_theme=$(conf_value "$conf" Theme default)
+    cur_font=$(file_key_raw "$conf" Font)
+    bfile=$(backup_path)
+    bprev=""
+    bprev_font=""
+    if [ -n "$bfile" ]; then
+        bprev=$(backup_theme_value "$bfile")
+        if backup_is_new_format "$bfile"; then
+            bprev_font=$(file_key_raw "$bfile" Font)
+        fi
     fi
-    write_theme "$name" || return 1
     if [ "$json_mode" -eq 1 ]; then
         local jout
-        jout="{\"theme\":$(json_str "$(conf_value "$conf" Theme default)"),\"config\":$(json_str "$conf"),\"theme_file\":$(json_str "$found")"
-        if [ -f "$backup" ]; then
-            jout+=",\"prev\":$(json_str "$(cat "$backup")")"
+        jout="{\"theme\":$(json_str "$cur_theme"),\"config\":$(json_str "$conf"),\"theme_file\":$(json_str "$found"),\"font\":$(json_str "$cur_font")"
+        if [ -n "$bfile" ]; then
+            jout+=",\"prev\":$(json_str "$bprev")"
+            if backup_is_new_format "$bfile"; then
+                jout+=",\"prev_font\":$(json_str "$bprev_font")"
+            fi
         fi
         if dark_enabled; then
             jout+=",\"warning\":$(json_str 'UseDarkTheme=True，深色模式下实际用的是 DarkTheme')"
@@ -426,17 +607,21 @@ cmd_on() {
         return 0
     fi
     if [ "$quiet_mode" -eq 1 ]; then
-        printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+        printf 'theme=%s\n' "$cur_theme"
         if dark_enabled; then
             printf 'warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme\n' >&2
         fi
         return 0
     fi
-    printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+    printf 'theme=%s\n' "$cur_theme"
+    printf 'font=%s\n' "$cur_font"
     printf 'config=%s\n' "$conf"
     printf 'theme-file=%s\n' "$found"
-    if [ -f "$backup" ]; then
-        printf 'prev=%s\n' "$(cat "$backup")"
+    if [ -n "$bfile" ]; then
+        printf 'prev=%s\n' "$bprev"
+        if backup_is_new_format "$bfile"; then
+            printf 'prev-font=%s\n' "$bprev_font"
+        fi
     fi
     if dark_enabled; then
         printf 'warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme\n'
@@ -445,42 +630,66 @@ cmd_on() {
 }
 
 cmd_off() {
-    local prev
-    if [ ! -f "$backup" ]; then
+    local bfile prev prev_font cur_theme cur_font restore_font=1
+    bfile=$(backup_path)
+    if [ -z "$bfile" ]; then
         printf 'error=没有备份 %s\n' "$backup" >&2
-        printf 'hint=先执行 huixin-theme on 才会记下原来的主题\n' >&2
+        printf 'hint=先执行 huixin-theme on 才会记下原来的主题与字体\n' >&2
         return 4
     fi
-    # 备份只存主题名一行，不是键值对。
-    prev=$(sed -n '1{s/[[:space:]]*$//;p;}' "$backup")
-    if [ -z "$prev" ]; then
-        printf 'error=备份文件为空 %s\n' "$backup" >&2
-        return 4
+    if backup_is_new_format "$bfile"; then
+        prev=$(file_key_raw "$bfile" Theme)
+        prev_font=$(file_key_raw "$bfile" Font)
+        write_theme_font "$prev" "$prev_font" || return 1
+    else
+        # 旧格式只存了一行主题名，Font 保持当前值。
+        prev=$(backup_theme_value "$bfile")
+        if [ -z "$prev" ]; then
+            printf 'error=备份文件为空 %s\n' "$bfile" >&2
+            return 4
+        fi
+        cur_font=$(file_key_raw "$conf" Font)
+        write_theme_font "$prev" "$cur_font" || return 1
+        restore_font=0
     fi
-    write_theme "$prev" || return 1
+    cur_theme=$(conf_value "$conf" Theme default)
+    cur_font=$(file_key_raw "$conf" Font)
     if [ "$json_mode" -eq 1 ]; then
-        printf '{"theme":%s,"config":%s,"restored":%s}\n' \
-            "$(json_str "$(conf_value "$conf" Theme default)")" \
-            "$(json_str "$conf")" "$(json_str "$prev")"
+        if [ "$restore_font" -eq 1 ]; then
+            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s,"restored_font":%s}\n' \
+                "$(json_str "$cur_theme")" "$(json_str "$conf")" \
+                "$(json_str "$prev")" "$(json_str "$cur_font")" "$(json_str "$prev_font")"
+        else
+            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s}\n' \
+                "$(json_str "$cur_theme")" "$(json_str "$conf")" \
+                "$(json_str "$prev")" "$(json_str "$cur_font")"
+        fi
         return 0
     fi
     if [ "$quiet_mode" -eq 1 ]; then
-        printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+        printf 'theme=%s\n' "$cur_theme"
         return 0
     fi
-    printf 'theme=%s\n' "$(conf_value "$conf" Theme default)"
+    printf 'theme=%s\n' "$cur_theme"
+    printf 'font=%s\n' "$cur_font"
     printf 'config=%s\n' "$conf"
     printf 'restored=%s\n' "$prev"
+    if [ "$restore_font" -eq 1 ]; then
+        printf 'restored-font=%s\n' "$prev_font"
+    fi
     printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
 }
 
 selftest() {
     local fixture_src script_dir plain_conf exp out_counts
     local inst_dir exp_install exp_install_json exp_list exp_list_json
+    local env_theme_root=${HUIXIN_THEME_ROOT:-}
 
     script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
     if [ -d "${script_dir}/../data/themes/huixin" ]; then
         fixture_src="${script_dir}/../data/themes"
+    elif [ -n "$env_theme_root" ] && [ -d "${env_theme_root}/huixin" ]; then
+        fixture_src=$env_theme_root
     elif [ -d "/usr/share/fcitx5/themes/huixin" ]; then
         fixture_src="/usr/share/fcitx5/themes"
     else
@@ -501,7 +710,8 @@ selftest() {
     theme_root=$HUIXIN_THEME_ROOT
     user_theme_root=${data_home}/fcitx5/themes
     conf=${config_home}/fcitx5/conf/classicui.conf
-    backup=${config_home}/huixin/theme.prev
+    backup=${data_home}/huixin/theme.prev
+    legacy_backup=${config_home}/huixin/theme.prev
 
     mkdir -p "${theme_root}" "${user_theme_root}" "$(dirname "$conf")"
     cp -R "${fixture_src}"/. "${theme_root}/" || return 1
@@ -556,6 +766,7 @@ selftest() {
 Theme=default
 UseDarkTheme=True
 DarkTheme=huixin
+Font=Sans 10
 PageSize=7
 
 [General]
@@ -565,16 +776,17 @@ EOF
             cat >"$conf" <<'EOF'
 Theme=default
 UseDarkTheme=False
+Font=Sans 10
 PageSize=7
 
 [General]
 Keep=1
 EOF
         fi
-        rm -f "$backup"
+        rm -f "$backup" "$legacy_backup"
     }
 
-    plain_conf=$'Theme=default\nUseDarkTheme=False\nPageSize=7\n\n[General]\nKeep=1'
+    plain_conf=$'Theme=default\nUseDarkTheme=False\nFont=Sans 10\nPageSize=7\n\n[General]\nKeep=1'
 
     # show
     fixture_conf plain
@@ -650,34 +862,70 @@ hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放�
     st_run 1 cmd_install
     st_check "install JSON 无名字列出四套" "$([ "$st_rc" -eq 0 ] && [ -z "$st_err" ] && [[ "$st_out" == '{"ok":true,"themes":[{"theme":"huixin",'*'"theme":"huixin-ink",'*'"theme":"huixin-ivory",'*'"theme":"huixin-contrast",'*']}' ]] && printf 1 || printf 0)"
 
+    # setup：安装/检查通过后启用默认皮肤，也可单独调用
+    rm -f "$conf" "$backup" "$legacy_backup"
+    mkdir -p "$(dirname "$conf")"
+    st_run 0 cmd_install ink
+    st_check "install 干净配置启用默认皮肤" "$([ "$st_rc" -eq 0 ] && [ "$(cat "$conf")" = $'Theme=huixin\nFont=Sans Bold 10' ] && [ "$(cat "$backup")" = $'Theme=default\nFont=' ] && printf 1 || printf 0)"
+    rm -f "$conf" "$backup" "$legacy_backup"
+    mkdir -p "$(dirname "$conf")"
+    exp="theme=huixin
+font=Sans Bold 10
+config=${conf}
+backup=${backup}
+changed=1
+hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
+    st_run 0 cmd_setup
+    st_check "setup 干净配置写 Theme 与 Font" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = $'Theme=huixin\nFont=Sans Bold 10' ] && printf 1 || printf 0)"
+    st_check "setup 备份原值正确" "$([ -f "$backup" ] && [ "$(cat "$backup")" = $'Theme=default\nFont=' ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    exp="theme=default
+font=Sans 10
+config=${conf}
+skipped=1
+hint=已有显式主题 default，未覆盖；要改请用 huixin-theme on"
+    st_run 0 cmd_setup
+    st_check "setup 已有不同 Theme 不覆盖" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && [ ! -e "$backup" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    st_run 1 cmd_setup
+    exp="{\"theme\":\"default\",\"font\":\"Sans 10\",\"config\":\"${conf}\",\"backup\":\"\",\"changed\":false,\"skipped\":true}"
+    st_check "setup JSON 跳过已有主题" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
     # on
     fixture_conf plain
     exp="theme=huixin-ink
+font=Sans Bold 10
 config=${conf}
 theme-file=${theme_root}/huixin-ink/theme.conf
 prev=default
+prev-font=Sans 10
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_on ink
     st_check "on 文本（首次记录 prev）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
-    exp=$'Theme=huixin-ink\nUseDarkTheme=False\nPageSize=7\n\n[General]\nKeep=1'
-    st_check "on 写盘保留其它键与段序" "$([ "$(cat "$conf")" = "$exp" ] && [ "$(cat "$backup")" = "default" ] && printf 1 || printf 0)"
+    exp=$'Theme=huixin-ink\nUseDarkTheme=False\nFont=Sans Bold 10\nPageSize=7\n\n[General]\nKeep=1'
+    st_check "on 写 Theme 与 Font 并保留其它键与段序" "$([ "$(cat "$conf")" = "$exp" ] && printf 1 || printf 0)"
+    st_check "备份文件内容正确（Theme 与 Font 两键）" "$([ -f "$backup" ] && [ "$(cat "$backup")" = $'Theme=default\nFont=Sans 10' ] && printf 1 || printf 0)"
 
     exp="theme=huixin-ink
+font=Sans Bold 10
 config=${conf}
 theme-file=${theme_root}/huixin-ink/theme.conf
 prev=default
+prev-font=Sans 10
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_on ink
-    st_check "连续 on 不覆盖备份" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ "$(cat "$backup")" = "default" ] && printf 1 || printf 0)"
+    st_check "连续 on 不覆盖备份" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ "$(cat "$backup")" = $'Theme=default\nFont=Sans 10' ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on ink
-    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"prev\":\"default\"}"
+    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
     st_check "on JSON" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf dark
     st_run 1 cmd_on ink
-    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"prev\":\"default\",\"warning\":\"UseDarkTheme=True，深色模式下实际用的是 DarkTheme\"}"
+    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"warning\":\"UseDarkTheme=True，深色模式下实际用的是 DarkTheme\"}"
     st_check "on JSON 深色带 warning" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
@@ -695,20 +943,22 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     fixture_conf plain
     st_run 0 cmd_on ink
     exp="theme=default
+font=Sans 10
 config=${conf}
 restored=default
+restored-font=Sans 10
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_off
-    st_check "off 文本（恢复 prev）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
+    st_check "off 恢复 Theme 与 Font" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 0 cmd_on ink
     st_run 1 cmd_off
-    exp="{\"theme\":\"default\",\"config\":\"${conf}\",\"restored\":\"default\"}"
-    st_check "off JSON（恢复 prev 且配置不变）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
+    exp="{\"theme\":\"default\",\"config\":\"${conf}\",\"restored\":\"default\",\"font\":\"Sans 10\",\"restored_font\":\"Sans 10\"}"
+    st_check "off JSON（恢复 Theme 与 Font）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
 
     fixture_conf plain
-    exp="error=没有备份 ${backup}"$'\n'"hint=先执行 huixin-theme on 才会记下原来的主题"
+    exp="error=没有备份 ${backup}"$'\n'"hint=先执行 huixin-theme on 才会记下原来的主题与字体"
     st_run 0 cmd_off
     st_check "off 无备份文本退 4" "$([ "$st_rc" -eq 4 ] && [ -z "$st_out" ] && [ "$st_err" = "$exp" ] && printf 1 || printf 0)"
     st_run 1 cmd_off
@@ -781,7 +1031,7 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     dark_conf=$(cat "$conf")
     st_run_quiet 0 cmd_on ink
     exp="warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme"
-    st_check "on deep quiet 深色" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin-ink" ] && [ "$st_err" = "$exp" ] && grep -qx 'Theme=huixin-ink' "$conf" && [ "$(cat "$backup")" = "default" ] && printf 1 || printf 0)"
+    st_check "on deep quiet 深色" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin-ink" ] && [ "$st_err" = "$exp" ] && grep -qx 'Theme=huixin-ink' "$conf" && grep -qx 'Font=Sans Bold 10' "$conf" && [ "$(cat "$backup")" = $'Theme=default\nFont=Sans 10' ] && printf 1 || printf 0)"
 
     st_run_quiet 0 cmd_off
     st_check "off quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=default" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$dark_conf" ] && printf 1 || printf 0)"
@@ -873,6 +1123,9 @@ case "${1:-}" in
         ;;
     install)
         cmd_install "${2:-}"
+        ;;
+    setup)
+        cmd_setup
         ;;
     on)
         cmd_on "${2:-}"

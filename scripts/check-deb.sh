@@ -19,12 +19,14 @@ deb=$(realpath "$deb")
 cd "$(dirname "$0")/.."
 
 root_dir=build/pkg-root
+ctrl_dir=build/check-deb-ctrl
 list_file=build/check-deb-list.txt
+theme_out=build/check-deb-theme-out.txt
 failures=0
 total=0
 
 cleanup() {
-    rm -rf "$root_dir" "$list_file"
+    rm -rf "$root_dir" "$ctrl_dir" "$list_file" "$theme_out"
 }
 trap cleanup EXIT
 
@@ -45,9 +47,10 @@ list_has() {
 }
 
 cleanup
-mkdir -p "$root_dir"
+mkdir -p "$root_dir" "$ctrl_dir"
 dpkg-deb -c "$deb" > "$list_file"
 dpkg-deb -x "$deb" "$root_dir"
+dpkg-deb -e "$deb" "$ctrl_dir"
 
 # 1. 基本字段
 package=$(dpkg-deb -f "$deb" Package)
@@ -104,6 +107,45 @@ if [ -x "$root_dir/usr/bin/huixin-theme" ]; then
     pass "usr/bin/huixin-theme 可执行"
 else
     fail "usr/bin/huixin-theme 可执行" "没有执行位"
+fi
+
+# 安装后脚本：启用默认皮肤并记原值，且不得自动重启 fcitx5。
+postinst="$ctrl_dir/postinst"
+if [ -f "$postinst" ] && grep -q 'huixin-theme setup\|"$theme_bin" setup' "$postinst"; then
+    pass "控制脚本 postinst 调用 huixin-theme setup"
+else
+    fail "控制脚本 postinst 调用 huixin-theme setup" "缺 postinst 或未调用 setup"
+fi
+if [ -f "$postinst" ] && ! grep -Ev '^[[:space:]]*#' "$postinst" | grep -Eq 'fcitx5|systemctl|pkill|killall'; then
+    pass "postinst 不自动重启 fcitx5"
+else
+    fail "postinst 不自动重启 fcitx5" "postinst 里出现重启命令或文件缺失"
+fi
+
+# 包里自带的 huixin-theme 自检要用解包后的主题夹具跑通。
+if HUIXIN_THEME_ROOT="$root_dir/usr/share/fcitx5/themes" \
+    "$root_dir/usr/bin/huixin-theme" --selftest > "$theme_out" 2>&1; then
+    theme_last=$(awk 'NF { line = $0 } END { print line }' "$theme_out")
+    if [[ "$theme_last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]] \
+        && [ "${BASH_REMATCH[1]}" -ge 1 ] \
+        && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ]; then
+        pass "huixin-theme --selftest ($theme_last)"
+    else
+        fail "huixin-theme --selftest" "汇总行不符: ${theme_last:-<空>}"
+    fi
+else
+    fail "huixin-theme --selftest" "退出码非零或无法运行"
+fi
+
+# 面板自检要带上皮肤跟随与菜单字段。
+if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok theme_menu=ok skin_follow=ok logo_px=24$' "$theme_out"; then
+        pass "huixin-panel --selftest（皮肤菜单/跟随/logo_px）"
+    else
+        fail "huixin-panel --selftest（皮肤菜单/跟随/logo_px）" "输出字段不符"
+    fi
+else
+    fail "huixin-panel --selftest（皮肤菜单/跟随/logo_px）" "退出码非零或无法运行"
 fi
 
 # 3. 十八个可执行
