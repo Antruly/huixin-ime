@@ -53,13 +53,16 @@ public:
     const char *frontend() const override { return "probe"; }
     void commitStringImpl(const std::string &text) override {
         committed += text;
+        clientOrder += text;
     }
     void deleteSurroundingTextImpl(int, unsigned int) override {}
     void forwardKeyImpl(const fcitx::ForwardKeyEvent &event) override {
         // 客户端真正收到的是这个键的字符；数字键上屏走这里。
         const fcitx::KeySym sym = event.key().sym();
         if (sym >= 0x20 && sym <= 0x7e) {
-            forwarded.push_back(static_cast<char>(sym));
+            const char ch = static_cast<char>(sym);
+            forwarded.push_back(ch);
+            clientOrder.push_back(ch);
         }
     }
     void updatePreeditImpl() override {}
@@ -79,9 +82,17 @@ public:
     /// 一把按键后客户端看到的文本：上屏的与直通的拼在一起。
     std::string takeClient() { return take() + takeForwarded(); }
 
+    /// 按发生顺序记下的客户端文本。
+    std::string takeClientOrder() {
+        std::string out = std::move(clientOrder);
+        clientOrder.clear();
+        return out;
+    }
+
 private:
     std::string committed;
     std::string forwarded;
+    std::string clientOrder;
 };
 
 /// 一把按键：engine.keyEvent 之后返回事件是否被输入法吞下。
@@ -212,6 +223,20 @@ int main() {
     const fcitx::InputMethodEntry entry("huixin", "会心", "zh_CN", "huixin");
 
     {
+        // 0. 空配置起 Engine：金额大写默认关，打 3. 透传字面，不出金额候选。
+        {
+            huixin::Engine defaultEngine(&instance);
+            FakeInputContext defaultContext(instance.inputContextManager());
+            press(defaultEngine, entry, defaultContext,
+                  static_cast<FcitxKeySym>('3'));
+            press(defaultEngine, entry, defaultContext, FcitxKey_period);
+            const std::string literal = defaultContext.takeClientOrder();
+            const std::string first = candidateText(defaultContext, 0);
+            check("money default off passes 3.",
+                  literal == "3." && first != "叁元整",
+                  "out=" + literal + " first=" + first);
+        }
+
         huixin::Engine engine(&instance);
         FakeInputContext inputContext(instance.inputContextManager());
 
@@ -219,6 +244,7 @@ int main() {
         raw["PageSize"] = "5";
         raw["Punctuation"] = "True";
         raw["SmartPunctuation"] = "True";
+        raw["Money"] = "True";
         engine.setConfig(raw);
 
         // 1. 翻到末页，再按 =：吞键，不上屏，不写尾巴。

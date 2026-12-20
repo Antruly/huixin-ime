@@ -23,6 +23,7 @@ expect	ShowFullPinyin=false
 expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
+expect	Money=false
 missing
 expect	PageSize=5
 expect	RetopSeconds=90
@@ -43,6 +44,7 @@ expect	ShowFullPinyin=false
 expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
+expect	Money=false
 
 case	专业词库开关
 set	ProfCode=true
@@ -218,3 +220,10 @@ set	SmartSetSeconds=5
 expect	SmartSetSeconds=5
 set	SmartSet=false
 expect	SmartSet=false
+
+case	金额大写开关
+expect	Money=false
+set	Money=true
+expect	Money=true
+set	Money=maybe
+expect	Money=false

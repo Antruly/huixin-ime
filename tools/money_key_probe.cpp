@@ -48,9 +48,17 @@ public:
     const char *frontend() const override { return "probe"; }
     void commitStringImpl(const std::string &text) override {
         committed += text;
+        clientOrder += text;
     }
     void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
+    void forwardKeyImpl(const fcitx::ForwardKeyEvent &event) override {
+        const fcitx::KeySym sym = event.key().sym();
+        if (sym >= 0x20 && sym <= 0x7e) {
+            const char ch = static_cast<char>(sym);
+            forwarded.push_back(ch);
+            clientOrder.push_back(ch);
+        }
+    }
     void updatePreeditImpl() override {}
 
     std::string take() {
@@ -59,14 +67,31 @@ public:
         return out;
     }
 
+    std::string takeForwarded() {
+        std::string out = std::move(forwarded);
+        forwarded.clear();
+        return out;
+    }
+
+    std::string takeClientOrder() {
+        std::string out = std::move(clientOrder);
+        clientOrder.clear();
+        return out;
+    }
+
 private:
     std::string committed;
+    std::string forwarded;
+    std::string clientOrder;
 };
 
 bool press(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
            fcitx::InputContext &inputContext, FcitxKeySym sym) {
     fcitx::KeyEvent event(&inputContext, fcitx::Key(sym));
     engine.keyEvent(entry, event);
+    if (!event.filtered()) {
+        inputContext.forwardKey(event.key());
+    }
     return event.filtered();
 }
 
@@ -113,6 +138,85 @@ int main() {
     {
         huixin::Engine engine(&instance);
         FakeInputContext inputContext(instance.inputContextManager());
+
+        // 0. 默认关闭段：空配置起 Engine，不设 Money。
+        {
+            typeKeys(engine, entry, inputContext, "127.0");
+            const auto list = inputContext.inputPanel().candidateList();
+            const std::string first = candidateText(inputContext, 0);
+            const std::string forwarded = inputContext.takeForwarded();
+            const std::string committed = inputContext.take();
+            const std::string client = inputContext.takeClientOrder();
+            check("money default off 127.0",
+                  (!list || list->empty()) && forwarded == "1270" &&
+                      committed == "." && client == "127.0" &&
+                      first.find("金额：") == std::string::npos,
+                  "client=" + client + " forwarded=" + forwarded +
+                      " committed=" + committed +
+                      " size=" + std::to_string(list ? list->size() : -1) +
+                      " first=" + first);
+
+            typeKeys(engine, entry, inputContext, "ip");
+            const std::string ipFirst = candidateText(inputContext, 0);
+            std::string ipLower = ipFirst;
+            for (char &ch : ipLower) {
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = static_cast<char>(ch - 'A' + 'a');
+                }
+            }
+            check("money default off ip candidate",
+                  ipLower.rfind("ip", 0) == 0,
+                  "first=" + ipFirst);
+            press(engine, entry, inputContext, FcitxKey_Escape);
+            inputContext.take();
+            inputContext.takeForwarded();
+            inputContext.takeClientOrder();
+
+            typeKeys(engine, entry, inputContext, "1234");
+            const auto list2 = inputContext.inputPanel().candidateList();
+            const std::string first2 = candidateText(inputContext, 0);
+            const std::string forwardedTyped = inputContext.takeForwarded();
+            const std::string committedTyped = inputContext.take();
+            bool noMoney = (!list2 || list2->empty()) &&
+                           first2.find("金额：") == std::string::npos &&
+                           forwardedTyped == "1234" && committedTyped.empty();
+            std::string digitForwarded;
+            for (int d = 1; d <= 9; ++d) {
+                press(engine, entry, inputContext,
+                      static_cast<FcitxKeySym>('0' + d));
+            }
+            digitForwarded = inputContext.takeForwarded();
+            const std::string digitCommitted = inputContext.take();
+            check("money default off digits no select",
+                  noMoney && digitForwarded == "123456789" &&
+                      digitCommitted.empty(),
+                  "forwarded=" + forwardedTyped + " committed=" +
+                      committedTyped + " digits=" + digitForwarded +
+                      " digitCommit=" + digitCommitted + " first=" + first2);
+            press(engine, entry, inputContext, FcitxKey_Escape);
+            inputContext.take();
+            inputContext.takeForwarded();
+            inputContext.takeClientOrder();
+            if (huixin::State *state = static_cast<huixin::State *>(
+                    inputContext.property("huixinState"))) {
+                state->moneyKeys.clear();
+                state->moneyActive = false;
+                state->moneyText.clear();
+                state->contextTail.clear();
+                state->restoreMarks.clear();
+                state->punctPending = false;
+            }
+        }
+
+        // 显式开启段：同一个 Engine 上把 Money 设为 True，保留原有配置。
+        {
+            fcitx::RawConfig raw;
+            raw["PageSize"] = "5";
+            raw["Punctuation"] = "True";
+            raw["SmartPunctuation"] = "True";
+            raw["Money"] = "True";
+            engine.setConfig(raw);
+        }
 
         // 1. 空缓冲敲数字：候选窗只挂一条大写，序号 1。
         {
