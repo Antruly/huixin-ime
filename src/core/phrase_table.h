@@ -35,6 +35,10 @@ public:
     /// 短语总条数，同一缩写多行算多条。
     std::size_t size() const { return count_; }
 
+    /// 全部短语内容，按文件顺序；同一缩写多行各占一条。
+    /// v/ 快捷菜单的「短语」分类取它，只读内存。
+    const std::vector<std::string> &values() const { return values_; }
+
     /// 坏行条数，探针打印用。
     std::size_t badLines() const { return badLines_; }
 
@@ -64,6 +68,7 @@ private:
     std::string path_;
     bool enabled_ = false;
     Table table_;
+    std::vector<std::string> values_;
     std::size_t count_ = 0;
     std::size_t badLines_ = 0;
     std::uint64_t generation_ = 0;

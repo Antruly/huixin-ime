@@ -103,6 +103,8 @@ add_library(huixin_core STATIC
   src/core/traditional.h
   src/core/user_dict.cpp
   src/core/user_dict.h
+  src/core/vmenu.cpp
+  src/core/vmenu.h
 )
 # 头文件用 "core/xxx.h" 引用，工具与宿主都从 src/ 找。
 target_include_directories(huixin_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)

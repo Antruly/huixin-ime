@@ -1437,6 +1437,13 @@ PinyinCore::PinyinCore(const std::string &dataRoot)
         logLine(std::source_location::current(), platform::LogLevel::Info, "huixin: 表情 ", emoji_.size(), " 条，符号 ",
                 emoji_.symbolCount(), " 条，坏行 ", emoji_.badLines());
     }
+    // 颜文字表同理，启动时读入内存供 v/ 快捷菜单使用。
+    kaomoji_.load(defaultKaomojiPath());
+    if (kaomoji_.enabled()) {
+        logLine(std::source_location::current(), platform::LogLevel::Info,
+                "huixin: 颜文字 ", kaomoji_.size(), " 条，坏行 ",
+                kaomoji_.badLines());
+    }
 }
 
 PinyinCore::~PinyinCore() = default;

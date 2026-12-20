@@ -9,6 +9,7 @@
 #include "core/pinyin_core.h"
 #include "core/punctuation.h"
 #include "core/smartset.h"
+#include "core/vmenu.h"
 
 #include <fcitx-utils/event.h>
 #include <fcitx/inputcontextproperty.h>
@@ -104,6 +105,10 @@ public:
     /// 本通道的候选文本；上屏时直接取它，不走拼音会话。
     std::string moneyText;
 
+    // ---- v/ 快捷菜单 ----
+    /// 分类层 / 条目层 + 当前分类；独立于拼音缓冲，preedit 固定显示 v/。
+    VMenuState vmenu;
+
     // ---- 全局学习用的会话边界 ----
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;
@@ -139,6 +144,11 @@ public:
 
     /// 金额大写候选被选中：上屏大写文本，清空数字缓冲。
     void commitMoney(fcitx::InputContext *inputContext, State *state);
+
+    /// v/ 快捷菜单：分类层选类进入条目层，条目层选词直接上屏。
+    /// 不走拼音会话，不写学习权重，也不记事件日志。
+    void commitVMenuItem(fcitx::InputContext *inputContext, State *state,
+                         std::size_t index);
 
     /// 点选联想候选：追加到刚才上屏的文本后面，继续链式联想。
     void commitAssoc(fcitx::InputContext *inputContext, State *state,
