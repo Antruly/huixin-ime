@@ -532,6 +532,14 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
         printUsage(err);
         return kExitUsage;
     }
+    if (mode == "--keys") {
+        for (unsigned char ch : args[1]) {
+            if (ch >= 0x80 || ch < 0x20 || ch == 0x7f) {
+                err << "--keys 只接受 ASCII 按键串\n";
+                return kExitUsage;
+            }
+        }
+    }
 
     if (!opts.dataDir.empty()) {
         std::error_code ec;
@@ -741,6 +749,26 @@ int selftest(std::ostream &out) {
         harness.check("--global-lookup 仅对 --keys 生效退 2",
                       code == kExitUsage &&
                           contains(errText, "--global-lookup 只对 --keys 生效"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--keys", "hello中国"}, outText, errText);
+        harness.check("--keys 非 ASCII 退 2 且不 abort",
+                      code == kExitUsage && outText.empty() &&
+                          contains(errText, "ASCII") &&
+                          !contains(errText, "terminate"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--keys", std::string("a\x01" "b", 3)}, outText, errText);
+        harness.check("--keys 控制字符退 2",
+                      code == kExitUsage && outText.empty() &&
+                          !errText.empty(),
                       outText + errText);
     }
 
