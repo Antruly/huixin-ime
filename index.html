@@ -202,7 +202,7 @@ footer a:hover{color:var(--seal)}
         <div class="row"><span>⌥ 备用集</span><span>↳ 联想下一词</span><span>1–9 选词 · Esc 收起</span></div>
       </div>
       <div class="keys" id="keys"></div>
-      <p class="note" id="note">打 <b>wode</b> → 选「我的」→ 发现打错，退格删掉 → 重打 <b>wode</b>。</p>
+      <p class="note" id="note">键入 / 选词 / 退格重打 / 联想 / 上下文 / 备用集 —— 一路演给你看。</p>
     </div>
     </div>
   </div>
@@ -408,16 +408,20 @@ footer a:hover{color:var(--seal)}
   if(!pre||!row) return;
   var sleep=function(ms){ return new Promise(function(r){ setTimeout(r,ms); }); };
   var typed=document.createElement('span'); typed.className='typed'; doc.after(typed);
+  var BASE='今天把输入法的学习逻辑重新梳理了一遍：';
 
-  // 键盘条：字母逐个亮 + 空格 + 退格
-  var keys=['w','o','d','e','␣','⌫'];
+  var keys=['w','o','d','e','␣','⌫','↑','2'];
   keysEl.innerHTML=keys.map(function(k){ return '<kbd data-k="'+k+'">'+k+'</kbd>'; }).join('')
-    + '<span style="margin-left:8px">键入 → 选词 → 退格 → 重打</span>';
+    + '<span style="margin-left:8px">键入 → 选词 → 退格 → 重打 → 联想 → 上下文 → 备用集</span>';
   function hit(k){ var el=keysEl.querySelector('kbd[data-k="'+k+'"]'); if(!el) return;
     el.classList.add('hit'); setTimeout(function(){ el.classList.remove('hit'); },220); }
 
   var DEFAULT=[['1','沃德'],['2','我的'],['3','我得'],['4','卧底']];
   var LEARNED=[['1●','我的',true],['2','我得'],['3','卧底'],['4','沃德']];
+  var ASSOC=[['↳1','笔记'],['↳2','心情'],['↳3','工作']];
+  var CTX=[['1●','吧',true],['2','把'],['3','八'],['4','爸']];
+  var NORMAL=[['1','件'],['2','见'],['3','间'],['4','建']];
+  var ALT=[['1','键⌥'],['2','剪⌥'],['3','箭⌥'],['4','简⌥']];
   function render(list,onIdx){
     row.innerHTML=list.map(function(c,i){
       var cls='c'+(c[2]?' pin':'')+(onIdx===i?' on':'');
@@ -425,51 +429,76 @@ footer a:hover{color:var(--seal)}
     }).join('');
   }
   function noteText(html){ note.innerHTML=html; }
+  function resetDoc(){ doc.textContent=BASE; typed.textContent=''; }
 
-  // 逐字键入拼音
   async function typeKeys(str){
     for(var i=0;i<str.length;i++){
       hit(str[i]);
       pre.innerHTML=str.slice(0,i+1)+'<em>|</em>';
-      await sleep(190);
+      await sleep(180);
     }
   }
 
   async function cycle(){
-    typed.innerHTML=''; pre.innerHTML=''; row.innerHTML='';
+    resetDoc(); pre.innerHTML=''; row.innerHTML='';
     render(DEFAULT,-1);
     noteText('① 打 <b>wode</b>，候选 1 沃德 · 2 我的 · 3 我得');
     await typeKeys('wode');
-    await sleep(520);
+    await sleep(500);
 
-    // 选第 2 项「我的」
     hit('2'); render(DEFAULT,1);
-    await sleep(420);
+    await sleep(400);
     typed.textContent='我的'; pre.innerHTML=''; row.innerHTML='';
-    noteText('② 按 2 选了第二个「我的」上屏 —— 误选了，删掉重来');
-    await sleep(900);
+    noteText('② 按 2 选第二个「我的」上屏 —— 误选了，删掉重来');
+    await sleep(850);
 
-    // 退格 ×2：划掉删除
-    hit('⌫'); typed.className='typed del'; await sleep(430);
+    hit('⌫'); typed.className='typed del'; await sleep(400);
     hit('⌫'); typed.textContent=''; typed.className='typed';
     noteText('③ 退格删掉 —— 这次普通学习作废；<b>重打本身是更强的信号</b>');
-    await sleep(900);
+    await sleep(850);
 
-    // 重打 → 学到的词置顶 1●
     render(LEARNED,-1);
     noteText('④ 重打 <b>wode</b> → 退格重打是强信号，<b>1● 我的</b> 已经置顶');
     await typeKeys('wode');
-    await sleep(800);
+    await sleep(700);
 
     hit('␣'); render(LEARNED,0);
-    await sleep(380);
+    await sleep(330);
     typed.textContent='我的'; pre.innerHTML=''; row.innerHTML='';
     noteText('⑤ 空格上屏 —— 下一次它就在第一位。');
-    await sleep(1900);
+    await sleep(700);
+
+    // ⑥ 上屏后联想下一词
+    render(ASSOC,-1);
+    noteText('⑥ <b>联想下一词</b>（↳）：上屏后按上文给出几条下一词，打字/退格/Esc 即收起');
+    await sleep(1500);
+    row.innerHTML='';
+
+    // ⑦ 上下文贪心
+    doc.textContent='这个方案我再来一次'; typed.textContent='';
+    pre.innerHTML=''; await sleep(500);
+    render(CTX,-1);
+    noteText('⑦ <b>上下文贪心</b>：上文「一次」→ 打 <b>ba</b> 直接 <b>1● 吧</b> 置顶（标点断链，最多 4 词）');
+    await typeKeys('ba');
+    await sleep(650);
+    hit('␣'); render(CTX,0); await sleep(300);
+    typed.textContent='吧'; pre.innerHTML=''; row.innerHTML='';
+    await sleep(500);
+
+    // ⑧ 智能备用集
+    resetDoc(); pre.innerHTML='';
+    render(NORMAL,-1);
+    noteText('⑧ 组句时打 <b>jian</b>：普通候选…按 <b>↑</b> 切到<b>智能备用集</b>（⌥）');
+    await typeKeys('jian');
+    await sleep(500);
+    hit('↑'); render(ALT,0);
+    noteText('⑧ 按 ↑ 进备用集：<b>1 键⌥</b> 等，10 秒无操作自动退出，不抢正常排序');
+    await sleep(1600);
+    pre.innerHTML=''; row.innerHTML='';
+    await sleep(400);
     cycle();
   }
 
-  // 轻微跟手 3D 倾斜（不做花哨，只给层次）
   demo.addEventListener('mousemove',function(e){
     var r=demo.getBoundingClientRect();
     var x=(e.clientX-r.left)/r.width-0.5, y=(e.clientY-r.top)/r.height-0.5;
