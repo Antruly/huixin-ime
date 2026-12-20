@@ -79,9 +79,13 @@ std::string upperInteger(std::string_view digits) {
     return out;
 }
 
-} // namespace
+struct MoneyParts {
+    std::string_view integer;
+    std::string_view fraction;
+};
 
-std::optional<std::string> moneyUpper(std::string_view digits) {
+/// 校验并拆开金额数字串；口径与 moneyUpper 一致。
+std::optional<MoneyParts> parseMoney(std::string_view digits) {
     if (digits.empty() || digits.size() > 20) {
         return std::nullopt;
     }
@@ -112,6 +116,93 @@ std::optional<std::string> moneyUpper(std::string_view digits) {
     if (integer.size() > 16) {
         return std::nullopt;
     }
+    return MoneyParts{integer, fraction};
+}
+
+} // namespace
+
+std::optional<std::string_view>
+moneyTailBefore(std::string_view beforeCursor) {
+    if (beforeCursor.empty()) {
+        return std::nullopt;
+    }
+    const auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+    if (!isDigit(beforeCursor.back())) {
+        return std::nullopt;
+    }
+    std::size_t start = beforeCursor.size();
+    std::size_t dots = 0;
+    while (start > 0) {
+        const char c = beforeCursor[start - 1];
+        if (isDigit(c)) {
+            --start;
+        } else if (c == '.') {
+            if (++dots > 1) {
+                return std::nullopt;
+            }
+            --start;
+        } else {
+            break;
+        }
+    }
+    const std::string_view tail = beforeCursor.substr(start);
+    if (tail.size() > kMoneyTailMaxLength || tail.front() == '.') {
+        return std::nullopt;
+    }
+    return tail;
+}
+
+std::optional<std::string> moneyDecimal(std::string_view digits) {
+    const auto parts = parseMoney(digits);
+    if (!parts) {
+        return std::nullopt;
+    }
+    std::string_view whole = parts->integer;
+    if (whole.empty()) {
+        whole = "0";
+    } else {
+        std::size_t begin = 0;
+        while (begin + 1 < whole.size() && whole[begin] == '0') {
+            ++begin;
+        }
+        whole = whole.substr(begin);
+    }
+    const int jiao =
+        !parts->fraction.empty() ? parts->fraction[0] - '0' : 0;
+    const int fen =
+        parts->fraction.size() > 1 ? parts->fraction[1] - '0' : 0;
+    std::string out = "¥";
+    out.append(whole);
+    out.push_back('.');
+    out.push_back(static_cast<char>('0' + jiao));
+    out.push_back(static_cast<char>('0' + fen));
+    return out;
+}
+
+std::optional<std::string> moneyRmbUpper(std::string_view digits) {
+    const auto upper = moneyUpper(digits);
+    if (!upper) {
+        return std::nullopt;
+    }
+    std::string out = "人民币" + *upper;
+    // 有「分」时不补「整」；其余没有「整」就补上。
+    const bool endsWithFen =
+        out.size() >= 3 && out.compare(out.size() - 3, 3, "分") == 0;
+    const bool endsWithZheng =
+        out.size() >= 3 && out.compare(out.size() - 3, 3, "整") == 0;
+    if (!endsWithFen && !endsWithZheng) {
+        out += "整";
+    }
+    return out;
+}
+
+std::optional<std::string> moneyUpper(std::string_view digits) {
+    const auto parts = parseMoney(digits);
+    if (!parts) {
+        return std::nullopt;
+    }
+    const std::string_view integer = parts->integer;
+    const std::string_view fraction = parts->fraction;
 
     // 小数第三位起截断；只取角、分。
     const int jiao = !fraction.empty() ? fraction[0] - '0' : 0;

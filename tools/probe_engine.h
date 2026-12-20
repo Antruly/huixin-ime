@@ -199,9 +199,9 @@ struct ProbeState {
     std::chrono::steady_clock::time_point punctAt;
     std::unordered_map<std::string, huixin::RestoreMark> restoreMarks;
 
-    std::string moneyKeys;
-    bool moneyActive = false;
-    std::string moneyText;
+    bool moneyJActive = false;
+    std::string moneyJDigits;
+    std::vector<std::string> moneyJResults;
 
     std::string calcKeys;
     bool calcActive = false;
@@ -402,12 +402,12 @@ private:
 
     void applyConfig();
     std::string commitText(std::string_view text) const;
-    void commitMoney(ProbeInputContext &context, ProbeState &state);
+    void commitMoney(ProbeInputContext &context, ProbeState &state,
+                     std::size_t index);
     void commitCalc(ProbeInputContext &context, ProbeState &state,
                     std::size_t index);
     void commitVMenuItem(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
-    void flushMoneyRaw(ProbeInputContext &context, ProbeState &state);
     void flushCalcRaw(ProbeInputContext &context, ProbeState &state);
     void commitCandidate(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
@@ -603,15 +603,18 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
         return;
     }
 
-    if (config_.Money.value() && !state.moneyKeys.empty() &&
+    if (state.moneyJActive && !state.moneyJResults.empty() &&
         session->empty()) {
-        context.panel.setPreedit(state.moneyKeys);
-        if (state.moneyActive && !state.moneyText.empty()) {
-            std::vector<ProbeCandidate> items;
-            items.push_back({state.moneyText,
-                             huixin::candidateLabel(0, "金额："), 0});
-            context.panel.setCandidates(std::move(items), 1);
+        context.panel.setPreedit("j/");
+        std::vector<ProbeCandidate> items;
+        items.reserve(state.moneyJResults.size());
+        for (std::size_t i = 0; i < state.moneyJResults.size(); ++i) {
+            items.push_back({state.moneyJResults[i],
+                             huixin::candidateLabel(i, ""), i});
         }
+        context.panel.setCandidates(
+            std::move(items),
+            static_cast<int>(state.moneyJResults.size()));
         return;
     }
 
@@ -642,19 +645,21 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
 }
 
 inline void ProbeEngine::commitMoney(ProbeInputContext &context,
-                                     ProbeState &state) {
-    if (!state.moneyActive || state.moneyText.empty()) {
+                                     ProbeState &state, std::size_t index) {
+    if (!state.moneyJActive || index >= state.moneyJResults.size()) {
         return;
     }
-    const std::string text = state.moneyText;
-    context.commitString(commitText(text));
-    detail::appendContextTail(state, text);
-    if (loggable(context)) {
-        state.session()->tracker().noteContext(text);
+    const std::string text = state.moneyJResults[index];
+    if (!text.empty()) {
+        context.commitString(commitText(text));
+        detail::appendContextTail(state, text);
     }
-    state.moneyKeys.clear();
-    state.moneyText.clear();
-    state.moneyActive = false;
+    state.moneyJActive = false;
+    state.moneyJDigits.clear();
+    state.moneyJResults.clear();
+    state.composing = false;
+    state.hasLastCommit = false;
+    state.retractPending = false;
     updateUI(context, state);
 }
 
@@ -723,18 +728,6 @@ inline void ProbeEngine::commitVMenuItem(ProbeInputContext &context,
     state.composing = false;
     state.hasLastCommit = false;
     state.retractPending = false;
-    updateUI(context, state);
-}
-
-inline void ProbeEngine::flushMoneyRaw(ProbeInputContext &context,
-                                       ProbeState &state) {
-    if (!state.moneyKeys.empty()) {
-        context.commitString(state.moneyKeys);
-        detail::appendContextTail(state, state.moneyKeys);
-    }
-    state.moneyKeys.clear();
-    state.moneyText.clear();
-    state.moneyActive = false;
     updateUI(context, state);
 }
 
@@ -1049,6 +1042,65 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         return true;
     }
 
+    // ---- j/ 金额候选 ----
+    if (state.moneyJActive) {
+        if (sym == kKeyEscape) {
+            state.moneyJActive = false;
+            state.moneyJDigits.clear();
+            state.moneyJResults.clear();
+            session->clear();
+            state.composing = false;
+            updateUI(context, state);
+            return true;
+        }
+        if (sym == kKeyBackSpace) {
+            state.moneyJActive = false;
+            state.moneyJDigits.clear();
+            state.moneyJResults.clear();
+            session->clear();
+            state.composing = false;
+            session->type("j");
+            updateUI(context, state);
+            return true;
+        }
+        const int moneyIndex = detail::selectionIndex(sym);
+        if (moneyIndex >= 0) {
+            if (static_cast<std::size_t>(moneyIndex) <
+                state.moneyJResults.size()) {
+                commitMoney(context, state,
+                            static_cast<std::size_t>(moneyIndex));
+            }
+            return true;
+        }
+        return true;
+    }
+    if (sym == kKeySlash && !session->empty() && session->keys() == "j" &&
+        !state.calcActive && loggable(context)) {
+        if (context.surroundingText) {
+            const auto tail =
+                huixin::moneyTailBefore(context.beforeCursor());
+            if (tail) {
+                if (const auto upper = huixin::moneyUpper(*tail)) {
+                    state.moneyJDigits = std::string(*tail);
+                    state.moneyJResults.clear();
+                    state.moneyJResults.push_back(*upper);
+                    if (const auto decimal =
+                            huixin::moneyDecimal(*tail)) {
+                        state.moneyJResults.push_back(*decimal);
+                    }
+                    if (const auto rmb = huixin::moneyRmbUpper(*tail)) {
+                        state.moneyJResults.push_back(*rmb);
+                    }
+                    state.moneyJActive = true;
+                    session->clear();
+                    state.composing = false;
+                    updateUI(context, state);
+                    return true;
+                }
+            }
+        }
+    }
+
     // ---- 算式计算通道 ----
     const bool calcKey = sym == kKeyEqual || sym == 0xffbd;
     bool calcFlushed = false;
@@ -1062,8 +1114,8 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         calcFlushed = true;
     }
     if (!calcFlushed && calcKey && session->empty() &&
-        !state.vmenu.active && !state.moneyActive &&
-        state.moneyKeys.empty() && loggable(context)) {
+        !state.vmenu.active && !state.moneyJActive &&
+        loggable(context)) {
         if (context.surroundingText) {
             const auto tail =
                 huixin::arithTailBefore(context.beforeCursor());
@@ -1081,52 +1133,6 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                     }
                 }
             }
-        }
-    }
-
-    // ---- 数字金额大写通道 ----
-    const bool moneyDigit = detail::digitOf(sym) != 0;
-    const bool moneyPeriod = sym == kKeyPeriod || sym == kKeyKPDecimal;
-    if (config_.Money.value() && session->empty() &&
-        (state.moneyActive || !state.moneyKeys.empty() || moneyDigit)) {
-        const auto refreshMoney = [&state] {
-            const auto upper = huixin::moneyUpper(state.moneyKeys);
-            state.moneyText = upper ? *upper : std::string();
-            state.moneyActive = !state.moneyText.empty();
-        };
-        const bool selectMoney =
-            state.moneyActive && detail::selectionIndex(sym) == 0 &&
-            state.moneyKeys.size() >= 2 && state.moneyKeys.back() != '.';
-        if (selectMoney) {
-            commitMoney(context, state);
-            return true;
-        }
-        if (sym == kKeyBackSpace) {
-            state.moneyKeys.pop_back();
-            state.punctPending = false;
-            if (state.moneyKeys.empty()) {
-                state.moneyActive = false;
-                state.moneyText.clear();
-            } else {
-                refreshMoney();
-            }
-            updateUI(context, state);
-            return true;
-        }
-        if (moneyDigit || moneyPeriod) {
-            if (state.moneyKeys.size() < 20) {
-                if (moneyDigit) {
-                    state.moneyKeys.push_back(detail::digitOf(sym));
-                } else if (state.moneyKeys.find('.') == std::string::npos) {
-                    state.moneyKeys.push_back('.');
-                }
-                refreshMoney();
-                updateUI(context, state);
-                return true;
-            }
-            flushMoneyRaw(context, state);
-        } else {
-            flushMoneyRaw(context, state);
         }
     }
 

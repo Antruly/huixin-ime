@@ -97,13 +97,13 @@ public:
     /// 最近一次发给面板的 alt 消息是不是显示状态。
     bool altPanelShown = false;
 
-    // ---- 数字金额大写通道 ----
-    /// 空缓冲时收下的数字与小数点，最长 20 字符。
-    std::string moneyKeys;
-    /// 候选窗里挂的是金额大写那一条；数字键归选候选。
-    bool moneyActive = false;
-    /// 本通道的候选文本；上屏时直接取它，不走拼音会话。
-    std::string moneyText;
+    // ---- j/ 金额大写候选 ----
+    /// 候选窗开着：preedit 固定显示 j/，候选来自光标前数字。
+    bool moneyJActive = false;
+    /// 触发时从 surroundingText 尾部读到的数字串。
+    std::string moneyJDigits;
+    /// 三条候选：大写 / 两位小数 / 人民币前缀大写。
+    std::vector<std::string> moneyJResults;
 
     // ---- 算式计算候选 ----
     /// 触发候选的算式文本（来自 surroundingText 尾部），preedit 显示它。
@@ -150,8 +150,9 @@ public:
     void commitCandidate(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
 
-    /// 金额大写候选被选中：上屏大写文本，清空数字缓冲。
-    void commitMoney(fcitx::InputContext *inputContext, State *state);
+    /// j/ 金额候选被选中：上屏对应文本，清空候选状态。
+    void commitMoney(fcitx::InputContext *inputContext, State *state,
+                     std::size_t index);
 
     /// 算式计算候选被选中：1 号追加 `=结果`，2 号删掉算式再写结果。
     void commitCalc(fcitx::InputContext *inputContext, State *state,
@@ -198,9 +199,6 @@ private:
     /// 唯一的汉字上屏出口。关闭繁体时原字节透传；
     /// 打开时按单字简转繁。ASCII、数字、标点、emoji 不变。
     std::string commitText(std::string_view text) const;
-
-    /// 收掉金额通道：缓冲里的数字原样交给应用，候选窗收起。
-    void flushMoneyRaw(fcitx::InputContext *inputContext, State *state);
 
     /// 收掉算式候选：把没拦下的 `=` 按字面交给应用，候选窗收起。
     void flushCalcRaw(fcitx::InputContext *inputContext, State *state);

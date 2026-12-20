@@ -443,8 +443,10 @@ int selftest(std::ostream &out);
 
 void printUsage(std::ostream &out) {
     out << "用法: huixin-probe --keys <串> | --segments <串>[:切法数]"
-           " | --cases <tsv> | --dict-lookup <词>[,<词>...] | --calc\n"
+           " | --cases <tsv> | --dict-lookup <词>[,<词>...] | --calc"
+           " | --money-j\n"
            "  --calc            跑算式计算候选的引擎级断言\n"
+           "  --money-j         跑 j/ 金额大写候选的引擎级断言\n"
            "  --segments <串>[:切法数]  打印容错切分；"
            "切法数是非负整数（省略时为 8）\n"
            "  --global-lookup  挂一个恒返回 0 的全局权重钩子，"
@@ -540,6 +542,11 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
     }
     if (args.size() == 1 && args[0] == "--calc") {
         opts.mode = "--calc";
+        opts.run = true;
+        return kExitOk;
+    }
+    if (args.size() == 1 && args[0] == "--money-j") {
+        opts.mode = "--money-j";
         opts.run = true;
         return kExitOk;
     }
@@ -1400,6 +1407,301 @@ int runCalc(std::ostream &out) {
     return fail == 0 ? kExitOk : kExitFail;
 }
 
+
+int runMoneyJ(std::ostream &out) {
+    int total = 0;
+    int pass = 0;
+    int fail = 0;
+    const auto check = [&](const std::string &name, bool ok,
+                           const std::string &detail) {
+        ++total;
+        if (ok) {
+            ++pass;
+        } else {
+            ++fail;
+        }
+        out << (ok ? "PASS" : "FAIL") << '\t' << name << '\t' << detail
+            << '\n';
+    };
+
+    const std::filesystem::path work =
+        std::filesystem::temp_directory_path() / "huixin-probe-money-j";
+    std::filesystem::remove_all(work);
+    const std::filesystem::path configHome = work / "config";
+    const std::filesystem::path dataHome = work / "data";
+    const std::filesystem::path cacheHome = work / "cache";
+    std::filesystem::create_directories(configHome);
+    std::filesystem::create_directories(dataHome);
+    std::filesystem::create_directories(cacheHome);
+    ::setenv("XDG_CONFIG_HOME", configHome.c_str(), 1);
+    ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1);
+    ::setenv("XDG_CACHE_HOME", cacheHome.c_str(), 1);
+
+    probe::ProbeEngine engine;
+    probe::RawConfig raw;
+    raw["Punctuation"] = "False";
+    raw["Money"] = "False";
+    engine.setConfig(raw);
+
+    const auto press = [](probe::ProbeEngine &eng,
+                          probe::ProbeInputContext &ctx,
+                          huixin::KeySym sym) {
+        const bool filtered = eng.keyEvent(ctx, sym);
+        if (!filtered) {
+            ctx.forwardKey(sym);
+        }
+        return filtered;
+    };
+    const auto type = [&](probe::ProbeInputContext &ctx,
+                          const std::string &keys) {
+        for (const char ch : keys) {
+            press(engine, ctx,
+                  static_cast<huixin::KeySym>(
+                      static_cast<unsigned char>(ch)));
+        }
+    };
+    const auto fresh = [](const std::string &surrounding) {
+        probe::ProbeInputContext ctx;
+        ctx.setSurroundingText(surrounding);
+        return ctx;
+    };
+    const auto cands = [](probe::ProbeInputContext &ctx) {
+        std::string out = "[";
+        for (int i = 0; i < ctx.panel.size(); ++i) {
+            if (i > 0) {
+                out += ",";
+            }
+            out += ctx.panel.textAt(i);
+        }
+        out += "]";
+        return out;
+    };
+    const auto trigger = [&](probe::ProbeInputContext &ctx) {
+        type(ctx, "j");
+        const bool filtered =
+            press(engine, ctx, probe::kKeySlash);
+        return filtered;
+    };
+
+    // 1. 数字直通：打 1231 立刻落到应用，无缓冲、无候选。
+    {
+        auto ctx = fresh("");
+        type(ctx, "1231");
+        const std::string forwarded = ctx.takeForwarded();
+        const std::string committed = ctx.take();
+        check("digits pass through",
+              forwarded == "1231" && committed.empty() &&
+                  ctx.panel.empty() && !ctx.state.moneyJActive &&
+                  ctx.surrounding == "1231",
+              "forwarded=" + forwarded + " committed=" + committed +
+                  " surrounding=" + ctx.surrounding +
+                  " panel=" + std::to_string(ctx.panel.size()));
+    }
+
+    // 2. 12.7 + j/ → 三条候选，preedit = j/。
+    {
+        auto ctx = fresh("12.7");
+        const bool filtered = trigger(ctx);
+        check("12.7 j/ shows three candidates",
+              filtered && ctx.state.moneyJActive &&
+                  ctx.panel.size() == 3 &&
+                  ctx.panel.textAt(0) == "壹拾贰元柒角" &&
+                  ctx.panel.textAt(1) == "¥12.70" &&
+                  ctx.panel.textAt(2) == "人民币壹拾贰元柒角整" &&
+                  ctx.panel.preedit() == "j/" &&
+                  ctx.panel.labelAt(0) == "1" &&
+                  ctx.panel.labelAt(1) == "2" &&
+                  ctx.panel.labelAt(2) == "3" &&
+                  ctx.takeForwarded().empty() && ctx.take().empty(),
+              "candidates=" + cands(ctx) +
+                  " preedit=" + ctx.panel.preedit() +
+                  " filtered=" + std::to_string(filtered));
+        const bool selected =
+            press(engine, ctx, static_cast<huixin::KeySym>('1'));
+        const std::string committed = ctx.take();
+        check("candidate 1 commits upper",
+              selected && committed == "壹拾贰元柒角" &&
+                  ctx.panel.empty() && !ctx.state.moneyJActive &&
+                  ctx.panel.preedit().empty() && !ctx.state.hasLastCommit &&
+                  ctx.surrounding == "12.7壹拾贰元柒角",
+              "commit=" + committed +
+                  " surrounding=" + ctx.surrounding +
+                  " preedit=" + ctx.panel.preedit() +
+                  " hasLastCommit=" +
+                  std::to_string(ctx.state.hasLastCommit));
+    }
+
+    // 3. 候选 2 / 候选 3。
+    {
+        auto ctx = fresh("12.7");
+        trigger(ctx);
+        press(engine, ctx, static_cast<huixin::KeySym>('2'));
+        const std::string committed = ctx.take();
+        check("candidate 2 commits decimal",
+              committed == "¥12.70" && ctx.panel.empty() &&
+                  !ctx.state.moneyJActive &&
+                  ctx.surrounding == "12.7¥12.70",
+              "commit=" + committed +
+                  " surrounding=" + ctx.surrounding);
+    }
+    {
+        auto ctx = fresh("12.7");
+        trigger(ctx);
+        press(engine, ctx, static_cast<huixin::KeySym>('3'));
+        const std::string committed = ctx.take();
+        check("candidate 3 commits rmb upper",
+              committed == "人民币壹拾贰元柒角整" && ctx.panel.empty() &&
+                  !ctx.state.moneyJActive,
+              "commit=" + committed);
+    }
+
+    // 4. 整数与两位小数。
+    {
+        auto ctx = fresh("1234");
+        trigger(ctx);
+        check("1234 candidates",
+              ctx.panel.size() == 3 &&
+                  ctx.panel.textAt(0) == "壹仟贰佰叁拾肆元整" &&
+                  ctx.panel.textAt(1) == "¥1234.00" &&
+                  ctx.panel.textAt(2) == "人民币壹仟贰佰叁拾肆元整",
+              "candidates=" + cands(ctx));
+    }
+    {
+        auto ctx = fresh("1234.56");
+        trigger(ctx);
+        check("1234.56 candidates",
+              ctx.panel.size() == 3 &&
+                  ctx.panel.textAt(0) == "壹仟贰佰叁拾肆元伍角陆分" &&
+                  ctx.panel.textAt(1) == "¥1234.56",
+              "candidates=" + cands(ctx));
+    }
+
+    // 5. 前缀 ¥ / ￥ 也认。
+    {
+        auto ctx = fresh("¥12.7");
+        trigger(ctx);
+        check("yuan prefix accepted",
+              ctx.panel.size() == 3 &&
+                  ctx.panel.textAt(0) == "壹拾贰元柒角",
+              "candidates=" + cands(ctx));
+    }
+    {
+        auto ctx = fresh("￥1234");
+        trigger(ctx);
+        check("fullwidth yuan prefix accepted",
+              ctx.panel.size() == 3 &&
+                  ctx.panel.textAt(0) == "壹仟贰佰叁拾肆元整",
+              "candidates=" + cands(ctx));
+    }
+
+    // 6. 尾部不是数字：不弹金额候选，/ 按普通输入给应用。
+    {
+        auto ctx = fresh("abc");
+        const bool filtered = trigger(ctx);
+        const std::string forwarded = ctx.takeForwarded();
+        check("abc tail no candidates",
+              !filtered && !ctx.state.moneyJActive &&
+                  ctx.panel.preedit() != "j/" &&
+                  forwarded == "/" && ctx.surrounding == "abc/",
+              "filtered=" + std::to_string(filtered) +
+                  " preedit=" + ctx.panel.preedit() +
+                  " forwarded=" + forwarded +
+                  " surrounding=" + ctx.surrounding);
+    }
+
+    // 7. surroundingText 不可用：不弹。
+    {
+        probe::ProbeInputContext ctx;
+        const bool filtered = trigger(ctx);
+        check("unavailable surrounding no candidates",
+              !filtered && !ctx.state.moneyJActive &&
+                  ctx.panel.preedit() != "j/",
+              "filtered=" + std::to_string(filtered) +
+                  " preedit=" + ctx.panel.preedit());
+    }
+
+    // 8. 数字超长（33 位）不弹。
+    {
+        auto ctx = fresh(std::string(33, '9'));
+        const bool filtered = trigger(ctx);
+        check("overlong tail no candidates",
+              !filtered && !ctx.state.moneyJActive &&
+                  ctx.panel.preedit() != "j/",
+              "filtered=" + std::to_string(filtered) +
+                  " preedit=" + ctx.panel.preedit());
+    }
+
+    // 9. Esc 退出：候选收起，preedit 清空。
+    {
+        auto ctx = fresh("12.7");
+        trigger(ctx);
+        const bool filtered = press(engine, ctx, probe::kKeyEscape);
+        check("escape exits j/",
+              filtered && !ctx.state.moneyJActive && ctx.panel.empty() &&
+                  ctx.panel.preedit().empty() && ctx.take().empty(),
+              "filtered=" + std::to_string(filtered) +
+                  " preedit=" + ctx.panel.preedit());
+    }
+
+    // 10. 退格删 j/：先回拼音 j，再删空，第三次交还应用。
+    {
+        auto ctx = fresh("12.7");
+        trigger(ctx);
+        const bool first = press(engine, ctx, probe::kKeyBackSpace);
+        const bool firstLeft = !ctx.state.moneyJActive;
+        const std::string firstPreedit = ctx.panel.preedit();
+        const bool second = press(engine, ctx, probe::kKeyBackSpace);
+        const bool emptyPanel = ctx.panel.empty();
+        const bool third = press(engine, ctx, probe::kKeyBackSpace);
+        check("backspace steps out of j/",
+              first && firstLeft && firstPreedit == "j" && second &&
+                  emptyPanel && !third,
+              "first_preedit=" + firstPreedit +
+                  " empty=" + std::to_string(emptyPanel) +
+                  " third_filtered=" + std::to_string(third));
+    }
+
+    // 11. 密码框不介入：不弹金额候选，/ 直通。
+    {
+        auto ctx = fresh("12.7");
+        ctx.password = true;
+        const bool filtered = trigger(ctx);
+        const std::string forwarded = ctx.takeForwarded();
+        check("password field skips money-j",
+              !filtered && !ctx.state.moneyJActive &&
+                  ctx.panel.preedit() != "j/" && forwarded == "/",
+              "filtered=" + std::to_string(filtered) +
+                  " preedit=" + ctx.panel.preedit() +
+                  " forwarded=" + forwarded);
+    }
+
+    // 12. Money 配置打开也不影响：数字仍直通，j/ 仍可用。
+    {
+        probe::RawConfig on;
+        on["Punctuation"] = "False";
+        on["Money"] = "True";
+        engine.setConfig(on);
+        auto ctx = fresh("");
+        type(ctx, "1231");
+        const std::string forwarded = ctx.takeForwarded();
+        check("money config on keeps digits direct",
+              forwarded == "1231" && ctx.panel.empty() &&
+                  !ctx.state.moneyJActive,
+              "forwarded=" + forwarded +
+                  " panel=" + std::to_string(ctx.panel.size()));
+        auto ctx2 = fresh("1234.56");
+        trigger(ctx2);
+        check("money config on still triggers j/",
+              ctx2.panel.size() == 3 &&
+                  ctx2.panel.textAt(0) == "壹仟贰佰叁拾肆元伍角陆分",
+              "candidates=" + cands(ctx2));
+    }
+
+    std::filesystem::remove_all(work);
+    out << "total=" << total << " pass=" << pass << " fail=" << fail << '\n';
+    return fail == 0 ? kExitOk : kExitFail;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1412,6 +1714,9 @@ int main(int argc, char **argv) {
     }
     if (opts.mode == "--calc") {
         return runCalc(std::cout);
+    }
+    if (opts.mode == "--money-j") {
+        return runMoneyJ(std::cout);
     }
 
     // 词库/模型缺了什么都不用往下走。
