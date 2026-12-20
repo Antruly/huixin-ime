@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 用户态 CLI 统一冒烟：逐个跑十个工具的 --version / --selftest / --help / 未知参数。
+# 用户态 CLI 统一冒烟：逐个跑十一个工具的 --version / --version --json / --selftest / --help / 未知参数。
 # 用法：scripts/check-cli-selftest.sh [构建目录]
 # 退出码：0 全过，1 有 FAIL，2 用法错误。
 
 usage() {
     echo "用法: scripts/check-cli-selftest.sh [构建目录]"
-    echo "  依次运行十个用户态 CLI 的 --version / --selftest / --help / 未知参数。"
+    echo "  依次运行十一个用户态 CLI 的 --version / --version --json / --selftest / --help / 未知参数。"
     echo "  构建目录缺省为 build（相对仓库根）。"
 }
 
@@ -70,6 +70,7 @@ tools=(
     huixin-replay
     huixin-probe
     huixin-sync
+    huixin-phrases-gui
 )
 
 for tool in "${tools[@]}"; do
@@ -77,6 +78,7 @@ for tool in "${tools[@]}"; do
 
     if [ ! -e "$bin" ]; then
         record_fail "$tool --version" "缺少二进制"
+        record_fail "$tool --version --json" "缺少二进制"
         record_fail "$tool --selftest" "缺少二进制"
         record_fail "$tool --help" "缺少二进制"
         record_fail "$tool 未知参数" "缺少二进制"
@@ -84,6 +86,7 @@ for tool in "${tools[@]}"; do
     fi
     if [ ! -x "$bin" ]; then
         record_fail "$tool --version" "不可执行"
+        record_fail "$tool --version --json" "不可执行"
         record_fail "$tool --selftest" "不可执行"
         record_fail "$tool --help" "不可执行"
         record_fail "$tool 未知参数" "不可执行"
@@ -103,6 +106,23 @@ for tool in "${tools[@]}"; do
         record_fail "$tool --version" "输出不是一行"
     else
         record_pass "$tool --version ($got)"
+    fi
+
+    # --version --json：rc=0，stderr 空，stdout 恰为单行 {"version":"<VERSION>"}。
+    "$bin" --version --json > "$out_file" 2> "$err_file"
+    rc=$?
+    got=$(cat "$out_file")
+    expected="{\"version\":\"$version\"}"
+    if [ "$rc" -ne 0 ]; then
+        record_fail "$tool --version --json" "rc=$rc"
+    elif [ -s "$err_file" ]; then
+        record_fail "$tool --version --json" "stderr 非空"
+    elif [ "$got" != "$expected" ]; then
+        record_fail "$tool --version --json" "输出不符: ${got:-<空>}"
+    elif [ "$(wc -l < "$out_file")" -gt 1 ]; then
+        record_fail "$tool --version --json" "输出不是一行"
+    else
+        record_pass "$tool --version --json ($got)"
     fi
 
     # --selftest：rc=0，末个非空行是自洽的汇总行。
