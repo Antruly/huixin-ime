@@ -21,6 +21,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -308,11 +309,35 @@ struct Options {
     bool selftest = false;
 };
 
+/// 版本预扫：只认精确字面量 --version 与 --json。
+/// 返回 >=0 表示已处理完、直接作为退出码；返回 -1 交给正常参数解析。
+int handleVersionArgs(int argc, const char *const *argv, std::ostream &out) {
+    bool hasVersion = false;
+    bool hasJson = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--version") {
+            hasVersion = true;
+        } else if (arg == "--json") {
+            hasJson = true;
+        }
+    }
+    if (!hasVersion) {
+        return -1;
+    }
+    if (hasJson) {
+        out << "{\"version\":\"" << HUIXIN_VERSION << "\"}\n";
+    } else {
+        out << "huixin-phrases-gui " << HUIXIN_VERSION << '\n';
+    }
+    return kExitOk;
+}
+
 void usage(std::ostream &out) {
     out << "用法: huixin-phrases-gui [--path <文件>] [--selftest]\n"
            "  --path <文件>  读写指定短语文件，缺省用配置目录下的 huixin/phrases.txt\n"
            "  --selftest     不开窗，验读写往返、坏行拒绝与 --path 生效\n"
-           "  --version      打版本号\n"
+           "  --version      打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  -h, --help     显示本帮助\n"
            "退出码: 0 成功，1 读写或自检失败，2 用法错误\n";
 }
@@ -518,6 +543,50 @@ int runSelftest() {
         check("path-option", pathOk,
               pathOk ? "显式路径与缺省路径均生效"
                      : "详情=" + (err1 + err2 + reason));
+    }
+
+    // 4. --version --json 与 --json --version：预扫输出裸版本号单行 JSON。
+    {
+        const std::string jsonLine =
+            std::string("{\"version\":\"") + HUIXIN_VERSION + "\"}\n";
+        std::ostringstream out1;
+        std::ostringstream out2;
+        const char *argv1[] = {"huixin-phrases-gui", "--version", "--json"};
+        const char *argv2[] = {"huixin-phrases-gui", "--json", "--version"};
+        const int rc1 = handleVersionArgs(3, argv1, out1);
+        const int rc2 = handleVersionArgs(3, argv2, out2);
+        const bool ok = rc1 == kExitOk && out1.str() == jsonLine &&
+                        rc2 == kExitOk && out2.str() == jsonLine;
+        check("version-json", ok,
+              ok ? "单行 JSON"
+                 : "rc=" + std::to_string(rc1) + "/" + std::to_string(rc2));
+    }
+
+    // 5. --version --json=1：--json=1 不算精确 --json，仍打文本。
+    {
+        const std::string textLine =
+            std::string("huixin-phrases-gui ") + HUIXIN_VERSION + "\n";
+        std::ostringstream out;
+        const char *argv[] = {"huixin-phrases-gui", "--version", "--json=1"};
+        const int rc = handleVersionArgs(3, argv, out);
+        const bool ok = rc == kExitOk && out.str() == textLine;
+        check("version-json-eq", ok,
+              ok ? "仍打文本" : "rc=" + std::to_string(rc));
+    }
+
+    // 6. 单独 --json：预扫未处理，parseArgs 仍报未知参数。
+    {
+        std::ostringstream out;
+        const char *argv[] = {"huixin-phrases-gui", "--json"};
+        const int rc = handleVersionArgs(2, argv, out);
+        Options opt;
+        std::string err;
+        const bool parsed = parseArgs(2, argv, opt, err);
+        const bool ok = rc < 0 && out.str().empty() && !parsed &&
+                        err == "未知参数: --json\n";
+        check("json-alone", ok,
+              ok ? "未处理且报未知参数"
+                 : "rc=" + std::to_string(rc) + " err=" + err);
     }
 
     std::error_code ec;
@@ -841,6 +910,10 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    const int versionStatus = handleVersionArgs(argc, argv, std::cout);
+    if (versionStatus >= 0) {
+        return versionStatus;
+    }
     Options options;
     std::string parseError;
     if (!parseArgs(argc, argv, options, parseError)) {
