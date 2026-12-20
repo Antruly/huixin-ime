@@ -596,6 +596,15 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
         }
     }
 
+    if (mode == "--keys") {
+        for (const char ch : opts.prof) {
+            if (ch != 'c' && ch != 'm' && ch != 'l') {
+                err << "--prof 只接受 c/m/l 组合: " << opts.prof << '\n';
+                return kExitUsage;
+            }
+        }
+    }
+
     opts.mode = mode;
     opts.arg = args[1];
     opts.run = true;
@@ -947,6 +956,71 @@ int selftest(std::ostream &out) {
         const int code = run({"--segments", "nihao:007"}, outText, errText);
         harness.check("--segments 接受切法数前导零 007",
                       code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--prof", "z", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 拒绝未知字符 z",
+                      code == kExitUsage && outText.empty() &&
+                          contains(errText, "--prof 只接受 c/m/l 组合: z"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--prof", "C", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 拒绝大写 C",
+                      code == kExitUsage && outText.empty() &&
+                          contains(errText, "--prof 只接受 c/m/l"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--prof", "c m", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 拒绝空格",
+                      code == kExitUsage && outText.empty() &&
+                          contains(errText, "--prof 只接受 c/m/l"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--prof", "x1", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 拒绝 x1",
+                      code == kExitUsage && outText.empty() &&
+                          contains(errText, "--prof 只接受 c/m/l 组合: x1"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--prof", "cm", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 接受组合 cm",
+                      code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--prof", "", "--keys", "nihao"}, outText, errText);
+        harness.check("--prof 接受空串",
+                      code == kExitOk && outText.empty() && errText.empty(),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--prof", "z", "--segments", "ab"}, outText, errText);
+        harness.check("--prof 未知字符且非 --keys 仍报只对 --keys 生效",
+                      code == kExitUsage &&
+                          contains(errText, "--prof 只对 --keys 生效"),
                       outText + errText);
     }
 
