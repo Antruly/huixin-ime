@@ -140,21 +140,35 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok$' "$theme_out"; then
-        pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）"
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok context_menu=ok$' "$theme_out"; then
+        pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）"
     else
-        fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）" "输出字段不符"
+        fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）" "输出字段不符"
     fi
 else
-    fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）" "退出码非零或无法运行"
+    fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）" "退出码非零或无法运行"
 fi
 
-# 3. 十八个可执行
+# 设置中心自检要在解包后的包内二进制上跑通（offscreen）。
+if "$root_dir/usr/bin/huixin-settings-ui" --selftest > "$theme_out" 2>&1; then
+    settings_last=$(awk 'NF { line = $0 } END { print line }' "$theme_out")
+    if [[ "$settings_last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]] \
+        && [ "${BASH_REMATCH[1]}" -ge 1 ] \
+        && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ]; then
+        pass "huixin-settings-ui --selftest ($settings_last)"
+    else
+        fail "huixin-settings-ui --selftest" "汇总行不符: ${settings_last:-<空>}"
+    fi
+else
+    fail "huixin-settings-ui --selftest" "退出码非零或无法运行"
+fi
+
+# 3. 用户态可执行
 for f in huixin-replay huixin-probe huixin-session-probe \
          huixin-retop-probe huixin-unlearn-probe huixin-learn-probe \
          huixin-jianpin-probe huixin-xrep-probe \
          huixin-config-probe huixin-settings huixin-panel \
-         huixin-phrases-gui huixin-sync huixin-typos \
+         huixin-phrases-gui huixin-settings-ui huixin-sync huixin-typos \
          huixin-dict huixin-import huixin-learn-report huixin-doctor; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
@@ -170,11 +184,18 @@ else
     fail "包含 etc/xdg/autostart/huixin-panel.desktop" "清单里没有"
 fi
 
-# 短语编辑器要可执行，悬浮条「短语」按钮直接调它。
+# 短语编辑器要可执行，设置中心与独立入口都能用。
 if [ -x "$root_dir/usr/bin/huixin-phrases-gui" ]; then
     pass "usr/bin/huixin-phrases-gui 可执行"
 else
     fail "usr/bin/huixin-phrases-gui 可执行" "没有该文件或没有执行位"
+fi
+
+# 设置中心要可执行，悬浮条「设置」按钮直接调它。
+if [ -x "$root_dir/usr/bin/huixin-settings-ui" ]; then
+    pass "usr/bin/huixin-settings-ui 可执行"
+else
+    fail "usr/bin/huixin-settings-ui 可执行" "没有该文件或没有执行位"
 fi
 
 # 短语编辑器桌面入口，缺了应用菜单里找不到。

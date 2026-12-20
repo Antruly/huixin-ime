@@ -71,6 +71,10 @@ constexpr const char *kRepositoryUrl = "https://github.com/Antruly/huixin-ime";
 /// 面板 logo 边长（像素）。
 constexpr int kLogoPixels = 24;
 
+/// 图标按钮统一尺寸。
+constexpr int kIconButtonWidth = 36;
+constexpr int kIconButtonHeight = 30;
+
 /// 输入法不是会心时是否该隐藏面板。
 /// 点击保护期内或拖拽中不隐藏。
 bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
@@ -129,7 +133,7 @@ public:
     /// 另一实例或引擎通过 socket 发来的命令。
     void handleCommand(const QString &command);
 
-    /// 八个按钮的文字与动作名，自检也读这张表。
+    /// 六个按钮的图标与动作名，自检也读这张表。
     struct ButtonSpec {
         const char *label;
         const char *action;
@@ -138,6 +142,7 @@ public:
 
 protected:
     void paintEvent(QPaintEvent *event) override;
+    void contextMenuEvent(QContextMenuEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -167,8 +172,9 @@ private:
     void onAltPick(int index);
 
     void switchToHuixin();
-    void openPhrases();
-    void openSkinMenu();
+    void openSettings();
+    void updateFullwidthButton();
+    void showContextMenu(const QPoint &globalPos);
     void togglePicker(bool emoji);
     void toggleEmojiPicker();
     void toggleSymbolPicker();
@@ -189,7 +195,7 @@ private:
     QString configPath_;
     std::unique_ptr<QSettings> settings_;
     std::vector<QToolButton *> buttons_;
-    QToolButton *skinButton_ = nullptr;
+    QToolButton *fullwidthButton_ = nullptr;
     QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
     std::unique_ptr<AltOverlay> altOverlay_;
@@ -200,6 +206,7 @@ private:
 
     SkinPalette palette_;
     QString currentTheme_;
+    bool fullwidth_ = false;
     bool menuOpen_ = false;
 
     int serverFd_ = -1;
