@@ -50,7 +50,7 @@ const std::vector<std::string> &configKeys() {
         "Assoc",         "FuzzyZhiChiShi",   "FuzzyNL",
         "FuzzyNasal",    "Migration",        "SmartSet",
         "SmartSetSeconds", "ProfCode",       "ProfMed",
-        "ProfLaw",
+        "ProfLaw",       "Money",
     };
     return keys;
 }
@@ -111,7 +111,7 @@ bool isBoolKey(std::string_view canonical) {
            canonical == "FuzzyNL" || canonical == "FuzzyNasal" ||
            canonical == "Migration" || canonical == "SmartSet" ||
            canonical == "ProfCode" || canonical == "ProfMed" ||
-           canonical == "ProfLaw";
+           canonical == "ProfLaw" || canonical == "Money";
 }
 
 bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
@@ -184,6 +184,8 @@ bool readKeyValue(const huixin::HuixinConfig &config, std::string_view key,
         value = config.ProfMed.value();
     } else if (name == "ProfLaw") {
         value = config.ProfLaw.value();
+    } else if (name == "Money") {
+        value = config.Money.value();
     } else {
         return false;
     }

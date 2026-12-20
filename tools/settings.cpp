@@ -203,6 +203,8 @@ bool applyBool(huixin::HuixinConfig &config, const std::string &key,
         config.ProfMed.setValue(value);
     } else if (key == "ProfLaw") {
         config.ProfLaw.setValue(value);
+    } else if (key == "Money") {
+        config.Money.setValue(value);
     } else {
         return false;
     }
