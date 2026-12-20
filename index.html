@@ -52,22 +52,34 @@ h1 .seal{display:inline-block;background:var(--seal);color:#fff;font-size:.72em;
 .facts{display:flex;gap:28px;flex-wrap:wrap;font-size:13.5px;color:var(--mute);padding-top:24px;border-top:1px dashed var(--rule)}
 .facts b{display:block;font:700 22px var(--serif);color:var(--ink)}
 
+.scene{perspective:1200px;perspective-origin:50% 40%}
 .demo{background:var(--white);border:1px solid var(--rule);border-radius:10px;padding:22px;
-  box-shadow:0 22px 50px -28px rgba(28,36,48,.35);position:relative}
+  box-shadow:0 30px 60px -34px rgba(28,36,48,.45);position:relative;
+  transform:rotateX(4deg) rotateY(-5deg);transform-style:preserve-3d;transition:transform .35s ease}
+.demo:after{content:"";position:absolute;inset:0;border-radius:10px;pointer-events:none;
+  background:linear-gradient(115deg,rgba(255,255,255,.55),transparent 38%)}
 .demo .bar{display:flex;align-items:center;gap:6px;font:12px var(--mono);color:var(--mute);margin-bottom:16px}
 .demo .bar i{width:8px;height:8px;border-radius:50%;background:var(--rule);display:inline-block}
-.demo .line{font-size:15.5px;color:var(--ink2);margin:0 0 6px}
-.demo .line.dim{color:#b6ae9e}
-.preedit{font:600 26px var(--sans);letter-spacing:.02em;color:var(--ink);margin:18px 0 8px}
+.demo .bar .app{margin-left:8px;padding:2px 8px;border:1px solid var(--rule);border-radius:999px;font-size:11px}
+.doc{min-height:84px;font-size:16px;line-height:1.85;color:var(--ink2)}
+.doc .typed{color:var(--ink)}
+.caret{display:inline-block;width:2px;height:1.05em;vertical-align:-.18em;background:var(--seal);margin-left:1px;
+  animation:blink 1s steps(1) infinite}
+@keyframes blink{50%{opacity:0}}
+.del{text-decoration:line-through;color:#c8bfae;transition:.2s}
+.preedit{font:600 26px var(--sans);letter-spacing:.02em;color:var(--ink);margin:14px 0 6px;min-height:38px}
 .preedit em{color:var(--seal);font-style:normal}
-.cand{margin-top:14px;border:1px solid var(--rule);border-radius:8px;background:var(--paper);overflow:hidden}
-.cand .row{display:flex;align-items:center;gap:18px;padding:12px 16px;font-size:17px;border-bottom:1px solid var(--rule);flex-wrap:wrap}
-.cand .row:last-child{border-bottom:0;padding:10px 16px;font-size:13px;color:var(--mute);font-family:var(--mono);gap:14px}
-.cand .c{opacity:.42;transition:.25s}
-.cand .c.on{opacity:1;font-weight:700}
-.cand .c.on:first-child{color:var(--seal)}
-.demo .note{margin:14px 0 0;font-size:13px;color:var(--mute)}
-.demo .note kbd{font:12px var(--mono);border:1px solid var(--rule);border-radius:3px;padding:1px 5px;background:var(--paper)}
+.cand{margin-top:6px;border:1px solid var(--rule);border-radius:8px;background:var(--paper);overflow:hidden}
+.cand .row{display:flex;align-items:center;gap:16px;padding:11px 14px;font-size:16.5px;border-bottom:1px solid var(--rule);flex-wrap:wrap;min-height:48px}
+.cand .row:last-child{border-bottom:0;padding:8px 14px;font-size:12.5px;color:var(--mute);font-family:var(--mono);gap:14px;min-height:0}
+.cand .c{padding:2px 8px;border-radius:5px;opacity:.5;transition:.2s}
+.cand .c.on{opacity:1;font-weight:700;background:rgba(201,73,47,.12);color:var(--seal)}
+.cand .c.pin{opacity:1;font-weight:700;color:var(--seal)}
+.keys{display:flex;gap:6px;margin-top:14px;font:11.5px var(--mono);color:var(--mute);align-items:center;flex-wrap:wrap}
+.keys kbd{font:11.5px var(--mono);border:1px solid var(--rule);border-radius:4px;padding:2px 6px;background:var(--paper);transition:.15s}
+.keys kbd.hit{background:var(--ink);color:var(--paper);border-color:var(--ink)}
+.demo .note{margin:10px 0 0;font-size:13px;color:var(--mute)}
+.demo .note b{color:var(--seal)}
 
 .strip{border-top:1px solid var(--rule);border-bottom:1px solid var(--rule);background:var(--paper2);}
 .strip .wrap{display:flex;gap:12px 30px;flex-wrap:wrap;padding:16px 28px;font:13.5px var(--mono);color:var(--ink2);letter-spacing:.04em}
@@ -180,21 +192,18 @@ footer a:hover{color:var(--seal)}
       </div>
     </div>
 
-    <div class="demo" id="demo" aria-label="候选窗演示">
-      <div class="bar"><i></i><i></i><i></i>输入中…</div>
-      <p class="line dim">今天把输入法的学习逻辑重新梳理了一遍：</p>
-      <p class="line dim">上下文贪心负责优先显示，应用与全局只</p>
-      <div class="preedit" id="pre">hui'xin<em>|</em></div>
+    <div class="scene">
+    <div class="demo" id="demo" aria-label="真实输入场景演示">
+      <div class="bar"><i></i><i></i><i></i><span class="app">笔记 · 会心输入法</span></div>
+      <div class="doc"><span class="typed" id="docText">今天把输入法的学习逻辑重新梳理了一遍：</span><span class="caret"></span></div>
+      <div class="preedit" id="pre"></div>
       <div class="cand">
-        <div class="row" id="row">
-          <span class="c on">1● 会心</span>
-          <span class="c">2 会心输入法</span>
-          <span class="c">3 灰心</span>
-          <span class="c">4 汇芯</span>
-        </div>
-        <div class="row"><span>⌥ 备用集</span><span>↳ 联想下一词</span><span>候选序号始终可见</span></div>
+        <div class="row" id="row"></div>
+        <div class="row"><span>⌥ 备用集</span><span>↳ 联想下一词</span><span>1–9 选词 · Esc 收起</span></div>
       </div>
-      <p class="note">退格一次 → <kbd>hui'xin</kbd> 重打 → 命中上下文，<b style="color:var(--seal)">1●</b> 就是你要的那个词。</p>
+      <div class="keys" id="keys"></div>
+      <p class="note" id="note">打 <b>wode</b> → 选「我的」→ 发现打错，退格删掉 → 重打 <b>wode</b>。</p>
+    </div>
     </div>
   </div>
 </section>
@@ -393,19 +402,82 @@ footer a:hover{color:var(--seal)}
 
 <script>
 (function(){
-  var pre=document.getElementById('pre'), row=document.getElementById('row');
+  var pre=document.getElementById('pre'), row=document.getElementById('row'),
+      doc=document.getElementById('docText'), keysEl=document.getElementById('keys'),
+      note=document.getElementById('note'), demo=document.getElementById('demo');
   if(!pre||!row) return;
-  var steps=['h','hu','hui',"hui'","hui'x","hui'xi","hui'xin"];
-  var i=0, cands=row.children;
-  function clearOn(){ for(var k=0;k<cands.length;k++) cands[k].classList.remove('on'); }
-  function tick(){
-    if(i<steps.length){
-      pre.innerHTML=steps[i]+'<em>|</em>'; i++; setTimeout(tick, 240); return;
-    }
-    for(var k=0;k<cands.length;k++) cands[k].classList.add('on');
-    setTimeout(function(){ clearOn(); pre.innerHTML="hui'xin<em>|</em>"; i=0; tick(); }, 2200);
+  var sleep=function(ms){ return new Promise(function(r){ setTimeout(r,ms); }); };
+  var typed=document.createElement('span'); typed.className='typed'; doc.after(typed);
+
+  // 键盘条：字母逐个亮 + 空格 + 退格
+  var keys=['w','o','d','e','␣','⌫'];
+  keysEl.innerHTML=keys.map(function(k){ return '<kbd data-k="'+k+'">'+k+'</kbd>'; }).join('')
+    + '<span style="margin-left:8px">键入 → 选词 → 退格 → 重打</span>';
+  function hit(k){ var el=keysEl.querySelector('kbd[data-k="'+k+'"]'); if(!el) return;
+    el.classList.add('hit'); setTimeout(function(){ el.classList.remove('hit'); },220); }
+
+  var DEFAULT=[['1','沃德'],['2','我的'],['3','我得'],['4','卧底']];
+  var LEARNED=[['1●','我的',true],['2','我得'],['3','卧底'],['4','沃德']];
+  function render(list,onIdx){
+    row.innerHTML=list.map(function(c,i){
+      var cls='c'+(c[2]?' pin':'')+(onIdx===i?' on':'');
+      return '<span class="'+cls+'">'+c[0]+' '+c[1]+'</span>';
+    }).join('');
   }
-  clearOn(); tick();
+  function noteText(html){ note.innerHTML=html; }
+
+  // 逐字键入拼音
+  async function typeKeys(str){
+    for(var i=0;i<str.length;i++){
+      hit(str[i]);
+      pre.innerHTML=str.slice(0,i+1)+'<em>|</em>';
+      await sleep(190);
+    }
+  }
+
+  async function cycle(){
+    typed.innerHTML=''; pre.innerHTML=''; row.innerHTML='';
+    render(DEFAULT,-1);
+    noteText('① 打 <b>wode</b>，候选 1 沃德 · 2 我的 · 3 我得');
+    await typeKeys('wode');
+    await sleep(520);
+
+    // 选第 2 项「我的」
+    hit('2'); render(DEFAULT,1);
+    await sleep(420);
+    typed.textContent='我的'; pre.innerHTML=''; row.innerHTML='';
+    noteText('② 按 2 选了第二个「我的」上屏 —— 误选了，删掉重来');
+    await sleep(900);
+
+    // 退格 ×2：划掉删除
+    hit('⌫'); typed.className='typed del'; await sleep(430);
+    hit('⌫'); typed.textContent=''; typed.className='typed';
+    noteText('③ 退格删掉 —— 这次普通学习作废；<b>重打本身是更强的信号</b>');
+    await sleep(900);
+
+    // 重打 → 学到的词置顶 1●
+    render(LEARNED,-1);
+    noteText('④ 重打 <b>wode</b> → 退格重打是强信号，<b>1● 我的</b> 已经置顶');
+    await typeKeys('wode');
+    await sleep(800);
+
+    hit('␣'); render(LEARNED,0);
+    await sleep(380);
+    typed.textContent='我的'; pre.innerHTML=''; row.innerHTML='';
+    noteText('⑤ 空格上屏 —— 下一次它就在第一位。');
+    await sleep(1900);
+    cycle();
+  }
+
+  // 轻微跟手 3D 倾斜（不做花哨，只给层次）
+  demo.addEventListener('mousemove',function(e){
+    var r=demo.getBoundingClientRect();
+    var x=(e.clientX-r.left)/r.width-0.5, y=(e.clientY-r.top)/r.height-0.5;
+    demo.style.transform='rotateX('+(4-y*5).toFixed(2)+'deg) rotateY('+(-5+x*7).toFixed(2)+'deg)';
+  });
+  demo.addEventListener('mouseleave',function(){ demo.style.transform='rotateX(4deg) rotateY(-5deg)'; });
+
+  cycle();
 })();
 </script>
 </body>
