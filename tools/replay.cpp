@@ -7,7 +7,8 @@
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
+
 #include <libime/core/datrie.h>
 #include <libime/core/languagemodel.h>
 #include <libime/core/lattice.h>
@@ -3743,7 +3744,7 @@ int main(int argc, char **argv) {
     }
 
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     std::ifstream input(options.logPath);
     if (!input) {

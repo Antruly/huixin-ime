@@ -7,11 +7,9 @@
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库不可用。
 
+#include "core/config.h"
 #include "core/pinyin_core.h"
 #include "core/session_rank.h"
-#include "fcitx5/config.h"
-
-#include <fcitx/candidatelist.h>
 
 #include <cstdio>
 #include <filesystem>
@@ -36,7 +34,7 @@ bool report(const std::string &line, bool ok) {
 }
 
 /// 联想开关与密码框的门。与引擎 startAssoc 同一条件，probe 直接断言。
-bool assocAllowed(const huixin::HuixinConfig &config, bool loggable) {
+bool assocAllowed(const huixin::CoreConfig &config, bool loggable) {
     return config.Assoc.value() && loggable;
 }
 
@@ -48,17 +46,6 @@ const std::string &at(const std::vector<std::string> &words, std::size_t i) {
     static const std::string none = "<none>";
     return i < words.size() ? words[i] : none;
 }
-
-/// 最小候选：只用来让 CommonCandidateList 读回标签。
-class AssocWord final : public fcitx::CandidateWord {
-public:
-    AssocWord(std::string text, std::string label)
-        : fcitx::CandidateWord(fcitx::Text(std::move(text))) {
-        setCustomLabel(fcitx::Text(std::move(label)));
-    }
-
-    void select(fcitx::InputContext *) const override {}
-};
 
 /// 写临时夹具：<root>/learning/ngram.tsv。返回 false 表示写不进去。
 bool writeFixture(const std::filesystem::path &root) {
@@ -133,7 +120,7 @@ void runModel(const huixin::BigramModel *model) {
 
     // 4. 配置关掉时不出联想。
     {
-        huixin::HuixinConfig off;
+        huixin::CoreConfig off;
         off.Assoc.setValue(false);
         const bool enabled = assocAllowed(off, true);
         const auto words = enabled ? huixin::suggestAssoc(model, empty, "我们")
@@ -193,25 +180,10 @@ void runModel(const huixin::BigramModel *model) {
             huixin::suggestAssoc(model, empty, "你好", huixin::kAssocLimit,
                                  exclude);
         const std::string first = at(words, 0);
-        // 与引擎一样放进 CommonCandidateList：有 custom label 用它的，
-        // 否则用列表给的序号，正是 classic UI 的显示口径。
-        fcitx::CommonCandidateList list;
-        list.setPageSize(static_cast<int>(huixin::kAssocLimit));
-        list.setSelectionKey({fcitx::Key(FcitxKey_1), fcitx::Key(FcitxKey_2),
-                              fcitx::Key(FcitxKey_3)});
-        for (std::size_t i = 0; i < words.size(); ++i) {
-            list.append<AssocWord>(words[i],
-                                   huixin::candidateLabel(i,
-                                                          huixin::kAssocBadge));
-        }
-        std::string label;
-        std::string candidate;
-        if (!list.empty()) {
-            const auto &word = list.candidate(0);
-            label = word.hasCustomLabel() ? word.customLabel().toString()
-                                          : list.label(0).toString();
-            candidate = word.text().toString();
-        }
+        // 与引擎同一套拼法：序号打头，标记贴在序号后面，不并入候选文本。
+        const std::string label =
+            huixin::candidateLabel(0, huixin::kAssocBadge);
+        const std::string candidate = first;
         // 序号打头；去掉开头的数字就是标记部分。
         const std::size_t digits = label.find_first_not_of("0123456789");
         const std::string badge =
@@ -254,7 +226,7 @@ void runModel(const huixin::BigramModel *model) {
 
     // 13. 配置开关，默认为关。
     {
-        huixin::HuixinConfig config;
+        huixin::CoreConfig config;
         report(std::string("assoc: config=default enabled=") +
                    (config.Assoc.value() ? "1" : "0"),
                !config.Assoc.value());

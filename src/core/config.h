@@ -1,6 +1,9 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace huixin {
 
@@ -47,6 +50,7 @@ struct CoreConfig {
     ConfigValue<bool> Punctuation{true};
     ConfigValue<bool> SmartPunctuation{true};
     ConfigValue<bool> Assoc{false};
+    ConfigValue<bool> Money{false};
     ConfigValue<bool> SmartSet{true};
     ConfigValue<int> SmartSetSeconds{3};
     ConfigValue<bool> FuzzyZhiChiShi{false};
@@ -56,5 +60,43 @@ struct CoreConfig {
     ConfigValue<bool> ProfMed{false};
     ConfigValue<bool> ProfLaw{false};
 };
+
+/// 配置文件里的一条 `Key=Value`。顺序就是写盘顺序。
+struct ConfigEntry {
+    std::string key;
+    std::string value;
+};
+
+/// 设置项的标准键名，顺序与配置文件一致。
+const std::vector<std::string> &configKeyNames();
+
+/// 读 INI 文本配置。空行、注释与坏行跳过；文件不存在或读不动返回 false。
+bool readConfigFile(const std::string &path,
+                    std::vector<ConfigEntry> &entries);
+
+/// 原子写回 INI 配置，父目录不存在先建。失败返回 false。
+bool writeConfigFile(const std::string &path,
+                     const std::vector<ConfigEntry> &entries);
+
+/// 规范化一条配置值：布尔归一成 True/False、整数夹取、双拼只认四个值。
+/// 值解析不了返回 false，调用方应删掉该键让默认值兜底。
+bool sanitizeConfigEntry(std::string_view key, std::string &value);
+
+/// 规范化整份条目：值坏的键删掉，已知键标准化，未知键原样保留。
+void sanitizeConfigEntries(std::vector<ConfigEntry> &entries);
+
+/// CoreConfig 与条目列表互转。
+std::vector<ConfigEntry> coreConfigEntries(const CoreConfig &config);
+void applyConfigEntries(CoreConfig &config,
+                        const std::vector<ConfigEntry> &entries);
+
+/// 按配置文件口径读写 CoreConfig。load 时文件缺失返回 false 且保持原值。
+bool loadConfig(CoreConfig &config, const std::string &path);
+bool saveConfig(const CoreConfig &config, const std::string &path);
+
+class GlobalLearner;
+
+/// ClearLearning 置位时清空学习数据并把开关写回 false。返回被删条数。
+std::size_t clearLearningData(CoreConfig &config, GlobalLearner &learner);
 
 } // namespace huixin

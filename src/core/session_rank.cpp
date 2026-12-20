@@ -1,5 +1,7 @@
 #include "session_rank.h"
 
+#include "platform.h"
+
 #include "pinyin_core.h"
 
 #include <libime/pinyin/pinyindata.h>
@@ -840,7 +842,7 @@ bool isAbbreviatedKeys(std::string_view keys) {
 SessionRanker::SessionRanker(SessionClock clock) : clock_(std::move(clock)) {}
 
 std::chrono::steady_clock::time_point SessionRanker::now() const {
-    return clock_ ? clock_() : std::chrono::steady_clock::now();
+    return clock_ ? clock_() : platform::monotonicNow();
 }
 
 double SessionRanker::decayed(const Points &points) const {
@@ -1423,7 +1425,7 @@ SessionTracker::SessionTracker(SessionRanker &ranker, SessionClock clock)
       lastActivity_(now()) {}
 
 std::chrono::steady_clock::time_point SessionTracker::now() const {
-    return clock_ ? clock_() : std::chrono::steady_clock::now();
+    return clock_ ? clock_() : platform::monotonicNow();
 }
 
 void SessionTracker::noteRetype(std::string_view pattern,

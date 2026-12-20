@@ -4,7 +4,7 @@
 
 #include "core/pinyin_core.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <cstdio>
 #include <string>
@@ -42,7 +42,7 @@ std::string firstOf(huixin::PinyinCore &core, const std::string &keys) {
 
 int main() {
     // 输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     huixin::PinyinCore core;
     if (!core.available()) {

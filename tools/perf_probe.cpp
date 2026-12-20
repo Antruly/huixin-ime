@@ -9,7 +9,7 @@
 
 #include "core/pinyin_core.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -372,7 +372,7 @@ void printRound(std::uint64_t round, std::uint64_t total,
 
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     Options options;
     if (!parseArgs(argc, argv, options)) {

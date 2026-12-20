@@ -11,7 +11,7 @@
 #include "core/pinyin_core.h"
 #include "core/session_rank.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <chrono>
 #include <cstdio>
@@ -267,7 +267,7 @@ void runDisabled(huixin::PinyinCore &core) {
 
 int main() {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     // 夹具落在 build/ 下，不读也不写用户数据目录。
     const std::filesystem::path root("build/retop-probe-fixture");

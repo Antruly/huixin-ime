@@ -5,8 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -74,11 +72,10 @@ private:
     void stopThread();
     void run();
     bool writeEvent(const LogEvent &event);
-    bool openFor(const std::string &day);
     std::string line(const LogEvent &event) const;
 
     std::atomic<bool> enabled_{false};
-    std::filesystem::path dir_;
+    std::string dir_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<LogEvent> queue_;
@@ -87,8 +84,6 @@ private:
     bool broken_ = false;
     bool running_ = false;
     std::thread thread_;
-    std::ofstream file_;
-    std::string currentDay_;
 };
 
 } // namespace huixin

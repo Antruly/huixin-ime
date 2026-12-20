@@ -9,7 +9,7 @@
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -827,7 +827,7 @@ int selftest(std::ostream &out) {
 
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
     Options opts;
     const int cliCode = runCli(argc, argv, std::cout, std::cerr, opts);
     if (!opts.run) {

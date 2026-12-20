@@ -1,5 +1,5 @@
 // huixin-selection-probe：数字选择键的离线断言。
-// 起一个真实 Engine 与假输入框，只从 Engine::keyEvent 走：
+// 走只依赖 core 的探针引擎与假输入框：
 //   PageSize=9：按 6–9 选中当页第 6–9 条；
 //   PageSize=7：按 6–7 选中第 6–7 条；
 //   PageSize=5：6–9 不吞键、不上屏候选，数字记进 contextTail，
@@ -8,18 +8,7 @@
 // 逐条打印 PASS / FAIL，末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败。
 
-#include "fcitx5/huixin.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
-#include <fcitx/candidatelist.h>
-#include <fcitx/event.h>
-#include <fcitx/inputcontext.h>
-#include <fcitx/inputcontextmanager.h>
-#include <fcitx/inputmethodentry.h>
-#include <fcitx/inputpanel.h>
-#include <fcitx/instance.h>
-#include <fcitx-config/rawconfig.h>
+#include "probe_engine.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -44,70 +33,31 @@ void check(const char *name, bool ok, const std::string &detail) {
 
 std::string flag(bool value) { return value ? "1" : "0"; }
 
-/// 探针自己的输入框，只记上屏文本。
-class FakeInputContext final : public fcitx::InputContext {
-public:
-    explicit FakeInputContext(fcitx::InputContextManager &manager)
-        : fcitx::InputContext(manager, "huixin-selection-probe") {
-        created();
-    }
-    ~FakeInputContext() override { destroy(); }
-
-    const char *frontend() const override { return "probe"; }
-    void commitStringImpl(const std::string &text) override {
-        committed += text;
-    }
-    void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
-    void updatePreeditImpl() override {}
-
-    std::string take() {
-        std::string out = std::move(committed);
-        committed.clear();
-        return out;
-    }
-
-private:
-    std::string committed;
-};
-
-/// 一把按键：engine.keyEvent 之后返回事件是否被输入法吞下。
-bool press(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-           fcitx::InputContext &inputContext, FcitxKeySym sym) {
-    fcitx::KeyEvent event(&inputContext, fcitx::Key(sym));
-    engine.keyEvent(entry, event);
-    return event.filtered();
+bool press(probe::ProbeEngine &engine, probe::ProbeInputContext &inputContext,
+           huixin::KeySym sym) {
+    return engine.keyEvent(inputContext, sym);
 }
 
-void typeWord(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-              fcitx::InputContext &inputContext, const std::string &letters) {
+void typeWord(probe::ProbeEngine &engine,
+              probe::ProbeInputContext &inputContext,
+              const std::string &letters) {
     for (const char letter : letters) {
-        press(engine, entry, inputContext, static_cast<FcitxKeySym>(letter));
+        press(engine, inputContext, static_cast<huixin::KeySym>(letter));
     }
 }
 
 /// 取消当前缓冲，保证每组从空串起。
-void clearBuffer(huixin::Engine &engine,
-                 const fcitx::InputMethodEntry &entry,
-                 fcitx::InputContext &inputContext) {
-    press(engine, entry, inputContext, FcitxKey_Escape);
-}
-
-huixin::State *stateOf(fcitx::InputContext &inputContext) {
-    return static_cast<huixin::State *>(
-        inputContext.property("huixinState"));
+void clearBuffer(probe::ProbeEngine &engine,
+                 probe::ProbeInputContext &inputContext) {
+    press(engine, inputContext, probe::kKeyEscape);
 }
 
 bool endsWith(const std::string &text, char tail) {
     return !text.empty() && text.back() == tail;
 }
 
-std::string candidateText(fcitx::InputContext &inputContext, int index) {
-    const auto list = inputContext.inputPanel().candidateList();
-    if (!list || index < 0 || index >= list->size()) {
-        return {};
-    }
-    return list->candidate(index).text().toString();
+std::string candidateText(probe::ProbeInputContext &inputContext, int index) {
+    return inputContext.panel.textAt(index);
 }
 
 } // namespace
@@ -126,48 +76,42 @@ int main() {
     ::setenv("XDG_CONFIG_HOME", configHome.c_str(), 1);
     ::setenv("XDG_DATA_HOME", dataHome.c_str(), 1);
     ::setenv("XDG_CACHE_HOME", cacheHome.c_str(), 1);
-    // 事件日志只写临时目录；退出前由 Engine 析构刷完。
+    // 事件日志只写临时目录；退出前由探针引擎析构刷完。
     ::setenv("HUIXIN_LOG", "1", 1);
 
-    char arg0[] = "huixin-selection-probe";
-    char *argv[] = {arg0, nullptr};
-    fcitx::Instance instance(1, argv);
-    const fcitx::InputMethodEntry entry("huixin", "会心", "zh_CN", "huixin");
-
     {
-        huixin::Engine engine(&instance);
-        FakeInputContext inputContext(instance.inputContextManager());
+        probe::ProbeEngine engine;
+        probe::ProbeInputContext inputContext;
 
         auto setPageSize = [&engine](int size) {
-            fcitx::RawConfig raw;
+            probe::RawConfig raw;
             raw["PageSize"] = std::to_string(size);
             engine.setConfig(raw);
         };
 
         auto selectDigit = [&](int digit) {
-            return press(engine, entry, inputContext,
-                         static_cast<FcitxKeySym>(FcitxKey_0 + digit));
+            return press(engine, inputContext,
+                         static_cast<huixin::KeySym>('0' + digit));
         };
 
         // 1. PageSize=9：6–9 选中当前页第 6–9 条。
         setPageSize(9);
         {
-            clearBuffer(engine, entry, inputContext);
-            typeWord(engine, entry, inputContext, "ni");
-            const auto list = inputContext.inputPanel().candidateList();
+            clearBuffer(engine, inputContext);
+            typeWord(engine, inputContext, "ni");
             check("ps9 page has 9 candidates",
-                  list && list->size() >= 9,
-                  "size=" + std::to_string(list ? list->size() : -1));
+                  !inputContext.panel.empty() &&
+                      inputContext.panel.size() >= 9,
+                  "size=" + std::to_string(inputContext.panel.size()));
             for (int digit = 6; digit <= 9; ++digit) {
-                clearBuffer(engine, entry, inputContext);
-                typeWord(engine, entry, inputContext, "ni");
+                clearBuffer(engine, inputContext);
+                typeWord(engine, inputContext, "ni");
                 const std::string expected =
                     candidateText(inputContext, digit - 1);
                 const bool filtered = selectDigit(digit);
                 const std::string out = inputContext.take();
-                huixin::State *state = stateOf(inputContext);
-                const bool bufferEmpty =
-                    state && state->session()->empty();
+                auto *state = &inputContext.state;
+                const bool bufferEmpty = state && state->session()->empty();
                 check(("ps9 digit" + std::to_string(digit) + " selects #" +
                        std::to_string(digit))
                           .c_str(),
@@ -181,15 +125,15 @@ int main() {
         // 2. PageSize=7：6–7 选中第 6–7 条。
         setPageSize(7);
         {
-            clearBuffer(engine, entry, inputContext);
-            typeWord(engine, entry, inputContext, "ni");
-            const auto list = inputContext.inputPanel().candidateList();
+            clearBuffer(engine, inputContext);
+            typeWord(engine, inputContext, "ni");
             check("ps7 page has 7 candidates",
-                  list && list->size() >= 7,
-                  "size=" + std::to_string(list ? list->size() : -1));
+                  !inputContext.panel.empty() &&
+                      inputContext.panel.size() >= 7,
+                  "size=" + std::to_string(inputContext.panel.size()));
             for (int digit = 6; digit <= 7; ++digit) {
-                clearBuffer(engine, entry, inputContext);
-                typeWord(engine, entry, inputContext, "ni");
+                clearBuffer(engine, inputContext);
+                typeWord(engine, inputContext, "ni");
                 const std::string expected =
                     candidateText(inputContext, digit - 1);
                 const bool filtered = selectDigit(digit);
@@ -205,16 +149,16 @@ int main() {
 
         // 3. PageSize=5：6 不上屏候选，键交给应用，尾巴记下 6。
         setPageSize(5);
-        clearBuffer(engine, entry, inputContext);
-        typeWord(engine, entry, inputContext, "ni");
+        clearBuffer(engine, inputContext);
+        typeWord(engine, inputContext, "ni");
         {
-            const auto list = inputContext.inputPanel().candidateList();
             check("ps5 page has 5 candidates",
-                  list && list->size() == 5,
-                  "size=" + std::to_string(list ? list->size() : -1));
+                  !inputContext.panel.empty() &&
+                      inputContext.panel.size() == 5,
+                  "size=" + std::to_string(inputContext.panel.size()));
             const bool filtered = selectDigit(6);
             const std::string out = inputContext.take();
-            huixin::State *state = stateOf(inputContext);
+            auto *state = &inputContext.state;
             check("ps5 digit6 is passed through",
                   !filtered && out.empty(),
                   "filtered=" + flag(filtered) + " out=" + out);
@@ -231,7 +175,7 @@ int main() {
         for (int digit = 7; digit <= 9; ++digit) {
             const bool filtered = selectDigit(digit);
             const std::string out = inputContext.take();
-            huixin::State *state = stateOf(inputContext);
+            auto *state = &inputContext.state;
             check(("ps5 digit" + std::to_string(digit) + " is passed through")
                       .c_str(),
                   !filtered && out.empty() && state &&
@@ -241,7 +185,7 @@ int main() {
                       " tail=" + (state ? state->contextTail : std::string()));
         }
     }
-    // Engine 已析构：事件日志线程刷完并停掉，可以读临时目录里的 JSONL。
+    // 探针引擎已析构：事件日志线程刷完并停掉，可以读临时目录里的 JSONL。
 
     int passthrough = 0;
     std::set<std::string> passthroughKeys;

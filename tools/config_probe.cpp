@@ -7,9 +7,6 @@
 #include "core/global_learner.h"
 #include "config_keys.h"
 
-#include <fcitx-config/iniparser.h>
-#include <fcitx-config/rawconfig.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -64,32 +61,45 @@ bool parseInt(const std::string &text, int &out) {
 /// 坏值由 loadConfig 兜底，probe 断言的就是真实读盘路径。
 bool writeRawValue(const std::string &path, const std::string &key,
                    const std::string &value) {
-    fcitx::RawConfig raw;
-    std::error_code ec;
-    if (std::filesystem::exists(path, ec)) {
-        fcitx::readAsIni(raw, path);
+    std::vector<huixin::ConfigEntry> entries;
+    if (std::filesystem::exists(path)) {
+        huixin::readConfigFile(path, entries);
     }
-    raw[key] = value;
-    const std::filesystem::path target(path);
-    if (!target.parent_path().empty()) {
-        std::filesystem::create_directories(target.parent_path(), ec);
+    bool replaced = false;
+    for (auto &entry : entries) {
+        if (entry.key == key) {
+            entry.value = value;
+            replaced = true;
+            break;
+        }
     }
-    // safeSaveAsIni 从 5.0 起就有；ostream 版是 5.1.13 才加的。
-    return fcitx::safeSaveAsIni(raw, path);
+    if (!replaced) {
+        entries.push_back({key, value});
+    }
+    return huixin::writeConfigFile(path, entries);
 }
 
 /// 写进当前配置对象，供单次模式的 --set 用。
-void setRawValue(huixin::HuixinConfig &config, const std::string &key,
+void setRawValue(huixin::CoreConfig &config, const std::string &key,
                  const std::string &value) {
-    fcitx::RawConfig raw;
-    config.save(raw);
-    raw[key] = value;
-    huixin::sanitizeConfigRaw(raw);
-    config.load(raw, true);
+    auto entries = huixin::coreConfigEntries(config);
+    bool replaced = false;
+    for (auto &entry : entries) {
+        if (entry.key == key) {
+            entry.value = value;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        entries.push_back({key, value});
+    }
+    huixin::sanitizeConfigEntries(entries);
+    huixin::applyConfigEntries(config, entries);
 }
 
 /// 取一条用于断言的文本；未知键返回空串。
-bool readKey(const huixin::HuixinConfig &config, const std::string &key,
+bool readKey(const huixin::CoreConfig &config, const std::string &key,
              std::string &out) {
     return huixin_cli::readKeyValue(config, key, out);
 }
@@ -198,7 +208,7 @@ public:
         std::error_code ec;
         std::filesystem::remove(conf_, ec);
         std::filesystem::remove_all(learnDir_, ec);
-        config_ = huixin::HuixinConfig();
+        config_ = huixin::CoreConfig();
         learner_.reset();
         for (const auto &step : testCase.steps) {
             execute(step, result);
@@ -213,7 +223,7 @@ private:
     }
 
     void reloadFromDisk() {
-        config_ = huixin::HuixinConfig();
+        config_ = huixin::CoreConfig();
         huixin::loadConfig(config_, conf_.string());
     }
 
@@ -253,7 +263,7 @@ private:
             return;
         }
         if (command == "defaults") {
-            config_ = huixin::HuixinConfig();
+            config_ = huixin::CoreConfig();
             return;
         }
         if (command == "set") {
@@ -333,7 +343,7 @@ private:
         if (command == "missing") {
             std::error_code ec;
             std::filesystem::remove(conf_, ec);
-            config_ = huixin::HuixinConfig();
+            config_ = huixin::CoreConfig();
             reloadFromDisk();
             return;
         }
@@ -429,7 +439,7 @@ private:
     std::filesystem::path learnBase_;
     std::filesystem::path conf_;
     std::filesystem::path learnDir_;
-    huixin::HuixinConfig config_;
+    huixin::CoreConfig config_;
     std::unique_ptr<huixin::GlobalLearner> learner_;
 };
 
@@ -485,7 +495,7 @@ int main(int argc, char **argv) {
             std::cerr << "--set / --get 必须配 --conf\n";
             return kExitUnavailable;
         }
-        huixin::HuixinConfig config;
+        huixin::CoreConfig config;
         huixin::loadConfig(config, confPath.string());
         bool wrote = false;
         for (const auto &item : sets) {

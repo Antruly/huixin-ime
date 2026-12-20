@@ -10,7 +10,7 @@
 #include "core/pinyin_core.h"
 #include "core/session_rank.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -1915,7 +1915,7 @@ int main(int argc, char **argv) {
             return kExitUnavailable;
         }
         // 名次判据要真实解码与排序，词库缺失时直接报不可用。
-        fcitx::Log::setLogRule("default=3");
+        huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
         huixin::PinyinCore core;
         if (!core.available()) {
             std::cerr << "词库或语言模型不可用\n";

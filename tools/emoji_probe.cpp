@@ -6,9 +6,10 @@
 #include "core/emoji_table.h"
 #include "core/pinyin_core.h"
 
+#include "core/platform.h"
+
 #include <unistd.h>
 
-#include <fcitx-utils/log.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -224,7 +225,7 @@ bool checkMissing(const std::string &path) {
 
 int main() {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
     const std::string badPath = tempPath("bad");
     const std::string aliasPath = tempPath("alias");
     const std::string missingPath = tempPath("missing");

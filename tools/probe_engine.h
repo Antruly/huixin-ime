@@ -1,0 +1,1042 @@
+#pragma once
+
+// 只依赖 huixin_core + huixin_platform 的探针引擎。
+// 把 fcitx5 Engine 里与宿主无关的按键链路（金额通道、标点、翻页、选词、
+// 撤销、联想开关与全局学习钩子）在 core 上重放一份，供探针在无 fcitx5 的
+// 环境里走同一套断言。本文件只在 tools/ 内使用，不进入产物。
+
+#include "core/config.h"
+#include "core/event_log.h"
+#include "core/global_learner.h"
+#include "core/key.h"
+#include "core/money.h"
+#include "core/pinyin_core.h"
+#include "core/platform.h"
+#include "core/punctuation.h"
+#include "core/session_rank.h"
+#include "core/shuangpin.h"
+#include "core/traditional.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace probe {
+
+using huixin::KeySym;
+
+inline constexpr KeySym kKeyBackSpace = 0xff08;
+inline constexpr KeySym kKeyTab = 0xff09;
+inline constexpr KeySym kKeyReturn = 0xff0d;
+inline constexpr KeySym kKeyEscape = 0xff1b;
+inline constexpr KeySym kKeyDelete = 0xffff;
+inline constexpr KeySym kKeyHome = 0xff50;
+inline constexpr KeySym kKeyLeft = 0xff51;
+inline constexpr KeySym kKeyUp = 0xff52;
+inline constexpr KeySym kKeyRight = 0xff53;
+inline constexpr KeySym kKeyDown = 0xff54;
+inline constexpr KeySym kKeyPrior = 0xff55;
+inline constexpr KeySym kKeyNext = 0xff56;
+inline constexpr KeySym kKeyKPEnter = 0xff8d;
+inline constexpr KeySym kKeyKPDecimal = 0xffae;
+inline constexpr KeySym kKeyApostrophe = 0x27;
+inline constexpr KeySym kKeyComma = 0x2c;
+inline constexpr KeySym kKeyMinus = 0x2d;
+inline constexpr KeySym kKeyPeriod = 0x2e;
+inline constexpr KeySym kKeyColon = 0x3a;
+inline constexpr KeySym kKeySemicolon = 0x3b;
+inline constexpr KeySym kKeyEqual = 0x3d;
+inline constexpr KeySym kKeyBracketLeft = 0x5b;
+inline constexpr KeySym kKeyBracketRight = 0x5d;
+
+/// 与宿主 RawConfig 同形的部分更新容器：RAW["Key"] = "Value"。
+class RawConfig {
+public:
+    std::string &operator[](const std::string &key) { return values_[key]; }
+
+    const std::map<std::string, std::string> &values() const {
+        return values_;
+    }
+
+private:
+    std::map<std::string, std::string> values_;
+};
+
+/// 候选窗里的一条。
+struct ProbeCandidate {
+    std::string text;
+    std::string label;
+    std::size_t globalIndex = 0;
+};
+
+/// 候选窗模型：页内下标、光标、翻页与 fcitx5 CommonCandidateList 同口径。
+class ProbePanel {
+public:
+    void reset() {
+        items_.clear();
+        hasList_ = false;
+        pageSize_ = 5;
+        page_ = 0;
+        cursor_ = -1;
+        preedit_.clear();
+    }
+
+    void setCandidates(std::vector<ProbeCandidate> items, int pageSize) {
+        items_ = std::move(items);
+        hasList_ = true;
+        pageSize_ = pageSize > 0 ? pageSize : 1;
+        page_ = 0;
+        cursor_ = -1;
+        setGlobalCursorIndex(0);
+    }
+
+    bool hasList() const { return hasList_; }
+    bool empty() const { return !hasList_ || size() == 0; }
+    int size() const {
+        const int start = page_ * pageSize_;
+        const int total = static_cast<int>(items_.size());
+        if (start >= total) {
+            return 0;
+        }
+        const int remain = total - start;
+        return remain < pageSize_ ? remain : pageSize_;
+    }
+    const ProbeCandidate *candidate(int index) const {
+        if (index < 0 || index >= size()) {
+            return nullptr;
+        }
+        return &items_[static_cast<std::size_t>(page_ * pageSize_ + index)];
+    }
+    std::string textAt(int index) const {
+        const auto *item = candidate(index);
+        return item ? item->text : std::string();
+    }
+    std::string labelAt(int index) const {
+        const auto *item = candidate(index);
+        return item ? item->label : std::string();
+    }
+    bool hasPrev() const { return page_ > 0; }
+    bool hasNext() const {
+        return hasList_ &&
+               (page_ + 1) * pageSize_ < static_cast<int>(items_.size());
+    }
+    void next() {
+        if (!hasNext()) {
+            return;
+        }
+        ++page_;
+        cursor_ = -1;
+    }
+    void prev() {
+        if (!hasPrev()) {
+            return;
+        }
+        --page_;
+        cursor_ = -1;
+    }
+    int currentPage() const { return page_; }
+    int cursorIndex() const { return cursor_; }
+    void setGlobalCursorIndex(int globalIndex) {
+        const int start = page_ * pageSize_;
+        const int local = globalIndex - start;
+        cursor_ = (local >= 0 && local < size()) ? local : -1;
+    }
+    const std::string &preedit() const { return preedit_; }
+    void setPreedit(std::string text) { preedit_ = std::move(text); }
+
+private:
+    std::vector<ProbeCandidate> items_;
+    bool hasList_ = false;
+    int pageSize_ = 5;
+    int page_ = 0;
+    int cursor_ = -1;
+    std::string preedit_;
+};
+
+struct ProbeState {
+    std::unique_ptr<huixin::PinyinSession> pinyin;
+
+    huixin::PinyinSession *session() { return pinyin.get(); }
+
+    void resetLogState() {
+        composing = false;
+        hasLastCommit = false;
+        retractPending = false;
+        lastCommitText.clear();
+        retractText.clear();
+        contextTail.clear();
+        punctPending = false;
+        punctScenario.clear();
+        restoreMarks.clear();
+    }
+
+    std::chrono::steady_clock::time_point composeStart;
+    bool composing = false;
+    std::string lastCommitText;
+    std::uint64_t lastCommitId = 0;
+    std::chrono::steady_clock::time_point lastCommitAt;
+    bool hasLastCommit = false;
+    bool retractPending = false;
+    std::string retractText;
+    std::uint64_t retractOf = 0;
+    std::chrono::steady_clock::time_point retractAt;
+
+    std::string contextTail;
+    bool punctPending = false;
+    std::string punctScenario;
+    bool punctHalfwidth = false;
+    std::chrono::steady_clock::time_point punctAt;
+    std::unordered_map<std::string, huixin::RestoreMark> restoreMarks;
+
+    std::string moneyKeys;
+    bool moneyActive = false;
+    std::string moneyText;
+
+    std::string learnApp;
+    std::chrono::steady_clock::time_point learnLastKey;
+    bool learnSeen = false;
+};
+
+class ProbeInputContext {
+public:
+    void commitString(std::string_view text) {
+        committed += text;
+        clientOrder += text;
+    }
+
+    /// 模拟 fcitx5 把未吞掉的键转给客户端。
+    void forwardKey(KeySym sym) {
+        if (sym >= 0x20 && sym <= 0x7e) {
+            const char ch = static_cast<char>(sym);
+            forwarded.push_back(ch);
+            clientOrder.push_back(ch);
+        }
+    }
+
+    const std::string &committedText() const { return committed; }
+
+    std::string take() {
+        std::string out = std::move(committed);
+        committed.clear();
+        return out;
+    }
+    std::string takeForwarded() {
+        std::string out = std::move(forwarded);
+        forwarded.clear();
+        return out;
+    }
+    std::string takeClient() { return take() + takeForwarded(); }
+    std::string takeClientOrder() {
+        std::string out = std::move(clientOrder);
+        clientOrder.clear();
+        return out;
+    }
+
+    bool password = false;
+    bool surroundingText = false;
+    std::string program = "probe";
+    ProbePanel panel;
+    ProbeState state;
+
+private:
+    std::string committed;
+    std::string forwarded;
+    std::string clientOrder;
+};
+
+/// 构造顺序上先于 core：PinyinCore 构造时就会写启动日志。
+struct ProbeLogGuard {
+    ProbeLogGuard() {
+        huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
+    }
+};
+
+class ProbeEngine {
+public:
+    ProbeEngine() : eventLog_(false) {
+        core_.setupCorrection();
+        const std::string dir = huixin::platform::configDir();
+        if (!dir.empty()) {
+            configPath_ = (std::filesystem::path(dir).parent_path() /
+                           "fcitx5" / "conf" / "huixin.conf").string();
+            huixin::loadConfig(config_, configPath_);
+        }
+        envLearning_ = huixin::GlobalLearner::enabledFromEnv();
+        envLogging_ = huixin::EventLog::enabledFromEnv();
+        applyConfig();
+    }
+
+    ~ProbeEngine() = default;
+
+    void setConfig(const RawConfig &raw) {
+        std::vector<huixin::ConfigEntry> entries;
+        for (const auto &[key, value] : raw.values()) {
+            entries.push_back({key, value});
+        }
+        huixin::sanitizeConfigEntries(entries);
+        huixin::applyConfigEntries(config_, entries);
+        applyConfig();
+        if (!configPath_.empty()) {
+            huixin::saveConfig(config_, configPath_);
+        }
+    }
+
+    bool keyEvent(ProbeInputContext &context, KeySym sym);
+
+    huixin::PinyinCore &core() { return core_; }
+    const huixin::CoreConfig &config() const { return config_; }
+
+private:
+    using Clock = std::chrono::steady_clock;
+
+    bool learning() const { return envLearning_ || config_.Learning.value(); }
+    bool logging() const { return envLogging_ || config_.EventLog.value(); }
+    bool loggable(const ProbeInputContext &context) const {
+        return !context.password;
+    }
+
+    void applyConfig();
+    std::string commitText(std::string_view text) const;
+    void commitMoney(ProbeInputContext &context, ProbeState &state);
+    void flushMoneyRaw(ProbeInputContext &context, ProbeState &state);
+    void commitCandidate(ProbeInputContext &context, ProbeState &state,
+                         std::size_t index);
+    void updateUI(ProbeInputContext &context, ProbeState &state);
+    void logCommit(ProbeInputContext &context, ProbeState &state,
+                   std::int64_t index, const std::string &text,
+                   const std::string &keys, const std::string &pinyin,
+                   const std::vector<std::string> &top, bool corrected,
+                   bool sentence, std::string_view source);
+    void pushPassthrough(const ProbeInputContext &context, KeySym sym);
+
+    ProbeLogGuard logGuard_;
+    huixin::PinyinCore core_;
+    huixin::CoreConfig config_;
+    std::string configPath_;
+    huixin::EventLog eventLog_;
+    std::unique_ptr<huixin::GlobalLearner> learner_;
+    bool envLearning_ = false;
+    bool envLogging_ = false;
+    std::uint64_t nextCommitId_ = 1;
+};
+
+namespace detail {
+
+inline void appendContextTail(ProbeState &state,
+                              std::string_view text) {
+    huixin::appendTail(state.contextTail, text);
+}
+
+inline void popContextTail(ProbeState &state) {
+    std::string &tail = state.contextTail;
+    while (!tail.empty() &&
+           (static_cast<unsigned char>(tail.back()) & 0xC0) == 0x80) {
+        tail.pop_back();
+    }
+    if (!tail.empty()) {
+        tail.pop_back();
+    }
+}
+
+inline char digitOf(KeySym sym) {
+    if (sym >= 0x30 && sym <= 0x39) {
+        return static_cast<char>(sym);
+    }
+    if (sym >= 0xffb0 && sym <= 0xffb9) {
+        return static_cast<char>('0' + (sym - 0xffb0));
+    }
+    return 0;
+}
+
+inline int selectionIndex(KeySym sym) {
+    if (sym >= '1' && sym <= '9') {
+        return static_cast<int>(sym - '1');
+    }
+    return -1;
+}
+
+inline char letterOf(KeySym sym) {
+    if (sym >= 'a' && sym <= 'z') {
+        return static_cast<char>(sym);
+    }
+    if (sym >= 'A' && sym <= 'Z') {
+        return static_cast<char>(sym - 'A' + 'a');
+    }
+    return 0;
+}
+
+inline bool isUpper(KeySym sym) { return sym >= 'A' && sym <= 'Z'; }
+
+inline std::string keyName(KeySym sym) {
+    if (sym >= 0x20 && sym <= 0x7e) {
+        return std::string(1, static_cast<char>(sym));
+    }
+    return "0x" + std::to_string(sym);
+}
+
+inline huixin::FuzzyOptions fuzzyOptionsOf(const huixin::CoreConfig &config) {
+    huixin::FuzzyOptions options;
+    options.zhiChiShi = config.FuzzyZhiChiShi.value();
+    options.nl = config.FuzzyNL.value();
+    options.nasal = config.FuzzyNasal.value();
+    return options;
+}
+
+inline huixin::Scheme schemeOf(huixin::ShuangpinScheme scheme) {
+    switch (scheme) {
+    case huixin::ShuangpinScheme::flypy:
+        return huixin::Scheme::Flypy;
+    case huixin::ShuangpinScheme::ms:
+        return huixin::Scheme::Ms;
+    case huixin::ShuangpinScheme::abc:
+        return huixin::Scheme::Abc;
+    case huixin::ShuangpinScheme::none:
+        break;
+    }
+    return huixin::Scheme::None;
+}
+
+} // namespace detail
+
+inline void ProbeEngine::applyConfig() {
+    if (learning()) {
+        if (!learner_) {
+            huixin::LearnConfig learn = huixin::GlobalLearner::configFromEnv();
+            learn.enabled = true;
+            learner_ = std::make_unique<huixin::GlobalLearner>(learn);
+        } else {
+            learner_->setEnabled(true);
+        }
+    } else if (learner_) {
+        learner_->setEnabled(false);
+    }
+    eventLog_.setEnabled(logging());
+    if (config_.ClearLearning.value()) {
+        std::unique_ptr<huixin::GlobalLearner> temp;
+        huixin::GlobalLearner *target = learner_.get();
+        if (!target) {
+            huixin::LearnConfig off = huixin::GlobalLearner::configFromEnv();
+            off.enabled = false;
+            temp = std::make_unique<huixin::GlobalLearner>(off);
+            target = temp.get();
+        }
+        huixin::clearLearningData(config_, *target);
+        if (!configPath_.empty()) {
+            huixin::saveConfig(config_, configPath_);
+        }
+    }
+}
+
+inline std::string ProbeEngine::commitText(std::string_view text) const {
+    if (!config_.Traditional.value()) {
+        return std::string(text);
+    }
+    return huixin::toTraditional(text);
+}
+
+inline void ProbeEngine::updateUI(ProbeInputContext &context,
+                                  ProbeState &state) {
+    auto *session = state.session();
+    context.panel.reset();
+
+    if (config_.Money.value() && !state.moneyKeys.empty() &&
+        session->empty()) {
+        context.panel.setPreedit(state.moneyKeys);
+        if (state.moneyActive && !state.moneyText.empty()) {
+            std::vector<ProbeCandidate> items;
+            items.push_back({state.moneyText,
+                             huixin::candidateLabel(0, "金额："), 0});
+            context.panel.setCandidates(std::move(items), 1);
+        }
+        return;
+    }
+
+    if (!session->empty()) {
+        const auto preedit = session->preedit();
+        if (!preedit.empty()) {
+            context.panel.setPreedit(preedit);
+        }
+        const auto &candidates = session->candidates();
+        if (candidates.empty()) {
+            return;
+        }
+        const std::size_t pageSize =
+            static_cast<std::size_t>(session->pageSize());
+        std::vector<ProbeCandidate> items;
+        items.reserve(candidates.size());
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            const std::size_t position =
+                pageSize > 0 ? i % pageSize : i;
+            items.push_back({candidates[i].text,
+                             huixin::candidateLabel(position,
+                                                    candidates[i].badge),
+                             i});
+        }
+        context.panel.setCandidates(std::move(items),
+                                    static_cast<int>(pageSize));
+    }
+}
+
+inline void ProbeEngine::commitMoney(ProbeInputContext &context,
+                                     ProbeState &state) {
+    if (!state.moneyActive || state.moneyText.empty()) {
+        return;
+    }
+    const std::string text = state.moneyText;
+    context.commitString(commitText(text));
+    detail::appendContextTail(state, text);
+    if (loggable(context)) {
+        state.session()->tracker().noteContext(text);
+    }
+    state.moneyKeys.clear();
+    state.moneyText.clear();
+    state.moneyActive = false;
+    updateUI(context, state);
+}
+
+inline void ProbeEngine::flushMoneyRaw(ProbeInputContext &context,
+                                       ProbeState &state) {
+    if (!state.moneyKeys.empty()) {
+        context.commitString(state.moneyKeys);
+        detail::appendContextTail(state, state.moneyKeys);
+    }
+    state.moneyKeys.clear();
+    state.moneyText.clear();
+    state.moneyActive = false;
+    updateUI(context, state);
+}
+
+inline void ProbeEngine::logCommit(ProbeInputContext &context,
+                                   ProbeState &state, std::int64_t index,
+                                   const std::string &text,
+                                   const std::string &keys,
+                                   const std::string &pinyin,
+                                   const std::vector<std::string> &top,
+                                   bool corrected, bool sentence,
+                                   std::string_view source) {
+    if (!eventLog_.enabled()) {
+        state.hasLastCommit = true;
+        return;
+    }
+    const auto now = Clock::now();
+    std::int64_t ms = 0;
+    if (state.composing) {
+        ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                 now - state.composeStart)
+                 .count();
+    }
+    huixin::LogEvent commit;
+    commit.kind = huixin::LogEvent::Kind::Commit;
+    commit.id = nextCommitId_++;
+    commit.app = context.program;
+    commit.keys = keys;
+    commit.pinyin = pinyin;
+    commit.text = text;
+    commit.index = index;
+    commit.top = top;
+    commit.source = source.empty()
+                        ? (sentence ? "sentence" : "word")
+                        : std::string(source);
+    commit.corrected = corrected;
+    commit.ms = ms;
+    commit.cap = context.surroundingText ? "surrounding" : "none";
+    const std::uint64_t id = commit.id;
+    eventLog_.push(std::move(commit));
+    state.hasLastCommit = true;
+    state.lastCommitText = text;
+    state.lastCommitId = id;
+    state.lastCommitAt = now;
+}
+
+inline void ProbeEngine::pushPassthrough(const ProbeInputContext &context,
+                                         KeySym sym) {
+    if (!eventLog_.enabled() || !loggable(context)) {
+        return;
+    }
+    huixin::LogEvent event;
+    event.kind = huixin::LogEvent::Kind::Passthrough;
+    event.app = context.program;
+    event.key = detail::keyName(sym);
+    eventLog_.push(std::move(event));
+}
+
+inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
+                                         ProbeState &state,
+                                         std::size_t index) {
+    auto *session = state.session();
+    const std::string keys = session->keys();
+    const std::string pinyin = session->preedit();
+    const bool loggingNow = eventLog_.enabled() && loggable(context);
+    std::vector<std::string> top;
+    bool corrected = false;
+    bool sentence = false;
+    bool phrase = false;
+    bool emoji = false;
+    if (loggingNow) {
+        const auto &candidates = session->candidates();
+        for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
+            top.push_back(candidates[i].text);
+        }
+        if (index < candidates.size()) {
+            corrected = candidates[index].correction;
+            sentence = candidates[index].sentence;
+            phrase = candidates[index].phrase;
+            emoji = candidates[index].emoji;
+        }
+    }
+
+    std::string text;
+    bool complete = false;
+    if (!session->select(index, text, &complete)) {
+        session->clear();
+        state.composing = false;
+        updateUI(context, state);
+        return;
+    }
+    if (!text.empty()) {
+        context.commitString(commitText(text));
+        detail::appendContextTail(state, text);
+    }
+    if (!complete) {
+        updateUI(context, state);
+        return;
+    }
+    session->clear();
+    if (loggingNow && !text.empty()) {
+        std::string_view origin;
+        if (phrase) {
+            origin = "phrase";
+        } else if (emoji) {
+            origin = "emoji";
+        }
+        logCommit(context, state, static_cast<std::int64_t>(index), text,
+                  keys, pinyin, top, corrected, sentence, origin);
+    }
+    if (learner_ && loggable(context)) {
+        for (const auto &assembly :
+             state.session()->tracker().takeAssemblies()) {
+            learner_->noteAssembly(assembly.pattern, assembly.target,
+                                   context.program);
+        }
+        for (const auto &selection :
+             state.session()->tracker().takeCleanSelections()) {
+            huixin::WeakSelection weak;
+            weak.pattern = selection.pattern;
+            weak.target = selection.target;
+            weak.session = selection.session;
+            weak.leading = selection.leading;
+            weak.sibling = selection.sibling;
+            weak.primary = selection.primary;
+            weak.app = context.program;
+            learner_->noteSelection(weak);
+        }
+        learner_->noteCommit();
+    }
+    state.composing = false;
+    updateUI(context, state);
+}
+
+inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
+    auto &state = context.state;
+    if (!state.pinyin) {
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core_.ime(), &core_.corrector());
+        session->setEmoji(core_.emoji());
+        if (const huixin::BigramModel *bigram = core_.bigram()) {
+            session->setContextLookup(
+                [bigram](std::string_view previous,
+                         std::string_view candidate) {
+                    return bigram->score(previous, candidate);
+                });
+            session->setContextPredict(
+                [bigram](std::string_view previous) {
+                    return bigram->successors(previous);
+                });
+        }
+        session->setCharPinyin(&core_.charPinyin());
+        session->setWordIndex(&core_.wordIndex());
+        session->setAbbrevIndex(&core_.abbrevIndex());
+        session->setUserDict(&core_.userDict());
+        session->setProfDict(&core_.profDict(), huixin::ProfMask{});
+        state.pinyin = std::move(session);
+    }
+    auto *session = state.session();
+    if (!session->available()) {
+        return false;
+    }
+
+    session->setPageSize(config_.PageSize.value());
+    session->setRetopSeconds(config_.RetopSeconds.value());
+    session->setFuzzy(detail::fuzzyOptionsOf(config_));
+    session->setShuangpin(detail::schemeOf(config_.Shuangpin.value()));
+    session->setShowFullPinyin(config_.ShowFullPinyin.value());
+    huixin::ProfMask profMask;
+    profMask.code = config_.ProfCode.value();
+    profMask.med = config_.ProfMed.value();
+    profMask.law = config_.ProfLaw.value();
+    session->setProfDict(&core_.profDict(), profMask);
+    const bool canLog = loggable(context);
+    session->setLearningEnabled(canLog);
+
+    const std::string program = context.program;
+    session->noteApp(program);
+    session->expireSession();
+
+    if (learner_) {
+        learner_->setEnabled(learning());
+    }
+    if (learner_) {
+        session->setGlobalLookup([this](std::string_view pattern,
+                                        std::string_view target) {
+            if (!learner_ || !learner_->enabled()) {
+                return 0.0;
+            }
+            const auto record = learner_->find(std::string(pattern),
+                                               std::string(target));
+            return record ? std::min(1.0, record->w) : 0.0;
+        });
+        session->setGlobalTargets([this](std::string_view pattern) {
+            if (!learner_ || !learner_->enabled()) {
+                return std::vector<std::string>();
+            }
+            return learner_->targets(pattern);
+        });
+        session->setGlobalPromotion(
+            [this](std::string_view pattern, std::string_view target) {
+                if (!learner_ || !learner_->enabled()) {
+                    return 0;
+                }
+                return learner_->promotionLevel(std::string(pattern),
+                                                std::string(target));
+            });
+        session->setGlobalSuppress(
+            [this](std::string_view pattern, std::string_view target) {
+                if (!learner_ || !learner_->enabled()) {
+                    return 0.0;
+                }
+                return learner_->suppression(std::string(pattern),
+                                             std::string(target));
+            });
+        session->setUnlearnHook([this, &state](std::string_view pattern,
+                                               std::string_view target) {
+            if (!learner_ || !learner_->enabled()) {
+                return;
+            }
+            learner_->unlearn(std::string(pattern), std::string(target),
+                              state.learnApp);
+        });
+        session->setCorrectionHook(
+            [this, &state](std::string_view pattern,
+                           std::string_view target,
+                           std::string_view rejected) {
+                if (!learner_ || !learner_->enabled()) {
+                    return;
+                }
+                learner_->noteCorrection(std::string(pattern),
+                                         std::string(target),
+                                         std::string(rejected),
+                                         state.learnApp);
+            });
+    }
+
+    const huixin::Key coreKey(sym, huixin::KeyStates());
+
+    // 刚上屏的标点：只认下一次按键；别的键一来就作废。
+    if (sym != kKeyBackSpace) {
+        state.punctPending = false;
+    }
+    const bool loggingNow = eventLog_.enabled() && loggable(context);
+
+    // ---- 数字金额大写通道 ----
+    const bool moneyDigit = detail::digitOf(sym) != 0;
+    const bool moneyPeriod = sym == kKeyPeriod || sym == kKeyKPDecimal;
+    if (config_.Money.value() && session->empty() &&
+        (state.moneyActive || !state.moneyKeys.empty() || moneyDigit)) {
+        const auto refreshMoney = [&state] {
+            const auto upper = huixin::moneyUpper(state.moneyKeys);
+            state.moneyText = upper ? *upper : std::string();
+            state.moneyActive = !state.moneyText.empty();
+        };
+        const bool selectMoney =
+            state.moneyActive && detail::selectionIndex(sym) == 0 &&
+            state.moneyKeys.size() >= 2 && state.moneyKeys.back() != '.';
+        if (selectMoney) {
+            commitMoney(context, state);
+            return true;
+        }
+        if (sym == kKeyBackSpace) {
+            state.moneyKeys.pop_back();
+            state.punctPending = false;
+            if (state.moneyKeys.empty()) {
+                state.moneyActive = false;
+                state.moneyText.clear();
+            } else {
+                refreshMoney();
+            }
+            updateUI(context, state);
+            return true;
+        }
+        if (moneyDigit || moneyPeriod) {
+            if (state.moneyKeys.size() < 20) {
+                if (moneyDigit) {
+                    state.moneyKeys.push_back(detail::digitOf(sym));
+                } else if (state.moneyKeys.find('.') == std::string::npos) {
+                    state.moneyKeys.push_back('.');
+                }
+                refreshMoney();
+                updateUI(context, state);
+                return true;
+            }
+            flushMoneyRaw(context, state);
+        } else {
+            flushMoneyRaw(context, state);
+        }
+    }
+
+    if (sym == kKeyEscape) {
+        if (session->empty()) {
+            return false;
+        }
+        session->cancelCompose();
+        session->clear();
+        state.composing = false;
+        updateUI(context, state);
+        return true;
+    }
+
+    if (sym == kKeyBackSpace) {
+        if (session->empty()) {
+            if (loggingNow && state.hasLastCommit &&
+                std::chrono::steady_clock::now() - state.lastCommitAt <=
+                    std::chrono::seconds(5)) {
+                state.retractPending = true;
+                state.retractText = state.lastCommitText;
+                state.retractOf = state.lastCommitId;
+                state.retractAt = std::chrono::steady_clock::now();
+                state.hasLastCommit = false;
+            }
+            session->deleteCommitted(1);
+            if (state.punctPending) {
+                huixin::notePunctuationDelete(
+                    state.restoreMarks, state.punctScenario,
+                    !state.punctHalfwidth, std::chrono::steady_clock::now());
+            }
+            state.punctPending = false;
+            detail::popContextTail(state);
+            return false;
+        }
+        session->backspace();
+        state.punctPending = false;
+        updateUI(context, state);
+        return true;
+    }
+
+    if (sym == kKeyDelete) {
+        const bool hasCandidates =
+            !context.panel.empty() && !session->empty();
+        if (hasCandidates) {
+            int cursor = context.panel.cursorIndex();
+            if (cursor < 0 || cursor >= context.panel.size()) {
+                cursor = 0;
+            }
+            const auto *candidate = context.panel.candidate(cursor);
+            const std::string text = candidate ? candidate->text : "";
+            const std::string keys = session->keys();
+            if (!text.empty()) {
+                if (session->unlearnAllowed()) {
+                    session->unlearn(keys, text);
+                    state.punctPending = false;
+                    updateUI(context, state);
+                }
+                return true;
+            }
+        }
+    }
+
+    if (sym == kKeySemicolon && session->shuangpin() == huixin::Scheme::Ms &&
+        !session->empty()) {
+        if (session->type(";")) {
+            updateUI(context, state);
+            return true;
+        }
+    }
+
+    if (sym == kKeyApostrophe &&
+        session->shuangpin() == huixin::Scheme::None &&
+        !session->empty()) {
+        session->type(std::string(1, huixin::kKeySeparator));
+        updateUI(context, state);
+        return true;
+    }
+
+    // 中文标点。
+    if (config_.Punctuation.value()) {
+        if (huixin::mapPunctuation(coreKey)) {
+            const bool wasComposing = !session->empty();
+            if (wasComposing) {
+                commitCandidate(context, state, 0);
+            }
+            huixin::PunctuationContext punctuationContext;
+            punctuationContext.previous = state.contextTail;
+            punctuationContext.smart = config_.SmartPunctuation.value();
+            const std::string scenario =
+                punctuationContext.smart
+                    ? huixin::punctuationScenario(coreKey,
+                                                  punctuationContext.previous)
+                    : std::string();
+            const huixin::RestoreLevel level =
+                huixin::takeRestoreLevel(state.restoreMarks, scenario);
+            punctuationContext.preferFullWidth =
+                level != huixin::RestoreLevel::None;
+            auto hit =
+                huixin::punctuationForKey(coreKey, false, punctuationContext);
+            if (hit) {
+                context.commitString(commitText(hit->text));
+                detail::appendContextTail(state, hit->text);
+                state.session()->tracker().noteContext(hit->text);
+                const bool halfwidth =
+                    hit->text.size() == 1 &&
+                    static_cast<unsigned char>(hit->text[0]) < 0x80;
+                state.punctPending = !scenario.empty();
+                state.punctScenario = scenario;
+                state.punctHalfwidth = halfwidth;
+                state.punctAt = std::chrono::steady_clock::now();
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // 翻页。
+    {
+        const bool pageableList =
+            !context.panel.empty() && !session->empty();
+        if (pageableList) {
+            const bool prevKey = sym == kKeyMinus ||
+                                 sym == kKeyBracketLeft ||
+                                 sym == kKeyPrior;
+            const bool nextKey = sym == kKeyEqual ||
+                                 sym == kKeyBracketRight ||
+                                 sym == kKeyNext;
+            if (prevKey || nextKey) {
+                if (prevKey && context.panel.hasPrev()) {
+                    context.panel.prev();
+                } else if (nextKey && context.panel.hasNext()) {
+                    context.panel.next();
+                }
+                return true;
+            }
+        }
+    }
+
+    const int index = detail::selectionIndex(sym);
+    if (index >= 0) {
+        const bool selectable =
+            !context.panel.empty() && !session->empty();
+        if (!selectable) {
+            if (const char digit = detail::digitOf(sym); digit != 0) {
+                detail::appendContextTail(state,
+                                          std::string_view(&digit, 1));
+            }
+            return false;
+        }
+        if (index < context.panel.size()) {
+            const auto *candidate = context.panel.candidate(index);
+            if (candidate) {
+                commitCandidate(context, state, candidate->globalIndex);
+            }
+            return true;
+        }
+    }
+
+    if (sym == 0x20) {
+        if (session->empty()) {
+            detail::appendContextTail(state, " ");
+            return false;
+        }
+        if (context.panel.empty()) {
+            return false;
+        }
+        int cursor = context.panel.cursorIndex();
+        if (cursor < 0 || cursor >= context.panel.size()) {
+            cursor = 0;
+        }
+        const auto *candidate = context.panel.candidate(cursor);
+        if (candidate) {
+            commitCandidate(context, state, candidate->globalIndex);
+        }
+        return true;
+    }
+
+    if (sym == kKeyReturn || sym == kKeyKPEnter) {
+        if (session->empty()) {
+            detail::appendContextTail(state, "\n");
+            return false;
+        }
+        if (session->keys().find(huixin::kKeySeparator) !=
+                std::string::npos &&
+            !session->candidates().empty()) {
+            commitCandidate(context, state, 0);
+            return true;
+        }
+        const std::string raw = session->keys();
+        const std::string text = huixin::stripKeySeparators(raw);
+        const std::string pinyin = session->preedit();
+        context.commitString(commitText(text));
+        detail::appendContextTail(state, text);
+        if (loggable(context)) {
+            state.session()->tracker().noteContext(text);
+        }
+        session->clear();
+        updateUI(context, state);
+        if (loggingNow && !text.empty()) {
+            logCommit(context, state, -1, text, raw, pinyin, {}, false,
+                      false, "raw");
+        }
+        state.composing = false;
+        return true;
+    }
+
+    if (detail::isUpper(sym)) {
+        if (!session->empty()) {
+            commitCandidate(context, state, 0);
+        }
+        const char upper = static_cast<char>(sym);
+        detail::appendContextTail(state, std::string_view(&upper, 1));
+        return false;
+    }
+
+    const char letter = detail::letterOf(sym);
+    if (letter != 0) {
+        if (session->empty()) {
+            state.composeStart = std::chrono::steady_clock::now();
+            state.composing = true;
+        }
+        if (!session->type(std::string(1, letter))) {
+            return false;
+        }
+        updateUI(context, state);
+        return true;
+    }
+
+    if (const char digit = detail::digitOf(sym); digit != 0) {
+        detail::appendContextTail(state, std::string_view(&digit, 1));
+    } else {
+        huixin::appendTailKey(state.contextTail, coreKey);
+    }
+    if (loggingNow && !session->empty()) {
+        pushPassthrough(context, sym);
+    }
+    return false;
+}
+
+} // namespace probe

@@ -42,20 +42,12 @@ namespace {
 /// 状态栏「日志」动作打开的数据目录：$XDG_DATA_HOME/huixin，
 /// 没设就用 ~/.local/share/huixin。与学习器、日志同根。
 std::string defaultDataDir() {
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        return (std::filesystem::path(xdg) / "huixin").string();
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return (std::filesystem::path(home) / ".local" / "share" / "huixin")
-            .string();
-    }
-    return {};
+    return platform::dataDir();
 }
 
 /// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置打开后仍生效。
 bool envDualTrack() {
-    const char *value = std::getenv("HUIXIN_DUAL");
-    return value && std::strcmp(value, "1") == 0;
+    return platform::envFlag("HUIXIN_DUAL");
 }
 
 /// 退格后多久内再上屏算「重打」。

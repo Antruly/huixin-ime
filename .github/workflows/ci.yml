@@ -49,6 +49,21 @@ jobs:
           path: build/*.deb
           if-no-files-found: error
 
+  core-only:
+    name: core-only
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libboost-dev libimecore-dev \
+            libimepinyin-dev libime-data libime-data-language-model \
+            libfcitx5utils-dev
+      - name: 跨平台编译闸门
+        run: scripts/check-core-only.sh
+
   lint:
     name: lint
     runs-on: ubuntu-24.04
