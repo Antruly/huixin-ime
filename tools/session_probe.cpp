@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -176,12 +177,23 @@ void printEvidence(const huixin::PinyinSession &session) {
 }
 
 bool parseNumber(const std::string &text, std::size_t &value) {
-    try {
-        value = static_cast<std::size_t>(std::stoul(text));
-        return true;
-    } catch (...) {
+    if (text.empty()) {
         return false;
     }
+    std::size_t result = 0;
+    constexpr std::size_t maxValue = std::numeric_limits<std::size_t>::max();
+    for (char ch : text) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const std::size_t digit = static_cast<std::size_t>(ch - '0');
+        if (result > (maxValue - digit) / 10) {
+            return false;
+        }
+        result = result * 10 + digit;
+    }
+    value = result;
+    return true;
 }
 
 /// 跑完一个用例；trace 为 true 时逐步打印。defaultDual 是命令行给的初值，
