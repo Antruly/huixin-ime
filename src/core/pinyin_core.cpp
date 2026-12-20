@@ -1615,7 +1615,7 @@ PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
 PinyinSession::~PinyinSession() = default;
 
 std::chrono::steady_clock::time_point PinyinSession::now() const {
-    return clock_ ? clock_() : std::chrono::steady_clock::now();
+    return clock_ ? clock_() : platform::monotonicNow();
 }
 
 bool PinyinSession::empty() const {

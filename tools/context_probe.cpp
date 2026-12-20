@@ -9,7 +9,7 @@
 #include "core/pinyin_core.h"
 #include "core/session_rank.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -165,7 +165,7 @@ void dumpAll(const huixin::PinyinSession &session, const std::string &keys) {
 
 int main(int argc, char **argv) {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     std::string ngramPath;
     std::vector<std::string> dumpKeys;

@@ -9,7 +9,6 @@
 #include "core/platform.h"
 #include "core/system_data.h"
 
-#include <fcitx-utils/log.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -901,7 +900,7 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
     const std::string root = options.dir.empty() ? platform::dataDir()
                                                  : options.dir;
     // 诊断结果要能直接贴给人看，core 的启动日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
     std::vector<Row> rows;
     checkRoot(root, rows);
     checkLearning(root, rows);

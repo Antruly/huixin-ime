@@ -11,20 +11,10 @@
 // 末行 total=<n> pass=<n> fail=<n>。退出码：0 全过，1 有失败，3 词库不可用。
 
 #include "core/global_learner.h"
-#include "fcitx5/huixin.h"
 #include "core/pinyin_core.h"
+#include "core/platform.h"
 #include "core/session_rank.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
-#include <fcitx-utils/log.h>
-#include <fcitx/candidatelist.h>
-#include <fcitx/inputcontext.h>
-#include <fcitx/inputcontextmanager.h>
-#include <fcitx/inputmethodentry.h>
-#include <fcitx/inputpanel.h>
-#include <fcitx/instance.h>
-#include <fcitx-config/rawconfig.h>
+#include "probe_engine.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -63,53 +53,25 @@ long rankOf(const huixin::PinyinSession &session, const std::string &text) {
     return -1;
 }
 
-/// 探针自己的输入框，只记上屏文本。
-class FakeInputContext final : public fcitx::InputContext {
-public:
-    explicit FakeInputContext(fcitx::InputContextManager &manager)
-        : fcitx::InputContext(manager, "huixin-split-probe") {
-        created();
-    }
-    ~FakeInputContext() override { destroy(); }
-
-    const char *frontend() const override { return "probe"; }
-    void commitStringImpl(const std::string &text) override {
-        committed += text;
-    }
-    void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
-    void updatePreeditImpl() override {}
-
-    const std::string &committedText() const { return committed; }
-
-private:
-    std::string committed;
-};
-
-void press(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-           fcitx::InputContext &inputContext, FcitxKeySym sym) {
-    fcitx::KeyEvent event(&inputContext, fcitx::Key(sym));
-    engine.keyEvent(entry, event);
+void press(probe::ProbeEngine &engine,
+           probe::ProbeInputContext &inputContext, huixin::KeySym sym) {
+    engine.keyEvent(inputContext, sym);
 }
 
-void typeWord(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-              fcitx::InputContext &inputContext, const std::string &letters) {
+void typeWord(probe::ProbeEngine &engine,
+              probe::ProbeInputContext &inputContext,
+              const std::string &letters) {
     for (const char letter : letters) {
-        press(engine, entry, inputContext, static_cast<FcitxKeySym>(letter));
+        press(engine, inputContext, static_cast<huixin::KeySym>(letter));
     }
 }
 
-huixin::State *stateOf(fcitx::InputContext &inputContext) {
-    return static_cast<huixin::State *>(
-        inputContext.property("huixinState"));
+probe::ProbeState *stateOf(probe::ProbeInputContext &inputContext) {
+    return &inputContext.state;
 }
 
-std::string panelText(fcitx::InputContext &inputContext, int index) {
-    const auto list = inputContext.inputPanel().candidateList();
-    if (!list || index < 0 || index >= list->size()) {
-        return {};
-    }
-    return list->candidate(index).text().toString();
+std::string panelText(probe::ProbeInputContext &inputContext, int index) {
+    return inputContext.panel.textAt(index);
 }
 
 /// 写一份老格式权重文件：pattern 带撇号，读回时应当归一。
@@ -132,7 +94,7 @@ bool writeLegacyWeights(const std::filesystem::path &dir) {
 
 int main() {
     // 输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     // 全部 XDG 目录指向临时目录：不读也不写用户的配置、数据与缓存。
     const std::filesystem::path work =
@@ -280,20 +242,15 @@ int main() {
     bool learnedOk = false;
     bool keepsFirst = false;
     {
-        char arg0[] = "huixin-split-probe";
-        char *argv[] = {arg0, nullptr};
-        fcitx::Instance instance(1, argv);
-        const fcitx::InputMethodEntry entry("huixin", "会心", "zh_CN", "huixin");
-
-        huixin::Engine engine(&instance);
-        fcitx::RawConfig raw;
+        probe::ProbeEngine engine;
+        probe::RawConfig raw;
         raw["Learning"] = "True";
         engine.setConfig(raw);
 
-        FakeInputContext inputContext(instance.inputContextManager());
-        typeWord(engine, entry, inputContext, "jian");
+        probe::ProbeInputContext inputContext;
+        typeWord(engine, inputContext, "jian");
 
-        huixin::State *state = stateOf(inputContext);
+        probe::ProbeState *state = stateOf(inputContext);
         const auto &candidates = state->session()->candidates();
         const std::string first = candidates.empty() ? std::string()
                                                      : candidates.front().text;
@@ -319,20 +276,20 @@ int main() {
                    typed && preedit == keys);
         }
         {
-            FakeInputContext splitContext(instance.inputContextManager());
-            typeWord(engine, entry, splitContext, "jian");
-            press(engine, entry, splitContext, FcitxKey_apostrophe);
+            probe::ProbeInputContext splitContext;
+            typeWord(engine, splitContext, "jian");
+            press(engine, splitContext, probe::kKeyApostrophe);
             const std::string first = panelText(splitContext, 0);
-            press(engine, entry, splitContext, FcitxKey_Return);
+            press(engine, splitContext, probe::kKeyReturn);
             const std::string committed = splitContext.committedText();
             report("split: enter keys=jian' first=" + first +
                        " committed=" + committed,
                    first == "见" && committed == "见");
         }
         {
-            FakeInputContext plainContext(instance.inputContextManager());
-            typeWord(engine, entry, plainContext, "nihao");
-            press(engine, entry, plainContext, FcitxKey_Return);
+            probe::ProbeInputContext plainContext;
+            typeWord(engine, plainContext, "nihao");
+            press(engine, plainContext, probe::kKeyReturn);
             const std::string committed = plainContext.committedText();
             report("split: enter keys=nihao committed=" + committed,
                    committed == "nihao");

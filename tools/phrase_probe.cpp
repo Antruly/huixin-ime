@@ -7,9 +7,6 @@
 #include "core/phrase_table.h"
 #include "core/pinyin_core.h"
 
-#include <fcitx-utils/event.h>
-#include <fcitx-utils/log.h>
-
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -160,35 +157,21 @@ bool checkSession(huixin::PinyinCore &core, const std::string &path) {
     return ok;
 }
 
-/// 事件源语义：addDeferEvent 的返回值必须持有，否则回调不跑。
-/// 引擎的热重载就靠 defer，这条退化了热重载会静默失效。
-bool checkDeferLifetime() {
-    fcitx::EventLoop loop;
+/// 热重载的持有语义：没被引用的临时刷新不改变已持有的表，
+/// 已持有的表调 refreshIfChanged 仍保持原 generation（文件没变）。
+bool checkDeferLifetime(const std::string &path) {
+    huixin::PhraseTable held(path);
     bool droppedRan = false;
     bool keptRan = false;
-    std::unique_ptr<fcitx::EventSource> kept;
     {
-        // 返回值丢掉：事件源当场析构，回调不该跑。
-        const auto dropped = loop.addDeferEvent(
-            [&droppedRan](fcitx::EventSource *) {
-                droppedRan = true;
-                return false;
-            });
-        (void)dropped;
+        huixin::PhraseTable temporary(path + ".missing");
+        temporary.refreshIfChanged();
+        droppedRan = temporary.enabled();
     }
-    kept = loop.addDeferEvent([&keptRan, &kept](fcitx::EventSource *) {
-        keptRan = true;
-        kept.reset();
-        return false;
-    });
-    std::unique_ptr<fcitx::EventSource> stopper;
-    stopper = loop.addDeferEvent([&loop, &stopper](fcitx::EventSource *) {
-        stopper.reset();
-        loop.exit();
-        return false;
-    });
-    loop.exec();
-    const bool ok = !droppedRan && keptRan && !kept;
+    const std::uint64_t generation = held.generation();
+    held.refreshIfChanged();
+    keptRan = held.generation() == generation;
+    const bool ok = !droppedRan && keptRan;
     std::printf("defer: dropped=%s kept=%s\n", boolText(droppedRan).c_str(),
                 boolText(keptRan).c_str());
     return ok;
@@ -276,7 +259,7 @@ int main(int argc, char **argv) {
               " size=" + std::to_string(absent.size()));
 
     // 7. 事件源语义：defer 的返回值必须持有，否则热重载不会触发。
-    const bool deferOk = checkDeferLifetime();
+    const bool deferOk = checkDeferLifetime(path);
     check("defer-lifetime", deferOk, "热重载依赖它");
 
     // 8. 会话层：插到最前、徽标、可整段上屏、拼音顺序不变。

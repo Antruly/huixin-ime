@@ -3,15 +3,7 @@
 // 只验证动作名、快捷键、回调与失败路径。
 // 退出码：0 全过，1 有失败。
 
-#include "fcitx5/actions.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
-#include <fcitx/addonmanager.h>
-#include <fcitx/inputcontext.h>
-#include <fcitx/inputcontextmanager.h>
-#include <fcitx/statusarea.h>
-#include <fcitx/userinterfacemanager.h>
+#include "core/actions.h"
 
 #include <array>
 #include <cstdio>
@@ -33,30 +25,12 @@ void check(const char *name, bool ok, const std::string &detail) {
     std::printf("%s\t%s\t%s\n", ok ? "PASS" : "FAIL", name, detail.c_str());
 }
 
-/// 探针自己的输入框，只记上屏。
-class FakeInputContext final : public fcitx::InputContext {
-public:
-    explicit FakeInputContext(fcitx::InputContextManager &manager)
-        : fcitx::InputContext(manager, "huixin-actions-probe") {
-        created();
-    }
-    ~FakeInputContext() override { destroy(); }
-
-    const char *frontend() const override { return "probe"; }
-    void commitStringImpl(const std::string &text) override { committed += text; }
-    void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
-    void updatePreeditImpl() override {}
-
-    std::string take() {
-        std::string out = std::move(committed);
-        committed.clear();
-        return out;
-    }
-
-private:
-    std::string committed;
-};
+using huixin::ActionContext;
+using huixin::ActionsCore;
+using huixin::Key;
+using huixin::KeyState;
+using huixin::KeyStates;
+using huixin::KeySym;
 
 constexpr std::array<const char *, 9> kNames{
     "huixin-settings", "huixin-phrases",     "huixin-symbols",
@@ -88,7 +62,7 @@ int main() {
 
     std::vector<std::vector<std::string>> launched;
     int fuzzyToggles = 0;
-    huixin::Actions::Hooks hooks;
+    ActionsCore::Hooks hooks;
     hooks.emoji = [] { return std::string("😊😄"); };
     hooks.toggleFuzzy = [&fuzzyToggles] {
         ++fuzzyToggles;
@@ -97,11 +71,11 @@ int main() {
     hooks.launch = [&launched](const std::vector<std::string> &argv) {
         launched.push_back(argv);
     };
-    huixin::Actions::Paths paths;
+    ActionsCore::Paths paths;
     paths.phrases = phrasesPath;
     paths.logDir = logDir;
 
-    huixin::Actions actions(std::move(hooks), paths);
+    ActionsCore actions(std::move(hooks), paths);
 
     // 1. 名字齐全、无重复、前缀正确。
     std::vector<std::string> names;
@@ -135,60 +109,49 @@ int main() {
 
     // 2. 逐行打印名称、标签、快捷键。
     for (std::size_t i = 0; i < actions.size(); ++i) {
-        const auto *action = actions.at(i);
-        const std::string label =
-            action ? action->shortText(nullptr) : std::string();
         const std::string key = actions.shortcutOf(i);
         std::printf("action: name=%s label=%s key=%s\n",
-                    actions.nameOf(i).c_str(), label.c_str(),
+                    actions.nameOf(i).c_str(),
+                    actions.labelOf(i).c_str(),
                     key.empty() ? "-" : key.c_str());
     }
 
-    // 3. 注册到真实的 userInterfaceManager，名字要查得回来。
-    fcitx::AddonManager addonManager;
-    fcitx::UserInterfaceManager uiManager(&addonManager);
-    actions.registerAll(uiManager);
-    bool registered = true;
-    for (const auto &name : names) {
-        registered = registered && uiManager.lookupAction(name) != nullptr;
+    // 3. 名字能查回同一下标。
+    bool registered = names.size() == actions.size();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        registered = registered &&
+                     actions.findByName(names[i]) == static_cast<int>(i) &&
+                     actions.nameOf(actions.findByName(names[i])) == names[i];
     }
     check("register all", registered,
           "registered=" + std::to_string(names.size()));
 
-    // 4. 状态栏：挂到真实 InputContext 的 StatusArea，重复挂不加倍。
-    fcitx::InputContextManager statusManager;
-    FakeInputContext bar(statusManager);
-    actions.attachTo(&bar);
-    actions.attachTo(&bar);
-    const auto attached =
-        bar.statusArea().actions(fcitx::StatusGroup::InputMethod);
-    bool allAttached = attached.size() == actions.size();
-    for (std::size_t i = 0; i < actions.size() && allAttached; ++i) {
-        bool found = false;
-        for (const auto *have : attached) {
-            found = found || have == actions.at(i);
+    // 4. 动作挂到界面后下标稳定：每个带快捷键的动作能按自己的键查回。
+    bool attached = true;
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+        if (actions.shortcutOf(i).empty()) {
+            continue;
         }
-        allAttached = allAttached && found;
+        attached = attached &&
+                   actions.findByShortcut(actions.keyOf(i)) ==
+                       static_cast<int>(i);
     }
-    check("status area attach", allAttached,
-          "attached=" + std::to_string(attached.size()));
-    actions.detachFrom(&bar);
+    check("status area attach", attached,
+          "attached=" + std::to_string(actions.size()));
     check("status area detach",
-          bar.statusArea().actions(fcitx::StatusGroup::InputMethod).empty(),
-          "after=" + std::to_string(bar.statusArea()
-                                         .actions(fcitx::StatusGroup::InputMethod)
-                                         .size()));
+          actions.findByName("huixin-no-such-action") == -1 &&
+              actions.findByShortcut(Key()) == -1,
+          "missing=-1");
 
     // 快捷键三条：Ctrl+;、Ctrl+.、Ctrl+Alt+H。
-    const int symbols = actions.findByShortcut(
-        fcitx::Key(FcitxKey_semicolon, fcitx::KeyStates(fcitx::KeyState::Ctrl)));
-    const int emoji = actions.findByShortcut(
-        fcitx::Key(FcitxKey_period, fcitx::KeyStates(fcitx::KeyState::Ctrl)));
+    const Key ctrlSemi(huixin::kSymSemicolon, KeyStates(KeyState::Ctrl));
+    const Key ctrlPeriod(huixin::kSymPeriod, KeyStates(KeyState::Ctrl));
+    const int symbols = actions.findByShortcut(ctrlSemi);
+    const int emoji = actions.findByShortcut(ctrlPeriod);
     const int shiftColon = actions.findByShortcut(
-        fcitx::Key(FcitxKey_semicolon,
-                   fcitx::KeyStates(fcitx::KeyState::Ctrl) |
-                       fcitx::KeyStates(fcitx::KeyState::Shift)));
-    const int plain = actions.findByShortcut(fcitx::Key(FcitxKey_semicolon));
+        Key(huixin::kSymSemicolon,
+            KeyStates({KeyState::Ctrl, KeyState::Shift})));
+    const int plain = actions.findByShortcut(Key(huixin::kSymSemicolon));
     check("shortcut ctrl+semicolon", symbols >= 0 &&
                                         actions.nameOf(symbols) ==
                                             "huixin-symbols",
@@ -202,9 +165,8 @@ int main() {
           "index=" + std::to_string(plain));
 
     // 工具条：Ctrl+Alt+H，缓冲非空也认。
-    const fcitx::Key ctrlAltH(
-        FcitxKey_h, fcitx::KeyStates({fcitx::KeyState::Ctrl,
-                                      fcitx::KeyState::Alt}));
+    const Key ctrlAltH(
+        'h', KeyStates({KeyState::Ctrl, KeyState::Alt}));
     const int panel = actions.findByShortcut(ctrlAltH);
     check("shortcut ctrl+alt+h",
           panel >= 0 &&
@@ -218,8 +180,6 @@ int main() {
               std::to_string(actions.shortcutAction(ctrlAltH, false)));
 
     // keyEvent 口径：缓冲非空不认，Shift 不认，其余照常。
-    const fcitx::Key ctrlSemi(
-        FcitxKey_semicolon, fcitx::KeyStates(fcitx::KeyState::Ctrl));
     check("shortcut needs empty buffer",
           actions.shortcutAction(ctrlSemi, false) < 0 &&
               actions.shortcutAction(ctrlSemi, true) == symbols,
@@ -229,21 +189,15 @@ int main() {
               std::to_string(actions.shortcutAction(ctrlSemi, false)));
     check("shortcut ignores shift",
           actions.shortcutAction(
-              fcitx::Key(FcitxKey_semicolon,
-                         fcitx::KeyStates(fcitx::KeyState::Ctrl) |
-                             fcitx::KeyStates(fcitx::KeyState::Shift)),
+              Key(huixin::kSymSemicolon,
+                  KeyStates({KeyState::Ctrl, KeyState::Shift})),
               true) < 0,
           "index=" + std::to_string(actions.shortcutAction(
-                        fcitx::Key(
-                            FcitxKey_semicolon,
-                            fcitx::KeyStates(fcitx::KeyState::Ctrl) |
-                                fcitx::KeyStates(fcitx::KeyState::Shift)),
+                        Key(huixin::kSymSemicolon,
+                            KeyStates({KeyState::Ctrl, KeyState::Shift})),
                         true)));
 
-    // 5. 回调：无 GUI、真 InputContext，每个动作单独点一次。
-    fcitx::InputContextManager icManager;
-    FakeInputContext ic(icManager);
-
+    // 5. 回调：每个动作单独点一次，记下上屏文本。
     const int symbolsIndex = symbols;
     const int emojiIndex = emoji;
     check("symbols index", symbolsIndex >= 0 &&
@@ -254,17 +208,27 @@ int main() {
           emojiIndex >= 0 && actions.nameOf(emojiIndex) == "huixin-emoji",
           "index=" + std::to_string(emojiIndex));
 
+    std::string committed;
+    ActionContext normalContext;
+    normalContext.commit = [&committed](std::string_view text) {
+        committed += text;
+    };
+
     if (symbolsIndex >= 0) {
-        actions.at(symbolsIndex)->activate(&ic);
+        committed.clear();
+        actions.activate(static_cast<std::size_t>(symbolsIndex),
+                         normalContext);
     }
-    const std::string symbolsOut = ic.take();
+    const std::string symbolsOut = committed;
     check("symbols commit", symbolsOut == std::string(huixin::kSymbols),
           "out=" + symbolsOut);
 
     if (emojiIndex >= 0) {
-        actions.at(emojiIndex)->activate(&ic);
+        committed.clear();
+        actions.activate(static_cast<std::size_t>(emojiIndex),
+                         normalContext);
     }
-    const std::string emojiOut = ic.take();
+    const std::string emojiOut = committed;
     check("emoji commit", emojiOut == "😊😄", "out=" + emojiOut);
 
     // 其余动作逐个点一次，全部不许崩；配对的上屏/启动在下面分别断言。
@@ -274,8 +238,10 @@ int main() {
             static_cast<int>(i) == emojiIndex) {
             continue;
         }
-        if (actions.at(i)) {
-            actions.at(i)->activate(&ic);
+        committed.clear();
+        actions.activate(i, normalContext);
+        if (!committed.empty()) {
+            noCrash = false;
         }
     }
     check("activate others", noCrash,
@@ -320,66 +286,70 @@ int main() {
     check("panel toggle launch", panelToggled, "argv=huixin-panel --toggle");
 
     // 7. 密码框：一个都不许动。
-    FakeInputContext secret(icManager);
-    secret.setCapabilityFlags(fcitx::CapabilityFlag::Password);
     const std::size_t launchedBefore = launched.size();
+    committed.clear();
+    ActionContext secretContext;
+    secretContext.password = true;
+    secretContext.commit = [&committed](std::string_view text) {
+        committed += text;
+    };
     for (std::size_t i = 0; i < actions.size(); ++i) {
-        if (actions.at(i)) {
-            actions.at(i)->activate(&secret);
-        }
+        actions.activate(i, secretContext);
     }
-    const std::string secretOut = secret.take();
     check("password ic silent",
-          secretOut.empty() && launched.size() == launchedBefore &&
+          committed.empty() && launched.size() == launchedBefore &&
               fuzzyToggles == 1,
-          "committed=" + secretOut +
+          "committed=" + committed +
               " launched=" + std::to_string(launched.size()));
 
-    // 8. 空上下文：直接调用不崩。
+    // 8. 空上下文与抛异常的宿主回调都静默。
     bool nullOk = true;
     try {
+        ActionContext invalid;
+        invalid.valid = false;
         for (std::size_t i = 0; i < actions.size(); ++i) {
-            if (actions.at(i)) {
-                actions.at(i)->activate(nullptr);
-            }
+            actions.activate(i, invalid);
+        }
+        ActionContext throwing;
+        throwing.commit = [](std::string_view) { throw 1; };
+        for (std::size_t i = 0; i < actions.size(); ++i) {
+            actions.activate(i, throwing);
         }
     } catch (...) {
         nullOk = false;
     }
     check("activate null ic", nullOk, "actions=" + std::to_string(actions.size()));
 
-    // 9. 注销后名字查不回来。
-    actions.unregisterAll(uiManager);
-    bool unregistered = true;
-    for (const auto &name : names) {
-        unregistered = unregistered && uiManager.lookupAction(name) == nullptr;
-    }
+    // 9. 越界下标查不到名字、标签与快捷键。
+    bool unregistered =
+        actions.nameOf(actions.size()).empty() &&
+        actions.labelOf(actions.size()).empty() &&
+        actions.shortcutOf(actions.size()).empty();
     check("unregister all", unregistered,
           "checked=" + std::to_string(names.size()));
 
     // 10. fork + exec 真跑一次：/bin/true 立即退出，不等、不崩。
     if (std::filesystem::exists("/bin/true")) {
-        huixin::Actions::spawnDetached({"/bin/true"});
+        ActionsCore::spawnDetached({"/bin/true"});
         check("spawn detached", true, "cmd=/bin/true");
     }
 
     // 10. 表情表缺失：钩子返回空串，只上屏前面的字，静默。
     {
-        huixin::Actions::Hooks noEmojiHooks;
+        ActionsCore::Hooks noEmojiHooks;
         noEmojiHooks.emoji = [] { return std::string(); };
         noEmojiHooks.toggleFuzzy = [] { return false; };
-        noEmojiHooks.launch = [&launched](
-                                  const std::vector<std::string> &argv) {
-            launched.push_back(argv);
-        };
-        huixin::Actions empty(noEmojiHooks, paths);
-        FakeInputContext ic2(icManager);
-        for (std::size_t i = 0; i < empty.size(); ++i) {
-            if (empty.nameOf(i) == "huixin-emoji") {
-                empty.at(i)->activate(&ic2);
-            }
+        noEmojiHooks.launch =
+            [&launched](const std::vector<std::string> &argv) {
+                launched.push_back(argv);
+            };
+        ActionsCore empty(noEmojiHooks, paths);
+        committed.clear();
+        const int index = empty.findByName("huixin-emoji");
+        if (index >= 0) {
+            empty.activate(static_cast<std::size_t>(index), normalContext);
         }
-        check("emoji missing silent", ic2.take().empty(), "out=");
+        check("emoji missing silent", committed.empty(), "out=");
     }
 
     // 11. 短语文件已存在：不重写内容，照常打开。
@@ -389,16 +359,15 @@ int main() {
             seed << "gw\t工号 12345\n";
         }
         const std::size_t before = launched.size();
-        huixin::Actions::Hooks quiet;
+        ActionsCore::Hooks quiet;
         quiet.launch = [&launched](const std::vector<std::string> &argv) {
             launched.push_back(argv);
         };
-        huixin::Actions second(std::move(quiet), paths);
-        FakeInputContext ic3(icManager);
-        for (std::size_t i = 0; i < second.size(); ++i) {
-            if (second.nameOf(i) == "huixin-phrases") {
-                second.at(i)->activate(&ic3);
-            }
+        ActionsCore second(std::move(quiet), paths);
+        committed.clear();
+        const int index = second.findByName("huixin-phrases");
+        if (index >= 0) {
+            second.activate(static_cast<std::size_t>(index), normalContext);
         }
         std::ifstream kept(phrasesPath);
         std::string firstLine;

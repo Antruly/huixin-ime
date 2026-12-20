@@ -20,19 +20,10 @@
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用。
 
 #include "core/global_learner.h"
-#include "fcitx5/huixin.h"
 #include "core/pinyin_core.h"
+#include "core/platform.h"
 #include "core/session_rank.h"
-
-#include <fcitx-utils/key.h>
-#include <fcitx-utils/keysym.h>
-#include <fcitx-utils/log.h>
-#include <fcitx/candidatelist.h>
-#include <fcitx/inputcontext.h>
-#include <fcitx/inputcontextmanager.h>
-#include <fcitx/inputmethodentry.h>
-#include <fcitx/inputpanel.h>
-#include <fcitx/instance.h>
+#include "probe_engine.h"
 
 #include <chrono>
 #include <cmath>
@@ -428,86 +419,48 @@ void runResetAfterCommit(huixin::PinyinCore &core) {
            ok);
 }
 
-/// 探针自己的输入框，只记上屏文本。
-class FakeInputContext final : public fcitx::InputContext {
-public:
-    explicit FakeInputContext(fcitx::InputContextManager &manager)
-        : fcitx::InputContext(manager, "huixin-unlearn-probe") {
-        created();
-    }
-    ~FakeInputContext() override { destroy(); }
-
-    const char *frontend() const override { return "probe"; }
-    void commitStringImpl(const std::string &text) override {
-        committed += text;
-    }
-    void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
-    void updatePreeditImpl() override {}
-
-    std::string take() {
-        std::string out = std::move(committed);
-        committed.clear();
-        return out;
-    }
-
-private:
-    std::string committed;
-};
-
-bool press(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-           fcitx::InputContext &inputContext, FcitxKeySym sym) {
-    fcitx::KeyEvent event(&inputContext, fcitx::Key(sym));
-    engine.keyEvent(entry, event);
-    return event.filtered();
+bool press(probe::ProbeEngine &engine,
+           probe::ProbeInputContext &inputContext, huixin::KeySym sym) {
+    return engine.keyEvent(inputContext, sym);
 }
 
-void typeWord(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-              fcitx::InputContext &inputContext, const std::string &letters) {
+void typeWord(probe::ProbeEngine &engine,
+              probe::ProbeInputContext &inputContext,
+              const std::string &letters) {
     for (const char letter : letters) {
-        press(engine, entry, inputContext, static_cast<FcitxKeySym>(letter));
+        press(engine, inputContext, static_cast<huixin::KeySym>(letter));
     }
 }
 
 /// 候选条里找文本，返回页内下标；找不到返回 -1。
-long listRank(fcitx::InputContext &inputContext, const std::string &text) {
-    const auto list = inputContext.inputPanel().candidateList();
-    if (!list) {
-        return -1;
-    }
-    for (int i = 0; i < list->size(); ++i) {
-        if (list->candidate(i).text().toString() == text) {
+long listRank(probe::ProbeInputContext &inputContext,
+              const std::string &text) {
+    for (int i = 0; i < inputContext.panel.size(); ++i) {
+        if (inputContext.panel.textAt(i) == text) {
             return i;
         }
     }
     return -1;
 }
 
-std::string listLabel(fcitx::InputContext &inputContext, int index) {
-    const auto list = inputContext.inputPanel().candidateList();
-    if (!list || index < 0 || index >= list->size()) {
-        return {};
-    }
-    const auto &candidate = list->candidate(index);
-    return candidate.hasCustomLabel() ? candidate.customLabel().toString()
-                                      : std::string();
+std::string listLabel(probe::ProbeInputContext &inputContext, int index) {
+    return inputContext.panel.labelAt(index);
 }
 
-/// 场景四：真实 Engine 的一条按键链。
-void runEngine(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
-               FakeInputContext &inputContext) {
+/// 场景四：探针引擎的一条按键链。
+void runEngine(probe::ProbeEngine &engine,
+               probe::ProbeInputContext &inputContext) {
     // 没有候选：Delete 不吞键，照旧交给应用。
-    const bool emptyFiltered = press(engine, entry, inputContext,
-                                     FcitxKey_Delete);
+    const bool emptyFiltered = press(engine, inputContext, probe::kKeyDelete);
     report("unlearn: no_candidate delete_passthrough=" +
                std::to_string(emptyFiltered ? 0 : 1),
            !emptyFiltered && inputContext.take().empty());
 
     // 有候选：zg 第一条是「中国」。
-    typeWord(engine, entry, inputContext, "zg");
+    typeWord(engine, inputContext, "zg");
     const long before = listRank(inputContext, "中国");
     const bool deleteFiltered =
-        press(engine, entry, inputContext, FcitxKey_Delete);
+        press(engine, inputContext, probe::kKeyDelete);
     const std::string committed = inputContext.take();
     const long after = listRank(inputContext, "中国");
     const std::string labelAfter =
@@ -521,8 +474,8 @@ void runEngine(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
                labelAfter.size() >= 2 && labelAfter.ends_with("´"));
 
     // 重打同一个串：「中国」不再占第一。
-    press(engine, entry, inputContext, FcitxKey_Escape);
-    typeWord(engine, entry, inputContext, "zg");
+    press(engine, inputContext, probe::kKeyEscape);
+    typeWord(engine, inputContext, "zg");
     const long retyped = listRank(inputContext, "中国");
     report("unlearn: engine keys=zg word=中国 before_rank=" +
                std::to_string(before) + " after_retype_rank=" +
@@ -534,7 +487,7 @@ void runEngine(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
 
 int main() {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     // 夹具落在 build/ 下，不读也不写用户数据目录。
     const std::filesystem::path root("build/unlearn-probe-fixture");
@@ -574,18 +527,14 @@ int main() {
     ::setenv("XDG_CACHE_HOME", cacheHome.c_str(), 1);
     ::setenv("HUIXIN_LEARN", "1", 1);
 
-    char arg0[] = "huixin-unlearn-probe";
-    char *argv[] = {arg0, nullptr};
-    fcitx::Instance instance(1, argv);
-    const fcitx::InputMethodEntry entry("huixin", "会心", "zh_CN", "huixin");
     {
-        huixin::Engine engine(&instance);
+        probe::ProbeEngine engine;
         // 一页 9 条：撤销后「中国」仍在当前页里，能直接核对标记与名次。
-        fcitx::RawConfig raw;
+        probe::RawConfig raw;
         raw["PageSize"] = "9";
         engine.setConfig(raw);
-        FakeInputContext inputContext(instance.inputContextManager());
-        runEngine(engine, entry, inputContext);
+        probe::ProbeInputContext inputContext;
+        runEngine(engine, inputContext);
     }
 
     std::filesystem::remove_all(work);

@@ -4,7 +4,7 @@
 #include "config.h"
 #include "core/config.h"
 #include "core/global_learner.h"
-#include "log.h"
+#include "core/event_log.h"
 #include "core/phrase_table.h"
 #include "core/pinyin_core.h"
 #include "core/punctuation.h"

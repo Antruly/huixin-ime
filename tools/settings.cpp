@@ -8,6 +8,7 @@
 #include "core/phrase_table.h"
 #include "core/pinyin_core.h"
 #include "config_keys.h"
+#include "fcitx5/config.h"
 #include "import_core.h"
 
 #include <fcitx-config/rawconfig.h>

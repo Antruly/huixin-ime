@@ -14,7 +14,7 @@
 #include "core/pinyin_core.h"
 #include "core/session_rank.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -326,7 +326,7 @@ void runContext(huixin::PinyinCore &core) {
 
 int main() {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     const std::filesystem::path root("build/assemble-fixture");
     if (!writeFixture(root)) {

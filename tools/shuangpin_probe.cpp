@@ -12,7 +12,7 @@
 #include "core/pinyin_core.h"
 #include "core/shuangpin.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -344,7 +344,7 @@ void runIntegration(huixin::PinyinCore &core) {
 
 int main() {
     // 共存用例会加载词库，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     runScheme(huixin::Scheme::Flypy, kFlypyCases, countOf(kFlypyCases));
     runScheme(huixin::Scheme::Ms, kMsCases, countOf(kMsCases));

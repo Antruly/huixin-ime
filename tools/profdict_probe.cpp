@@ -6,7 +6,7 @@
 #include "core/pinyin_core.h"
 #include "core/prof_dict.h"
 
-#include <fcitx-utils/log.h>
+#include "core/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -555,7 +555,7 @@ void checkFixtureQuota(huixin::PinyinCore &core) {
 
 int main() {
     // 命令行输出要能直接比对，日志只留告警。
-    fcitx::Log::setLogRule("default=3");
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
 
     const auto paths = huixin::defaultProfDictPaths();
     std::printf("paths\tcode=%s\tmed=%s\tlaw=%s\n", paths.code.c_str(),

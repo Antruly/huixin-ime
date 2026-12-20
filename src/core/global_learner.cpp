@@ -29,39 +29,12 @@ constexpr std::size_t kColumns = 8;
 constexpr std::size_t kColumnsWithPicks = 9;
 
 std::string formatIso(std::chrono::system_clock::time_point tp) {
-    const std::time_t secs = std::chrono::system_clock::to_time_t(tp);
-    std::tm tm{};
-    localtime_r(&secs, &tm);
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
-    return stamp;
+    return platform::formatLocalIso(tp);
 }
 
 std::chrono::system_clock::time_point parseIso(std::string_view text) {
-    int year = 0;
-    int month = 0;
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    const std::string copy(text);
-    if (std::sscanf(copy.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &year, &month,
-                    &day, &hour, &minute, &second) != 6) {
-        return {};
-    }
-    std::tm tm{};
-    tm.tm_year = year - 1900;
-    tm.tm_mon = month - 1;
-    tm.tm_mday = day;
-    tm.tm_hour = hour;
-    tm.tm_min = minute;
-    tm.tm_sec = second;
-    tm.tm_isdst = -1;
-    const std::time_t secs = std::mktime(&tm);
-    if (secs == static_cast<std::time_t>(-1)) {
-        return {};
-    }
-    return std::chrono::system_clock::from_time_t(secs);
+    const auto parsed = platform::parseLocalIso(text);
+    return parsed ? *parsed : std::chrono::system_clock::time_point{};
 }
 
 std::vector<std::string> splitTabs(std::string_view line) {
@@ -307,7 +280,7 @@ GlobalLearner::~GlobalLearner() {
 }
 
 std::chrono::system_clock::time_point GlobalLearner::currentTime() const {
-    return now_ ? now_() : std::chrono::system_clock::now();
+    return now_ ? now_() : platform::systemNow();
 }
 
 void GlobalLearner::noteCommit() {

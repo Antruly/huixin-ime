@@ -1,15 +1,12 @@
-#include "log.h"
+#include "event_log.h"
 
-#include <fcitx-utils/log.h>
+#include "platform.h"
 
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
+#include <filesystem>
 #include <cstring>
-#include <ctime>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 namespace huixin {
@@ -20,26 +17,7 @@ namespace {
 constexpr std::size_t kMaxQueue = 4096;
 
 std::string nowIso8601() {
-    const auto now = std::chrono::system_clock::now();
-    const std::time_t secs = std::chrono::system_clock::to_time_t(now);
-    std::tm tm{};
-    localtime_r(&secs, &tm);
-
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
-
-    char zone[8];
-    std::strftime(zone, sizeof(zone), "%z", &tm);
-
-    std::string result(stamp);
-    if (std::strlen(zone) == 5) {
-        result.append(zone, 3);
-        result += ':';
-        result.append(zone + 3, 2);
-    } else {
-        result += zone;
-    }
-    return result;
+    return platform::formatLocalIso(platform::systemNow());
 }
 
 /// 时间戳里的日期就是文件名要的 YYYYMMDD。
@@ -54,17 +32,6 @@ std::string dayOf(std::string_view timestamp) {
         }
     }
     return day;
-}
-
-std::filesystem::path defaultLogDir() {
-    if (const char *xdg = std::getenv("XDG_DATA_HOME"); xdg && *xdg) {
-        return std::filesystem::path(xdg) / "huixin" / "logs";
-    }
-    if (const char *home = std::getenv("HOME"); home && *home) {
-        return std::filesystem::path(home) / ".local" / "share" / "huixin" /
-               "logs";
-    }
-    return {};
 }
 
 void escape(std::string &out, std::string_view text) {
@@ -127,8 +94,7 @@ void eventName(std::string &out, LogEvent::Kind kind) {
 } // namespace
 
 bool EventLog::enabledFromEnv() {
-    const char *value = std::getenv("HUIXIN_LOG");
-    return value && std::strcmp(value, "1") == 0;
+    return platform::envFlag("HUIXIN_LOG");
 }
 
 EventLog::EventLog(bool enabled) {
@@ -146,23 +112,17 @@ bool EventLog::setEnabled(bool enabled) {
         flush();
         stopThread();
         enabled_ = false;
-        if (file_.is_open()) {
-            file_.flush();
-            file_.close();
-        }
         return true;
     }
     if (dir_.empty()) {
-        dir_ = defaultLogDir();
+        dir_ = platform::logDir();
     }
     if (dir_.empty()) {
         return false;
     }
-    std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
-    if (ec) {
-        FCITX_WARN() << "huixin: 日志目录建不出来 " << dir_.string() << ": "
-                     << ec.message();
+    if (!platform::createDirectories(dir_)) {
+        platform::appendLog("huixin: 日志目录建不出来 " + dir_,
+                            platform::LogLevel::Warn);
         return false;
     }
     {
@@ -212,10 +172,6 @@ EventLog::~EventLog() {
     }
     flush();
     stopThread();
-    if (file_.is_open()) {
-        file_.flush();
-        file_.close();
-    }
 }
 
 void EventLog::push(LogEvent event) {
@@ -256,15 +212,10 @@ void EventLog::run() {
         batch.swap(queue_);
         lock.unlock();
 
-        bool ok = true;
         for (const auto &event : batch) {
             if (!writeEvent(event)) {
-                ok = false;
                 break;
             }
-        }
-        if (ok && !broken_) {
-            file_.flush();
         }
 
         lock.lock();
@@ -276,38 +227,15 @@ void EventLog::run() {
     }
 }
 
-bool EventLog::openFor(const std::string &day) {
-    if (file_.is_open()) {
-        file_.flush();
-        file_.close();
-    }
-    std::error_code ec;
-    std::filesystem::create_directories(dir_, ec);
-    if (ec) {
-        return false;
-    }
-    file_.open(dir_ / ("events-" + day + ".jsonl"),
-               std::ios::out | std::ios::app);
-    if (!file_) {
-        return false;
-    }
-    currentDay_ = day;
-    return true;
-}
-
 bool EventLog::writeEvent(const LogEvent &event) {
     if (broken_) {
         return false;
     }
     const std::string day = dayOf(event.timestamp);
-    if (!file_.is_open() || day != currentDay_) {
-        if (!openFor(day)) {
-            broken_ = true;
-            return false;
-        }
-    }
-    file_ << line(event) << '\n';
-    if (!file_) {
+    const std::string path =
+        (std::filesystem::path(dir_) /
+         ("events-" + day + ".jsonl")).string();
+    if (!platform::appendTextFile(path, line(event) + "\n")) {
         broken_ = true;
         return false;
     }
