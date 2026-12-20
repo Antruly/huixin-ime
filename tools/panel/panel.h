@@ -53,6 +53,12 @@ bool sendCommand(const QString &command);
 /// 给插件回发 `alt_pick k`。插件没起或连接失败返回 false。
 bool sendAltPick(int index);
 
+/// 给插件回发 `commit {"text":"…"}`，把文本直接上屏。
+bool sendCommitText(const QString &text);
+
+/// 给插件回发 `key {"sym":"BackSpace"}`，交给插件的 keyEvent 处理。
+bool sendPanelKey(const QString &sym);
+
 /// 面板窗口标志：无边框、工具窗、置顶，且不接受焦点。
 Qt::WindowFlags panelWindowFlags();
 
@@ -98,6 +104,8 @@ SkinPalette skinPaletteForTheme(const QString &theme);
 QString readConfiguredTheme(const QString &configPath);
 
 class AltOverlay;
+class PickerOverlay;
+class VirtualKeyboardOverlay;
 
 /// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
 class Panel : public QWidget {
@@ -161,6 +169,11 @@ private:
     void switchToHuixin();
     void openPhrases();
     void openSkinMenu();
+    void togglePicker(bool emoji);
+    void toggleEmojiPicker();
+    void toggleSymbolPicker();
+    void toggleVirtualKeyboard();
+    void hidePopovers();
     void applySkinFromConfig();
     void applySkin(const QString &theme, const SkinPalette &palette);
     void checkExternalThemeChange();
@@ -180,6 +193,8 @@ private:
     QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
     std::unique_ptr<AltOverlay> altOverlay_;
+    std::unique_ptr<PickerOverlay> pickerOverlay_;
+    std::unique_ptr<VirtualKeyboardOverlay> keyboardOverlay_;
     QTimer *toastTimer_ = nullptr;
     QTimer *skinTimer_ = nullptr;
 

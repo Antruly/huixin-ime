@@ -163,9 +163,15 @@ private:
                         bool visible);
     /// 只保留最新一条待发的面板消息，已有 defer 时不重复挂。
     void queuePanelLine(std::string line);
-    /// 插件侧的 alt_pick 回传监听，走事件循环，不进 keyEvent。
+    /// 插件侧的 alt_pick / commit / key 回传监听，走事件循环，不进 keyEvent。
     void startPanelPickListener();
     void handlePanelPickLine(std::string_view line);
+    /// 面板上屏文本：直接 commitString 并记进上下文尾巴；密码框不接。
+    void handlePanelCommit(const std::string &text);
+    /// 面板软键盘按键：构造 fcitx::Key 后走现有 keyEvent 路径。
+    void handlePanelKey(const std::string &sym);
+    /// 面板消息的目标输入框：最近焦点优先，其次最近按键的输入框。
+    fcitx::InputContext *panelTargetContext();
 
     /// 唯一的汉字上屏出口。关闭繁体时原字节透传；
     /// 打开时按单字简转繁。ASCII、数字、标点、emoji 不变。
@@ -256,6 +262,8 @@ private:
     std::unique_ptr<fcitx::EventSource> panelNotifyEvent_;
     /// 备用集浮层当前绑定给哪个输入框；点击回传时兜底用。
     fcitx::TrackableObjectReference<fcitx::InputContext> altContext_;
+    /// 最近一次按键所在的输入框；面板 commit / key 回传时兜底用。
+    fcitx::TrackableObjectReference<fcitx::InputContext> panelContext_;
     /// 面板回传 alt_pick 用的本地监听。
     int panelPickFd_ = -1;
     std::unique_ptr<fcitx::EventSourceIO> panelPickEvent_;

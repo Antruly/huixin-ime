@@ -12,6 +12,8 @@
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
 #include <fcitx/inputcontext.h>
+#include <fcitx/inputmethodentry.h>
+#include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
 #include <fcitx-utils/cutf8.h>
@@ -375,9 +377,52 @@ void Engine::pollPanelPick() {
     }
 }
 
+fcitx::InputContext *Engine::panelTargetContext() {
+    if (!instance_) {
+        return nullptr;
+    }
+    fcitx::InputContext *inputContext =
+        instance_->inputContextManager().lastFocusedInputContext();
+    if (!inputContext) {
+        inputContext = panelContext_.get();
+    }
+    if (!inputContext) {
+        inputContext = altContext_.get();
+    }
+    return inputContext;
+}
+
+/// 面板软键盘的按键名到 fcitx KeySym 的白名单映射。
+FcitxKeySym panelKeySym(std::string_view name) {
+    if (name == "BackSpace") {
+        return FcitxKey_BackSpace;
+    }
+    if (name == "Return" || name == "Enter") {
+        return FcitxKey_Return;
+    }
+    if (name == "space") {
+        return FcitxKey_space;
+    }
+    if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') {
+        return static_cast<FcitxKeySym>(FcitxKey_a + (name[0] - 'a'));
+    }
+    return FcitxKey_None;
+}
+
 void Engine::handlePanelPickLine(std::string_view line) {
+    if (!instance_) {
+        return;
+    }
+    if (auto text = parsePanelCommitCommand(line)) {
+        handlePanelCommit(*text);
+        return;
+    }
+    if (auto sym = parsePanelKeyCommand(line)) {
+        handlePanelKey(*sym);
+        return;
+    }
     const auto picked = parseAltPickCommand(line);
-    if (!picked || !instance_) {
+    if (!picked) {
         return;
     }
     fcitx::InputContext *inputContext =
@@ -404,6 +449,44 @@ void Engine::handlePanelPickLine(std::string_view line) {
     }
     // 与 ↑ 后按数字选词同一条路径：文本、日志 index 与学习信号都一致。
     commitSmartCandidate(inputContext, state, index);
+}
+
+void Engine::handlePanelCommit(const std::string &text) {
+    if (text.empty()) {
+        return;
+    }
+    fcitx::InputContext *inputContext = panelTargetContext();
+    if (!inputContext || !loggable(inputContext)) {
+        // 密码框不接面板上屏。
+        return;
+    }
+    inputContext->commitString(commitText(text));
+    State *state = inputContext->propertyFor(&factory_);
+    if (state) {
+        appendContextTail(state, text);
+        state->session()->tracker().noteContext(text);
+    }
+}
+
+void Engine::handlePanelKey(const std::string &sym) {
+    const FcitxKeySym keySym = panelKeySym(sym);
+    if (keySym == FcitxKey_None) {
+        return;
+    }
+    fcitx::InputContext *inputContext = panelTargetContext();
+    if (!inputContext) {
+        return;
+    }
+    const fcitx::InputMethodEntry *entry =
+        instance_->inputMethodManager().entry("huixin");
+    std::optional<fcitx::InputMethodEntry> fallback;
+    if (!entry) {
+        // 探针或尚未注册条目时也能走同一套 keyEvent。
+        fallback.emplace("huixin", "会心", "zh_CN", "huixin");
+        entry = &*fallback;
+    }
+    fcitx::KeyEvent event(inputContext, fcitx::Key(keySym));
+    keyEvent(*entry, event);
 }
 
 void Engine::queuePanelLine(std::string line) {
@@ -635,6 +718,9 @@ void Engine::activate(const fcitx::InputMethodEntry &,
     // 切到会心时把 9 个动作挂到这个输入框的状态栏。
     if (actions_) {
         actions_->attachTo(event.inputContext());
+    }
+    if (event.inputContext()) {
+        panelContext_ = event.inputContext()->watch();
     }
     // 面板的自动显隐走本地 socket：fcitx5 5.1.22 没有输入法变更信号。
     notifyPanel("auto-show");
@@ -1290,6 +1376,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         return;
     }
     auto *inputContext = keyEvent.inputContext();
+    if (inputContext) {
+        panelContext_ = inputContext->watch();
+    }
     auto *state = inputContext->propertyFor(&factory_);
     auto *session = state->session();
 

@@ -482,6 +482,7 @@ target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
 target_compile_options(huixin-panel PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-panel PRIVATE
   HUIXIN_VERSION="${PROJECT_VERSION}"
+  HUIXIN_DATA_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -511,7 +512,7 @@ install(FILES data/huixin.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
 install(FILES data/typos.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
-install(FILES data/emoji.tsv data/symbols.tsv
+install(FILES data/emoji.tsv data/symbols.tsv data/kaomoji.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 install(FILES data/t2s.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)

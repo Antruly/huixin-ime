@@ -85,6 +85,7 @@ fi
 for f in usr/share/fcitx5/addon/huixin.conf \
          usr/share/fcitx5/inputmethod/huixin.conf \
          usr/share/huixin/typos.tsv \
+         usr/share/huixin/kaomoji.tsv \
          usr/share/fcitx5/themes/huixin/theme.conf \
          usr/bin/huixin-theme; do
     if list_has "./$f"; then
@@ -139,13 +140,13 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok$' "$theme_out"; then
-        pass "huixin-panel --selftest（皮肤菜单/跟随/logo_px）"
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok$' "$theme_out"; then
+        pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）"
     else
-        fail "huixin-panel --selftest（皮肤菜单/跟随/logo_px）" "输出字段不符"
+        fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）" "输出字段不符"
     fi
 else
-    fail "huixin-panel --selftest（皮肤菜单/跟随/logo_px）" "退出码非零或无法运行"
+    fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/logo_px）" "退出码非零或无法运行"
 fi
 
 # 3. 十八个可执行

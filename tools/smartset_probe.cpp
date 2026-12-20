@@ -391,6 +391,39 @@ int main() {
                    !huixin::parseAltPickCommand("alt_pick 0").has_value() &&
                    !huixin::parseAltPickCommand("alt_pick x").has_value() &&
                    !huixin::parseAltPickCommand("bad").has_value());
+
+        const auto commit = huixin::parsePanelCommitCommand(
+            "commit {\"text\":\"(´・ω・`)\"}");
+        const auto escaped = huixin::parsePanelCommitCommand(
+            "commit {\"text\":\"a\\\"b\\\\c\\n\\u4f60\"}");
+        const bool commitOk =
+            commit.has_value() && *commit == "(´・ω・`)" &&
+            escaped.has_value() && *escaped == "a\"b\\c\n你" &&
+            !huixin::parsePanelCommitCommand("commit bad").has_value() &&
+            !huixin::parsePanelCommitCommand("commit {\"text\":1}")
+                 .has_value() &&
+            !huixin::parsePanelCommitCommand("alt_pick 1").has_value();
+        report("panel: commit parse text=" +
+                   (commit ? *commit : std::string("<none>")) +
+                   " escaped_len=" +
+                   (escaped ? std::to_string(escaped->size())
+                            : std::string("<none>")),
+               commitOk);
+
+        const auto keySym =
+            huixin::parsePanelKeyCommand("key {\"sym\":\"BackSpace\"}");
+        const auto keySpace =
+            huixin::parsePanelKeyCommand("key {\"sym\":\"space\"}");
+        const bool keyOk =
+            keySym.has_value() && *keySym == "BackSpace" &&
+            keySpace.has_value() && *keySpace == "space" &&
+            !huixin::parsePanelKeyCommand("key {\"sym\":\"\"}").has_value() &&
+            !huixin::parsePanelKeyCommand("key notjson").has_value() &&
+            !huixin::parsePanelKeyCommand("commit {\"sym\":\"BackSpace\"}")
+                 .has_value();
+        report("panel: key parse sym=" +
+                   (keySym ? *keySym : std::string("<none>")),
+               keyOk);
     }
 
     std::filesystem::remove_all(work);

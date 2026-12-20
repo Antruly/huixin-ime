@@ -3,7 +3,11 @@
 //   1. 备用集激活时插件发出的 socket 消息含 alt，项数与备用集一致；
 //   2. 离开备用集后发出 visible:false；
 //   3. 往插件回传 socket 发 alt_pick 2，假 inputContext 收到并上屏，
-//      与备用集第 2 条一致。
+//      与备用集第 2 条一致；
+//   4. 发 commit 消息：假 inputContext 收到 commitString，上下文尾巴更新；
+//      密码框不接；JSON 转义还原；
+//   5. 发 key 消息：BackSpace / Return / space / 字母走 keyEvent 路径，
+//      字母能组句；未知按键名静默忽略。
 // 逐行打印 `alt_overlay: ... ok=0|1`，末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库不可用。
 
@@ -317,6 +321,118 @@ int main() {
     report("alt_overlay: alt_pick=2 committed=" + committed +
                " expect=" + expectedPick + " ok=" + (pickOk ? "1" : "0"),
            pickOk);
+
+    // ---- 面板 commit / key 消息 ----
+    auto resetSession = [&] {
+        state->resetLogState();
+        state->session()->clear();
+        state->session()->resetSession();
+        state->smart.reset();
+        inputContext.takeCommitted();
+    };
+
+    resetSession();
+    const bool commitSent =
+        sendSocketLine(pickPath, "commit {\"text\":\"😊\"}");
+    engine.pollPanelPick();
+    const std::string committedText = inputContext.takeCommitted();
+    const bool commitOk = commitSent && committedText == "😊" &&
+                          state->contextTail == "😊";
+    report("panel_msg: commit text=" + committedText +
+               " tail=" + state->contextTail + " ok=" +
+               (commitOk ? "1" : "0"),
+           commitOk);
+
+    resetSession();
+    const std::string expectedEscaped = "a\"b\\c\n";
+    const bool escapedSent =
+        sendSocketLine(pickPath, "commit {\"text\":\"a\\\"b\\\\c\\n\"}");
+    engine.pollPanelPick();
+    const std::string escapedGot = inputContext.takeCommitted();
+    const bool escapedOk = escapedSent && escapedGot == expectedEscaped;
+    report("panel_msg: commit escape got_len=" +
+               std::to_string(escapedGot.size()) + " expect_len=" +
+               std::to_string(expectedEscaped.size()) + " ok=" +
+               (escapedOk ? "1" : "0"),
+           escapedOk);
+
+    // 密码框不接面板上屏。
+    resetSession();
+    inputContext.setCapabilityFlags(fcitx::CapabilityFlag::Password);
+    sendSocketLine(pickPath, "commit {\"text\":\"secret\"}");
+    engine.pollPanelPick();
+    const bool passwordOk = inputContext.takeCommitted().empty() &&
+                            state->contextTail.empty();
+    inputContext.setCapabilityFlags(fcitx::CapabilityFlags{});
+    report(std::string("panel_msg: commit password_skipped=") +
+               (passwordOk ? "1" : "0") + " ok=" +
+               (passwordOk ? "1" : "0"),
+           passwordOk);
+
+    resetSession();
+    const bool spaceSent =
+        sendSocketLine(pickPath, "key {\"sym\":\"space\"}");
+    engine.pollPanelPick();
+    const bool spaceOk = spaceSent && state->contextTail == " ";
+    report("panel_msg: key space tail_offset=" +
+               std::to_string(state->contextTail == " " ? 1 : 0) + " ok=" +
+               (spaceOk ? "1" : "0"),
+           spaceOk);
+
+    resetSession();
+    const bool returnSent =
+        sendSocketLine(pickPath, "key {\"sym\":\"Return\"}");
+    engine.pollPanelPick();
+    const bool returnOk = returnSent && state->contextTail == "\n";
+    report("panel_msg: key Return tail_len=" +
+               std::to_string(state->contextTail.size()) + " ok=" +
+               (returnOk ? "1" : "0"),
+           returnOk);
+
+    resetSession();
+    sendSocketLine(pickPath, "commit {\"text\":\"ab\"}");
+    engine.pollPanelPick();
+    inputContext.takeCommitted();
+    const bool backspaceSent =
+        sendSocketLine(pickPath, "key {\"sym\":\"BackSpace\"}");
+    engine.pollPanelPick();
+    const bool backspaceOk = backspaceSent && state->contextTail == "a";
+    report("panel_msg: key BackSpace tail=" + state->contextTail + " ok=" +
+               (backspaceOk ? "1" : "0"),
+           backspaceOk);
+
+    // 字母键走 keyEvent 进拼音组句，空格再走 keyEvent 选词上屏。
+    resetSession();
+    bool lettersSent = true;
+    for (const char *sym : {"j", "i", "a", "n"}) {
+        lettersSent = lettersSent &&
+                      sendSocketLine(pickPath, std::string("key {\"sym\":\"") +
+                                                   sym + "\"}");
+        engine.pollPanelPick();
+    }
+    const std::string composeKeys = state->session()->keys();
+    sendSocketLine(pickPath, "key {\"sym\":\"space\"}");
+    engine.pollPanelPick();
+    const std::string composedWord = inputContext.takeCommitted();
+    const bool composeOk = lettersSent && composeKeys == "jian" &&
+                           !composedWord.empty() &&
+                           state->session()->empty();
+    std::printf("panel_msg: key compose keys=%s committed=%s\n",
+                composeKeys.c_str(), composedWord.c_str());
+    report("panel_msg: key compose keys=" + composeKeys +
+               " committed=" + composedWord + " ok=" +
+               (composeOk ? "1" : "0"),
+           composeOk);
+
+    resetSession();
+    const bool badSent =
+        sendSocketLine(pickPath, "key {\"sym\":\"NotAKey\"}");
+    engine.pollPanelPick();
+    const bool badOk = badSent && state->contextTail.empty() &&
+                       state->session()->empty();
+    report(std::string("panel_msg: key unknown ignored ok=") +
+               (badOk ? "1" : "0"),
+           badOk);
 
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;

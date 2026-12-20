@@ -101,6 +101,14 @@ std::string smartAltMessage(std::string_view keys, std::string_view preedit,
 /// 解析面板回传的 `alt_pick k`，k 从 1 起。不合法返回 nullopt。
 std::optional<int> parseAltPickCommand(std::string_view line);
 
+/// 解析面板回传的 `commit {"text":"…"}`，返回上屏文本。
+/// JSON 字符串里的转义（含 \uXXXX）都还原；坏行返回 nullopt。
+std::optional<std::string> parsePanelCommitCommand(std::string_view line);
+
+/// 解析面板回传的 `key {"sym":"BackSpace"}`，返回按键名。
+/// 只认格式，按键名白名单由宿主判断；坏行返回 nullopt。
+std::optional<std::string> parsePanelKeyCommand(std::string_view line);
+
 /// 按键串按最长优先切成音节，枚举最多 limit 种切法。
 /// 切不出音节时返回空；`zg` 这类简拼因此没有词典词形。
 std::vector<std::vector<std::string>> syllableSplits(std::string_view keys,
