@@ -8,6 +8,7 @@
 #   huixin-theme on [名字]      全局主题切到指定主题并写 Font=Sans Bold 10，原值记到 theme.prev
 #   huixin-theme off            按 theme.prev 恢复 Theme= 与 Font=
 #   huixin-theme check [名字|目录] 只读体检主题文件、必填色值与当前配置引用
+#   huixin-theme preview [名字] [输出文件] 按 theme.conf 色值画候选窗 SVG 色卡（默认 ./<名字>-preview.svg）
 #   huixin-theme export [名字] [输出文件] 先体检再打包主题为 tar.gz（默认 ./<名字>-theme.tar.gz）
 #   huixin-theme import [--force] <文件> [名字] 校验包结构与体检，通过后装到用户主题目录
 #   huixin-theme --json ...     各入口都输出单行 JSON（--json 可放任意位置）
@@ -91,7 +92,7 @@ legacy_backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off|check [名字|目录]|export [名字] [输出文件]|import [--force] <文件> [名字]]
+用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off|check [名字|目录]|preview [名字] [输出文件]|export [名字] [输出文件]|import [--force] <文件> [名字]]
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
@@ -103,6 +104,8 @@ usage() {
   off             从 theme.prev 恢复 Theme= 与 Font=
   check [名字|目录] 只读体检：校验 theme.conf 必填色值、两张 png 尺寸、四个 svg
                   与当前配置引用的 Theme；无名字查六套，传目录按该目录单查一套
+  preview [名字] [输出文件] 只读：按 theme.conf 色值画一张 320×120 的候选窗 SVG 色卡
+                  （默认 ./<名字>-preview.svg），不依赖 fcitx5
   export [名字] [输出文件] 先体检，再按固定文件集打包成 tar.gz（默认 ./<名字>-theme.tar.gz）
   import [--force] <文件> [名字] 校验包成员路径与类型并体检，通过后装到
                   ~/.local/share/fcitx5/themes/<名字>；--force 替换已存在目标，只认在文件名之前
@@ -110,7 +113,7 @@ usage() {
   --quiet         文本只输出汇总行（show/on/off/setup 只留关键行，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
   --version       打版本号（配合 --json 输出 {"version":"…"}）
   --selftest      在临时目录里跑内置自检
-  退出码: 0 成功，1 读写失败、体检有失败项或写包/导入失败，2 用法错误、名字不认识或包不合法，3 主题文件缺失或主题目录不存在，4 没有备份可恢复或导入目标已存在
+  退出码: 0 成功，1 读写失败、体检有失败项、写包/导入失败或 preview 色值不完整/写不了输出文件，2 用法错误、名字不认识或包不合法，3 主题文件缺失或主题目录不存在（preview 同），4 没有备份可恢复或导入目标已存在
 
 名字可用 ink / ivory / contrast / fresh / neon，即 huixin-ink / huixin-ivory / huixin-contrast / huixin-fresh / huixin-neon。
 theme.prev 在 ~/.local/share/huixin/theme.prev，格式为 Theme=… 与 Font=… 两行。
@@ -1019,6 +1022,96 @@ cmd_check() {
     fi
     if [ "$chk_total_fail" -ne 0 ]; then
         return 1
+    fi
+    return 0
+}
+
+cmd_preview() {
+    local want=${1:-} out=${2:-} name dir tconf tmp_out bytes
+    local c_normal c_hl_cand c_hl_bg c_label c_bg c_border c_hl c_hl_panel
+    local bad=0 cv
+
+    if [ -n "$want" ]; then
+        name=$(resolve_theme "$want")
+    else
+        name=huixin
+    fi
+    if ! dir=$(theme_dir "$name"); then
+        if [[ "$name" == */* ]] || [[ " $packaged_themes " == *" $name "* ]]; then
+            printf 'error=主题目录不存在 %s\n' "${want:-$name}" >&2
+            printf 'hint=先装 huixin-ime 包，或把 data/themes/%s 放到 %s\n' \
+                "$name" "$theme_root" >&2
+            return 3
+        fi
+        printf 'error=未知主题 %s\n' "$want" >&2
+        printf 'hint=可选：list\n' >&2
+        return 2
+    fi
+    if [ -z "$out" ]; then
+        out="./${name}-preview.svg"
+    fi
+    if [ -d "$out" ]; then
+        printf 'error=写预览失败 %s\n' "$out" >&2
+        return 1
+    fi
+
+    tconf="${dir}/theme.conf"
+    c_normal=$(section_key_raw "$tconf" "InputPanel" "NormalColor") || bad=1
+    c_hl=$(section_key_raw "$tconf" "InputPanel" "HighlightColor") || bad=1
+    c_hl_cand=$(section_key_raw "$tconf" "InputPanel" "HighlightCandidateColor") || bad=1
+    c_hl_bg=$(section_key_raw "$tconf" "InputPanel" "HighlightBackgroundColor") || bad=1
+    c_label=$(section_key_raw "$tconf" "InputPanel" "CandidateLabelColor") || bad=1
+    c_bg=$(section_key_raw "$tconf" "InputPanel/Background" "Color") || bad=1
+    c_border=$(section_key_raw "$tconf" "InputPanel/Background" "BorderColor") || bad=1
+    c_hl_panel=$(section_key_raw "$tconf" "InputPanel/Highlight" "Color") || bad=1
+    for cv in "$c_normal" "$c_hl" "$c_hl_cand" "$c_hl_bg" "$c_label" "$c_bg" "$c_border" "$c_hl_panel"; do
+        case "$cv" in
+            \#[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]) ;;
+            *) bad=1 ;;
+        esac
+    done
+    if [ "$bad" -ne 0 ]; then
+        printf 'error=主题色值不完整 %s\n' "$name" >&2
+        printf 'hint=先跑 huixin-theme check %s\n' "$name" >&2
+        return 1
+    fi
+
+    tmp_out=$(mktemp "$(dirname "$out")/.$(basename "$out").XXXXXX") || {
+        printf 'error=写预览失败 %s\n' "$out" >&2
+        return 1
+    }
+    if ! cat >"$tmp_out" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="120" viewBox="0 0 320 120">
+  <rect x="4" y="4" width="312" height="112" rx="10" fill="${c_bg}" stroke="${c_border}" stroke-width="2"/>
+  <rect x="12" y="20" width="71" height="80" rx="6" fill="${c_hl_bg}"/>
+  <text x="20" y="42" fill="${c_hl_cand}" font-family="Sans" font-size="13">1</text>
+  <text x="20" y="78" fill="${c_hl_cand}" font-family="Sans" font-size="18">会心</text>
+  <text x="91" y="42" fill="${c_label}" font-family="Sans" font-size="13">2</text>
+  <text x="91" y="78" fill="${c_normal}" font-family="Sans" font-size="18">主题</text>
+  <text x="162" y="42" fill="${c_label}" font-family="Sans" font-size="13">3</text>
+  <text x="162" y="78" fill="${c_normal}" font-family="Sans" font-size="18">预览</text>
+  <text x="233" y="42" fill="${c_label}" font-family="Sans" font-size="13">4</text>
+  <text x="233" y="78" fill="${c_normal}" font-family="Sans" font-size="18">示例</text>
+</svg>
+EOF
+    then
+        rm -f "$tmp_out"
+        printf 'error=写预览失败 %s\n' "$out" >&2
+        return 1
+    fi
+    if ! mv -f "$tmp_out" "$out"; then
+        rm -f "$tmp_out"
+        printf 'error=写预览失败 %s\n' "$out" >&2
+        return 1
+    fi
+    bytes=$(wc -c < "$out" | awk '{print $1}')
+    if [ "$json_mode" -eq 1 ]; then
+        printf '{"ok":true,"theme":%s,"file":%s,"bytes":%s}\n' \
+            "$(json_str "$name")" "$(json_str "$out")" "$bytes"
+    else
+        printf 'theme=%s file=%s bytes=%s\n' \
+            "$name" "$out" "$bytes"
     fi
     return 0
 }
@@ -2043,6 +2136,41 @@ huixin/theme.conf"
     st_check "export 体检失败退 1 不产包" "$([ "$st_rc" -eq 1 ] && [ ! -e "${selftest_tmp}/bad-export.tar.gz" ] && printf '%s\n' "$st_out" | grep -q '^item=panel.png ok=0' && printf 1 || printf 0)"
     rm -rf "${theme_root}/badexport"
 
+    # preview：只读生成候选窗 SVG 色卡，文本/JSON/错误路径。
+    local pv1 pv2 pv3 pv_bytes
+    fixture_conf plain
+    pv1="${selftest_tmp}/pv.svg"
+    pv2="${selftest_tmp}/pv2.svg"
+    pv3="${selftest_tmp}/pv-json.svg"
+    st_run 0 cmd_preview huixin "$pv1"
+    pv_bytes=0
+    if [ -f "$pv1" ]; then
+        pv_bytes=$(wc -c < "$pv1" | awk '{print $1}')
+    fi
+    st_check "preview 文本与计数" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin file=${pv1} bytes=${pv_bytes}" ] && [ -z "$st_err" ] && [ -s "$pv1" ] && printf 1 || printf 0)"
+    st_check "preview SVG 宽高与六色" "$([ "$st_rc" -eq 0 ] && grep -Fq 'width="320"' "$pv1" && grep -Fq 'height="120"' "$pv1" && grep -Fq '#1C2430' "$pv1" && grep -Fq '#C9492F' "$pv1" && grep -Fq '#EFDACC' "$pv1" && grep -Fq '#F4EEE2' "$pv1" && grep -Fq '#D9D2C4' "$pv1" && grep -Fq '#7C7568' "$pv1" && printf 1 || printf 0)"
+
+    st_run 0 cmd_preview huixin "$pv2"
+    st_check "preview 两次字节一致" "$([ "$st_rc" -eq 0 ] && cmp -s "$pv1" "$pv2" && printf 1 || printf 0)"
+
+    st_run 1 cmd_preview huixin "$pv3"
+    st_check "preview JSON 精确输出" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "{\"ok\":true,\"theme\":\"huixin\",\"file\":\"${pv3}\",\"bytes\":${pv_bytes}}" ] && [ -z "$st_err" ] && cmp -s "$pv1" "$pv3" && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_preview huixin "$pv3"
+    st_check "preview quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin file=${pv3} bytes=${pv_bytes}" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_preview no-such-name "${selftest_tmp}/pv-none.svg"
+    st_check "preview 未知名字退 2 不产文件" "$([ "$st_rc" -eq 2 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && [ ! -e "${selftest_tmp}/pv-none.svg" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_preview "${selftest_tmp}/no-dir" "${selftest_tmp}/pv-none2.svg"
+    st_check "preview 不存在目录退 3" "$([ "$st_rc" -eq 3 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && [ ! -e "${selftest_tmp}/pv-none2.svg" ] && printf 1 || printf 0)"
+
+    cp -R "${fixture_src}/huixin" "${theme_root}/badpv"
+    sed -i '/^NormalColor=#1C2430$/d' "${theme_root}/badpv/theme.conf"
+    st_run 0 cmd_preview badpv "${selftest_tmp}/pv-bad.svg"
+    st_check "preview 缺色值退 1 不产文件" "$([ "$st_rc" -eq 1 ] && [ -z "$st_out" ] && printf '%s\n' "$st_err" | grep -q '色值不完整' && [ ! -e "${selftest_tmp}/pv-bad.svg" ] && printf 1 || printf 0)"
+    rm -rf "${theme_root}/badpv"
+
     PATH="$old_path"
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
@@ -2111,6 +2239,15 @@ case "${1:-}" in
             exit 2
         fi
         cmd_export "${2:-}" "${3:-}"
+        exit $?
+        ;;
+    preview)
+        if [ "$#" -gt 3 ]; then
+            printf 'error=用法: huixin-theme preview [名字] [输出文件]\n' >&2
+            usage >&2
+            exit 2
+        fi
+        cmd_preview "${2:-}" "${3:-}"
         exit $?
         ;;
     import)
