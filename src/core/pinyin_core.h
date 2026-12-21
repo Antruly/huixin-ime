@@ -341,7 +341,12 @@ public:
     /// 放弃当前缓冲（Esc）。退格到空的串记为拼装证据。
     void cancelCompose();
     /// 密码框等场景关掉学习，行为与没有会话证据时一致。
-    void setLearningEnabled(bool enabled) { learning_ = enabled; }
+    void setLearningEnabled(bool enabled) {
+        if (!enabled) {
+            ranker_.clearDeletedMemory();
+        }
+        learning_ = enabled;
+    }
     bool learningEnabled() const { return learning_; }
 
     /// 用户短语表；空指针表示功能关闭。
@@ -512,6 +517,10 @@ private:
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
     void resetUnlearnGuard();
+    /// 被删词的简拼：全拼键取音节首字母，取不到再按字查读音表；
+    /// 都取不到返回空串，调用方跳过简拼部分。
+    std::string jianpinOfDeleted(std::string_view keys,
+                                 std::string_view text) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;

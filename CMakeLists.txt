@@ -181,6 +181,11 @@ add_executable(huixin-unlearn-probe tools/unlearn_probe.cpp)
 target_link_libraries(huixin-unlearn-probe PRIVATE huixin_core huixin_platform)
 target_compile_options(huixin-unlearn-probe PRIVATE -Wall -Wextra)
 
+# 删除 / 退格短时记忆：Delete、退格、TTL、简拼、一次消费。
+add_executable(huixin-deleted-memory-probe tools/deleted_memory_probe.cpp)
+target_link_libraries(huixin-deleted-memory-probe PRIVATE huixin_core huixin_platform)
+target_compile_options(huixin-deleted-memory-probe PRIVATE -Wall -Wextra)
+
 # 全局学习验收工具：--cases，带 --dir 与 --max-entries。
 add_executable(huixin-learn-probe tools/learn_probe.cpp)
 target_link_libraries(huixin-learn-probe PRIVATE huixin_core huixin_platform)
@@ -325,7 +330,8 @@ target_compile_options(huixin-split-probe PRIVATE -Wall -Wextra)
 foreach(probe_target huixin-probe huixin-mixed-probe huixin-money-probe
                      huixin-money-key-probe huixin-session-probe
                      huixin-smartset-probe huixin-retop-probe
-                     huixin-unlearn-probe huixin-learn-probe
+                     huixin-unlearn-probe huixin-deleted-memory-probe
+                     huixin-learn-probe
                      huixin-undo-probe huixin-coexist-probe
                      huixin-jianpin-probe huixin-xrep-probe
                      huixin-config-probe huixin-learn-report-probe

@@ -200,7 +200,7 @@ select	7
 expect-pending	1
 backspace	1
 type	cs
-select	1
+select-text	产生
 idle	6000
 type	cs
 expect-clean	1,产生
@@ -265,7 +265,7 @@ select	4
 idle	500
 backspace	1
 type	yg
-select	13
+select-text	因果
 idle	500
 type	yg
 expect-top1	因果
