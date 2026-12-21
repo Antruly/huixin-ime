@@ -502,6 +502,19 @@ install(TARGETS huixin-phrases-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES data/huixin-phrases-gui.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 
+# 自有设置中心：常规 / 短语 / 皮肤 / 词库导入 / 关于，独立 Qt5 Widgets 进程。
+add_executable(huixin-settings-ui tools/settings_ui/main.cpp
+               tools/config_keys.cpp)
+target_include_directories(huixin-settings-ui PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tools
+  ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(huixin-settings-ui PRIVATE huixin_host Qt5::Widgets)
+target_compile_options(huixin-settings-ui PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-settings-ui PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+install(TARGETS huixin-settings-ui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 开机自启。安装前缀是 /usr 时 GNUInstallDirs 把 SYSCONFDIR 落成 /etc。
 install(FILES data/huixin-panel.desktop
         DESTINATION ${CMAKE_INSTALL_FULL_SYSCONFDIR}/xdg/autostart)

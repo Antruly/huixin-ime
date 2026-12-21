@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# 用户态 CLI 统一冒烟：逐个跑十二个工具的 --version / --version --json / --selftest / --help / 未知参数。
+# 用户态 CLI 统一冒烟：逐个跑各工具的 --version / --version --json / --selftest / --help / 未知参数。
 # 用法：scripts/check-cli-selftest.sh [构建目录]
 # 退出码：0 全过，1 有 FAIL，2 用法错误。
 
 usage() {
     echo "用法: scripts/check-cli-selftest.sh [构建目录]"
-    echo "  依次运行十二个用户态 CLI 的 --version / --version --json / --selftest / --help / 未知参数。"
+    echo "  依次运行各用户态 CLI 的 --version / --version --json / --selftest / --help / 未知参数。"
     echo "  构建目录缺省为 build（相对仓库根）。"
 }
 
@@ -71,6 +71,7 @@ tools=(
     huixin-probe
     huixin-sync
     huixin-phrases-gui
+    huixin-settings-ui
     huixin-panel
 )
 
@@ -167,10 +168,10 @@ for tool in "${tools[@]}"; do
             fi
         fi
         if [ "$tool" = "huixin-panel" ]; then
-            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok$' "$out_file"; then
-                record_pass "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui）"
+            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok context_menu=ok$' "$out_file"; then
+                record_pass "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui/icons/fullwidth_toggle/context_menu）"
             else
-                record_fail "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui）" "字段缺失或旧字段变化"
+                record_fail "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_px/phrases_gui/icons/fullwidth_toggle/context_menu）" "字段缺失或旧字段变化"
             fi
         fi
     fi
