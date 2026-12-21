@@ -875,7 +875,7 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
         for (const auto &assembly :
              state.session()->tracker().takeAssemblies()) {
             learner_->noteAssembly(assembly.pattern, assembly.target,
-                                   context.program);
+                                   context.program, assembly.jianpin);
         }
         for (const auto &selection :
              state.session()->tracker().takeCleanSelections()) {
@@ -937,6 +937,9 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     session->setProfDict(&core_.profDict(), profMask);
     const bool canLog = loggable(context);
     session->setLearningEnabled(canLog);
+    if (canLog) {
+        session->noteOperation();
+    }
 
     const std::string program = context.program;
     session->noteApp(program);
@@ -997,6 +1000,11 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                                          std::string(rejected),
                                          state.learnApp);
             });
+        session->setLearningInvalidateHook([this]() {
+            if (learner_ && learner_->enabled()) {
+                learner_->cancelLastCorrection();
+            }
+        });
     }
 
     const huixin::Key coreKey(sym, huixin::KeyStates());
@@ -1308,6 +1316,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                 } else if (nextKey && context.panel.hasNext()) {
                     context.panel.next();
                 }
+                session->noteOperation();
                 return true;
             }
         }
@@ -1335,6 +1344,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
 
     if (sym == 0x20) {
         if (session->empty()) {
+            session->noteBoundary();
             detail::appendContextTail(state, " ");
             return false;
         }
@@ -1354,6 +1364,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
 
     if (sym == kKeyReturn || sym == kKeyKPEnter) {
         if (session->empty()) {
+            session->noteBoundary();
             detail::appendContextTail(state, "\n");
             return false;
         }

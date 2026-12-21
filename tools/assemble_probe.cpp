@@ -7,6 +7,11 @@
 //   ctxscore: short=<分> long=<分> ok=<0|1>
 //   break: prev=一次， keys=ba first=<词> ok=<0|1>
 //   nocontam: prev=<无上文> keys=ba first=<词> ok=<0|1>
+//   seg: keys=waijian target=外检 jianpin=wj assemble=<0|1> jianpin_learned=<0|1> same_first=<词> jp_first=<词> replay_full=<词> replay_jp=<词> ok=<0|1>
+//   seg: keys=wohuituigexuexi target=我会退格学习 jianpin=whtgxx ...
+//   veto: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
+//   break: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
+//   over10: segments=10 chars=10 pattern_len=20 jianpin=yyyyyyyyyy learned=<0|1> ok=<0|1>
 // 末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库或语言模型不可用。
 
@@ -116,6 +121,7 @@ makeSession(huixin::PinyinCore &core,
     session->setCharPinyin(&core.charPinyin());
     session->setWordIndex(&core.wordIndex());
     session->setAbbrevIndex(&core.abbrevIndex());
+    session->setUserDict(&core.userDict());
     if (model) {
         session->setContextLookup(
             [model](std::string_view previous, std::string_view candidate) {
@@ -208,6 +214,8 @@ void runAssemble(huixin::PinyinCore &core,
         return;
     }
     session->clear();
+    // 整串走 1 秒干净窗口：没被退格打断才发布。
+    clock->advance(1000);
 
     // 拼装信号要交给学习器；真引擎在每次上屏后取走。
     const auto assemblies = session->tracker().takeAssemblies();
@@ -322,6 +330,345 @@ void runContext(huixin::PinyinCore &core) {
     }
 }
 
+/// 打 keys、按文本选中并整段上屏；找不到返回 false。
+bool pickExact(huixin::PinyinSession &session, const std::string &keys,
+               const std::string &text) {
+    if (!session.type(keys)) {
+        return false;
+    }
+    const long rank = rankOf(session, text);
+    if (rank < 0) {
+        session.clear();
+        return false;
+    }
+    std::string chosen;
+    bool complete = false;
+    if (!session.select(static_cast<std::size_t>(rank), chosen, &complete) ||
+        chosen != text || !complete) {
+        session.clear();
+        return false;
+    }
+    session.clear();
+    return true;
+}
+
+/// 新建一个独立数据目录与学习器。
+std::unique_ptr<huixin::GlobalLearner>
+freshLearner(const std::filesystem::path &dir) {
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "learning", ec);
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = dir.string();
+    return std::make_unique<huixin::GlobalLearner>(config);
+}
+
+/// 词库把「检」排在 jian 的前 20 之外；先给一条既有选择把它补进候选，
+/// 模拟用户在候选里翻页选中它，不改变本次要验证的学习口径。
+void seedJian(huixin::GlobalLearner &learner) {
+    huixin::WeakSelection seed;
+    seed.pattern = "jian";
+    seed.target = "检";
+    seed.session = 1;
+    learner.noteSelection(seed);
+}
+
+/// 分段单打「外」「检」：整串与简拼都学进去，同会话与重开都对。
+void runSegmented(huixin::PinyinCore &core,
+                  const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b323-waijian";
+    auto learner = freshLearner(dir);
+    seedJian(*learner);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    if (!session->available() || !learner->enabled()) {
+        report("seg: keys=waijian target=外检 assemble_learned=0 "
+               "jianpin_learned=0",
+               false);
+        return;
+    }
+    bool picked = pickExact(*session, "wai", "外");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "jian", "检");
+    const bool beforeIdle =
+        session->tracker().draftSegmentCount() == 2 &&
+        session->tracker().takeAssemblies().empty();
+    clock->advance(1000);
+    const auto assemblies = session->tracker().takeAssemblies();
+    bool emitted = assemblies.size() == 1 &&
+                   assemblies[0].pattern == "waijian" &&
+                   assemblies[0].target == "外检" &&
+                   assemblies[0].jianpin == "wj";
+    for (const auto &assembly : assemblies) {
+        learner->noteAssembly(assembly.pattern, assembly.target, {},
+                              assembly.jianpin);
+    }
+    learner->flush();
+    const bool learned = learner->find("waijian", "外检").has_value();
+    const bool jianpinLearned = learner->find("wj", "外检").has_value();
+    const int level = learner->promotionLevel("waijian", "外检");
+    const int jpLevel = learner->promotionLevel("wj", "外检");
+
+    session->type("waijian");
+    const std::string sameFirst = firstOf(*session);
+    session->clear();
+    session->type("wj");
+    const std::string jpFirst = firstOf(*session);
+    session->clear();
+
+    // 模拟重开：新学习器读盘，新词库核心把简拼学习表并进索引。
+    huixin::LearnConfig reopen;
+    reopen.enabled = false;
+    reopen.dir = dir.string();
+    huixin::GlobalLearner reread(reopen);
+    reread.reload();
+    huixin::PinyinCore cold(dir.string());
+    cold.setupCorrection();
+    std::string replayFull = "(不可用)";
+    std::string replayJp = "(不可用)";
+    if (cold.available()) {
+        auto replay = makeSession(cold, clock, cold.bigram(), &reread);
+        replay->type("waijian");
+        replayFull = firstOf(*replay);
+        replay->clear();
+        replay->type("wj");
+        replayJp = firstOf(*replay);
+    }
+    const bool coldTable =
+        cold.learnedAbbrevStats().rows >= 2 &&
+        cold.learnedAbbrevStats().keys >= 1;
+    const bool ok = picked && beforeIdle && emitted && learned &&
+                    jianpinLearned && level == 2 && jpLevel == 2 &&
+                    sameFirst == "外检" && jpFirst == "外检" &&
+                    replayFull == "外检" && replayJp == "外检" && coldTable;
+    report("seg: keys=waijian target=外检 jianpin=wj assemble_learned=" +
+               std::to_string(emitted ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jianpinLearned ? 1 : 0) + " same_first=" +
+               sameFirst + " jp_first=" + jpFirst + " replay_full=" +
+               replayFull + " replay_jp=" + replayJp,
+           ok);
+}
+
+/// 分段单打 wo / hui / tuige / xuexi → 我会退格学习 + whtgxx。
+void runSegmentedLong(huixin::PinyinCore &core,
+                      const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b323-wohui";
+    auto learner = freshLearner(dir);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    if (!session->available() || !learner->enabled()) {
+        report("seg: keys=wohuituigexuexi target=我会退格学习 jianpin=whtgxx "
+               "assemble_learned=0 jianpin_learned=0",
+               false);
+        return;
+    }
+    bool picked = pickExact(*session, "wo", "我");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "hui", "会");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "tuige", "退格");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "xuexi", "学习");
+    const bool beforeIdle = session->tracker().draftSegmentCount() == 4 &&
+                            session->tracker().takeAssemblies().empty();
+    clock->advance(1000);
+    const auto assemblies = session->tracker().takeAssemblies();
+    const bool emitted =
+        assemblies.size() == 1 &&
+        assemblies[0].pattern == "wohuituigexuexi" &&
+        assemblies[0].target == "我会退格学习" &&
+        assemblies[0].jianpin == "whtgxx";
+    for (const auto &assembly : assemblies) {
+        learner->noteAssembly(assembly.pattern, assembly.target, {},
+                              assembly.jianpin);
+    }
+    learner->flush();
+    const bool learned =
+        learner->find("wohuituigexuexi", "我会退格学习").has_value();
+    const bool jianpinLearned =
+        learner->find("whtgxx", "我会退格学习").has_value();
+
+    session->type("wohuituigexuexi");
+    const std::string sameFirst = firstOf(*session);
+    session->clear();
+    session->type("whtgxx");
+    const std::string jpFirst = firstOf(*session);
+    session->clear();
+
+    huixin::LearnConfig reopen;
+    reopen.enabled = false;
+    reopen.dir = dir.string();
+    huixin::GlobalLearner reread(reopen);
+    reread.reload();
+    huixin::PinyinCore cold(dir.string());
+    cold.setupCorrection();
+    std::string replayFull = "(不可用)";
+    std::string replayJp = "(不可用)";
+    if (cold.available()) {
+        auto replay = makeSession(cold, clock, cold.bigram(), &reread);
+        replay->type("wohuituigexuexi");
+        replayFull = firstOf(*replay);
+        replay->clear();
+        replay->type("whtgxx");
+        replayJp = firstOf(*replay);
+    }
+    const bool coldTable = cold.learnedAbbrevStats().rows >= 2 &&
+                           cold.learnedAbbrevStats().keys >= 1;
+    const bool ok = picked && beforeIdle && emitted && learned &&
+                    jianpinLearned && sameFirst == "我会退格学习" &&
+                    jpFirst == "我会退格学习" &&
+                    replayFull == "我会退格学习" &&
+                    replayJp == "我会退格学习" && coldTable;
+    report("seg: keys=wohuituigexuexi target=我会退格学习 jianpin=whtgxx "
+           "assemble_learned=" +
+               std::to_string(emitted ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jianpinLearned ? 1 : 0) + " same_first=" +
+               sameFirst + " jp_first=" + jpFirst + " replay_full=" +
+               replayFull + " replay_jp=" + replayJp,
+           ok);
+}
+
+/// 任一段上屏后立刻退格：整串与简拼都作废。
+void runVeto(huixin::PinyinCore &core,
+             const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b323-veto";
+    auto learner = freshLearner(dir);
+    seedJian(*learner);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    bool picked = session->available() && pickExact(*session, "wai", "外");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "jian", "检");
+    clock->advance(100);
+    // 最后一段上屏后 1 秒内退格：整串和简拼都不写。
+    session->deleteCommitted(1);
+    clock->advance(2000);
+    session->tracker().takeAssemblies();
+    learner->flush();
+    const bool learned = learner->find("waijian", "外检").has_value();
+    const bool jianpinLearned = learner->find("wj", "外检").has_value();
+    const bool ok = picked && !learned && !jianpinLearned;
+    report("veto: case=backspace_after_segment assemble_learned=" +
+               std::to_string(learned ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jianpinLearned ? 1 : 0),
+           ok);
+
+    // 第一段上屏后立刻退格，再选第二段：旧的草稿清掉，只剩一段不学。
+    const std::filesystem::path dirMid = root / "b323-veto-mid";
+    auto learnerMid = freshLearner(dirMid);
+    seedJian(*learnerMid);
+    auto clockMid = std::make_shared<VirtualClock>();
+    auto sessionMid = makeSession(core, clockMid, core.bigram(),
+                                  learnerMid.get());
+    bool pickedMid = sessionMid->available() &&
+                     pickExact(*sessionMid, "wai", "外");
+    clockMid->advance(100);
+    sessionMid->deleteCommitted(1);
+    clockMid->advance(200);
+    pickedMid = pickedMid && pickExact(*sessionMid, "jian", "检");
+    clockMid->advance(2000);
+    sessionMid->tracker().takeAssemblies();
+    learnerMid->flush();
+    const bool learnedMid = learnerMid->find("waijian", "外检").has_value();
+    const bool jpMid = learnerMid->find("wj", "外检").has_value();
+    const bool okMid = pickedMid && !learnedMid && !jpMid;
+    report("veto: case=backspace_first_segment assemble_learned=" +
+               std::to_string(learnedMid ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jpMid ? 1 : 0),
+           okMid);
+}
+
+/// 中间插入标点或切上下文：草稿清空，不学。
+void runBreak(huixin::PinyinCore &core,
+              const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b323-break";
+    auto learner = freshLearner(dir);
+    seedJian(*learner);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    bool picked = session->available() && pickExact(*session, "wai", "外");
+    session->tracker().noteContext("，");
+    clock->advance(200);
+    picked = picked && pickExact(*session, "jian", "检");
+    clock->advance(2000);
+    session->tracker().takeAssemblies();
+    learner->flush();
+    const bool learned = learner->find("waijian", "外检").has_value();
+    const bool jianpinLearned = learner->find("wj", "外检").has_value();
+    const bool ok = picked && !learned && !jianpinLearned;
+    report("break: case=punctuation assemble_learned=" +
+               std::to_string(learned ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jianpinLearned ? 1 : 0),
+           ok);
+
+    // 切上下文：noteBoundary 与切应用都立即清空草稿。
+    const std::filesystem::path dirCtx = root / "b323-break-ctx";
+    auto learnerCtx = freshLearner(dirCtx);
+    seedJian(*learnerCtx);
+    auto clockCtx = std::make_shared<VirtualClock>();
+    auto sessionCtx = makeSession(core, clockCtx, core.bigram(),
+                                  learnerCtx.get());
+    bool pickedCtx = sessionCtx->available() &&
+                     pickExact(*sessionCtx, "wai", "外");
+    clockCtx->advance(100);
+    sessionCtx->noteApp("other-app");
+    clockCtx->advance(200);
+    pickedCtx = pickedCtx && pickExact(*sessionCtx, "jian", "检");
+    clockCtx->advance(2000);
+    sessionCtx->tracker().takeAssemblies();
+    learnerCtx->flush();
+    const bool learnedCtx = learnerCtx->find("waijian", "外检").has_value();
+    const bool jpCtx = learnerCtx->find("wj", "外检").has_value();
+    const bool okCtx = pickedCtx && !learnedCtx && !jpCtx;
+    report("break: case=context_switch assemble_learned=" +
+               std::to_string(learnedCtx ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jpCtx ? 1 : 0),
+           okCtx);
+}
+
+/// 超过 10 字：按最近 10 字滑动窗口裁剪，绝不学超过 10 字的串。
+void runOver10(huixin::PinyinCore &core,
+               const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b323-over10";
+    auto learner = freshLearner(dir);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    bool picked = session->available();
+    for (int i = 0; picked && i < 11; ++i) {
+        if (i > 0) {
+            clock->advance(100);
+        }
+        picked = pickExact(*session, "yi", "一");
+    }
+    const std::size_t segments = session->tracker().draftSegmentCount();
+    clock->advance(1000);
+    const auto assemblies = session->tracker().takeAssemblies();
+    std::string target;
+    std::string pattern;
+    std::string jianpin;
+    if (!assemblies.empty()) {
+        target = assemblies.front().target;
+        pattern = assemblies.front().pattern;
+        jianpin = assemblies.front().jianpin;
+        learner->noteAssembly(assemblies.front().pattern,
+                              assemblies.front().target, {},
+                              assemblies.front().jianpin);
+    }
+    learner->flush();
+    const bool learned = learner->find(pattern, target).has_value();
+    const bool ok = picked && segments == 10 &&
+                    huixin::utf8CharCount(target) == 10 &&
+                    pattern.size() == 20 && jianpin == "yyyyyyyyyy" &&
+                    learned;
+    report("over10: segments=" + std::to_string(segments) + " chars=" +
+               std::to_string(huixin::utf8CharCount(target)) +
+               " pattern_len=" + std::to_string(pattern.size()) +
+               " jianpin=" + (jianpin.empty() ? "-" : jianpin) +
+               " learned=" + std::to_string(learned ? 1 : 0),
+           ok);
+}
+
 } // namespace
 
 int main() {
@@ -342,6 +689,11 @@ int main() {
 
     runAssemble(core, root);
     runContext(core);
+    runSegmented(core, root);
+    runSegmentedLong(core, root);
+    runVeto(core, root);
+    runBreak(core, root);
+    runOver10(core, root);
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
                 gFailures);

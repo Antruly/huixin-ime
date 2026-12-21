@@ -45,8 +45,11 @@ constexpr auto kRetypeWindow = std::chrono::seconds(3);
 constexpr auto kRunGap = std::chrono::seconds(3);
 /// 放弃的串保留多久还能配到后续上屏。
 constexpr auto kAbandonWindow = std::chrono::seconds(20);
-/// 待定选择超过这么久没被退格打断就转正。
-constexpr auto kSelectionSettle = std::chrono::seconds(5);
+/// 待定选择 / 整串超过这么久没被退格打断就转正。
+constexpr auto kLearningCleanWindow =
+    std::chrono::seconds(kLearningCleanSeconds);
+/// 连续操作期：任意两次操作间隔达到它就结束草稿。
+constexpr auto kDraftIdle = kLearningCleanWindow;
 /// 会话空闲上限。
 constexpr auto kSessionIdle = std::chrono::minutes(5);
 /// 连续删除超过这么多字就结束会话。
@@ -1017,6 +1020,54 @@ std::size_t SessionRanker::deletedMemoryCount() const {
     return deleted_.size();
 }
 
+void SessionRanker::cancelRecentLearning(
+    std::chrono::steady_clock::time_point current) {
+    // 干净窗口内刚记下的删除短时记忆作废。
+    for (auto iter = deleted_.begin(); iter != deleted_.end();) {
+        const auto age = current - iter->at;
+        if (age >= std::chrono::steady_clock::duration::zero() &&
+            age <= kLearningCleanWindow) {
+            iter = deleted_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    // 会话证据里落在这个窗口里的点一并撤掉；撤空的条目整个删掉。
+    for (auto iter = evidence_.begin(); iter != evidence_.end();) {
+        auto removeRecent = [&](Points &points) {
+            points.erase(
+                std::remove_if(points.begin(), points.end(),
+                               [&](const std::pair<
+                                       std::chrono::steady_clock::time_point,
+                                       double> &point) {
+                                   const auto age = current - point.first;
+                                   return age >= std::chrono::steady_clock::
+                                                      duration::zero() &&
+                                          age <= kLearningCleanWindow;
+                               }),
+                points.end());
+        };
+        removeRecent(iter->second.positive);
+        removeRecent(iter->second.negative);
+        if (iter->second.positive.empty() &&
+            iter->second.negative.empty()) {
+            iter = evidence_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    // 刚设下的重打置顶到点作废。
+    for (auto iter = retop_.begin(); iter != retop_.end();) {
+        const auto age = current - iter->second.second;
+        if (age >= std::chrono::steady_clock::duration::zero() &&
+            age <= kLearningCleanWindow) {
+            iter = retop_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
 void SessionRanker::setRetopSeconds(int seconds) {
     retopSeconds_ = std::clamp(seconds, kRetopSecondsMin, kRetopSecondsMax);
 }
@@ -1586,25 +1637,72 @@ void SessionTracker::noteRetype(std::string_view pattern,
     ++retypeSignals_;
 }
 
+void SessionTracker::expireLearning(
+    std::chrono::steady_clock::time_point current) {
+    // 分段草稿里的段过上屏后 1 秒即转正。
+    for (auto &segment : draft_) {
+        if (!segment.confirmed &&
+            current - segment.at >= kLearningCleanWindow) {
+            segment.confirmed = true;
+        }
+    }
+    // 待定选择与待定整串到 1 秒就转正。
+    settlePendingSelections(false);
+    settlePendingAssembliesAt(current, false);
+    // 连续操作期结束：草稿收尾并清空；只有全部转正的完整串才学。
+    if (current - lastActivity_ >= kDraftIdle) {
+        finalizeDraft(current);
+    }
+}
+
 void SessionTracker::noteActivity() {
-    lastActivity_ = now();
+    const auto current = now();
+    expireLearning(current);
+    lastActivity_ = current;
     // 新按键之后，退格串要重新算起点。
     backspaceStart_.clear();
     // 分次选词被新按键打断：已经拼出的前缀不再算同一次输入。
     run_.parts = 0;
     run_.keys.clear();
-    // 距上次上屏已过 5 秒且中间没有退格：这段选择已经干净。
+    // 距上次上屏已过 1 秒且中间没有退格：这段选择已经干净。
     settlePendingSelections(false);
+}
+
+void SessionTracker::noteOperation() {
+    const auto current = now();
+    expireLearning(current);
+    lastActivity_ = current;
+}
+
+void SessionTracker::noteBoundary() {
+    clearDraft();
+    lastActivity_ = now();
+}
+
+void SessionTracker::clearDraft() {
+    draft_.clear();
+    draftKeys_.clear();
+    draftText_.clear();
+}
+
+std::size_t SessionTracker::draftConfirmedCount() const {
+    std::size_t count = 0;
+    for (const auto &segment : draft_) {
+        if (segment.confirmed) {
+            ++count;
+        }
+    }
+    return count;
 }
 
 void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
+    // 退格一票否决：待定选择、待定整串、草稿与刚记下的短时记忆一起作废。
+    invalidatePendingLearning();
     lastActivity_ = now();
     // 退格回到拼装中的前缀上，这次拼装作废。
     run_.parts = 0;
     run_.keys.clear();
-    // 退格打断本次选择：删缓冲也算，待定选择整批作废。
-    dirtySelections();
     // 前缀截断：退格后剩下的串是旧串的严格前缀，说明打多了。
     // 计数是噪声指标；剩下的串记下来，紧接着上屏才算退格重打。
     if (oldKeys.size() > newKeys.size() &&
@@ -1634,8 +1732,10 @@ void SessionTracker::noteBackspace(std::string_view oldKeys,
 
 void SessionTracker::noteAbandon() {
     lastActivity_ = now();
-    // 放弃缓冲也是打断：这一段的选择不算干净。
+    // 放弃缓冲也是打断：这一段的选择与草稿不算干净。
     dirtySelections();
+    clearDraft();
+    pendingAssemblies_.clear();
     if (!backspaceStart_.empty()) {
         abandoned_.valid = true;
         abandoned_.keys = backspaceStart_;
@@ -1663,6 +1763,125 @@ void SessionTracker::setApp(std::string_view app) {
     reset();
 }
 
+void SessionTracker::invalidatePendingLearning() {
+    const auto current = now();
+    dirtySelections();
+    pendingAssemblies_.clear();
+    clearDraft();
+    // 会话层刚记下的置顶 / 证据 / 删除短时记忆同样在干净窗口里作废。
+    ranker_.cancelRecentLearning(current);
+    // 刚排队、还没交给全局学习的强信号（重打 / 撤回 / 拆字）一起撤掉。
+    strongSignals_.erase(
+        std::remove_if(strongSignals_.begin(), strongSignals_.end(),
+                       [&](const StrongSignal &signal) {
+                           const auto age = current - signal.at;
+                           return age >= std::chrono::steady_clock::
+                                              duration::zero() &&
+                                  age <= kLearningCleanWindow;
+                       }),
+        strongSignals_.end());
+    if (invalidateHook_) {
+        invalidateHook_();
+    }
+}
+
+void SessionTracker::publishAssembly(const AssemblySignal &signal) {
+    if (signal.pattern.empty() || signal.target.empty()) {
+        return;
+    }
+    // 拼出的整串是比单次选词更强的信号：权重按重打算，同串置顶。
+    SessionSignal session;
+    session.kind = SignalKind::Selection;
+    session.pattern = signal.pattern;
+    session.target = signal.target;
+    session.confidence = kRetypeConfidence;
+    session.source = SourceKind::Full;
+    ranker_.observe(session);
+    ranker_.markRetyped(signal.pattern, signal.target);
+    ranker_.noteRetype(signal.pattern, signal.target);
+    if (!signal.jianpin.empty() && signal.jianpin != signal.pattern) {
+        // 简拼同传：同会话里 whtgxx 也直接顶到第一条。
+        ranker_.markRetyped(signal.jianpin, signal.target);
+        ranker_.noteRetype(signal.jianpin, signal.target);
+    }
+    assemblies_.push_back(signal);
+}
+
+void SessionTracker::settlePendingAssembliesAt(
+    std::chrono::steady_clock::time_point current, bool force) {
+    if (pendingAssemblies_.empty()) {
+        return;
+    }
+    std::vector<PendingAssembly> keep;
+    for (auto &pending : pendingAssemblies_) {
+        if (force || current - pending.at >= kLearningCleanWindow) {
+            publishAssembly(pending.signal);
+        } else {
+            keep.push_back(std::move(pending));
+        }
+    }
+    pendingAssemblies_.swap(keep);
+}
+
+void SessionTracker::settlePendingAssemblies(bool force) {
+    settlePendingAssembliesAt(now(), force);
+}
+
+void SessionTracker::appendDraftSegment(
+    const std::string &keys, const std::string &text,
+    std::chrono::steady_clock::time_point current) {
+    const std::string cleanKeys = stripKeySeparators(keys);
+    if (cleanKeys.empty() || text.empty()) {
+        return;
+    }
+    const std::size_t added = utf8CharCount(text);
+    if (added == 0 || added > kAssemblyMaxChars) {
+        // 单段就超过上限：不进草稿，旧的也不留。
+        clearDraft();
+        return;
+    }
+    std::size_t total = utf8CharCount(draftText_);
+    while (!draft_.empty() && total + added > kAssemblyMaxChars) {
+        total -= utf8CharCount(draft_.front().text);
+        draft_.erase(draft_.begin());
+    }
+    draft_.push_back(DraftSegment{cleanKeys, text, current, false});
+    draftKeys_.clear();
+    draftText_.clear();
+    for (const auto &segment : draft_) {
+        draftKeys_ += segment.keys;
+        draftText_ += segment.text;
+    }
+}
+
+void SessionTracker::finalizeDraft(
+    std::chrono::steady_clock::time_point current) {
+    if (draft_.size() < 2) {
+        clearDraft();
+        return;
+    }
+    for (const auto &segment : draft_) {
+        if (!segment.confirmed &&
+            current - segment.at < kLearningCleanWindow) {
+            // 还有段没转正：等下一次操作再收尾。
+            return;
+        }
+    }
+    if (draftText_.empty() ||
+        utf8CharCount(draftText_) > kAssemblyMaxChars) {
+        clearDraft();
+        return;
+    }
+    AssemblySignal signal;
+    signal.pattern = draftKeys_;
+    signal.target = draftText_;
+    if (jianpinBuilder_) {
+        signal.jianpin = jianpinBuilder_(signal.pattern, signal.target);
+    }
+    clearDraft();
+    publishAssembly(signal);
+}
+
 void SessionTracker::queueStrong(SignalKind kind, std::string_view pattern,
                                  std::string_view target) {
     if (pattern.empty() || target.empty()) {
@@ -1684,6 +1903,7 @@ void SessionTracker::queueStrong(SignalKind kind, std::string_view pattern,
     }
     signal.pattern = std::string(pattern);
     signal.target = std::string(target);
+    signal.at = now();
     // 带目标的强信号说明这条确实被重打过，正向加成只对它们开。
     // 拆字没有单一输入串，按文本记；撤回与重打按「串 + 目标」记。
     if (kind == SignalKind::Split) {
@@ -1706,6 +1926,8 @@ std::vector<StrongSignal> SessionTracker::takeStrongSignals() {
 }
 
 std::vector<AssemblySignal> SessionTracker::takeAssemblies() {
+    // 取之前先推进 1 秒窗口：空闲够久的草稿在这里自然收尾。
+    expireLearning(now());
     std::vector<AssemblySignal> out;
     out.swap(assemblies_);
     return out;
@@ -1774,8 +1996,8 @@ void SessionTracker::discardSelections() {
 
 void SessionTracker::settlePendingSelections(bool force) {
     if (!force && !pendingSelections_.empty() &&
-        now() - pendingSince_ < kSelectionSettle) {
-        // 还没到 5 秒，留着等下一次按键。
+        now() - pendingSince_ < kLearningCleanWindow) {
+        // 还没到 1 秒，留着等下一次按键或退格。
         return;
     }
     // 走到这里说明没有退格打断；整批转正，按本会话序号记账。
@@ -1795,8 +2017,9 @@ void SessionTracker::settlePendingSelections(bool force) {
 }
 
 std::vector<CleanSelection> SessionTracker::takeCleanSelections() {
-    // 只取已转正的；待定的等下一次上屏或 5 秒后再转，
+    // 只取已转正的；待定的等 1 秒窗口到了再转，
     // 这里强制结算就等于上屏即学，待定机制形同虚设。
+    settlePendingSelections(false);
     std::vector<CleanSelection> out;
     out.swap(cleanSelections_);
     return out;
@@ -1835,6 +2058,9 @@ void SessionTracker::noteContext(std::string_view text) {
     if (text.empty()) {
         return;
     }
+    // 标点、空格、联想等拼音之外的输出是自然断点：草稿立即清空。
+    clearDraft();
+    lastActivity_ = now();
     contextText_.append(text);
     if (unitCount(contextText_) > kContextTailUnits) {
         contextText_ = lastUnits(contextText_, kContextTailUnits);
@@ -1846,12 +2072,12 @@ void SessionTracker::noteCommit(const std::string &text,
                                 const SelectionInfo *info) {
     const auto current = now();
     backspaceStart_.clear();
+    // 连续操作期的 1 秒窗口先推进：到期的待定选择 / 整串转正，
+    // 空闲够久的旧草稿在这里收尾。
+    expireLearning(current);
     // 撤销后重打同一个词：它是重新选回来的，撤销标记到此为止。
     // 只看「同一串重打同一个词」这一个动作，不看 TTL。
     ranker_.clearUnlearned(keys, text);
-    // 上一次上屏的待定选择到此定案：中间没有退格，算干净；
-    // 有退格时 pending 已被清空，这里看到的一定是干净的。
-    settlePendingSelections(true);
 
     // 本次上屏是不是一次当场纠正。重打 / 撤回都算：会话里已置顶，
     // 全局也要落一条强信号，重开应用后这个纠正还在。
@@ -1954,21 +2180,21 @@ void SessionTracker::noteCommit(const std::string &text,
         queueSelection(keys, text, info->count, info->index, info->leading);
     }
     if (assembled) {
-        const std::string pattern = run_.keys;
-        // 拼出的整串是比单次选词更强的信号：权重按重打算，同串置顶。
-        SessionSignal signal;
-        signal.kind = SignalKind::Selection;
-        signal.pattern = pattern;
+        // 同一次输入分次选完的整串也进 1 秒干净窗口，退格即作废。
+        AssemblySignal signal;
+        signal.pattern = stripKeySeparators(run_.keys);
         signal.target = committed;
-        signal.confidence = kRetypeConfidence;
-        signal.source = SourceKind::Full;
-        ranker_.observe(signal);
-        ranker_.markRetyped(pattern, committed);
-        ranker_.noteRetype(pattern, committed);
-        assemblies_.push_back(AssemblySignal{pattern, committed});
+        if (jianpinBuilder_) {
+            signal.jianpin = jianpinBuilder_(signal.pattern, signal.target);
+        }
+        pendingAssemblies_.push_back(PendingAssembly{std::move(signal),
+                                                     current});
         run_.parts = 0;
         run_.keys.clear();
         run_.splitUsed = true;
+    } else if (!text.empty() && !keys.empty()) {
+        // 分段单打：相邻完整上屏拼进草稿，连续操作结束才学。
+        appendDraftSegment(keys, text, current);
     }
 
     emitSplit();
@@ -2040,11 +2266,11 @@ bool SessionTracker::emitSplit() {
     return true;
 }
 
-void SessionTracker::noteDelete(std::size_t count) {
+bool SessionTracker::noteDelete(std::size_t count) {
     const auto current = now();
-    // 删掉刚上屏的字就是反悔，待定选择整批作废；
-    // 拼装到一半的前缀也不再算数。
-    dirtySelections();
+    // 删掉刚上屏的字就是反悔：统一作废入口清掉待定选择、待定整串、
+    // 草稿与刚记下的短时记忆；拼装到一半的前缀也不再算数。
+    invalidatePendingLearning();
     run_.parts = 0;
     run_.keys.clear();
     if (deleteRun_ > 0 && current - lastDeleteAt_ > kRetractWindow) {
@@ -2056,16 +2282,20 @@ void SessionTracker::noteDelete(std::size_t count) {
     // 整句删除：改主意，丢弃本次会话的全部证据。
     if (deleteRun_ > kMaxDeleteRun) {
         reset();
-        return;
+        return true;
     }
     // 小段删除可能是撤回，等下一次上屏定性。
     if (lastCommitValid_ && current - lastCommitAt_ <= kRetractWindow) {
         retractPending_ = true;
     }
+    return false;
 }
 
 void SessionTracker::expireIfIdle() {
-    if (now() - lastActivity_ >= kSessionIdle) {
+    const auto current = now();
+    // 先走 1 秒窗口：空闲够久的草稿收尾、待定信号转正。
+    expireLearning(current);
+    if (current - lastActivity_ >= kSessionIdle) {
         // 会话收尾：没被打断的待定选择先转正，再清证据。
         settlePendingSelections(true);
         reset();
@@ -2077,6 +2307,9 @@ void SessionTracker::reset() {
     // 已经作废的不在此列。cleanSelections_ 留到全局学习取走。
     // 先定案再清证据：新写的置顶跟着旧会话一起清掉。
     settlePendingSelections(true);
+    // 草稿与待定整串是进行中的连续操作，切换上下文直接丢弃不学。
+    clearDraft();
+    pendingAssemblies_.clear();
     ranker_.reset();
     strongSignals_.clear();
     assemblies_.clear();
