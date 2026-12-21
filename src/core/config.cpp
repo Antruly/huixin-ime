@@ -6,6 +6,9 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,6 +34,27 @@ bool parseBool(std::string_view text, bool &out) {
         return true;
     }
     return false;
+}
+
+bool parseDouble(std::string_view text, double &out) {
+    if (text.empty()) {
+        return false;
+    }
+    const std::string copy(text);
+    char *end = nullptr;
+    const double value = std::strtod(copy.c_str(), &end);
+    if (end == copy.c_str() || end == nullptr || *end != '\0' ||
+        !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+std::string formatDouble(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.2f", value);
+    return buffer;
 }
 
 bool parseInt(std::string_view text, int &out) {
@@ -178,7 +202,7 @@ const std::vector<std::string> &configKeyNames() {
         "FuzzyZhiChiShi", "FuzzyNL",         "FuzzyNasal",
         "Migration",     "SmartSet",         "SmartSetSeconds",
         "ProfCode",      "ProfMed",          "ProfLaw",
-        "Money",
+        "Money",         "ContextWeight",
     };
     return keys;
 }
@@ -236,6 +260,15 @@ bool sanitizeConfigEntry(std::string_view key, std::string &value) {
             return false;
         }
         value = boolText(flag);
+        return true;
+    }
+    if (key == "ContextWeight") {
+        double number = 0.0;
+        if (!parseDouble(value, number)) {
+            return false;
+        }
+        value = formatDouble(
+            std::clamp(number, kContextWeightMin, kContextWeightMax));
         return true;
     }
     if (key == "Shuangpin") {
@@ -301,6 +334,8 @@ std::vector<ConfigEntry> coreConfigEntries(const CoreConfig &config) {
     setValue(entries, "ProfCode", boolText(config.ProfCode.value()));
     setValue(entries, "ProfMed", boolText(config.ProfMed.value()));
     setValue(entries, "ProfLaw", boolText(config.ProfLaw.value()));
+    setValue(entries, "ContextWeight",
+             formatDouble(config.ContextWeight.value()));
     return entries;
 }
 
@@ -313,6 +348,7 @@ void applyConfigEntries(CoreConfig &config,
         }
         bool flag = false;
         int number = 0;
+        double real = 0.0;
         ShuangpinScheme scheme = ShuangpinScheme::none;
         if (entry.key == "PageSize" && parseInt(value, number)) {
             config.PageSize.setValue(number);
@@ -320,6 +356,9 @@ void applyConfigEntries(CoreConfig &config,
             config.RetopSeconds.setValue(number);
         } else if (entry.key == "SmartSetSeconds" && parseInt(value, number)) {
             config.SmartSetSeconds.setValue(number);
+        } else if (entry.key == "ContextWeight" &&
+                   parseDouble(value, real)) {
+            config.ContextWeight.setValue(real);
         } else if (entry.key == "Shuangpin" &&
                    parseShuangpin(value, scheme)) {
             config.Shuangpin.setValue(scheme);

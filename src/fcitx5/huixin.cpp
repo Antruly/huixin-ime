@@ -1582,6 +1582,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setDualTrack(dualTrack());
     session->setPageSize(config_.PageSize.value());
     session->setRetopSeconds(config_.RetopSeconds.value());
+    session->setContextWeight(config_.ContextWeight.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
     session->setShuangpin(schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());

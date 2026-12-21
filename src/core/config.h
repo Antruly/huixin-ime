@@ -15,6 +15,11 @@ constexpr int kPageSizeMax = 9;
 constexpr int kSmartSetSecondsMin = 1;
 constexpr int kSmartSetSecondsMax = 10;
 
+/// 上下文（贪心）打分权重：默认 1.70，与 SessionRanker::kContextWeight 一致。
+constexpr double kContextWeightDefault = 1.70;
+constexpr double kContextWeightMin = 0.0;
+constexpr double kContextWeightMax = 5.0;
+
 /// 双拼方案。写进 conf 的字符串与值一一对应，顺序不能动。
 /// 宿主那边用 FCITX_CONFIG_ENUM_NAME 补字符串映射，core 只认枚举本身。
 enum class ShuangpinScheme { none, flypy, ms, abc };
@@ -59,6 +64,7 @@ struct CoreConfig {
     ConfigValue<bool> ProfCode{false};
     ConfigValue<bool> ProfMed{false};
     ConfigValue<bool> ProfLaw{false};
+    ConfigValue<double> ContextWeight{kContextWeightDefault};
 };
 
 /// 配置文件里的一条 `Key=Value`。顺序就是写盘顺序。

@@ -2,6 +2,7 @@
 
 #include "core/config.h"
 
+#include <cstdio>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,13 @@ bool readKeyValue(const Config &config, std::string_view key,
     }
     if (name == "RetopSeconds") {
         out = std::to_string(config.RetopSeconds.value());
+        return true;
+    }
+    if (name == "ContextWeight") {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "%.2f",
+                      config.ContextWeight.value());
+        out = buffer;
         return true;
     }
     if (name == "SmartSetSeconds") {
