@@ -208,6 +208,33 @@ BorderColor=#C9492F                    # 选中项朱砂描边
 
 ## 4. 做一套自己的主题
 
+### 用设置中心生成
+
+不想碰文件的话，打开设置中心的「皮肤」页，在「自定义皮肤」区选六个颜色：
+
+| 标签 | 管哪里 | 默认值 |
+|---|---|---|
+| 背景 | 候选窗底色、菜单底色 | `#F4EEE2` |
+| 描边 | 候选窗与菜单描边、分隔线 | `#D9D2C4` |
+| 文字 | 候选文字、菜单文字 | `#1C2430` |
+| 序号 | 候选序号 | `#7C7568` |
+| 高亮文字 | 选中项文字与序号 | `#C9492F` |
+| 高亮底 | 选中项底色 | `#EFDACC` |
+
+点任一色块会弹出选色框。选完点「生成并应用」，会在
+`~/.local/share/fcitx5/themes/huixin-custom/` 生成完整主题
+（`theme.conf`、`panel.png`、`highlight.png` 和四个 svg 图标），
+再调 `huixin-theme on huixin-custom` 应用。和 §2 一样，写完后自动热重载
+候选窗，不用重启输入法；悬浮条也会跟着换成新配色。
+重复点会覆盖同名文件，目录里其它文件不动。
+
+想还原就点「还原原主题」（`huixin-theme off`），或切回六张卡片里的某一套。
+不想留着这套自定义主题，直接删掉
+`~/.local/share/fcitx5/themes/huixin-custom/` 即可；
+如果当前 `Theme=` 还指向它，先切回别的主题或还原原主题再删。
+
+### 手动复制一份改
+
 主题名就是文件夹名。复制一份改个名字：
 
 ```bash
@@ -223,7 +250,10 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
 3. 想换圆角，直接改 `panel.png` / `highlight.png`：任意画图软件画一张
    带透明圆角的方图就行，fcitx5 会把四角切出来、中间拉伸；
 4. 在 fcitx5 配置工具里选 `mytheme`，或把 `Theme=mytheme` 写进
-   `~/.config/fcitx5/conf/classicui.conf`，再 `fcitx5 -rd`。
+   `~/.config/fcitx5/conf/classicui.conf`，再执行
+   `huixin-theme on mytheme`（或者写完配置后通过 D-Bus 调
+   `Controller1.ReloadConfig` 热重载；只有总线不可用时才手动
+   `fcitx5 -rd`）。
 
 做完想发出来，把整个文件夹打包即可——里面只有 `theme.conf` 和几张图，
 别人解压到自己的 `~/.local/share/fcitx5/themes/` 就能用。
