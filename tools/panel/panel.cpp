@@ -395,7 +395,7 @@ QString buttonStyle(const SkinPalette &palette, bool highlight = false) {
 }
 
 QString fullwidthLabel(bool full) {
-    return full ? QStringLiteral("Ａ") : QStringLiteral("A");
+    return full ? QStringLiteral("☀") : QStringLiteral("☾");
 }
 
 bool toggleFullwidth(bool current) { return !current; }
@@ -2145,11 +2145,19 @@ bool sendPanelKey(const QString &sym) {
     return sendPanelPickLine(keyProtocolLine(sym));
 }
 
+bool sendToggleFullwidth() {
+    return sendPanelPickLine(QByteArray("toggle_fullwidth"));
+}
+
+bool sendFullwidthQuery() {
+    return sendPanelPickLine(QByteArray("fullwidth_query"));
+}
+
 const std::vector<Panel::ButtonSpec> &Panel::buttonSpecs() {
     static const std::vector<ButtonSpec> specs = {
         {"§", "huixin-symbols"},
         {"☺", "huixin-emoji"},
-        {"A", "huixin-fullwidth"},
+        {"☾", "huixin-fullwidth"},
         {"⌨", "huixin-vkeyboard"},
         {"⚙", "huixin-settings"},
         {"×", "huixin-hide"},
@@ -2297,10 +2305,8 @@ void Panel::onButtonClicked(const QString &action) {
     } else if (action == QLatin1String("huixin-emoji")) {
         toggleEmojiPicker();
     } else if (action == QLatin1String("huixin-fullwidth")) {
-        fullwidth_ = toggleFullwidth(fullwidth_);
-        updateFullwidthButton();
-        showToast(fullwidth_ ? QStringLiteral("全半：全角 Ａ")
-                             : QStringLiteral("全半：半角 A"));
+        // 状态归插件管：发切换请求，等插件回推 fullwidth_state 再换图标。
+        sendToggleFullwidth();
     } else if (action == QLatin1String("huixin-vkeyboard")) {
         toggleVirtualKeyboard();
     }
@@ -2761,8 +2767,21 @@ void Panel::handleCommand(const QString &command) {
         return;
     }
     if (cmd == QLatin1String("auto-show")) {
+        // 插件刚切到会心：顺手问一次当前全角状态。
+        sendFullwidthQuery();
         if (autoShow()) {
             showPanel();
+        }
+    } else if (cmd == QLatin1String("fullwidth_state") ||
+               cmd.startsWith(QLatin1String("fullwidth_state "))) {
+        const QString value =
+            cmd.mid(QStringLiteral("fullwidth_state").size()).trimmed();
+        if (value == QLatin1String("0") || value == QLatin1String("1")) {
+            const bool full = value == QLatin1String("1");
+            if (full != fullwidth_) {
+                fullwidth_ = full;
+                updateFullwidthButton();
+            }
         }
     } else if (cmd == QLatin1String("auto-hide")) {
         if (autoShow()) {
@@ -2792,6 +2811,8 @@ bool Panel::startServer() {
     serverNotifier_ = new QSocketNotifier(serverFd_, QSocketNotifier::Read, this);
     connect(serverNotifier_, &QSocketNotifier::activated, this,
             &Panel::onNewConnection);
+    // 面板先起来时插件可能已经在跑，主动问一次全角状态。
+    sendFullwidthQuery();
     return true;
 }
 
@@ -3101,8 +3122,8 @@ bool selftestIcons() {
 }
 
 bool selftestFullwidthToggle() {
-    if (fullwidthLabel(false) != QStringLiteral("A") ||
-        fullwidthLabel(true) != QStringLiteral("Ａ") ||
+    if (fullwidthLabel(false) != QStringLiteral("☾") ||
+        fullwidthLabel(true) != QStringLiteral("☀") ||
         fullwidthLabel(false) == fullwidthLabel(true)) {
         return false;
     }
@@ -3115,6 +3136,17 @@ bool selftestFullwidthToggle() {
     const bool once = state;
     state = toggleFullwidth(state);
     return once && !state;
+}
+
+bool selftestFullwidthIcon() {
+    const auto &specs = Panel::buttonSpecs();
+    return fullwidthLabel(false) == QStringLiteral("☾") &&
+           fullwidthLabel(true) == QStringLiteral("☀") &&
+           fullwidthLabel(false) != fullwidthLabel(true) &&
+           specs.size() > 2 &&
+           QString::fromUtf8(specs[2].action) ==
+               QLatin1String("huixin-fullwidth") &&
+           QString::fromUtf8(specs[2].label) == fullwidthLabel(false);
 }
 
 bool selftestPinyinToggle() {
@@ -3799,6 +3831,7 @@ int runSelftest() {
     const bool mapOk = selftestMap();
     const bool iconsOk = selftestIcons();
     const bool fullwidthOk = selftestFullwidthToggle();
+    const bool fullwidthIconOk = selftestFullwidthIcon();
     const bool pinyinOk = selftestPinyinToggle();
     const bool clickHidesOk = selftestClickHides();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
@@ -3836,6 +3869,7 @@ int runSelftest() {
               << " phrases_gui=" << (phrasesGuiOk ? "ok" : "fail")
               << " icons=" << (iconsOk ? "ok" : "fail")
               << " fullwidth_toggle=" << (fullwidthOk ? "ok" : "fail")
+              << " fullwidth_icon=" << (fullwidthIconOk ? "ok" : "fail")
               << " pinyin_toggle=" << (pinyinOk ? "ok" : "fail")
               << " context_menu=" << (contextMenuOk ? "ok" : "fail")
               << "\n";
@@ -3843,14 +3877,15 @@ int runSelftest() {
     const int passCount =
         (configOk ? 1 : 0) + (lockOk ? 1 : 0) + (dbusOk ? 1 : 0) +
         (mapOk ? 1 : 0) + (iconsOk ? 1 : 0) + (fullwidthOk ? 1 : 0) +
+        (fullwidthIconOk ? 1 : 0) +
         (pinyinOk ? 1 : 0) + (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
         (logoOk ? 1 : 0) + (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
         (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
         (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
         (altOverlayOk ? 1 : 0) + (phrasesGuiOk ? 1 : 0) +
         (contextMenuOk ? 1 : 0);
-    const int failCount = 19 - passCount;
-    std::cout << "total=19 pass=" << passCount << " fail=" << failCount
+    const int failCount = 20 - passCount;
+    std::cout << "total=20 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -3867,6 +3902,9 @@ int runSelftest() {
     }
     if (!fullwidthOk) {
         std::cerr << "selftest: 全半切换失败\n";
+    }
+    if (!fullwidthIconOk) {
+        std::cerr << "selftest: 全半图标失败\n";
     }
     if (!pinyinOk) {
         std::cerr << "selftest: 全/双拼切换失败\n";
@@ -3914,7 +3952,7 @@ int runSelftest() {
             noAcceptFocusOk && logoOk && emojiGridOk && kaomojiOk &&
             vkeyboardOk && themeMenuOk && skinFollowOk && logoPxOk &&
             altOverlayOk && phrasesGuiOk && iconsOk && fullwidthOk &&
-            pinyinOk && contextMenuOk)
+            fullwidthIconOk && pinyinOk && contextMenuOk)
                ? 0
                : 1;
 }

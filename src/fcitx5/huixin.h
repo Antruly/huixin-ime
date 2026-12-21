@@ -12,6 +12,7 @@
 #include "core/vmenu.h"
 
 #include <fcitx-utils/event.h>
+#include <fcitx-utils/signals.h>
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 #include <fcitx/instance.h>
@@ -196,6 +197,15 @@ private:
     /// 面板消息的目标输入框：最近焦点优先，其次最近按键的输入框。
     fcitx::InputContext *panelTargetContext();
 
+    /// 启动时对齐 fcitx5 fullwidth addon 的状态，并订阅它的切换。
+    void initFullwidth();
+    /// 切换全角/半角：有 fullwidth addon 时以它的 action 为准，两边同步。
+    void toggleFullwidth(fcitx::InputContext *inputContext);
+    /// 把当前全角状态排队推给面板。
+    void queueFullwidthState();
+    /// fullwidth addon 注册的 action；没装 addon 时返回空。
+    fcitx::Action *fullwidthAction() const;
+
     /// 唯一的汉字上屏出口。关闭繁体时原字节透传；
     /// 打开时按单字简转繁。ASCII、数字、标点、emoji 不变。
     std::string commitText(std::string_view text) const;
@@ -291,6 +301,9 @@ private:
     int panelPickFd_ = -1;
     std::unique_ptr<fcitx::EventSourceIO> panelPickEvent_;
     std::string panelPickPath_;
+    /// 全角/半角状态；与 fcitx5 fullwidth addon 的 action 同向。
+    bool fullwidthActive_ = false;
+    fcitx::ScopedConnection fullwidthConnection_;
 };
 
 } // namespace huixin

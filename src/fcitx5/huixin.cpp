@@ -3,12 +3,14 @@
 #include "panel_notify.h"
 
 #include "core/expr_eval.h"
+#include "core/fullwidth.h"
 #include "core/money.h"
 #include "core/platform.h"
 #include "core/punctuation.h"
 #include "core/traditional.h"
 #include "key_convert.h"
 
+#include <fcitx/action.h>
 #include <fcitx/addonfactory.h>
 #include <fcitx/addonmanager.h>
 #include <fcitx/candidatelist.h>
@@ -17,6 +19,7 @@
 #include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/text.h>
+#include <fcitx/userinterfacemanager.h>
 #include <fcitx-utils/cutf8.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/key.h>
@@ -74,6 +77,14 @@ constexpr std::size_t kAssocHistoryMax = 256;
 /// 同一份 `appendTail()`。
 void appendContextTail(State *state, std::string_view text) {
     appendTail(state->contextTail, text);
+}
+
+/// fcitx5 fullwidth addon 注册的动作名与「全角中」图标名。
+constexpr const char *kFullwidthAction = "fullwidth";
+constexpr const char *kFullwidthActiveIcon = "fcitx-fullwidth-active";
+
+bool addonFullwidthActive(const fcitx::Action *action) {
+    return action && action->icon(nullptr) == kFullwidthActiveIcon;
 }
 
 /// 退格删掉尾巴上的一个 UTF-8 字符。
@@ -349,9 +360,11 @@ Engine::Engine(fcitx::Instance *instance)
     }
     registerActions();
     startPanelPickListener();
+    initFullwidth();
 }
 
 Engine::~Engine() {
+    fullwidthConnection_.disconnect();
     flushPanelNotify();
     if (panelPickEvent_) {
         panelPickEvent_->setEnabled(false);
@@ -488,6 +501,14 @@ FcitxKeySym panelKeySym(std::string_view name) {
 
 void Engine::handlePanelPickLine(std::string_view line) {
     if (!instance_) {
+        return;
+    }
+    if (line == "toggle_fullwidth") {
+        toggleFullwidth(panelTargetContext());
+        return;
+    }
+    if (line == "fullwidth_query") {
+        queueFullwidthState();
         return;
     }
     if (auto text = parsePanelCommitCommand(line)) {
@@ -648,6 +669,10 @@ void Engine::registerActions() {
         return hits.empty() ? std::string() : hits.front().text;
     };
     hooks.toggleFuzzy = [this] { return toggleFuzzy(); };
+    hooks.toggleFullwidth = [this] {
+        toggleFullwidth(panelTargetContext());
+        return fullwidthActive_;
+    };
     // 动作回调只入队，真正 fork 放到事件循环，keyEvent 里不启动进程。
     hooks.launch = [this](const std::vector<std::string> &argv) {
         launchLater(argv);
@@ -805,7 +830,62 @@ void Engine::activate(const fcitx::InputMethodEntry &,
     }
     // 面板的自动显隐走本地 socket：fcitx5 5.1.22 没有输入法变更信号。
     notifyPanel("auto-show");
+    notifyPanel(std::string("fullwidth_state ") +
+                (fullwidthActive_ ? "1" : "0"));
     maybeHintMigration();
+}
+
+void Engine::initFullwidth() {
+    if (!instance_) {
+        return;
+    }
+    // fullwidth addon 是 OnDemand：先拉起，才有 action 可对齐状态。
+    instance_->addonManager().addon(kFullwidthAction, true);
+    fcitx::Action *action = fullwidthAction();
+    if (!action) {
+        return;
+    }
+    fullwidthActive_ = addonFullwidthActive(action);
+    fullwidthConnection_ = action->connect<fcitx::Action::Update>(
+        [this](fcitx::InputContext *) {
+            fcitx::Action *current = fullwidthAction();
+            if (!current) {
+                return;
+            }
+            const bool on = addonFullwidthActive(current);
+            if (on != fullwidthActive_) {
+                fullwidthActive_ = on;
+                queueFullwidthState();
+            }
+        });
+}
+
+fcitx::Action *Engine::fullwidthAction() const {
+    if (!instance_) {
+        return nullptr;
+    }
+    return instance_->userInterfaceManager().lookupAction(kFullwidthAction);
+}
+
+void Engine::queueFullwidthState() {
+    queuePanelLine(std::string("fullwidth_state ") +
+                   (fullwidthActive_ ? "1" : "0"));
+}
+
+void Engine::toggleFullwidth(fcitx::InputContext *inputContext) {
+    const bool want = !fullwidthActive_;
+    fcitx::Action *action = fullwidthAction();
+    if (!action || !inputContext) {
+        // 没有 fullwidth addon 或没有输入框可 activate 时只改自己的状态。
+        fullwidthActive_ = want;
+    } else {
+        if (addonFullwidthActive(action) != want) {
+            // action->activate 就是 addon 的开关，切完读回状态为准。
+            action->activate(inputContext);
+        }
+        fullwidthActive_ = addonFullwidthActive(action);
+    }
+    queueFullwidthState();
 }
 
 void Engine::launchLater(std::vector<std::string> argv) {
@@ -2096,6 +2176,39 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                     }
                 }
             }
+        }
+    }
+
+    // 全角/半角：Shift+Space 与 fcitx5 fullwidth addon 的默认切换键一致。
+    // 全角时 ASCII 直接转全角上屏，不进拼音组句，也不被标点/选词拦截。
+    const bool fullwidthPlain =
+        !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super);
+    if (fullwidthPlain && session->empty() &&
+        keyStates.testAny(fcitx::KeyState::Shift) &&
+        key.sym() == FcitxKey_space) {
+        toggleFullwidth(inputContext);
+        keyEvent.filterAndAccept();
+        return;
+    }
+    if (fullwidthActive_ && fullwidthPlain) {
+        if (const std::string fw = fullwidthForKeySym(key.sym());
+            !fw.empty()) {
+            // 组句中的拼音先上屏，别把旧缓冲留在 preedit 里。
+            if (!session->empty()) {
+                commitCandidate(inputContext, state, 0);
+            }
+            if (state->assocActive) {
+                state->assocActive = false;
+                state->assocWords.clear();
+            }
+            inputContext->commitString(commitText(fw));
+            appendContextTail(state, fw);
+            state->session()->tracker().noteContext(fw);
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
         }
     }
 

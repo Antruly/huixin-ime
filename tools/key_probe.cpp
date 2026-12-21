@@ -10,6 +10,7 @@
 
 #include "probe_engine.h"
 
+#include "core/fullwidth.h"
 #include "core/vmenu.h"
 
 #include <cstdio>
@@ -711,6 +712,39 @@ int main() {
                   "/" + date2 + "/" + date3 +
                   " paging=" + flag(datePaging) +
                   " committed=" + dateCommitted + "/" + dateCommitted2);
+
+        // B318 全角模式：toggle 后 abc/123/标点直接上全角，切回恢复拼音。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        engine.toggleFullwidth();
+        const std::string fullwidthOn = pressSequence(
+            engine, inputContext,
+            {static_cast<huixin::KeySym>('a'),
+             static_cast<huixin::KeySym>('b'),
+             static_cast<huixin::KeySym>('c'),
+             static_cast<huixin::KeySym>('1'),
+             static_cast<huixin::KeySym>('2'),
+             static_cast<huixin::KeySym>('3'),
+             static_cast<huixin::KeySym>('!')});
+        const bool fullwidthOnOk =
+            engine.fullwidth() && fullwidthOn == "ａｂｃ１２３！" &&
+            state->session()->empty() && inputContext.panel.empty();
+        engine.toggleFullwidth();
+        state = stateOf(inputContext);
+        typeWord(engine, inputContext, "ni");
+        const bool fullwidthOffOk =
+            !engine.fullwidth() && state->session()->keys() == "ni" &&
+            inputContext.take().empty();
+        check("fullwidth toggle abc/123",
+              fullwidthOnOk && fullwidthOffOk,
+              "on=" + fullwidthOn + " on_ok=" + flag(fullwidthOnOk) +
+                  " off_ok=" + flag(fullwidthOffOk) +
+                  " keys=" + state->session()->keys());
+        check("fullwidth text helper",
+              huixin::toFullwidth("a1 !") == "ａ１　！" &&
+                  huixin::toFullwidth("中文") == "中文",
+              "out=" + huixin::toFullwidth("a1 !"));
+        resetLine(engine, inputContext);
     }
     // Engine 已析构：日志线程刷完并停掉。
 
