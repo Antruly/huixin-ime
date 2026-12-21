@@ -35,12 +35,13 @@
    - swatch 选色回调（:2385 `customColors_[i] = picked;` 之后）追加 `preview_->setColors(customColors_);`；
    - 卡片点击 lambda（:2338）改成先 `preview_->setColors({QColor(spec.background), QColor(spec.border), QColor(spec.text), QColor(spec.label), QColor(spec.accent), QColor(spec.hlBg)});` 再 `applyTheme(command);`（lambda 捕获 `spec` 值拷贝，注意 `spec` 是循环变量引用）；
    - 加 `SkinPreview *preview() const { return preview_; }` 供自检。
-4. `--selftest`：在 `skin-cards` 断言之后加一条 `harness.check("skin-preview", ..., 说明)`：
-   - `skin->findChild<QWidget *>("skinPreview")` 存在且 `size() == QSize(320, 120)`；
-   - 用 `preview->grab().toImage()` 数像素：huixin 六色 `#F4EEE2 #D9D2C4 #1C2430 #7C7568 #C9492F #EFDACC` 每种像素数 > 0；
-   - 调 `preview->setColors({#102030,#405060,#F0F0F0,#80A0C0,#FF8800,#334455})` 后再抓图，这六色每种像素数 > 0（证明 `setColors` 生效）；
-   - 找一个 `themeCard_huixin-neon` 按钮 `click()`，再抓图，霓虹六色 `#0B1020 #1E2A44 #C9D6F2 #5F7BA8 #2CF2FF #0E2C3F` 每种像素数 > 0（纠正后 `ThemeSpec` 为 bg #0B1020 / border #1E2A44 / text #C9D6F2 / label #5F7BA8 / accent #2CF2FF / hlBg #0E2C3F；`liveTools_` 为 false 时 `applyTheme` 只提示不切皮肤，不影响预览）；
-   - 自检总数 19 → 20。
+4. `--selftest`：在 `skin-cards` 断言之后加一条 `harness.check("skin-preview", ..., 说明)`（**像素断言必须字体无关**，见「审查意见（第 1 轮）」）：
+   - `skin->findChild<QWidget *>("skinPreview")` 存在且 `size() == QSize(320, 120)`，`preview == previewWidget->...` 可用；
+   - `preview->colors()` 在三种状态下逐项等于期望六色：初始 huixin `#F4EEE2 #D9D2C4 #1C2430 #7C7568 #C9492F #EFDACC`；`setColors({#102030,#405060,#F0F0F0,#80A0C0,#FF8800,#334455})` 之后；`themeCard_huixin-neon` 按钮 `click()` 之后 `#0B1020 #1E2A44 #C9D6F2 #5F7BA8 #2CF2FF #0E2C3F`（`liveTools_` 为 false 时 `applyTheme` 只提示不切皮肤，不影响预览）；
+   - 三态各自的 `preview->grab().toImage()` 逐色数像素：填充色 `[0]` 面板底、`[1]` 描边、`[5]` 高亮底必须恒 > 0；
+   - 字形色 `[2]` 普通字、`[3]` 序号、`[4]` 高亮字：先用 `QFontMetrics(previewWidget->font()).inFont(QChar(0x4F1A))`（`会`）判断本环境有没有中文字形；有则三色像素数都必须 > 0；没有则 `[3]`/`[4]`（序号是 `1`–`4` 拉丁数字）仍必须 > 0，`[2]` 只认 `colors()[2]`，不再判像素；
+   - 说明尾部固定带 `font=cjk` 或 `font=no-cjk`，便于文档区分两种口径，例如 `huixin=ok custom=ok neon=ok size=320x120 font=cjk`；
+   - 自检总数 19 → 20（不变）。
 5. `VERSION` 第三位 +1（现读再 +1）。
 
 ## 不许
@@ -59,10 +60,11 @@
 - `docs/verification/b310.md`，必须有 `## 3. 原始输出`（PR 正文会自动摘这一节）：
   - `./scripts/build.sh` 末尾 8 行；
   - `QT_QPA_PLATFORM=offscreen ./build/huixin-settings-ui --selftest | tail -6`（含 `PASS\tskin-preview` 与 `total=20 pass=20 fail=0`）；
-  - `QT_QPA_PLATFORM=offscreen ./build/huixin-settings-ui --selftest | grep -E 'skin-(cards|preview)'` 原样；
+  - `QT_QPA_PLATFORM=offscreen ./build/huixin-settings-ui --selftest | grep -E 'skin-(cards|preview)'` 原样（本机有中文字形时 note 带 `font=cjk`）；
+  - **无中文字形环境的同一命令原始输出**（`font=no-cjk`，`PASS\tskin-preview` 且 `total=20 pass=20 fail=0`）：用 `docker.m.daocloud.io/library/ubuntu:24.04`，按 `.github/workflows/ci.yml` 同款 `apt-get install --no-install-recommends build-essential cmake fcitx5 libfcitx5core-dev libfcitx5config-dev libimecore-dev libimepinyin-dev libboost-dev qtbase5-dev`，`cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr && cmake --build build --target huixin-settings-ui --parallel`，再跑 `./build/huixin-settings-ui --selftest | grep -E 'skin-preview|total='`；
   - `./scripts/check-cli-selftest.sh | tail -3`；
   - `./scripts/build.sh --deb && ./scripts/check-deb.sh build/huixin-ime_<版本>_amd64.deb | tail -1`。
-- `## 4. 结论` 一节逐条核对验收点。
+- `## 4. 结论` 一节逐条核对验收点，并写清两种字体环境的口径差异。
 
 **不要提交、不要推送、不要开 PR；改完保持工作区有改动即可**，提交与 PR 由调度器做。
 
@@ -71,3 +73,18 @@
 最多 35 轮，构建最多 3 次。第 1 次改 `main.cpp` 之前先建 `docs/verification/b310.md` 骨架（节标题 + 口径写满）；第 5 轮前写完 `SkinPreview` 与 `SkinPage` 联动，第 12 轮前跑通 `--selftest`（`total=20`），余下时间补文档与 deb 校验。
 
 **第 10 分钟前先建 `docs/verification/b310.md` 骨架**，再动 `tools/settings_ui/main.cpp`。交付自检只认 `docs/verification/` 本轮有改动：文档缺失时整轮判废，代码连同分支一起丢。数字边跑边填，收尾必须给真实输出，不许只写「自动项全过」。
+
+## 审查意见（第 1 轮，2026-12-21）
+
+第 1 轮 PR 打回原因：CI `build (ubuntu-24.04)` / `build (ubuntu-26.04)` 的「用户态 CLI 冒烟」都挂在 `FAIL huixin-settings-ui --selftest (rc=1)`，`total=67 pass=66 fail=1`。本地有中文字体时 `total=20 pass=20 fail=0`，所以本地自检看不出问题。
+
+复现（无 CJK 字体的干净环境，`docker.m.daocloud.io/library/ubuntu:24.04` + CI 同款 apt 依赖，只编 `huixin-settings-ui` 目标）：
+
+```text
+FAIL	skin-preview	huixin=#1C2430 custom=#F0F0F0 neon=#C9D6F2 size=320x120
+total=20 pass=19 fail=1
+```
+
+缺的正是三组「普通字」色 `[2]`：只有 `会心` / `主题预览` 用 `[2]`，环境没有中文字形时 Qt 不落像素，`countPixels(#1C2430/#F0F0F0/#C9D6F2) == 0`；填充色 `[0][1][5]` 与序号数字的 `[3]`/`[4]` 照常命中。所以**不能要求 `[2]` 在任何环境都有精确像素**，也不能把 `countPixels` 放宽成估计或删掉六色检查。
+
+修法（已写进上面「要做」第 4 条与「交付物」）：`colors()` 三态逐项比对六色 + 抓图像素分填充色/字形色判定，字形色按 `QFontMetrics(...).inFont(QChar(0x4F1A))` 分 `font=cjk` / `font=no-cjk` 两档，note 尾部固定带档位；无中文字形时 `[2]` 只认 `colors()[2]`，`[3]`/`[4]` 仍要像素 > 0。交付文档 §3 必须同时贴本机（`font=cjk`）与 docker 24.04（`font=no-cjk`）两份原始输出，并确认 CI 同款 `scripts/check-cli-selftest.sh` 在两种环境都不再 FAIL。工作区不改 `src/`/`data/`，其余「不许」条款不变。
