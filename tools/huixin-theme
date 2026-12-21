@@ -8,6 +8,8 @@
 #   huixin-theme on [名字]      全局主题切到指定主题并写 Font=Sans Bold 10，原值记到 theme.prev
 #   huixin-theme off            按 theme.prev 恢复 Theme= 与 Font=
 #   huixin-theme check [名字|目录] 只读体检主题文件、必填色值与当前配置引用
+#   huixin-theme export [名字] [输出文件] 先体检再打包主题为 tar.gz（默认 ./<名字>-theme.tar.gz）
+#   huixin-theme import [--force] <文件> [名字] 校验包结构与体检，通过后装到用户主题目录
 #   huixin-theme --json ...     各入口都输出单行 JSON（--json 可放任意位置）
 #   huixin-theme --selftest     在临时目录里跑内置自检
 #
@@ -89,7 +91,7 @@ legacy_backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off|check [名字|目录]]
+用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off|check [名字|目录]|export [名字] [输出文件]|import [--force] <文件> [名字]]
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
@@ -101,11 +103,14 @@ usage() {
   off             从 theme.prev 恢复 Theme= 与 Font=
   check [名字|目录] 只读体检：校验 theme.conf 必填色值、两张 png 尺寸、四个 svg
                   与当前配置引用的 Theme；无名字查六套，传目录按该目录单查一套
+  export [名字] [输出文件] 先体检，再按固定文件集打包成 tar.gz（默认 ./<名字>-theme.tar.gz）
+  import [--force] <文件> [名字] 校验包成员路径与类型并体检，通过后装到
+                  ~/.local/share/fcitx5/themes/<名字>；--force 替换已存在目标，只认在文件名之前
   --json          单行 JSON 输出，各入口都认；配合 --version 输出 {"version":"…"}
   --quiet         文本只输出汇总行（show/on/off/setup 只留关键行，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
   --version       打版本号（配合 --json 输出 {"version":"…"}）
   --selftest      在临时目录里跑内置自检
-  退出码: 0 成功，1 读写失败或体检有失败项，2 用法错误或名字不认识，3 主题文件缺失或单查主题目录不存在，4 没有备份可恢复
+  退出码: 0 成功，1 读写失败、体检有失败项或写包/导入失败，2 用法错误、名字不认识或包不合法，3 主题文件缺失或主题目录不存在，4 没有备份可恢复或导入目标已存在
 
 名字可用 ink / ivory / contrast / fresh / neon，即 huixin-ink / huixin-ivory / huixin-contrast / huixin-fresh / huixin-neon。
 theme.prev 在 ~/.local/share/huixin/theme.prev，格式为 Theme=… 与 Font=… 两行。
@@ -1018,6 +1023,358 @@ cmd_check() {
     return 0
 }
 
+cmd_export() {
+    local want=${1:-} out=${2:-} name dir list rel count=0 bytes rc
+    local staging tmp_out capfile=""
+    local -a tar_names=()
+
+    if [ -n "$want" ]; then
+        name=$(resolve_theme "$want")
+    else
+        name=huixin
+    fi
+    if ! dir=$(theme_dir "$name"); then
+        if [[ "$name" == */* ]] || [[ " $packaged_themes " == *" $name "* ]]; then
+            printf 'error=主题目录不存在 %s\n' "${want:-$name}" >&2
+            printf 'hint=先装 huixin-ime 包，或把 data/themes/%s 放到 %s\n' \
+                "$name" "$theme_root" >&2
+            return 3
+        fi
+        printf 'error=未知主题 %s\n' "$want" >&2
+        printf 'hint=可选：list\n' >&2
+        return 2
+    fi
+    if [ -z "$out" ]; then
+        out="./${name}-theme.tar.gz"
+    fi
+    if [ -d "$out" ]; then
+        printf 'error=写包失败 %s\n' "$out" >&2
+        return 1
+    fi
+
+    # 导出前先体检，有失败项就不产包。
+    chk_total_checks=0
+    chk_total_fail=0
+    chk_themes=0
+    chk_jthemes=""
+    if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
+        capfile=$(mktemp "${TMPDIR:-/tmp}/huixin-theme-check-XXXXXX") || {
+            printf 'error=无法创建临时文件\n' >&2
+            return 1
+        }
+        check_theme_dir "$name" "$dir" >"$capfile"
+    else
+        check_theme_dir "$name" "$dir" >/dev/null
+    fi
+    if [ "$chk_total_fail" -ne 0 ]; then
+        if [ "$json_mode" -eq 1 ]; then
+            printf '{"ok":false,"theme":%s,"checks":%s,"fail":%s,"items":[%s]}\n' \
+                "$(json_str "$name")" "$chk_total_checks" "$chk_total_fail" "$chk_cur_items"
+        else
+            if [ "$quiet_mode" -eq 0 ] && [ -n "$capfile" ]; then
+                cat "$capfile"
+            fi
+            printf 'theme=%s checks=%s fail=%s\n' \
+                "$name" "$chk_total_checks" "$chk_total_fail"
+        fi
+        if [ -n "$capfile" ]; then
+            rm -f "$capfile"
+        fi
+        return 1
+    fi
+    if [ -n "$capfile" ]; then
+        rm -f "$capfile"
+    fi
+
+    # 只收顶层 theme.conf / *.png / *.svg，按字典序。
+    list=$(cd "$dir" && find . -maxdepth 1 -type f \
+        \( -name 'theme.conf' -o -name '*.png' -o -name '*.svg' \) \
+        -printf '%f\n' | LC_ALL=C sort)
+    staging=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-export-XXXXXX") || {
+        printf 'error=无法创建临时目录\n' >&2
+        return 1
+    }
+    if ! mkdir -p "${staging}/${name}"; then
+        rm -rf "$staging"
+        printf 'error=无法创建临时目录\n' >&2
+        return 1
+    fi
+    while IFS= read -r rel; do
+        [ -n "$rel" ] || continue
+        if ! cp -p "${dir}/${rel}" "${staging}/${name}/${rel}"; then
+            rm -rf "$staging"
+            printf 'error=复制主题文件失败 %s\n' "${dir}/${rel}" >&2
+            return 1
+        fi
+        tar_names+=("${name}/${rel}")
+        count=$((count + 1))
+    done <<< "$list"
+
+    tmp_out=$(mktemp "$(dirname "$out")/.$(basename "$out").XXXXXX") || {
+        rm -rf "$staging"
+        printf 'error=写包失败 %s\n' "$out" >&2
+        return 1
+    }
+    (
+        set -o pipefail
+        cd "$staging" || exit 1
+        tar --sort=name --mtime='UTC 2020-01-01' \
+            --owner=0 --group=0 --numeric-owner \
+            -cf - "${tar_names[@]}" | gzip -n
+    ) >"$tmp_out" 2>/dev/null
+    rc=$?
+    rm -rf "$staging"
+    if [ "$rc" -ne 0 ]; then
+        rm -f "$tmp_out"
+        printf 'error=写包失败 %s\n' "$out" >&2
+        return 1
+    fi
+    if ! mv -f "$tmp_out" "$out"; then
+        rm -f "$tmp_out"
+        printf 'error=写包失败 %s\n' "$out" >&2
+        return 1
+    fi
+    bytes=$(wc -c < "$out" | awk '{print $1}')
+    if [ "$json_mode" -eq 1 ]; then
+        printf '{"ok":true,"theme":%s,"file":%s,"files":%s,"bytes":%s}\n' \
+            "$(json_str "$name")" "$(json_str "$out")" "$count" "$bytes"
+    else
+        printf 'theme=%s file=%s files=%s bytes=%s\n' \
+            "$name" "$out" "$count" "$bytes"
+    fi
+    return 0
+}
+
+cmd_import() {
+    local force=0 file target
+    local top="" member typ seg fname mcheck files i
+    local listing typelist tmp dest capfile="" old_tmp=""
+    local -a names=() tlines=() segs=()
+
+    if [ "${1:-}" = "--force" ]; then
+        force=1
+        shift
+    fi
+    if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+        printf 'error=用法: huixin-theme import [--force] <文件> [名字]\n' >&2
+        usage >&2
+        return 2
+    fi
+    file=$1
+    target=${2:-}
+    if [ "$file" = "--force" ] || [ "$target" = "--force" ]; then
+        printf 'error=--force 只认在文件名之前的位置\n' >&2
+        usage >&2
+        return 2
+    fi
+    if [ -n "$target" ]; then
+        if [[ "$target" == */* ]] || [ "$target" = "." ] || [ "$target" = ".." ]; then
+            printf 'error=目标主题名不合法 %s\n' "$target" >&2
+            printf 'hint=名字里不能含 /，也不能是 . 或 ..\n' >&2
+            return 2
+        fi
+    fi
+
+    if [ ! -f "$file" ] || [ ! -r "$file" ]; then
+        printf 'error=无法读取主题包 %s\n' "$file" >&2
+        return 2
+    fi
+    if ! listing=$(tar -tzf "$file" 2>/dev/null); then
+        printf 'error=不是可读的 gzip tar 包 %s\n' "$file" >&2
+        return 2
+    fi
+    if [ -z "$listing" ]; then
+        printf 'error=主题包为空 %s\n' "$file" >&2
+        return 2
+    fi
+    if ! typelist=$(tar -tvzf "$file" 2>/dev/null); then
+        printf 'error=不是可读的 gzip tar 包 %s\n' "$file" >&2
+        return 2
+    fi
+    mapfile -t names <<< "$listing"
+    mapfile -t tlines <<< "$typelist"
+    if [ "${#names[@]}" -ne "${#tlines[@]}" ]; then
+        printf 'error=无法校验主题包成员 %s\n' "$file" >&2
+        return 2
+    fi
+
+    # 解包前逐条校验成员：路径、类型与文件集。
+    for ((i = 0; i < ${#names[@]}; i++)); do
+        member=${names[i]}
+        typ=${tlines[i]:0:1}
+        if [ "$typ" = "l" ] || [ "$typ" = "h" ]; then
+            printf 'error=包内含链接成员，拒绝导入: %s\n' "$member" >&2
+            return 2
+        fi
+        if [ "$typ" != "-" ] && [ "$typ" != "d" ]; then
+            printf 'error=包内含不支持的成员类型 %s: %s\n' "$typ" "$member" >&2
+            return 2
+        fi
+        if [[ "$member" == /* ]]; then
+            printf 'error=包内含绝对路径，拒绝导入: %s\n' "$member" >&2
+            return 2
+        fi
+        while [[ "$member" == ./* ]]; do
+            member=${member#./}
+        done
+        if [ -z "$member" ]; then
+            printf 'error=包内含非法路径\n' >&2
+            return 2
+        fi
+        mcheck=$member
+        if [ "$typ" = "d" ]; then
+            mcheck=${mcheck%/}
+            if [ -z "$mcheck" ]; then
+                printf 'error=包内含非法路径: %s\n' "$member" >&2
+                return 2
+            fi
+        fi
+        IFS='/' read -r -a segs <<< "$mcheck"
+        for seg in "${segs[@]}"; do
+            if [ -z "$seg" ] || [ "$seg" = ".." ] || [ "$seg" = "." ]; then
+                printf 'error=包内含非法路径 %s\n' "$member" >&2
+                return 2
+            fi
+        done
+        if [ "$typ" = "d" ]; then
+            if [ "${#segs[@]}" -ne 1 ]; then
+                printf 'error=包内含不支持的子目录: %s\n' "$member" >&2
+                return 2
+            fi
+            if [ -z "$top" ]; then
+                top=${segs[0]}
+            elif [ "$top" != "${segs[0]}" ]; then
+                printf 'error=包内顶层目录不唯一: %s 与 %s\n' "$top" "${segs[0]}" >&2
+                return 2
+            fi
+            continue
+        fi
+        if [ "${#segs[@]}" -ne 2 ]; then
+            printf 'error=包内路径层级不合法: %s\n' "$member" >&2
+            return 2
+        fi
+        if [ -z "$top" ]; then
+            top=${segs[0]}
+        elif [ "$top" != "${segs[0]}" ]; then
+            printf 'error=包内顶层目录不唯一: %s 与 %s\n' "$top" "${segs[0]}" >&2
+            return 2
+        fi
+        fname=${segs[1]}
+        if [ "$fname" != "theme.conf" ] && [[ "$fname" != *.png ]] && [[ "$fname" != *.svg ]]; then
+            printf 'error=包内含不支持的文件: %s\n' "$member" >&2
+            return 2
+        fi
+    done
+    if [ -z "$top" ]; then
+        printf 'error=包内没有顶层目录\n' >&2
+        return 2
+    fi
+    if [ -z "$target" ]; then
+        target=$top
+    fi
+
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-import-XXXXXX") || {
+        printf 'error=无法创建临时目录\n' >&2
+        return 1
+    }
+    if ! tar --no-same-owner --no-same-permissions -xzf "$file" -C "$tmp" 2>/dev/null; then
+        rm -rf "$tmp"
+        printf 'error=解包失败 %s\n' "$file" >&2
+        return 2
+    fi
+    if [ ! -d "${tmp}/${top}" ] || [ -L "${tmp}/${top}" ]; then
+        rm -rf "$tmp"
+        printf 'error=包内缺少顶层目录 %s\n' "$top" >&2
+        return 2
+    fi
+
+    chk_total_checks=0
+    chk_total_fail=0
+    chk_themes=0
+    chk_jthemes=""
+    if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
+        capfile=$(mktemp "${TMPDIR:-/tmp}/huixin-theme-check-XXXXXX") || {
+            rm -rf "$tmp"
+            printf 'error=无法创建临时文件\n' >&2
+            return 1
+        }
+        check_theme_dir "$target" "${tmp}/${top}" >"$capfile"
+    else
+        check_theme_dir "$target" "${tmp}/${top}" >/dev/null
+    fi
+    if [ "$chk_total_fail" -ne 0 ]; then
+        if [ "$json_mode" -eq 1 ]; then
+            printf '{"ok":false,"theme":%s,"checks":%s,"fail":%s,"items":[%s]}\n' \
+                "$(json_str "$target")" "$chk_total_checks" "$chk_total_fail" "$chk_cur_items"
+        else
+            if [ "$quiet_mode" -eq 0 ] && [ -n "$capfile" ]; then
+                cat "$capfile"
+            fi
+            printf 'theme=%s checks=%s fail=%s\n' \
+                "$target" "$chk_total_checks" "$chk_total_fail"
+        fi
+        if [ -n "$capfile" ]; then
+            rm -f "$capfile"
+        fi
+        rm -rf "$tmp"
+        return 1
+    fi
+    if [ -n "$capfile" ]; then
+        rm -f "$capfile"
+    fi
+
+    dest="${user_theme_root}/${target}"
+    if [ -e "$dest" ] && [ "$force" -eq 0 ]; then
+        rm -rf "$tmp"
+        printf 'error=主题已存在 %s\n' "$dest" >&2
+        printf 'hint=要覆盖请加 --force\n' >&2
+        return 4
+    fi
+
+    files=$(find "${tmp}/${top}" -maxdepth 1 -type f | awk 'END { print NR }')
+    if ! mkdir -p "$user_theme_root"; then
+        rm -rf "$tmp"
+        printf 'error=无法创建用户主题目录 %s\n' "$user_theme_root" >&2
+        return 1
+    fi
+    if [ -e "$dest" ]; then
+        old_tmp=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-old-XXXXXX") || {
+            rm -rf "$tmp"
+            printf 'error=无法创建临时目录\n' >&2
+            return 1
+        }
+        if ! mv "$dest" "${old_tmp}/old"; then
+            rm -rf "$tmp" "$old_tmp"
+            printf 'error=替换旧主题失败 %s\n' "$dest" >&2
+            return 1
+        fi
+    fi
+    if ! mv "${tmp}/${top}" "$dest"; then
+        if [ -n "$old_tmp" ] && [ -e "${old_tmp}/old" ]; then
+            mv "${old_tmp}/old" "$dest" 2>/dev/null || true
+        fi
+        rm -rf "$tmp"
+        if [ -n "$old_tmp" ]; then
+            rm -rf "$old_tmp"
+        fi
+        printf 'error=无法写入主题目录 %s\n' "$dest" >&2
+        return 1
+    fi
+    rm -rf "$tmp"
+    if [ -n "$old_tmp" ]; then
+        rm -rf "$old_tmp"
+    fi
+
+    if [ "$json_mode" -eq 1 ]; then
+        printf '{"ok":true,"theme":%s,"dir":%s,"files":%s,"checks":%s,"fail":0}\n' \
+            "$(json_str "$target")" "$(json_str "$dest")" "$files" "$chk_total_checks"
+    else
+        printf 'theme=%s dir=%s files=%s checks=%s fail=0\n' \
+            "$target" "$dest" "$files" "$chk_total_checks"
+    fi
+    return 0
+}
+
 selftest() {
     local fixture_src script_dir plain_conf exp out_counts
     local inst_dir exp_install exp_install_json exp_list exp_list_json
@@ -1042,7 +1399,7 @@ selftest() {
     local old_path=$PATH sandbox_bin tool src
     sandbox_bin="${selftest_tmp}/bin"
     mkdir -p "$sandbox_bin"
-    for tool in awk bash basename cat chmod cmp cp dirname env find grep mkdir mktemp mv od rm sed tail timeout; do
+    for tool in awk bash basename cat chmod cmp cp dirname env find grep gzip mkdir mktemp mv od rm sed sort tail tar timeout wc; do
         src=$(command -v "$tool" 2>/dev/null) || continue
         ln -s "$src" "${sandbox_bin}/${tool}"
     done
@@ -1587,6 +1944,105 @@ EOF
     qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
     st_check "check json --quiet 与 json 相同" "$([ "$qref" = "$qout" ] && [ "$qref_rc" = "$qout_rc" ] && [ "$qref_err" = "$qout_err" ] && printf 1 || printf 0)"
 
+    # export / import：临时根内打包、体检、坏包、重复与 --force。
+    local ex1 ex2 ex3 ex_bytes ex_list exp_lines bad_root before_entries after_entries
+    fixture_conf plain
+    mkdir -p "${selftest_tmp}/tmp"
+    export TMPDIR="${selftest_tmp}/tmp"
+    ex1="${selftest_tmp}/huixin-1-theme.tar.gz"
+    ex2="${selftest_tmp}/huixin-2-theme.tar.gz"
+    ex3="${selftest_tmp}/huixin-json-theme.tar.gz"
+
+    st_run 0 cmd_export huixin "$ex1"
+    ex_bytes=0
+    if [ -f "$ex1" ]; then
+        ex_bytes=$(wc -c < "$ex1" | awk '{print $1}')
+    fi
+    st_check "export 文本与计数" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin file=${ex1} files=7 bytes=${ex_bytes}" ] && [ -z "$st_err" ] && [ -s "$ex1" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_export huixin "$ex2"
+    st_check "export 两次字节一致" "$([ "$st_rc" -eq 0 ] && cmp -s "$ex1" "$ex2" && printf 1 || printf 0)"
+
+    ex_list=$(tar -tzf "$ex1" 2>/dev/null)
+    exp_lines="huixin/arrow.svg
+huixin/highlight.png
+huixin/next.svg
+huixin/panel.png
+huixin/prev.svg
+huixin/radio.svg
+huixin/theme.conf"
+    st_check "export 包内仅固定文件集且按字典序" "$([ "$ex_list" = "$exp_lines" ] && printf 1 || printf 0)"
+
+    st_run 1 cmd_export huixin "$ex3"
+    st_check "export JSON ok 与 rc 一致" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "{\"ok\":true,\"theme\":\"huixin\",\"file\":\"${ex3}\",\"files\":7,\"bytes\":${ex_bytes}}" ] && [ -z "$st_err" ] && cmp -s "$ex1" "$ex3" && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_export huixin "$ex3"
+    st_check "export quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin file=${ex3} files=7 bytes=${ex_bytes}" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_cli --json export huixin "$ex3"
+    st_check "export CLI --json" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "{\"ok\":true,\"theme\":\"huixin\",\"file\":\"${ex3}\",\"files\":7,\"bytes\":${ex_bytes}}" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_import "$ex1"
+    st_check "import 好包 rc0 落盘并文本汇总" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin dir=${user_theme_root}/huixin files=7 checks=4 fail=0" ] && [ -z "$st_err" ] && [ -f "${user_theme_root}/huixin/theme.conf" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_check huixin
+    st_check "import 后 check huixin 通过" "$([ "$st_rc" -eq 0 ] && [ "${st_out##*$'\n'}" = "themes=1 checks=5 fail=0" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_import "$ex1" stimport
+    st_check "import 指定新名字" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=stimport dir=${user_theme_root}/stimport files=7 checks=4 fail=0" ] && [ -f "${user_theme_root}/stimport/theme.conf" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_check stimport
+    st_check "import 指定名后 check 通过" "$([ "$st_rc" -eq 0 ] && [ "${st_out##*$'\n'}" = "themes=1 checks=5 fail=0" ] && printf '%s\n' "$st_out" | grep -Fqx "theme=stimport dir=${user_theme_root}/stimport" && printf 1 || printf 0)"
+
+    st_run 0 cmd_import "$ex1"
+    st_check "import 重复退 4" "$([ "$st_rc" -eq 4 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && [ -f "${user_theme_root}/huixin/theme.conf" ] && printf 1 || printf 0)"
+
+    st_run 1 cmd_import --force "$ex1"
+    st_check "import --force JSON 成功" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "{\"ok\":true,\"theme\":\"huixin\",\"dir\":\"${user_theme_root}/huixin\",\"files\":7,\"checks\":4,\"fail\":0}" ] && [ -z "$st_err" ] && [ -f "${user_theme_root}/huixin/theme.conf" ] && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_import --force "$ex1"
+    st_check "import --force quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin dir=${user_theme_root}/huixin files=7 checks=4 fail=0" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_cli --quiet import --force "$ex1"
+    st_check "import CLI --force --quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "theme=huixin dir=${user_theme_root}/huixin files=7 checks=4 fail=0" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_import "$ex1" --force
+    st_check "import --force 位置不对退 2" "$([ "$st_rc" -eq 2 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && printf 1 || printf 0)"
+
+    # 坏包 1：缺 panel.png，体检失败退 1，不落盘。
+    bad_root="${selftest_tmp}/badpack"
+    mkdir -p "$bad_root"
+    cp -R "${fixture_src}/huixin" "${bad_root}/badnopanel"
+    rm -f "${bad_root}/badnopanel/panel.png"
+    tar -czf "${selftest_tmp}/bad-no-panel.tar.gz" -C "$bad_root" badnopanel 2>/dev/null
+    st_run 0 cmd_import "${selftest_tmp}/bad-no-panel.tar.gz"
+    st_check "import 缺 panel.png 退 1 不落盘" "$([ "$st_rc" -eq 1 ] && [ ! -e "${user_theme_root}/badnopanel" ] && printf '%s\n' "$st_out" | grep -q '^item=panel.png ok=0' && printf 1 || printf 0)"
+
+    st_run 1 cmd_import "${selftest_tmp}/bad-no-panel.tar.gz"
+    st_check "import 坏包 JSON ok=false 与 rc=1" "$([ "$st_rc" -eq 1 ] && [[ "$st_out" == '{"ok":false,"theme":"badnopanel",'* ]] && [[ "$st_out" == *'"fail":1,"items":[{'* ]] && [[ "$st_out" == *']}' ]] && [ ! -e "${user_theme_root}/badnopanel" ] && printf 1 || printf 0)"
+
+    # 坏包 2：../evil 成员，校验拒收退 2，用户与临时目录都不新增。
+    mkdir -p "${selftest_tmp}/evilroot/sub"
+    printf 'evil\n' >"${selftest_tmp}/evilroot/evil"
+    (cd "${selftest_tmp}/evilroot/sub" && tar -czf "${selftest_tmp}/evil.tar.gz" -P ../evil 2>/dev/null)
+    before_entries=$(find "$user_theme_root" "$TMPDIR" -mindepth 1 -maxdepth 1 | awk 'END { print NR }')
+    st_run 0 cmd_import "${selftest_tmp}/evil.tar.gz"
+    after_entries=$(find "$user_theme_root" "$TMPDIR" -mindepth 1 -maxdepth 1 | awk 'END { print NR }')
+    st_check "import ../evil 包退 2 不落盘" "$([ "$st_rc" -eq 2 ] && [ "$before_entries" = "$after_entries" ] && [ -n "$st_err" ] && [[ "$st_err" == error=* ]] && [ ! -e "${user_theme_root}/evil" ] && printf 1 || printf 0)"
+
+    # 导出未知名字 / 不存在目录 / 体检失败。
+    st_run 0 cmd_export no-such-name "${selftest_tmp}/none.tar.gz"
+    st_check "export 未知名字退 2" "$([ "$st_rc" -eq 2 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && [ ! -e "${selftest_tmp}/none.tar.gz" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_export "${selftest_tmp}/no-such-dir" "${selftest_tmp}/none2.tar.gz"
+    st_check "export 不存在目录退 3" "$([ "$st_rc" -eq 3 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && [ ! -e "${selftest_tmp}/none2.tar.gz" ] && printf 1 || printf 0)"
+
+    cp -R "${fixture_src}/huixin" "${theme_root}/badexport"
+    rm -f "${theme_root}/badexport/panel.png"
+    st_run 0 cmd_export badexport "${selftest_tmp}/bad-export.tar.gz"
+    st_check "export 体检失败退 1 不产包" "$([ "$st_rc" -eq 1 ] && [ ! -e "${selftest_tmp}/bad-export.tar.gz" ] && printf '%s\n' "$st_out" | grep -q '^item=panel.png ok=0' && printf 1 || printf 0)"
+    rm -rf "${theme_root}/badexport"
+
     PATH="$old_path"
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
@@ -1646,6 +2102,25 @@ case "${1:-}" in
             exit 2
         fi
         cmd_check "${2:-}"
+        exit $?
+        ;;
+    export)
+        if [ "$#" -gt 3 ]; then
+            printf 'error=用法: huixin-theme export [名字] [输出文件]\n' >&2
+            usage >&2
+            exit 2
+        fi
+        cmd_export "${2:-}" "${3:-}"
+        exit $?
+        ;;
+    import)
+        if [ "$#" -gt 4 ]; then
+            printf 'error=用法: huixin-theme import [--force] <文件> [名字]\n' >&2
+            usage >&2
+            exit 2
+        fi
+        shift
+        cmd_import "$@"
         exit $?
         ;;
     -h|--help|help)
