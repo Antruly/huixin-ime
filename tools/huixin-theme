@@ -7,6 +7,7 @@
 #   huixin-theme setup          安装后首次启用：没设过主题时写 Theme=huixin + Font=Sans Bold 10
 #   huixin-theme on [名字]      全局主题切到指定主题并写 Font=Sans Bold 10，原值记到 theme.prev
 #   huixin-theme off            按 theme.prev 恢复 Theme= 与 Font=
+#   huixin-theme check [名字|目录] 只读体检主题文件、必填色值与当前配置引用
 #   huixin-theme --json ...     各入口都输出单行 JSON（--json 可放任意位置）
 #   huixin-theme --selftest     在临时目录里跑内置自检
 #
@@ -88,7 +89,7 @@ legacy_backup=${config_home}/huixin/theme.prev
 
 usage() {
     cat <<'EOF'
-用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off]
+用法: huixin-theme [--json] [--quiet] [list|install [名字]|setup|on [名字]|off|check [名字|目录]]
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
@@ -98,11 +99,13 @@ usage() {
                   原值备份到 theme.prev；已有不同 Theme= 时跳过不覆盖
   on [名字]       切到指定主题（默认 huixin）并写 Font=Sans Bold 10，原值备份到 theme.prev
   off             从 theme.prev 恢复 Theme= 与 Font=
+  check [名字|目录] 只读体检：校验 theme.conf 必填色值、两张 png 尺寸、四个 svg
+                  与当前配置引用的 Theme；无名字查六套，传目录按该目录单查一套
   --json          单行 JSON 输出，各入口都认；配合 --version 输出 {"version":"…"}
   --quiet         文本只输出汇总行（show/on/off/setup 只留关键行，list 只留 count=，install 只留 themes=… ok=…）；JSON 不受影响
   --version       打版本号（配合 --json 输出 {"version":"…"}）
   --selftest      在临时目录里跑内置自检
-  退出码: 0 成功，1 读写失败，2 用法错误或名字不认识，3 主题文件缺失，4 没有备份可恢复
+  退出码: 0 成功，1 读写失败或体检有失败项，2 用法错误或名字不认识，3 主题文件缺失或单查主题目录不存在，4 没有备份可恢复
 
 名字可用 ink / ivory / contrast / fresh / neon，即 huixin-ink / huixin-ivory / huixin-contrast / huixin-fresh / huixin-neon。
 theme.prev 在 ~/.local/share/huixin/theme.prev，格式为 Theme=… 与 Font=… 两行。
@@ -741,6 +744,280 @@ cmd_off() {
     fi
 }
 
+chk_total_checks=0
+chk_total_fail=0
+chk_themes=0
+chk_cur_checks=0
+chk_cur_fail=0
+chk_cur_items=""
+chk_jthemes=""
+chk_hint=""
+
+# 读指定段内的键值；段或键不存在时返回 1。
+section_key_raw() {
+    local file=$1 section=$2 key=$3
+    [ -r "$file" ] || return 1
+    awk -v want="$section" -v key="$key" '
+        /^[ \t]*\[/ {
+            s = $0
+            sub(/^[ \t]*\[/, "", s)
+            sub(/\].*$/, "", s)
+            gsub(/[ \t\r]/, "", s)
+            in_sec = (s == want)
+            next
+        }
+        in_sec && $0 ~ "^[ \t]*" key "[ \t]*=" {
+            v = $0
+            sub("^[ \t]*" key "[ \t]*=", "", v)
+            sub(/[ \t\r]+$/, "", v)
+            gsub(/^"|"$/, "", v)
+            printf "%s\n", v
+            found = 1
+            exit
+        }
+        END { if (!found) exit 1 }
+    ' "$file"
+}
+
+# 只看 PNG 前 24 字节：8 字节签名、IHDR、宽高 48×48。
+check_png_bytes() {
+    local path=$1 label=$2 raw
+    local -a b
+    if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+        chk_hint="${label} 不存在或不可读: ${path}"
+        return 1
+    fi
+    raw=$(od -An -tu1 -N24 "$path" 2>/dev/null) || raw=""
+    if [ -z "$raw" ]; then
+        chk_hint="${label} 读不出文件头: ${path}"
+        return 1
+    fi
+    b=($raw)
+    if [ "${#b[@]}" -lt 24 ]; then
+        chk_hint="${label} 文件过短，不是有效 PNG"
+        return 1
+    fi
+    if [ "${b[0]}" -ne 137 ] || [ "${b[1]}" -ne 80 ] || [ "${b[2]}" -ne 78 ] || \
+        [ "${b[3]}" -ne 71 ] || [ "${b[4]}" -ne 13 ] || [ "${b[5]}" -ne 10 ] || \
+        [ "${b[6]}" -ne 26 ] || [ "${b[7]}" -ne 10 ]; then
+        chk_hint="${label} 不是 PNG（文件头不符）"
+        return 1
+    fi
+    if [ "${b[12]}" -ne 73 ] || [ "${b[13]}" -ne 72 ] || \
+        [ "${b[14]}" -ne 68 ] || [ "${b[15]}" -ne 82 ]; then
+        chk_hint="${label} 缺少 IHDR"
+        return 1
+    fi
+    local w h
+    w=$((b[16] * 16777216 + b[17] * 65536 + b[18] * 256 + b[19]))
+    h=$((b[20] * 16777216 + b[21] * 65536 + b[22] * 256 + b[23]))
+    if [ "$w" -ne 48 ] || [ "$h" -ne 48 ]; then
+        chk_hint="${label} 尺寸 ${w}x${h}，应为 48x48"
+        return 1
+    fi
+    return 0
+}
+
+chk_record() {
+    local iname=$1 iok=$2 ihint=${3:-}
+    chk_total_checks=$((chk_total_checks + 1))
+    chk_cur_checks=$((chk_cur_checks + 1))
+    if [ "$iok" -eq 0 ]; then
+        chk_total_fail=$((chk_total_fail + 1))
+        chk_cur_fail=$((chk_cur_fail + 1))
+    fi
+    if [ "$json_mode" -eq 1 ]; then
+        local jok=true
+        if [ "$iok" -eq 0 ]; then
+            jok=false
+        fi
+        local jitem="{\"name\":$(json_str "$iname"),\"ok\":${jok}"
+        if [ "$iok" -eq 0 ] && [ -n "$ihint" ]; then
+            jitem+=",\"hint\":$(json_str "$ihint")"
+        fi
+        jitem+="}"
+        if [ -n "$chk_cur_items" ]; then
+            chk_cur_items+=","
+        fi
+        chk_cur_items+="$jitem"
+    elif [ "$quiet_mode" -eq 0 ]; then
+        if [ "$iok" -eq 1 ]; then
+            printf 'item=%s ok=1\n' "$iname"
+        else
+            printf 'item=%s ok=0 hint=%s\n' "$iname" "$ihint"
+        fi
+    fi
+}
+
+# 只读体检一套主题：theme.conf（必填色值）、两张 png、四个 svg。
+check_theme_dir() {
+    local name=$1 dir=$2
+    local tconf="${dir}/theme.conf" why="" spec sec key val
+    local bg_img hl_img img_path svg missing=""
+
+    chk_themes=$((chk_themes + 1))
+    chk_cur_checks=0
+    chk_cur_fail=0
+    chk_cur_items=""
+    if [ "$json_mode" -eq 0 ] && [ "$quiet_mode" -eq 0 ]; then
+        printf 'theme=%s dir=%s\n' "$name" "$dir"
+    fi
+
+    if [ ! -f "$tconf" ] || [ ! -r "$tconf" ]; then
+        chk_record "theme.conf" 0 "${tconf} 不存在或不可读"
+    else
+        for spec in \
+            "InputPanel:NormalColor" \
+            "InputPanel:HighlightColor" \
+            "InputPanel:HighlightCandidateColor" \
+            "InputPanel:HighlightBackgroundColor" \
+            "InputPanel:CandidateLabelColor" \
+            "InputPanel/Background:Color" \
+            "InputPanel/Background:BorderColor" \
+            "InputPanel/Highlight:Color"; do
+            sec=${spec%%:*}
+            key=${spec#*:}
+            if ! val=$(section_key_raw "$tconf" "$sec" "$key"); then
+                if [ -n "$why" ]; then
+                    why+="; "
+                fi
+                why+="缺少 [${sec}] ${key}"
+            elif [[ ! "$val" =~ ^#[0-9A-Fa-f]{6}$ ]]; then
+                if [ -n "$why" ]; then
+                    why+="; "
+                fi
+                why+="[${sec}] ${key}=${val} 非法，应为 #RRGGBB"
+            fi
+        done
+        if [ -z "$why" ]; then
+            chk_record "theme.conf" 1 ""
+        else
+            chk_record "theme.conf" 0 "$why"
+        fi
+    fi
+
+    bg_img=""
+    hl_img=""
+    if [ -r "$tconf" ]; then
+        bg_img=$(section_key_raw "$tconf" "InputPanel/Background" "Image") || bg_img=""
+        hl_img=$(section_key_raw "$tconf" "InputPanel/Highlight" "Image") || hl_img=""
+    fi
+    [ -n "$bg_img" ] || bg_img=panel.png
+    [ -n "$hl_img" ] || hl_img=highlight.png
+    case "$bg_img" in
+        /*) img_path=$bg_img ;;
+        *) img_path="${dir}/${bg_img}" ;;
+    esac
+    if check_png_bytes "$img_path" "$bg_img"; then
+        chk_record "$bg_img" 1 ""
+    else
+        chk_record "$bg_img" 0 "$chk_hint"
+    fi
+    case "$hl_img" in
+        /*) img_path=$hl_img ;;
+        *) img_path="${dir}/${hl_img}" ;;
+    esac
+    if check_png_bytes "$img_path" "$hl_img"; then
+        chk_record "$hl_img" 1 ""
+    else
+        chk_record "$hl_img" 0 "$chk_hint"
+    fi
+
+    for svg in prev.svg next.svg radio.svg arrow.svg; do
+        if [ ! -s "${dir}/${svg}" ]; then
+            if [ -n "$missing" ]; then
+                missing+=", "
+            fi
+            missing+="${svg}"
+        fi
+    done
+    if [ -z "$missing" ]; then
+        chk_record "svg" 1 ""
+    else
+        chk_record "svg" 0 "缺少或为空: ${missing}"
+    fi
+
+    if [ "$json_mode" -eq 1 ]; then
+        if [ -n "$chk_jthemes" ]; then
+            chk_jthemes+=","
+        fi
+        chk_jthemes+="{\"theme\":$(json_str "$name"),\"dir\":$(json_str "$dir"),\"checks\":${chk_cur_checks},\"fail\":${chk_cur_fail},\"items\":[${chk_cur_items}]}"
+    fi
+}
+
+cmd_check() {
+    local arg=${1:-} names name dir
+
+    chk_total_checks=0
+    chk_total_fail=0
+    chk_themes=0
+    chk_jthemes=""
+
+    if [ -n "$arg" ]; then
+        name=$(resolve_theme "$arg")
+        if dir=$(theme_dir "$name"); then
+            check_theme_dir "$name" "$dir"
+        elif [ -d "$arg" ]; then
+            dir=$arg
+            name=$(basename "$arg")
+            check_theme_dir "$name" "$dir"
+        elif [[ "$arg" == */* ]]; then
+            printf 'error=主题目录不存在 %s\n' "$arg" >&2
+            printf 'hint=目录路径要指向一套主题的文件夹\n' >&2
+            return 3
+        elif [[ " $packaged_themes " == *" $name "* ]]; then
+            printf 'error=主题目录不存在 %s\n' "${theme_root}/${name}" >&2
+            printf 'hint=先装 huixin-ime 包，或把 data/themes/%s 放到 %s\n' \
+                "$name" "$theme_root" >&2
+            return 3
+        else
+            printf 'error=未知主题 %s\n' "$arg" >&2
+            printf 'hint=可选：list；或传已存在的主题目录\n' >&2
+            return 2
+        fi
+    else
+        names=$packaged_themes
+        for name in $names; do
+            dir=$(theme_dir "$name") || dir="${theme_root}/${name}"
+            check_theme_dir "$name" "$dir"
+        done
+    fi
+
+    # 当前配置引用的主题是否有效。
+    local cfg_theme cfg_ok cfg_hint
+    cfg_theme=$(file_key_raw "$conf" Theme)
+    if [ -z "$cfg_theme" ] || [ "$cfg_theme" = default ]; then
+        cfg_ok=1
+        cfg_hint=""
+    elif [ -d "${theme_root}/${cfg_theme}" ] || [ -d "${user_theme_root}/${cfg_theme}" ]; then
+        cfg_ok=1
+        cfg_hint=""
+    else
+        cfg_ok=0
+        cfg_hint="classicui.conf 的 Theme=${cfg_theme} 找不到对应主题目录"
+    fi
+    chk_record "config" "$cfg_ok" "$cfg_hint"
+
+    if [ "$json_mode" -eq 1 ]; then
+        local jokall=true
+        if [ "$chk_total_fail" -ne 0 ]; then
+            jokall=false
+        fi
+        printf '{"ok":%s,"themes":[%s],"summary":{"themes":%s,"checks":%s,"fail":%s}}\n' \
+            "$jokall" "$chk_jthemes" "$chk_themes" "$chk_total_checks" "$chk_total_fail"
+    else
+        if [ "$quiet_mode" -eq 0 ] && dark_enabled; then
+            printf 'warn=UseDarkTheme=True 实际会用 DarkTheme\n'
+        fi
+        printf 'themes=%s checks=%s fail=%s\n' \
+            "$chk_themes" "$chk_total_checks" "$chk_total_fail"
+    fi
+    if [ "$chk_total_fail" -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
 selftest() {
     local fixture_src script_dir plain_conf exp out_counts
     local inst_dir exp_install exp_install_json exp_list exp_list_json
@@ -765,7 +1042,7 @@ selftest() {
     local old_path=$PATH sandbox_bin tool src
     sandbox_bin="${selftest_tmp}/bin"
     mkdir -p "$sandbox_bin"
-    for tool in awk bash basename cat chmod cmp cp dirname env find grep mkdir mktemp mv rm sed tail timeout; do
+    for tool in awk bash basename cat chmod cmp cp dirname env find grep mkdir mktemp mv od rm sed tail timeout; do
         src=$(command -v "$tool" 2>/dev/null) || continue
         ln -s "$src" "${sandbox_bin}/${tool}"
     done
@@ -1228,6 +1505,88 @@ EOF
     q_same
     st_check "quiet 重复与位置无关" "$([ "$qjson_same" -eq 1 ] && [ "$qref_rc" -eq 0 ] && [ "$qref" = "count=6" ] && printf 1 || printf 0)"
 
+    # check：六套齐全、四种坏夹具、配置引用、JSON / quiet / 退出码。
+    local chk_base chk_last chk_exp
+    fixture_conf plain
+    st_run 0 cmd_check
+    chk_last=${st_out##*$'\n'}
+    st_check "check 六套齐全通过" "$([ "$st_rc" -eq 0 ] && [ "$chk_last" = "themes=6 checks=25 fail=0" ] && printf '%s\n' "$st_out" | grep -Fqx 'item=config ok=1' && printf 1 || printf 0)"
+
+    st_run 1 cmd_check huixin
+    chk_exp="{\"ok\":true,\"themes\":[{\"theme\":\"huixin\",\"dir\":\"${theme_root}/huixin\",\"checks\":4,\"fail\":0,\"items\":[{\"name\":\"theme.conf\",\"ok\":true},{\"name\":\"panel.png\",\"ok\":true},{\"name\":\"highlight.png\",\"ok\":true},{\"name\":\"svg\",\"ok\":true}]}],\"summary\":{\"themes\":1,\"checks\":5,\"fail\":0}}"
+    st_check "check JSON 通过且 ok 与 rc 一致" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$chk_exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_check huixin
+    st_check "check quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "themes=1 checks=5 fail=0" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    st_run 0 cmd_check fresh
+    st_check "check 别名 fresh 展开" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=huixin-fresh dir=${theme_root}/huixin-fresh" && [ "${st_out##*$'\n'}" = "themes=1 checks=5 fail=0" ] && printf 1 || printf 0)"
+
+    chk_base="${selftest_tmp}/check-bad"
+    mkdir -p "$chk_base"
+    cp -R "${fixture_src}/huixin" "${chk_base}/no-panel"
+    cp -R "${fixture_src}/huixin" "${chk_base}/small-highlight"
+    cp -R "${fixture_src}/huixin" "${chk_base}/no-border"
+    cp -R "${fixture_src}/huixin" "${chk_base}/red-normal"
+    rm -f "${chk_base}/no-panel/panel.png"
+    printf '\211PNG\r\n\032\n\000\000\000\rIHDR\000\000\000\020\000\000\000\020' \
+        >"${chk_base}/small-highlight/highlight.png"
+    awk '
+        /^[ \t]*\[/ { sec=$0; gsub(/[][ \t]/, "", sec) }
+        sec == "InputPanel/Background" && /^[ \t]*BorderColor[ \t]*=/ { next }
+        { print }
+    ' "${chk_base}/no-border/theme.conf" >"${chk_base}/no-border/theme.conf.tmp"
+    mv "${chk_base}/no-border/theme.conf.tmp" "${chk_base}/no-border/theme.conf"
+    sed -i 's/^NormalColor=.*/NormalColor=red/' "${chk_base}/red-normal/theme.conf"
+
+    st_run 0 cmd_check "${chk_base}/no-panel"
+    chk_last=${st_out##*$'\n'}
+    st_check "check 坏夹具缺 panel.png" "$([ "$st_rc" -eq 1 ] && [[ "$chk_last" =~ fail=[1-9][0-9]*$ ]] && printf '%s\n' "$st_out" | grep -q '^item=panel.png ok=0 hint=' && printf 1 || printf 0)"
+
+    st_run 0 cmd_check "${chk_base}/small-highlight"
+    chk_last=${st_out##*$'\n'}
+    st_check "check 坏夹具 highlight 16x16" "$([ "$st_rc" -eq 1 ] && [[ "$chk_last" =~ fail=[1-9][0-9]*$ ]] && printf '%s\n' "$st_out" | grep -q '^item=highlight.png ok=0 hint=.*16x16' && printf 1 || printf 0)"
+
+    st_run 0 cmd_check "${chk_base}/no-border"
+    chk_last=${st_out##*$'\n'}
+    st_check "check 坏夹具缺 BorderColor" "$([ "$st_rc" -eq 1 ] && [[ "$chk_last" =~ fail=[1-9][0-9]*$ ]] && printf '%s\n' "$st_out" | grep -q '^item=theme.conf ok=0 hint=' && printf '%s\n' "$st_out" | grep -qF '[InputPanel/Background] BorderColor' && printf 1 || printf 0)"
+
+    st_run 0 cmd_check "${chk_base}/red-normal"
+    chk_last=${st_out##*$'\n'}
+    st_check "check 坏夹具 NormalColor=red" "$([ "$st_rc" -eq 1 ] && [[ "$chk_last" =~ fail=[1-9][0-9]*$ ]] && printf '%s\n' "$st_out" | grep -q '^item=theme.conf ok=0 hint=.*NormalColor=red' && printf 1 || printf 0)"
+
+    st_run 1 cmd_check "${chk_base}/no-panel"
+    st_check "check 坏夹具 JSON ok=false 与 rc=1" "$([ "$st_rc" -eq 1 ] && [[ "$st_out" == '{"ok":false,"themes":[{"theme":"no-panel",'* ]] && [[ "$st_out" == *'"name":"panel.png","ok":false,"hint":'* ]] && [[ "$st_out" == *'"fail":1}}' ]] && [ "$(printf '%s\n' "$st_out" | grep -c .)" -eq 1 ] && printf 1 || printf 0)"
+
+    st_run_quiet 0 cmd_check "${chk_base}/no-panel"
+    st_check "check quiet 失败只剩汇总行" "$([ "$st_rc" -eq 1 ] && [ "$st_out" = "themes=1 checks=5 fail=1" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    sed -i 's/^Theme=default$/Theme=no-such-theme/' "$conf"
+    st_run 0 cmd_check huixin
+    chk_last=${st_out##*$'\n'}
+    st_check "check 配置引用不存在" "$([ "$st_rc" -eq 1 ] && printf '%s\n' "$st_out" | grep -q '^item=config ok=0 hint=.*Theme=no-such-theme' && [ "$chk_last" = "themes=1 checks=5 fail=1" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    st_run 0 cmd_check huixin
+    st_check "check 配置 Theme=default 通过" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx 'item=config ok=1' && printf 1 || printf 0)"
+
+    fixture_conf dark
+    st_run 0 cmd_check huixin
+    st_check "check UseDarkTheme=True 出 warn 且 rc 0" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx 'warn=UseDarkTheme=True 实际会用 DarkTheme' && printf 1 || printf 0)"
+
+    fixture_conf plain
+    st_run 0 cmd_check no-such-name
+    st_check "check 未知名字退 2" "$([ "$st_rc" -eq 2 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && printf 1 || printf 0)"
+    st_run 0 cmd_check "${selftest_tmp}/no-such-dir"
+    st_check "check 不存在目录退 3" "$([ "$st_rc" -eq 3 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && printf 1 || printf 0)"
+
+    st_cli --json check huixin
+    qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
+    st_cli --json --quiet check huixin
+    qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
+    st_check "check json --quiet 与 json 相同" "$([ "$qref" = "$qout" ] && [ "$qref_rc" = "$qout_rc" ] && [ "$qref_err" = "$qout_err" ] && printf 1 || printf 0)"
+
     PATH="$old_path"
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
@@ -1279,6 +1638,15 @@ case "${1:-}" in
         ;;
     off)
         cmd_off
+        ;;
+    check)
+        if [ "$#" -gt 2 ]; then
+            printf 'error=用法: huixin-theme check [名字|目录]\n' >&2
+            usage >&2
+            exit 2
+        fi
+        cmd_check "${2:-}"
+        exit $?
         ;;
     -h|--help|help)
         usage
