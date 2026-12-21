@@ -332,6 +332,33 @@ huixin-theme --json check my-theme
 # {"ok":true,"themes":[{"theme":"my-theme","dir":"...","checks":4,"fail":0,"items":[{"name":"theme.conf","ok":true},…]}],"summary":{"themes":1,"checks":5,"fail":0}}
 ```
 
+### 看一眼效果（preview）
+
+不想切主题或开 fcitx5，也可以直接看色卡：
+
+```bash
+huixin-theme preview my-theme
+huixin-theme preview my-theme /tmp/mytheme.svg
+```
+
+不带名字默认画 `huixin`，第二个参数可指定输出文件，缺省是
+`./<名字>-preview.svg`。输出是一张 320×120 的候选窗 SVG：面板底、
+描边、普通候选字、序号、第一格高亮底与高亮字分别取自 `theme.conf`
+的六个必填色值，原样写进 SVG，不引用外部文件、不嵌 png。
+
+文本输出：
+
+```text
+theme=huixin file=./huixin-preview.svg bytes=...
+```
+
+`--json` 输出 `{"ok":true,"theme":"huixin","file":"./huixin-preview.svg","bytes":...}`，
+`--quiet` 与文本汇总行相同。`preview` 只读，不碰 `classicui.conf`、
+不调 D-Bus，也不需要 fcitx5 在跑。
+
+退出码：`0` 成功；`1` 主题色值不完整、写不了输出文件或输出路径是目录；
+`2` 名字不认识或用法错误；`3` 主题目录不存在。
+
 ## 5. 出问题怎么退回去
 
 - 找不到主题、候选窗变回默认：多半是 `theme.conf` 里写错了键值，
