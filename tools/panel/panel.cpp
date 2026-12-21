@@ -437,6 +437,7 @@ const std::vector<SkinMenuEntry> &skinMenuEntries() {
         {"huixin-ivory", "会心·象牙"},
         {"huixin-contrast", "会心·高对比"},
         {"huixin-fresh", "会心·清新"},
+        {"huixin-neon", "会心·霓虹"},
     };
     return entries;
 }
@@ -1454,6 +1455,16 @@ SkinPalette skinPaletteForTheme(const QString &theme) {
                             QColor(QStringLiteral("#D3E2F0")),
                             QColor(QStringLiteral("#1B3A5C")),
                             QColor(QStringLiteral("#1F6FD0")));
+    }
+    if (theme == QLatin1String("huixin-neon")) {
+        SkinPalette p = darkPalette(QColor(QStringLiteral("#0B1020")),
+                                    QColor(QStringLiteral("#1E2A44")),
+                                    QColor(QStringLiteral("#C9D6F2")),
+                                    QColor(QStringLiteral("#2CF2FF")));
+        p.buttonHover = QColor(44, 242, 255, 36);
+        p.buttonPressed = QColor(44, 242, 255, 72);
+        p.toastBackground = QColor(11, 16, 32, 240);
+        return p;
     }
     if (theme == QLatin1String("huixin-contrast")) {
         const QString path = themeConfPath(theme);
@@ -2525,7 +2536,7 @@ bool selftestPhrasesGui() {
 
 bool selftestThemeMenu() {
     const auto &entries = skinMenuEntries();
-    if (entries.size() != 5) {
+    if (entries.size() != 6) {
         return false;
     }
     const QSet<QString> expectedThemes = {
@@ -2534,6 +2545,7 @@ bool selftestThemeMenu() {
         QStringLiteral("huixin-ivory"),
         QStringLiteral("huixin-contrast"),
         QStringLiteral("huixin-fresh"),
+        QStringLiteral("huixin-neon"),
     };
     QSet<QString> themes;
     QSet<QString> labels;
@@ -2546,11 +2558,11 @@ bool selftestThemeMenu() {
         themes.insert(theme);
         labels.insert(label);
     }
-    return themes == expectedThemes && labels.size() == 5;
+    return themes == expectedThemes && labels.size() == 6;
 }
 
 bool selftestSkinFollow() {
-    // 五套主题名都能映射到一份配色。
+    // 六套主题名都能映射到一份配色。
     const SkinPalette huixin = skinPaletteForTheme(QStringLiteral("huixin"));
     const SkinPalette ink = skinPaletteForTheme(QStringLiteral("huixin-ink"));
     const SkinPalette ivory =
@@ -2559,8 +2571,10 @@ bool selftestSkinFollow() {
         skinPaletteForTheme(QStringLiteral("huixin-contrast"));
     const SkinPalette fresh =
         skinPaletteForTheme(QStringLiteral("huixin-fresh"));
+    const SkinPalette neon =
+        skinPaletteForTheme(QStringLiteral("huixin-neon"));
     if (huixin.isFallback || ink.isFallback || ivory.isFallback ||
-        contrast.isFallback || fresh.isFallback) {
+        contrast.isFallback || fresh.isFallback || neon.isFallback) {
         return false;
     }
     if (huixin.background != QColor(QStringLiteral("#F4EEE2")) ||
@@ -2582,6 +2596,13 @@ bool selftestSkinFollow() {
         fresh.text != QColor(QStringLiteral("#1B3A5C")) ||
         fresh.accent != QColor(QStringLiteral("#1F6FD0")) ||
         !fresh.lightBackground) {
+        return false;
+    }
+    if (neon.background != QColor(QStringLiteral("#0B1020")) ||
+        neon.text != QColor(QStringLiteral("#C9D6F2")) ||
+        neon.accent != QColor(QStringLiteral("#2CF2FF")) ||
+        neon.buttonHover != QColor(44, 242, 255, 36) ||
+        neon.lightBackground) {
         return false;
     }
     // 高对比主题从 theme.conf 读背景与文字色，不是写死的。

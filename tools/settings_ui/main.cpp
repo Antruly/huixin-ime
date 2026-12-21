@@ -1820,6 +1820,8 @@ const std::vector<ThemeSpec> &themeSpecs() {
          "#C9492F"},
         {"huixin-fresh", "会心·清新", "#F7FBFF", "#D3E2F0", "#1F6FD0",
          "#DCEBFA"},
+        {"huixin-neon", "会心·霓虹", "#0B1020", "#1E2A44", "#2CF2FF",
+         "#0E2C3F"},
     };
     return specs;
 }
@@ -1984,8 +1986,12 @@ private:
         for (const ThemeSpec &spec : themeSpecs()) {
             auto *card = new ThemeCard(spec, this);
             const QString theme = card->themeName();
+            const QString command =
+                theme == QLatin1String("huixin-neon")
+                    ? QStringLiteral("neon")
+                    : theme;
             connect(card, &QAbstractButton::clicked, this,
-                    [this, theme] { applyTheme(theme); });
+                    [this, command] { applyTheme(command); });
             cardsRow->addWidget(card);
             cards_.push_back(card);
         }
@@ -4740,12 +4746,13 @@ int runSelftest() {
         SkinPage *skin = window.skinPage();
         const QStringList skins = skin->themeNames();
         const bool skinOk =
-            skin->cardCount() == 5 &&
+            skin->cardCount() == 6 &&
             skins.contains(QStringLiteral("huixin")) &&
             skins.contains(QStringLiteral("huixin-ink")) &&
             skins.contains(QStringLiteral("huixin-ivory")) &&
             skins.contains(QStringLiteral("huixin-contrast")) &&
             skins.contains(QStringLiteral("huixin-fresh")) &&
+            skins.contains(QStringLiteral("huixin-neon")) &&
             skin->currentTheme() == QLatin1String("huixin");
         harness.check("skin-cards", skinOk,
                       skins.join(QStringLiteral(",")));

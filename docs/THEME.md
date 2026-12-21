@@ -56,7 +56,7 @@ fcitx5 -rd
 
 ### 换一套配色
 
-包里带五套配色，目录名就是主题名：
+包里带六套配色，目录名就是主题名：
 
 | 名字 | 配置工具里显示 | 样子 |
 |---|---|---|
@@ -65,6 +65,7 @@ fcitx5 -rd
 | `huixin-ivory` | 会心·象牙 | 浅中性底，偏素 |
 | `huixin-contrast` | 会心·高对比 | 纯黑白加明黄高亮，看得最清 |
 | `huixin-fresh` | 会心·清新 | 白底蓝字、淡蓝高亮，干净亮色 |
+| `huixin-neon` | 会心·霓虹 | 深空底、霓虹青高亮、粉紫序号，科技风暗色 |
 
 先看装了哪几套：
 
@@ -73,17 +74,18 @@ huixin-theme list
 ```
 
 每行一套，`current=1` 是当前在用的。切换时名字可以简写（`ink` / `ivory` /
-`contrast` / `fresh`），也可以写全：
+`contrast` / `fresh` / `neon`），也可以写全：
 
 ```bash
 huixin-theme on ink         # 切到 huixin-ink
 huixin-theme on fresh       # 再切到 huixin-fresh（清新·亮蓝）
+huixin-theme on neon        # 切到 huixin-neon（霓虹暗色）
 huixin-theme on             # 不带名字切回默认 huixin（朱砂）
 huixin-theme off            # 回到切换前的那套
 ```
 
 连续 `on` 不会覆盖备份：`theme.prev` 记的始终是第一次切换之前的主题与字体。
-`install` 不带名字会一次检查五套，带上名字只查那一套：
+`install` 不带名字会一次检查六套，带上名字只查那一套：
 
 ```bash
 huixin-theme install ink
@@ -134,12 +136,13 @@ huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 | `huixin-ink` | 深底 `#1C2027`、宣纸字 `#E8E3D9` |
 | `huixin-ivory` | 浅底 `#FAF7F0`、墨字 `#2B3442` |
 | `huixin-fresh` | 浅底 `#F7FBFF`、蓝字 `#1B3A5C`、亮蓝强调 `#1F6FD0` |
+| `huixin-neon` | 深空底 `#0B1020`、浅冰字 `#C9D6F2`、霓虹青强调 `#2CF2FF` |
 | `huixin-contrast` | 从该主题 `theme.conf` 的 `[InputPanel]` `NormalColor` 与 `Background Color` 读取 |
 | 其它/读不到 | 沿用深色兜底样式 |
 
 点工具条上的「肤」按钮弹出皮肤菜单：
 
-- 五套会心主题各一项，当前主题打勾；点一项会调用
+- 六套会心主题各一项，当前主题打勾；点一项会调用
   `huixin-theme on <名字>`，成功后立即换肤，toast 显示「已切换：会心·墨」；
 - 「还原原主题」调用 `huixin-theme off`；
 - 「重启输入法」才执行 `fcitx5 -r -d`，切主题不会自动重启输入法；
@@ -156,7 +159,7 @@ huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 | 命令 | 一行输出样例 |
 |---|---|
 | `huixin-theme --json` | `{"theme":"huixin","use_dark_theme":false}` |
-| `huixin-theme list --json` | `{"count":5,"themes":[{"theme":"huixin","name":"Huixin","path":"/usr/share/fcitx5/themes/huixin/theme.conf","current":true},…]}` |
+| `huixin-theme list --json` | `{"count":6,"themes":[{"theme":"huixin","name":"Huixin","path":"/usr/share/fcitx5/themes/huixin/theme.conf","current":true},…]}` |
 | `huixin-theme install ink --json` | `{"ok":true,"themes":[{"theme":"huixin-ink","theme_dir":"/usr/share/fcitx5/themes/huixin-ink","theme_conf":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","conf_ok":true,"files":[{"name":"arrow.svg","ok":true},…]}]}` |
 | `huixin-theme setup --json` | `{"theme":"huixin","font":"Sans Bold 10","config":"~/.config/fcitx5/conf/classicui.conf","backup":"~/.local/share/huixin/theme.prev","changed":true,"skipped":false}` |
 | `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","font":"Sans Bold 10","prev":"default","prev_font":"Sans 10"}` |
