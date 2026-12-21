@@ -1,8 +1,10 @@
 // huixin-settings-ui：会心输入法的自有设置中心窗口。
-// 五个页面：常规 / 短语 / 皮肤 / 词库导入 / 关于。
+// 六个页面：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于。
 // 配置直接读写 huixin.conf；皮肤调用 huixin-theme；不启动 fcitx5-configtool。
 
 #include "config_keys.h"
+#include "core/platform.h"
+#include "core/session_rank.h"
 #include "core/user_dict.h"
 #include "fcitx5/config.h"
 
@@ -12,18 +14,24 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMap>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QSlider>
 #include <QStringList>
 #include <QPainter>
 #include <QPlainTextEdit>
@@ -38,15 +46,23 @@
 #include <QStandardPaths>
 #include <QTableWidget>
 #include <QTableWidgetItem>
+#include <QTabWidget>
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
+#include <functional>
+#include <map>
+#include <set>
+#include <tuple>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -72,7 +88,7 @@ constexpr char kRepositoryUrl[] = "https://github.com/Antruly/huixin-ime";
 void usage(std::ostream &out) {
     out << "用法: huixin-settings-ui [--selftest]\n"
            "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
-           "  --selftest         不开窗，验五页构造、配置写盘、皮肤卡片与词库导入\n"
+           "  --selftest         不开窗，验六页构造、学习页读写、配置写盘、皮肤卡片与词库导入\n"
            "  -h, --help         显示本帮助\n"
            "退出码: 0 成功，1 自检失败，2 用法错误\n";
 }
@@ -181,6 +197,718 @@ bool writeFileUtf8(const QString &path, const std::string &content) {
     file.write(content.data(), static_cast<qint64>(content.size()));
     return file.commit();
 }
+
+QString defaultLearningDir() {
+    const std::string data = huixin::platform::dataDir();
+    if (!data.empty()) {
+        return QString::fromStdString(data) + QStringLiteral("/learning");
+    }
+    return xdgDir("XDG_DATA_HOME", ".local/share") +
+           QStringLiteral("/huixin/learning");
+}
+
+bool requestSettingsReload(QString *error) {
+    const QString exe = toolExecutable(QStringLiteral("huixin-settings"));
+    if (exe.isEmpty()) {
+        if (error) {
+            *error = QStringLiteral("未找到 huixin-settings");
+        }
+        return false;
+    }
+    QProcess process;
+    process.start(exe, {QStringLiteral("reload")});
+    if (!process.waitForStarted(1500) || !process.waitForFinished(3000) ||
+        process.exitStatus() != QProcess::NormalExit ||
+        process.exitCode() != 0) {
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(500);
+        }
+        if (error) {
+            *error = QStringLiteral("reload 失败");
+        }
+        return false;
+    }
+    return true;
+}
+
+// ---- 学习页数据存取 ----
+
+bool parseDoubleStrict(const std::string &text, double &out) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    const double value = std::strtod(text.c_str(), &end);
+    if (end == text.c_str() || end == nullptr || *end != '\0' ||
+        !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parseLongStrict(const std::string &text, long long &out) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    const long long value = std::strtoll(text.c_str(), &end, 10);
+    if (end == text.c_str() || end == nullptr || *end != '\0') {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+std::vector<std::string> splitTabFields(std::string_view line) {
+    std::vector<std::string> fields;
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t tab = line.find('\t', start);
+        if (tab == std::string_view::npos) {
+            fields.emplace_back(line.substr(start));
+            return fields;
+        }
+        fields.emplace_back(line.substr(start, tab - start));
+        start = tab + 1;
+    }
+}
+
+std::string joinTabFields(const std::vector<std::string> &fields) {
+    std::string out;
+    for (std::size_t i = 0; i < fields.size(); ++i) {
+        if (i > 0) {
+            out.push_back('\t');
+        }
+        out += fields[i];
+    }
+    return out;
+}
+
+std::string stripSeparatorsUi(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        if (ch != '\'') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+std::string formatWeight(double value) {
+    char buffer[32];
+    std::snprintf(buffer, sizeof(buffer), "%.4f", value);
+    return buffer;
+}
+
+std::string cleanFieldLine(std::string line) {
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    return line;
+}
+
+struct LearningFile {
+    std::vector<std::string> lines;
+    bool finalNewline = true;
+    bool exists = false;
+
+    bool load(const QString &path) {
+        lines.clear();
+        finalNewline = true;
+        exists = QFileInfo::exists(path);
+        if (!exists) {
+            return true;
+        }
+        std::string content;
+        if (!readFileUtf8(path, content)) {
+            return false;
+        }
+        finalNewline = !content.empty() && content.back() == '\n';
+        std::size_t start = 0;
+        while (start < content.size()) {
+            const std::size_t newline = content.find('\n', start);
+            if (newline == std::string::npos) {
+                lines.push_back(content.substr(start));
+                break;
+            }
+            lines.push_back(content.substr(start, newline - start));
+            start = newline + 1;
+        }
+        return true;
+    }
+
+    bool save(const QString &path, bool backup = true) {
+        if (backup && QFileInfo::exists(path)) {
+            QFile::remove(path + QStringLiteral(".bak"));
+            QFile::copy(path, path + QStringLiteral(".bak"));
+        }
+        std::string content;
+        for (std::size_t i = 0; i < lines.size(); ++i) {
+            content += lines[i];
+            if (i + 1 < lines.size() || finalNewline) {
+                content.push_back('\n');
+            }
+        }
+        if (!writeFileUtf8(path, content)) {
+            return false;
+        }
+        exists = true;
+        return true;
+    }
+};
+
+struct GlobalWeightRow {
+    int line = -1;
+    std::string pattern;
+    std::string target;
+    double w = 0.0;
+    long long nEff = 0;
+    long long sessions = 0;
+    long long picks = 0;
+    std::string first;
+    std::string last;
+    std::string source;
+    bool suppress = false;
+};
+
+struct AppWeightRow {
+    int line = -1;
+    std::string app;
+    std::string pattern;
+    std::string target;
+    double w = 0.0;
+    long long nEff = 0;
+    long long sessions = 0;
+    long long picks = 0;
+    std::string first;
+    std::string last;
+    std::string source;
+};
+
+struct NgramRow {
+    std::string next;
+    long long count = 0;
+};
+
+std::vector<GlobalWeightRow>
+parseGlobalRows(const LearningFile &file) {
+    std::vector<GlobalWeightRow> rows;
+    for (std::size_t i = 0; i < file.lines.size(); ++i) {
+        const std::string line = cleanFieldLine(file.lines[i]);
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 8) {
+            continue;
+        }
+        GlobalWeightRow row;
+        row.line = static_cast<int>(i);
+        row.pattern = stripSeparatorsUi(fields[0]);
+        row.target = fields[1];
+        row.first = fields[5];
+        row.last = fields[6];
+        row.source = fields[7];
+        row.suppress = row.source == "suppress";
+        if (!parseDoubleStrict(fields[2], row.w) || row.w <= 0.0 ||
+            !parseLongStrict(fields[3], row.nEff) ||
+            !parseLongStrict(fields[4], row.sessions)) {
+            continue;
+        }
+        if (fields.size() > 8) {
+            if (!parseLongStrict(fields[8], row.picks)) {
+                continue;
+            }
+        }
+        if (row.pattern.empty() || row.target.empty()) {
+            continue;
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+std::vector<AppWeightRow> parseAppRows(const LearningFile &file) {
+    std::vector<AppWeightRow> rows;
+    for (std::size_t i = 0; i < file.lines.size(); ++i) {
+        const std::string line = cleanFieldLine(file.lines[i]);
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 10) {
+            continue;
+        }
+        AppWeightRow row;
+        row.line = static_cast<int>(i);
+        row.app = fields[0];
+        row.pattern = stripSeparatorsUi(fields[1]);
+        row.target = fields[2];
+        row.first = fields[6];
+        row.last = fields[7];
+        row.source = fields[8];
+        if (row.app.empty() || row.pattern.empty() || row.target.empty() ||
+            !parseDoubleStrict(fields[3], row.w) || row.w <= 0.0 ||
+            !parseLongStrict(fields[4], row.nEff) ||
+            !parseLongStrict(fields[5], row.sessions) ||
+            !parseLongStrict(fields[9], row.picks)) {
+            continue;
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+std::vector<NgramRow> parseNgramRows(const LearningFile &file) {
+    std::vector<NgramRow> rows;
+    for (const std::string &raw : file.lines) {
+        const std::string line = cleanFieldLine(raw);
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 3 || fields.size() > 4) {
+            continue;
+        }
+        NgramRow row;
+        if (!parseLongStrict(fields.back(), row.count) || row.count <= 0) {
+            continue;
+        }
+        row.next = fields[fields.size() - 2];
+        if (row.next.empty()) {
+            continue;
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+std::vector<std::string> utf8UnitsOf(std::string_view text) {
+    std::vector<std::string> units;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const unsigned char lead = static_cast<unsigned char>(text[pos]);
+        std::size_t length = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            length = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            length = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            length = 4;
+        }
+        if (pos + length > text.size()) {
+            length = 1;
+        }
+        units.emplace_back(text.substr(pos, length));
+        pos += length;
+    }
+    return units;
+}
+
+int sourceRankUi(std::string_view source) {
+    if (source == "retype" || source == "retract") {
+        return 3;
+    }
+    if (source == "assemble") {
+        return 2;
+    }
+    if (source == "sibling" || source == "select") {
+        return 1;
+    }
+    return 0;
+}
+
+bool splitFullPinyinUi(std::string_view pattern, std::size_t syllables,
+                       std::vector<std::string> &out) {
+    if (pattern.empty() || syllables == 0 || syllables > 4) {
+        return false;
+    }
+    for (const char ch : pattern) {
+        if (ch < 'a' || ch > 'z') {
+            return false;
+        }
+    }
+    const auto parsed = huixin::parseSyllables(pattern);
+    if (parsed.size() != syllables) {
+        return false;
+    }
+    out = parsed;
+    return true;
+}
+
+bool keysConsumeReadingUi(std::string_view keys,
+                          const std::vector<std::string> &syllables) {
+    if (keys.empty() || syllables.empty()) {
+        return false;
+    }
+    for (const char ch : keys) {
+        if (ch < 'a' || ch > 'z') {
+            return false;
+        }
+    }
+    std::vector<bool> reach(keys.size() + 1, false);
+    reach[0] = true;
+    for (const std::string &syllable : syllables) {
+        std::vector<bool> next(keys.size() + 1, false);
+        for (std::size_t pos = 0; pos < keys.size(); ++pos) {
+            if (!reach[pos]) {
+                continue;
+            }
+            const std::size_t limit =
+                std::min(syllable.size(), keys.size() - pos);
+            for (std::size_t take = 1; take <= limit; ++take) {
+                if (keys.substr(pos, take) != syllable.substr(0, take)) {
+                    break;
+                }
+                next[pos + take] = true;
+            }
+        }
+        reach = std::move(next);
+    }
+    return reach[keys.size()];
+}
+
+struct AbbrevEntry {
+    std::string key;
+    std::string word;
+    double weight = 0.0;
+    std::string source;
+    std::set<int> lines;
+};
+
+std::vector<AbbrevEntry>
+deriveAbbrevEntries(const std::vector<GlobalWeightRow> &rows) {
+    std::map<std::string, std::vector<const GlobalWeightRow *>> groups;
+    for (const auto &row : rows) {
+        if (row.suppress) {
+            continue;
+        }
+        groups[row.target].push_back(&row);
+    }
+    std::map<std::string, AbbrevEntry> entries;
+    for (const auto &[word, group] : groups) {
+        const auto units = utf8UnitsOf(word);
+        if (units.size() < 2 || units.size() > 4) {
+            continue;
+        }
+        double bestW = 0.0;
+        int bestRank = -1;
+        std::string bestSource;
+        for (const GlobalWeightRow *row : group) {
+            const int rank = sourceRankUi(row->source);
+            if (rank > bestRank || (rank == bestRank && row->w > bestW)) {
+                bestRank = rank;
+                bestW = row->w;
+                bestSource = row->source;
+            }
+        }
+        std::vector<std::string> anchorSyllables;
+        bool hasAnchor = false;
+        for (const GlobalWeightRow *row : group) {
+            std::vector<std::string> split;
+            if (splitFullPinyinUi(row->pattern, units.size(), split)) {
+                anchorSyllables = std::move(split);
+                hasAnchor = true;
+                break;
+            }
+        }
+        std::map<std::string, std::set<int>> keyLines;
+        if (hasAnchor) {
+            std::string initials;
+            for (const std::string &syllable : anchorSyllables) {
+                if (!syllable.empty()) {
+                    initials.push_back(syllable.front());
+                }
+            }
+            if (initials.size() >= 2 && initials.size() <= 6) {
+                for (const GlobalWeightRow *row : group) {
+                    keyLines[initials].insert(row->line);
+                }
+            }
+            for (const GlobalWeightRow *row : group) {
+                if (row->source == "manual") {
+                    if (row->pattern.size() >= 2 && row->pattern.size() <= 6) {
+                        keyLines[row->pattern].insert(row->line);
+                    }
+                    continue;
+                }
+                if (row->pattern.size() < 2 || row->pattern.size() > 6) {
+                    continue;
+                }
+                if (!huixin::isAbbreviatedKeys(row->pattern)) {
+                    continue;
+                }
+                if (keysConsumeReadingUi(row->pattern, anchorSyllables)) {
+                    keyLines[row->pattern].insert(row->line);
+                }
+            }
+        } else {
+            for (const GlobalWeightRow *row : group) {
+                const bool manual = row->source == "manual";
+                if (manual || huixin::isAbbreviatedKeys(row->pattern)) {
+                    if (row->pattern.size() >= 2 && row->pattern.size() <= 6) {
+                        keyLines[row->pattern].insert(row->line);
+                    }
+                }
+            }
+        }
+        for (const auto &[key, lines] : keyLines) {
+            AbbrevEntry entry;
+            entry.key = key;
+            entry.word = word;
+            entry.weight = bestW;
+            entry.source = bestSource;
+            entry.lines = lines;
+            for (const GlobalWeightRow *row : group) {
+                if (row->pattern == key) {
+                    entry.weight = row->w;
+                    entry.source = row->source;
+                    break;
+                }
+            }
+            entries[key + "\t" + word] = std::move(entry);
+        }
+    }
+    std::vector<AbbrevEntry> out;
+    out.reserve(entries.size());
+    for (auto &[key, entry] : entries) {
+        (void)key;
+        out.push_back(std::move(entry));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const AbbrevEntry &a, const AbbrevEntry &b) {
+                  if (a.key != b.key) {
+                      return a.key < b.key;
+                  }
+                  return a.word < b.word;
+              });
+    return out;
+}
+
+std::map<std::string, long long>
+correctionCounts(const std::vector<GlobalWeightRow> &rows) {
+    std::map<std::string, long long> counts;
+    for (const auto &row : rows) {
+        long long add = 0;
+        if (row.source == "retype" || row.source == "retract") {
+            add = row.nEff;
+        } else if (row.suppress) {
+            add = 1;
+        }
+        if (add > 0) {
+            counts[row.pattern + "\t" + row.target] += add;
+        }
+    }
+    return counts;
+}
+
+struct WordAggregate {
+    std::string pattern;
+    std::string target;
+    double globalW = -1.0;
+    std::string globalSource;
+    long long globalPicks = -1;
+    std::map<std::string, double> appW;
+    std::map<std::string, long long> appPicks;
+    double contextW = -1.0;
+    long long picks = -1;
+    std::string last;
+};
+
+std::map<std::string, WordAggregate>
+buildAggregates(const std::vector<GlobalWeightRow> &globalRows,
+                const std::vector<AppWeightRow> &appRows,
+                const std::vector<NgramRow> &ngramRows) {
+    std::map<std::string, WordAggregate> out;
+    for (const auto &row : globalRows) {
+        if (row.suppress) {
+            continue;
+        }
+        const std::string key = row.pattern + "\t" + row.target;
+        auto &agg = out[key];
+        agg.pattern = row.pattern;
+        agg.target = row.target;
+        if (row.w > agg.globalW) {
+            agg.globalW = row.w;
+            agg.globalSource = row.source;
+        }
+        if (row.picks > agg.globalPicks) {
+            agg.globalPicks = row.picks;
+        }
+        if (row.last > agg.last) {
+            agg.last = row.last;
+        }
+    }
+    for (const auto &row : appRows) {
+        const std::string key = row.pattern + "\t" + row.target;
+        auto &agg = out[key];
+        agg.pattern = row.pattern;
+        agg.target = row.target;
+        auto &slot = agg.appW[row.app];
+        if (row.w > slot) {
+            slot = row.w;
+        }
+        auto &picks = agg.appPicks[row.app];
+        if (row.picks > picks) {
+            picks = row.picks;
+        }
+        if (row.last > agg.last) {
+            agg.last = row.last;
+        }
+    }
+    std::map<std::string, long long> nextCounts;
+    long long maxCount = 0;
+    for (const auto &row : ngramRows) {
+        auto &slot = nextCounts[row.next];
+        slot += row.count;
+        if (slot > maxCount) {
+            maxCount = slot;
+        }
+    }
+    for (auto &[key, agg] : out) {
+        (void)key;
+        if (agg.globalPicks < 0) {
+            long long best = -1;
+            for (const auto &[app, picks] : agg.appPicks) {
+                (void)app;
+                if (picks > best) {
+                    best = picks;
+                }
+            }
+            agg.picks = best;
+        } else {
+            agg.picks = agg.globalPicks;
+        }
+        const auto iter = nextCounts.find(agg.target);
+        if (iter != nextCounts.end() && maxCount > 0) {
+            agg.contextW = static_cast<double>(iter->second) /
+                           static_cast<double>(maxCount);
+        }
+    }
+    return out;
+}
+
+class NumericItem : public QTableWidgetItem {
+public:
+    NumericItem(const QString &text, double value)
+        : QTableWidgetItem(text), value_(value) {}
+
+    bool operator<(const QTableWidgetItem &other) const override {
+        const auto *numeric = dynamic_cast<const NumericItem *>(&other);
+        if (numeric != nullptr) {
+            return value_ < numeric->value_;
+        }
+        return QTableWidgetItem::operator<(other);
+    }
+
+private:
+    double value_ = 0.0;
+};
+
+class CorrectionBarChart : public QWidget {
+public:
+    explicit CorrectionBarChart(QWidget *parent = nullptr)
+        : QWidget(parent) {
+        setObjectName(QStringLiteral("learnBarChart"));
+        setMinimumHeight(120);
+        setCursor(Qt::PointingHandCursor);
+    }
+
+    void setRows(const std::vector<std::pair<QString, int>> &rows) {
+        rows_ = rows;
+        selected_ = -1;
+        updateGeometry();
+        update();
+    }
+
+    int selected() const { return selected_; }
+
+    void setSelected(int index) {
+        selected_ = index;
+        update();
+    }
+
+    std::function<void(int)> onSelect;
+
+    QSize sizeHint() const override {
+        const int height = std::max(120, 24 + static_cast<int>(rows_.size()) * 26);
+        return QSize(760, height);
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        painter.fillRect(rect(), QColor(QStringLiteral("#FFFDF8")));
+        if (rows_.empty()) {
+            painter.setPen(QColor(QStringLiteral("#8A8172")));
+            painter.drawText(rect(), Qt::AlignCenter,
+                             QStringLiteral("暂无退格 / 纠正记录"));
+            return;
+        }
+        int maxCount = 1;
+        for (const auto &row : rows_) {
+            maxCount = std::max(maxCount, row.second);
+        }
+        const int top = 12;
+        const int rowHeight = 26;
+        const int labelWidth = 170;
+        const int countWidth = 52;
+        const int barArea = std::max(40, width() - labelWidth - countWidth - 24);
+        QFont labelFont = font();
+        labelFont.setPixelSize(12);
+        painter.setFont(labelFont);
+        for (std::size_t i = 0; i < rows_.size(); ++i) {
+            const int y = top + static_cast<int>(i) * rowHeight;
+            const QRect rowRect(4, y, width() - 8, rowHeight - 2);
+            if (static_cast<int>(i) == selected_) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(QColor(QStringLiteral("#EFDACC")));
+                painter.drawRoundedRect(rowRect, 4, 4);
+            }
+            const QString &label = rows_[i].first;
+            const int count = rows_[i].second;
+            painter.setPen(QColor(QStringLiteral("#1C2430")));
+            const QString elided = QFontMetrics(labelFont).elidedText(
+                label, Qt::ElideRight, labelWidth - 12);
+            painter.drawText(QRect(12, y, labelWidth - 16, rowHeight - 2),
+                             Qt::AlignLeft | Qt::AlignVCenter, elided);
+            const qreal ratio =
+                static_cast<qreal>(count) / static_cast<qreal>(maxCount);
+            const qreal barWidth = std::max<qreal>(4.0, ratio * barArea);
+            const QRectF bar(8 + labelWidth, y + 6, barWidth, rowHeight - 14);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(QStringLiteral("#C9492F")));
+            painter.drawRoundedRect(bar, 4, 4);
+            painter.setPen(QColor(QStringLiteral("#4B4439")));
+            painter.drawText(
+                QRect(8 + labelWidth + barArea + 6, y, countWidth, rowHeight - 2),
+                Qt::AlignRight | Qt::AlignVCenter, QString::number(count));
+        }
+    }
+
+    void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() != Qt::LeftButton) {
+            return;
+        }
+        const int index = (event->pos().y() - 12) / 26;
+        if (index < 0 || index >= static_cast<int>(rows_.size())) {
+            return;
+        }
+        selected_ = index;
+        update();
+        if (onSelect) {
+            onSelect(index);
+        }
+    }
+
+private:
+    std::vector<std::pair<QString, int>> rows_;
+    int selected_ = -1;
+};
 
 // ---- 常规页 ----
 
@@ -1593,6 +2321,2033 @@ private:
     int entryCount_ = 0;
 };
 
+class LearningPage : public QWidget {
+public:
+    explicit LearningPage(const QString &configPath, const QString &learningDir,
+                          bool liveTools, QWidget *parent = nullptr)
+        : QWidget(parent),
+          configPath_(configPath),
+          learningDir_(learningDir.isEmpty() ? defaultLearningDir()
+                                             : learningDir),
+          liveTools_(liveTools) {
+        setObjectName(QStringLiteral("learnPage"));
+        buildUi();
+        reloadData();
+    }
+
+    void reloadData();
+
+    int weightRowCount() const { return static_cast<int>(aggregates_.size()); }
+    int globalEntryCount() const;
+    int appEntryCount() const { return static_cast<int>(appRows_.size()); }
+    int contextEntryCount() const { return static_cast<int>(ngramRows_.size()); }
+    int totalBackspaceCount() const;
+    QStringList topApps() const;
+    double globalWeightOf(const QString &pattern, const QString &target) const;
+    double appWeightOf(const QString &app, const QString &pattern,
+                       const QString &target) const;
+    QString globalLineOf(const QString &pattern, const QString &target) const;
+    QStringList abbrevSummary() const;
+
+    bool setGlobalWeight(const QString &pattern, const QString &target,
+                         double value);
+    bool setAppWeight(const QString &app, const QString &pattern,
+                      const QString &target, double value);
+    bool removeWord(const QString &pattern, const QString &target);
+    bool removeGlobalWeight(const QString &pattern, const QString &target);
+    bool resetGlobalLearning();
+    bool scaleAppWeights(const QString &app, double factor);
+    bool clearAppWeights(const QString &app);
+    int abbrevCount() const;
+    bool addAbbrev(const QString &key, const QString &word, double weight,
+                   QString *reason = nullptr);
+    bool removeAbbrev(const QString &key, const QString &word);
+    bool clearAbbrevs();
+    bool applyDeleteOnce(const QString &pattern, const QString &target);
+    bool zeroWord(const QString &pattern, const QString &target);
+    bool setContextWeight(double value);
+    double contextWeight() const;
+    QString learningDir() const { return learningDir_; }
+
+private:
+    QString weightsPath() const {
+        return learningDir_ + QStringLiteral("/weights.tsv");
+    }
+    QString appPath() const {
+        return learningDir_ + QStringLiteral("/app-weights.tsv");
+    }
+    QString undoPath() const {
+        return learningDir_ + QStringLiteral("/undo.tsv");
+    }
+    QString ngramPath() const {
+        return learningDir_ + QStringLiteral("/ngram.tsv");
+    }
+
+    void buildUi();
+    QWidget *buildOverviewPage();
+    QWidget *buildWeightsPage();
+    QWidget *buildAppsPage();
+    QWidget *buildGlobalPage();
+    QWidget *buildGreedyPage();
+    QWidget *buildBackspacePage();
+    QWidget *buildAbbrevPage();
+    QFrame *makeCard(const QString &title, QLabel *&valueLabel,
+                     QWidget *parent);
+
+    void setStatus(const QString &text, bool error);
+    bool confirmAction(const QString &title, const QString &text);
+    void maybeReload(const QString &savedText);
+    void updateOverview();
+    void refillAppFilter();
+    void refreshWeightTable();
+    void rebuildAppCards();
+    void refreshGreedyFromDisk();
+    void updateGreedyLabel(double value);
+    bool commitContextWeightFromSpin();
+    void refreshBackspace();
+    void refreshAbbrevTable();
+    QString selectedWeightKey(QString &appOut) const;
+    void editWeightCell(int row, int column);
+    double contextWeightFromDisk() const;
+
+    QString configPath_;
+    QString learningDir_;
+    bool liveTools_ = true;
+    std::vector<GlobalWeightRow> globalRows_;
+    std::vector<AppWeightRow> appRows_;
+    std::vector<NgramRow> ngramRows_;
+    std::vector<AbbrevEntry> abbrevEntries_;
+    std::map<std::string, WordAggregate> aggregates_;
+    std::vector<std::tuple<std::string, std::string, int>> backspaceRows_;
+
+    QTabWidget *tabs_ = nullptr;
+    QLabel *status_ = nullptr;
+
+    // 总览
+    QLabel *totalLabel_ = nullptr;
+    QLabel *contextLabel_ = nullptr;
+    QLabel *appLabel_ = nullptr;
+    QLabel *globalLabel_ = nullptr;
+    QLabel *backspaceLabel_ = nullptr;
+    QLabel *topAppsLabel_ = nullptr;
+
+    // 权重表
+    QLineEdit *searchEdit_ = nullptr;
+    QComboBox *appFilter_ = nullptr;
+    QTableWidget *weightTable_ = nullptr;
+    bool firstWeightFill_ = true;
+
+    // 应用
+    QWidget *appsHost_ = nullptr;
+    QVBoxLayout *appsLayout_ = nullptr;
+
+    // 贪心强度
+    QSlider *greedySlider_ = nullptr;
+    QDoubleSpinBox *greedySpin_ = nullptr;
+    QLabel *greedyValue_ = nullptr;
+    bool greedySyncing_ = false;
+
+    // 退格频次
+    CorrectionBarChart *chart_ = nullptr;
+    QPushButton *deleteOnceButton_ = nullptr;
+    QPushButton *zeroWordButton_ = nullptr;
+    int selectedBackspace_ = -1;
+
+    // 简拼
+    QLineEdit *abbrevKeyEdit_ = nullptr;
+    QLineEdit *abbrevWordEdit_ = nullptr;
+    QDoubleSpinBox *abbrevWeightSpin_ = nullptr;
+    QTableWidget *abbrevTable_ = nullptr;
+};
+
+inline void LearningPage::buildUi() {
+    auto *layout = new QVBoxLayout(this);
+    layout->setContentsMargins(18, 16, 18, 14);
+    layout->setSpacing(10);
+
+    auto *title = new QLabel(QStringLiteral("学习"), this);
+    title->setStyleSheet(QStringLiteral(
+        "font-size: 18px; font-weight: bold; color: #1C2430;"));
+    layout->addWidget(title);
+
+    auto *subtitle = new QLabel(
+        QStringLiteral("可视化学习权重、应用桶、贪心强度、退格频次与简拼表；"
+                       "修改直接写回 learning 目录现有文件。"),
+        this);
+    subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    subtitle->setWordWrap(true);
+    layout->addWidget(subtitle);
+
+    tabs_ = new QTabWidget(this);
+    tabs_->setObjectName(QStringLiteral("learnTabs"));
+    tabs_->addTab(buildOverviewPage(), QStringLiteral("总览"));
+    tabs_->addTab(buildWeightsPage(), QStringLiteral("权重表"));
+    tabs_->addTab(buildAppsPage(), QStringLiteral("应用"));
+    tabs_->addTab(buildGlobalPage(), QStringLiteral("全局"));
+    tabs_->addTab(buildGreedyPage(), QStringLiteral("贪心强度"));
+    tabs_->addTab(buildBackspacePage(), QStringLiteral("退格频次"));
+    tabs_->addTab(buildAbbrevPage(), QStringLiteral("简拼"));
+    layout->addWidget(tabs_, 1);
+
+    status_ = new QLabel(QStringLiteral("数据目录：") + learningDir_, this);
+    status_->setObjectName(QStringLiteral("learnStatus"));
+    status_->setWordWrap(true);
+    status_->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(status_);
+}
+
+inline QFrame *LearningPage::makeCard(const QString &title,
+                                      QLabel *&valueLabel, QWidget *parent) {
+    auto *card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("learnCard"));
+    card->setFrameShape(QFrame::NoFrame);
+    auto *box = new QVBoxLayout(card);
+    box->setContentsMargins(14, 10, 14, 10);
+    box->setSpacing(4);
+    auto *caption = new QLabel(title, card);
+    caption->setStyleSheet(QStringLiteral("color: #6B6358; font-size: 12px;"));
+    box->addWidget(caption);
+    valueLabel = new QLabel(QStringLiteral("—"), card);
+    valueLabel->setStyleSheet(QStringLiteral(
+        "font-size: 20px; font-weight: bold; color: #1C2430;"));
+    box->addWidget(valueLabel);
+    return card;
+}
+
+inline QWidget *LearningPage::buildOverviewPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 14, 14, 14);
+    layout->setSpacing(12);
+
+    auto *grid = new QGridLayout;
+    grid->setSpacing(12);
+    grid->addWidget(makeCard(QStringLiteral("学习总条数"), totalLabel_, page),
+                    0, 0);
+    grid->addWidget(makeCard(QStringLiteral("上下文层（ngram 搭配）"),
+                             contextLabel_, page),
+                    0, 1);
+    grid->addWidget(makeCard(QStringLiteral("应用层"), appLabel_, page), 0, 2);
+    grid->addWidget(makeCard(QStringLiteral("全局层"), globalLabel_, page), 1,
+                    0);
+    grid->addWidget(makeCard(QStringLiteral("总退格 / 纠正次数"),
+                             backspaceLabel_, page),
+                    1, 1);
+    layout->addLayout(grid);
+
+    auto *appsCard = new QFrame(page);
+    appsCard->setObjectName(QStringLiteral("learnCard"));
+    appsCard->setFrameShape(QFrame::NoFrame);
+    auto *appsBox = new QVBoxLayout(appsCard);
+    appsBox->setContentsMargins(14, 10, 14, 10);
+    auto *caption = new QLabel(QStringLiteral("常用应用 Top5"), appsCard);
+    caption->setStyleSheet(QStringLiteral("color: #6B6358; font-size: 12px;"));
+    appsBox->addWidget(caption);
+    topAppsLabel_ = new QLabel(QStringLiteral("—"), appsCard);
+    topAppsLabel_->setWordWrap(true);
+    topAppsLabel_->setStyleSheet(QStringLiteral("color: #1C2430;"));
+    appsBox->addWidget(topAppsLabel_);
+    layout->addWidget(appsCard);
+
+    auto *note = new QLabel(
+        QStringLiteral("口径：上下文层取 learning/ngram.tsv 数据行数；应用层取 "
+                       "app-weights.tsv 行数；全局层取 weights.tsv 正向行数；"
+                       "退格/纠正次数 = retype/retract 行的 nEff + 抑制行数。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    auto *buttons = new QHBoxLayout;
+    auto *refresh = new QPushButton(QStringLiteral("刷新"), page);
+    refresh->setObjectName(QStringLiteral("learnRefresh"));
+    buttons->addWidget(refresh);
+    buttons->addStretch();
+    layout->addLayout(buttons);
+    connect(refresh, &QPushButton::clicked, this, [this] {
+        reloadData();
+        setStatus(QStringLiteral("已刷新学习数据"), false);
+    });
+    layout->addStretch();
+    return page;
+}
+
+inline QWidget *LearningPage::buildWeightsPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(8);
+
+    auto *filters = new QHBoxLayout;
+    searchEdit_ = new QLineEdit(page);
+    searchEdit_->setObjectName(QStringLiteral("learnSearch"));
+    searchEdit_->setPlaceholderText(QStringLiteral("搜索词或拼音/简拼"));
+    appFilter_ = new QComboBox(page);
+    appFilter_->setObjectName(QStringLiteral("learnAppFilter"));
+    filters->addWidget(new QLabel(QStringLiteral("搜索"), page));
+    filters->addWidget(searchEdit_, 2);
+    filters->addWidget(new QLabel(QStringLiteral("应用筛选"), page));
+    filters->addWidget(appFilter_, 1);
+    layout->addLayout(filters);
+
+    auto *actions = new QHBoxLayout;
+    auto *deleteButton = new QPushButton(QStringLiteral("删除选中词条"), page);
+    deleteButton->setObjectName(QStringLiteral("learnDeleteWord"));
+    auto *deleteGlobal = new QPushButton(QStringLiteral("仅删全局权重"), page);
+    deleteGlobal->setObjectName(QStringLiteral("learnDeleteGlobalInline"));
+    actions->addWidget(deleteButton);
+    actions->addWidget(deleteGlobal);
+    auto *hint = new QLabel(
+        QStringLiteral("双击 app / global 权重格可手动改权重；排序点表头。"), page);
+    hint->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    actions->addWidget(hint);
+    actions->addStretch();
+    layout->addLayout(actions);
+
+    weightTable_ = new QTableWidget(0, 7, page);
+    weightTable_->setObjectName(QStringLiteral("learnTable"));
+    weightTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("词"), QStringLiteral("拼音/简拼"),
+         QStringLiteral("context 权重"), QStringLiteral("app 权重"),
+         QStringLiteral("global 权重"), QStringLiteral("次数 n"),
+         QStringLiteral("最近时间")});
+    weightTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::Stretch);
+    for (int col = 1; col < 6; ++col) {
+        weightTable_->horizontalHeader()->setSectionResizeMode(
+            col, QHeaderView::ResizeToContents);
+    }
+    weightTable_->horizontalHeader()->setStretchLastSection(true);
+    weightTable_->verticalHeader()->setVisible(false);
+    weightTable_->setAlternatingRowColors(true);
+    weightTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    weightTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    weightTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    weightTable_->setSortingEnabled(true);
+    layout->addWidget(weightTable_, 1);
+
+    connect(searchEdit_, &QLineEdit::textChanged, this,
+            [this](const QString &) { refreshWeightTable(); });
+    connect(appFilter_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) { refreshWeightTable(); });
+    connect(weightTable_, &QTableWidget::cellDoubleClicked, this,
+            [this](int row, int column) { editWeightCell(row, column); });
+    connect(deleteButton, &QPushButton::clicked, this, [this] {
+        QString app;
+        const QString key = selectedWeightKey(app);
+        if (key.isEmpty()) {
+            setStatus(QStringLiteral("先选中一行再删除"), true);
+            return;
+        }
+        const int tab = key.indexOf(QLatin1Char('\t'));
+        const QString pattern = key.left(tab);
+        const QString target = key.mid(tab + 1);
+        if (!confirmAction(
+                QStringLiteral("删除词条"),
+                QStringLiteral("删除「%1 (%2)」在全局层与应用层的全部权重？")
+                    .arg(target, pattern))) {
+            return;
+        }
+        if (removeWord(pattern, target)) {
+            maybeReload(QStringLiteral("已删除词条：") + target);
+        } else {
+            setStatus(QStringLiteral("删除失败，未找到可删行"), true);
+        }
+    });
+    connect(deleteGlobal, &QPushButton::clicked, this, [this] {
+        QString app;
+        const QString key = selectedWeightKey(app);
+        if (key.isEmpty()) {
+            setStatus(QStringLiteral("先选中一行再删除"), true);
+            return;
+        }
+        const int tab = key.indexOf(QLatin1Char('\t'));
+        const QString pattern = key.left(tab);
+        const QString target = key.mid(tab + 1);
+        if (!confirmAction(
+                QStringLiteral("删除全局权重"),
+                QStringLiteral("只删除「%1 (%2)」的全局层权重？应用层保留。")
+                    .arg(target, pattern))) {
+            return;
+        }
+        if (removeGlobalWeight(pattern, target)) {
+            maybeReload(QStringLiteral("已删除全局权重：") + target);
+        } else {
+            setStatus(QStringLiteral("没有可删除的全局权重"), true);
+        }
+    });
+    return page;
+}
+inline QWidget *LearningPage::buildAppsPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(8);
+
+    auto *note = new QLabel(
+        QStringLiteral("按 inputContext->program() 分桶；整体权重系数是乘数，"
+                       "确认后乘到该应用全部词条并写回 app-weights.tsv。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    auto *scroll = new QScrollArea(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    appsHost_ = new QWidget(scroll);
+    appsLayout_ = new QVBoxLayout(appsHost_);
+    appsLayout_->setContentsMargins(2, 2, 8, 2);
+    appsLayout_->setSpacing(10);
+    scroll->setWidget(appsHost_);
+    layout->addWidget(scroll, 1);
+    return page;
+}
+
+inline QWidget *LearningPage::buildGlobalPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(10);
+
+    auto *note = new QLabel(
+        QStringLiteral("初始化全局学习会清空 weights.tsv（全局正向与抑制）、"
+                       "undo.tsv（撤销栈）与 ngram.tsv（上下文层）；"
+                       "保留 app-weights.tsv 应用层。此操作不可撤销。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    auto *resetRow = new QHBoxLayout;
+    auto *resetButton =
+        new QPushButton(QStringLiteral("初始化全局学习…"), page);
+    resetButton->setObjectName(QStringLiteral("learnResetGlobal"));
+    resetButton->setProperty("danger", true);
+    resetRow->addWidget(resetButton);
+    resetRow->addStretch();
+    layout->addLayout(resetRow);
+    connect(resetButton, &QPushButton::clicked, this, [this] {
+        if (!confirmAction(
+                QStringLiteral("初始化全局学习"),
+                QStringLiteral("确定清空全局层与上下文层？应用层会保留。"))) {
+            return;
+        }
+        if (!confirmAction(
+                QStringLiteral("再次确认"),
+                QStringLiteral("将删除 learning/weights.tsv、undo.tsv 与 "
+                               "ngram.tsv，且不可撤销。真的要继续？"))) {
+            return;
+        }
+        if (resetGlobalLearning()) {
+            maybeReload(QStringLiteral("已初始化全局学习（保留应用层）"));
+        } else {
+            setStatus(QStringLiteral("初始化全局学习失败"), true);
+        }
+    });
+
+    auto *deleteBox = new QFrame(page);
+    deleteBox->setObjectName(QStringLiteral("learnCard"));
+    deleteBox->setFrameShape(QFrame::NoFrame);
+    auto *deleteLayout = new QVBoxLayout(deleteBox);
+    deleteLayout->setContentsMargins(14, 12, 14, 12);
+    deleteLayout->setSpacing(6);
+    auto *deleteTitle =
+        new QLabel(QStringLiteral("删除指定词条的全局权重"), deleteBox);
+    deleteTitle->setStyleSheet(
+        QStringLiteral("font-weight: bold; color: #1C2430;"));
+    deleteLayout->addWidget(deleteTitle);
+    auto *form = new QHBoxLayout;
+    auto *patternEdit = new QLineEdit(deleteBox);
+    patternEdit->setObjectName(QStringLiteral("learnGlobalDeletePattern"));
+    patternEdit->setPlaceholderText(QStringLiteral("拼音/简拼，如 anli"));
+    auto *targetEdit = new QLineEdit(deleteBox);
+    targetEdit->setObjectName(QStringLiteral("learnGlobalDeleteTarget"));
+    targetEdit->setPlaceholderText(QStringLiteral("词，如 按理"));
+    auto *deleteButton =
+        new QPushButton(QStringLiteral("删除该词全局权重"), deleteBox);
+    deleteButton->setObjectName(QStringLiteral("learnDeleteGlobal"));
+    form->addWidget(patternEdit, 1);
+    form->addWidget(targetEdit, 1);
+    form->addWidget(deleteButton);
+    deleteLayout->addLayout(form);
+    layout->addWidget(deleteBox);
+
+    connect(deleteButton, &QPushButton::clicked, this,
+            [this, patternEdit, targetEdit] {
+                const QString pattern = patternEdit->text().trimmed();
+                const QString target = targetEdit->text().trimmed();
+                if (pattern.isEmpty() || target.isEmpty()) {
+                    setStatus(QStringLiteral("拼音与词都要填"), true);
+                    return;
+                }
+                if (!confirmAction(
+                        QStringLiteral("删除全局权重"),
+                        QStringLiteral("删除「%1 (%2)」的全局正向与抑制权重？")
+                            .arg(target, pattern))) {
+                    return;
+                }
+                if (removeGlobalWeight(pattern, target)) {
+                    maybeReload(QStringLiteral("已删除全局权重：") + target);
+                    patternEdit->clear();
+                    targetEdit->clear();
+                } else {
+                    setStatus(QStringLiteral("没有找到该词的全局权重"), true);
+                }
+            });
+    layout->addStretch();
+    return page;
+}
+
+inline QWidget *LearningPage::buildGreedyPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 14, 14, 14);
+    layout->setSpacing(10);
+
+    auto *title = new QLabel(
+        QStringLiteral("贪心强度（上下文权重 ContextWeight）"), page);
+    title->setStyleSheet(
+        QStringLiteral("font-size: 15px; font-weight: bold; color: #1C2430;"));
+    layout->addWidget(title);
+    auto *note = new QLabel(
+        QStringLiteral("写入 huixin.conf 的 ContextWeight，默认 1.70，"
+                       "范围 0–5；插件按键时读取并作用到会话排序器。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    greedyValue_ = new QLabel(QStringLiteral("当前值：1.70"), page);
+    greedyValue_->setStyleSheet(QStringLiteral(
+        "font-size: 22px; font-weight: bold; color: #C9492F;"));
+    layout->addWidget(greedyValue_);
+
+    greedySlider_ = new QSlider(Qt::Horizontal, page);
+    greedySlider_->setObjectName(QStringLiteral("learnGreedySlider"));
+    greedySlider_->setRange(0, 500);
+    greedySlider_->setSingleStep(5);
+    layout->addWidget(greedySlider_);
+
+    auto *row = new QHBoxLayout;
+    greedySpin_ = new QDoubleSpinBox(page);
+    greedySpin_->setObjectName(QStringLiteral("learnGreedySpin"));
+    greedySpin_->setRange(huixin::kContextWeightMin,
+                          huixin::kContextWeightMax);
+    greedySpin_->setDecimals(2);
+    greedySpin_->setSingleStep(0.05);
+    greedySpin_->setKeyboardTracking(false);
+    auto *defaultButton =
+        new QPushButton(QStringLiteral("恢复默认（1.70）"), page);
+    defaultButton->setObjectName(QStringLiteral("learnGreedyDefault"));
+    row->addWidget(new QLabel(QStringLiteral("数值"), page));
+    row->addWidget(greedySpin_);
+    row->addWidget(defaultButton);
+    row->addStretch();
+    layout->addLayout(row);
+    layout->addStretch();
+
+    connect(greedySlider_, &QSlider::valueChanged, this, [this](int value) {
+        if (greedySyncing_) {
+            return;
+        }
+        greedySyncing_ = true;
+        const double real = static_cast<double>(value) / 100.0;
+        greedySpin_->setValue(real);
+        greedySyncing_ = false;
+        updateGreedyLabel(real);
+    });
+    connect(greedySlider_, &QSlider::sliderReleased, this, [this] {
+        commitContextWeightFromSpin();
+    });
+    connect(greedySpin_,
+            QOverload<double>::of(&QDoubleSpinBox::valueChanged), this,
+            [this](double value) {
+                if (greedySyncing_) {
+                    return;
+                }
+                greedySyncing_ = true;
+                greedySlider_->setValue(
+                    static_cast<int>(std::lround(value * 100.0)));
+                greedySyncing_ = false;
+                updateGreedyLabel(value);
+                commitContextWeightFromSpin();
+            });
+    connect(defaultButton, &QPushButton::clicked, this, [this] {
+        greedySyncing_ = true;
+        greedySpin_->setValue(huixin::kContextWeightDefault);
+        greedySlider_->setValue(
+            static_cast<int>(std::lround(huixin::kContextWeightDefault * 100.0)));
+        greedySyncing_ = false;
+        updateGreedyLabel(huixin::kContextWeightDefault);
+        commitContextWeightFromSpin();
+    });
+    return page;
+}
+
+inline QWidget *LearningPage::buildBackspacePage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(8);
+
+    auto *note = new QLabel(
+        QStringLiteral("按退格/纠正次数 Top 20（retype/retract 的 nEff + 抑制条数）；"
+                       "点一条后可 Delete 一次（按层降权）或置零。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    auto *scroll = new QScrollArea(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    chart_ = new CorrectionBarChart(scroll);
+    scroll->setWidget(chart_);
+    layout->addWidget(scroll, 1);
+
+    auto *buttons = new QHBoxLayout;
+    deleteOnceButton_ =
+        new QPushButton(QStringLiteral("Delete 一次（降权）"), page);
+    deleteOnceButton_->setObjectName(QStringLiteral("learnBackspaceDelete"));
+    deleteOnceButton_->setEnabled(false);
+    zeroWordButton_ = new QPushButton(QStringLiteral("置零…"), page);
+    zeroWordButton_->setObjectName(QStringLiteral("learnBackspaceZero"));
+    zeroWordButton_->setEnabled(false);
+    buttons->addWidget(deleteOnceButton_);
+    buttons->addWidget(zeroWordButton_);
+    buttons->addStretch();
+    layout->addLayout(buttons);
+
+    chart_->onSelect = [this](int index) {
+        if (index < 0 || index >= static_cast<int>(backspaceRows_.size())) {
+            selectedBackspace_ = -1;
+        } else {
+            selectedBackspace_ = index;
+        }
+        const bool has = selectedBackspace_ >= 0;
+        deleteOnceButton_->setEnabled(has);
+        zeroWordButton_->setEnabled(has);
+        if (has) {
+            const auto &row = backspaceRows_[static_cast<std::size_t>(index)];
+            setStatus(QStringLiteral("已选中：%1 (%2)，退格/纠正 %3 次")
+                          .arg(QString::fromStdString(std::get<1>(row)),
+                               QString::fromStdString(std::get<0>(row)))
+                          .arg(std::get<2>(row)),
+                      false);
+        }
+    };
+    connect(deleteOnceButton_, &QPushButton::clicked, this, [this] {
+        if (selectedBackspace_ < 0 ||
+            selectedBackspace_ >= static_cast<int>(backspaceRows_.size())) {
+            return;
+        }
+        const auto &row =
+            backspaceRows_[static_cast<std::size_t>(selectedBackspace_)];
+        if (applyDeleteOnce(QString::fromStdString(std::get<0>(row)),
+                        QString::fromStdString(std::get<1>(row)))) {
+            maybeReload(QStringLiteral("已对该词 Delete 一次（应用扣 0.01，"
+                                       "全局扣 0.0005，写抑制 0.30）"));
+        } else {
+            setStatus(QStringLiteral("Delete 失败：没有可调权重"), true);
+        }
+    });
+    connect(zeroWordButton_, &QPushButton::clicked, this, [this] {
+        if (selectedBackspace_ < 0 ||
+            selectedBackspace_ >= static_cast<int>(backspaceRows_.size())) {
+            return;
+        }
+        const auto &row =
+            backspaceRows_[static_cast<std::size_t>(selectedBackspace_)];
+        const QString word = QString::fromStdString(std::get<1>(row));
+        if (!confirmAction(
+                QStringLiteral("置零该词权重"),
+                QStringLiteral("删除「%1」的应用/全局正向权重并写抑制 0.30？")
+                    .arg(word))) {
+            return;
+        }
+        if (zeroWord(QString::fromStdString(std::get<0>(row)),
+                 QString::fromStdString(std::get<1>(row)))) {
+            maybeReload(QStringLiteral("已置零：") + word);
+        } else {
+            setStatus(QStringLiteral("置零失败：没有找到该词权重"), true);
+        }
+    });
+    return page;
+}
+
+inline QWidget *LearningPage::buildAbbrevPage() {
+    auto *page = new QWidget(this);
+    auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(14, 12, 14, 12);
+    layout->setSpacing(8);
+
+    auto *note = new QLabel(
+        QStringLiteral("简拼学习表由 learning/weights.tsv 按 loadLearnedAbbrev "
+                       "规则派生；添加/删除写回 weights.tsv 原格式。"),
+        page);
+    note->setWordWrap(true);
+    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    layout->addWidget(note);
+
+    auto *form = new QHBoxLayout;
+    abbrevKeyEdit_ = new QLineEdit(page);
+    abbrevKeyEdit_->setObjectName(QStringLiteral("learnAbbrevKey"));
+    abbrevKeyEdit_->setPlaceholderText(QStringLiteral("键，2–6 字母"));
+    abbrevWordEdit_ = new QLineEdit(page);
+    abbrevWordEdit_->setObjectName(QStringLiteral("learnAbbrevWord"));
+    abbrevWordEdit_->setPlaceholderText(QStringLiteral("词形，2–4 字"));
+    abbrevWeightSpin_ = new QDoubleSpinBox(page);
+    abbrevWeightSpin_->setObjectName(QStringLiteral("learnAbbrevWeight"));
+    abbrevWeightSpin_->setRange(0.0001, 1.0);
+    abbrevWeightSpin_->setDecimals(4);
+    abbrevWeightSpin_->setSingleStep(0.01);
+    abbrevWeightSpin_->setValue(0.3000);
+    auto *addButton = new QPushButton(QStringLiteral("添加"), page);
+    addButton->setObjectName(QStringLiteral("learnAbbrevAdd"));
+    auto *deleteButton = new QPushButton(QStringLiteral("删除选中"), page);
+    deleteButton->setObjectName(QStringLiteral("learnAbbrevDelete"));
+    auto *clearButton = new QPushButton(QStringLiteral("清空整表…"), page);
+    clearButton->setObjectName(QStringLiteral("learnAbbrevClear"));
+    form->addWidget(new QLabel(QStringLiteral("键"), page));
+    form->addWidget(abbrevKeyEdit_, 1);
+    form->addWidget(new QLabel(QStringLiteral("词"), page));
+    form->addWidget(abbrevWordEdit_, 1);
+    form->addWidget(new QLabel(QStringLiteral("权重"), page));
+    form->addWidget(abbrevWeightSpin_);
+    form->addWidget(addButton);
+    form->addWidget(deleteButton);
+    form->addWidget(clearButton);
+    layout->addLayout(form);
+
+    abbrevTable_ = new QTableWidget(0, 4, page);
+    abbrevTable_->setObjectName(QStringLiteral("learnAbbrevTable"));
+    abbrevTable_->setHorizontalHeaderLabels(
+        {QStringLiteral("键"), QStringLiteral("词形"),
+         QStringLiteral("权重"), QStringLiteral("来源")});
+    abbrevTable_->horizontalHeader()->setSectionResizeMode(
+        0, QHeaderView::ResizeToContents);
+    abbrevTable_->horizontalHeader()->setSectionResizeMode(
+        1, QHeaderView::Stretch);
+    abbrevTable_->horizontalHeader()->setSectionResizeMode(
+        2, QHeaderView::ResizeToContents);
+    abbrevTable_->horizontalHeader()->setSectionResizeMode(
+        3, QHeaderView::ResizeToContents);
+    abbrevTable_->verticalHeader()->setVisible(false);
+    abbrevTable_->setAlternatingRowColors(true);
+    abbrevTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    abbrevTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    abbrevTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    layout->addWidget(abbrevTable_, 1);
+
+    connect(addButton, &QPushButton::clicked, this, [this] {
+        const QString key = abbrevKeyEdit_->text().trimmed();
+        const QString word = abbrevWordEdit_->text().trimmed();
+        QString reason;
+        if (addAbbrev(key, word, abbrevWeightSpin_->value(), &reason)) {
+            maybeReload(QStringLiteral("已添加简拼：%1 → %2").arg(key, word));
+            abbrevKeyEdit_->clear();
+            abbrevWordEdit_->clear();
+        } else {
+            setStatus(reason, true);
+        }
+    });
+    connect(deleteButton, &QPushButton::clicked, this, [this] {
+        const int row = abbrevTable_->currentRow();
+        if (row < 0) {
+            setStatus(QStringLiteral("先选中一行再删除"), true);
+            return;
+        }
+        QTableWidgetItem *keyItem = abbrevTable_->item(row, 0);
+        QTableWidgetItem *wordItem = abbrevTable_->item(row, 1);
+        if (keyItem == nullptr || wordItem == nullptr) {
+            return;
+        }
+        const QString key = keyItem->text();
+        const QString word = wordItem->text();
+        if (!confirmAction(
+                QStringLiteral("删除简拼条目"),
+                QStringLiteral("删除「%1 → %2」对应的权重行？").arg(key, word))) {
+            return;
+        }
+        if (removeAbbrev(key, word)) {
+            maybeReload(QStringLiteral("已删除简拼：%1 → %2").arg(key, word));
+        } else {
+            setStatus(QStringLiteral("没有找到该简拼条目"), true);
+        }
+    });
+    connect(clearButton, &QPushButton::clicked, this, [this] {
+        if (!confirmAction(
+                QStringLiteral("清空简拼表"),
+                QStringLiteral("清空简拼学习表对应的全部全局权重行？"
+                               "应用层不动，此操作不可撤销。"))) {
+            return;
+        }
+        if (clearAbbrevs()) {
+            maybeReload(QStringLiteral("已清空简拼学习表"));
+        } else {
+            setStatus(QStringLiteral("简拼表本来就是空的"), false);
+        }
+    });
+    return page;
+}
+inline void LearningPage::setStatus(const QString &text, bool error) {
+    if (!status_) {
+        return;
+    }
+    status_->setStyleSheet(
+        error ? QStringLiteral("color: #B00020;")
+              : QStringLiteral("color: #4B4439;"));
+    status_->setText(text);
+}
+
+inline bool LearningPage::confirmAction(const QString &title,
+                                        const QString &text) {
+    return QMessageBox::question(this, title, text,
+                                 QMessageBox::Yes | QMessageBox::No,
+                                 QMessageBox::No) == QMessageBox::Yes;
+}
+
+inline void LearningPage::maybeReload(const QString &savedText) {
+    if (!liveTools_) {
+        setStatus(savedText, false);
+        return;
+    }
+    QString error;
+    if (!requestSettingsReload(&error)) {
+        setStatus(savedText + QStringLiteral("；重载失败，请重启输入法"),
+                  true);
+        return;
+    }
+    setStatus(savedText + QStringLiteral("，已请求重载"), false);
+}
+
+inline void LearningPage::reloadData() {
+    LearningFile weights;
+    LearningFile app;
+    LearningFile ngram;
+    const bool weightsOk = weights.load(weightsPath());
+    const bool appOk = app.load(appPath());
+    const bool ngramOk = ngram.load(ngramPath());
+    globalRows_ = weightsOk ? parseGlobalRows(weights)
+                            : std::vector<GlobalWeightRow>{};
+    appRows_ = appOk ? parseAppRows(app) : std::vector<AppWeightRow>{};
+    ngramRows_ = ngramOk ? parseNgramRows(ngram)
+                         : std::vector<NgramRow>{};
+    aggregates_ = buildAggregates(globalRows_, appRows_, ngramRows_);
+    abbrevEntries_ = deriveAbbrevEntries(globalRows_);
+    updateOverview();
+    refillAppFilter();
+    refreshWeightTable();
+    rebuildAppCards();
+    refreshGreedyFromDisk();
+    refreshBackspace();
+    refreshAbbrevTable();
+}
+
+inline int LearningPage::globalEntryCount() const {
+    int count = 0;
+    for (const auto &row : globalRows_) {
+        if (!row.suppress) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+inline int LearningPage::totalBackspaceCount() const {
+    const auto counts = correctionCounts(globalRows_);
+    long long total = 0;
+    for (const auto &[key, value] : counts) {
+        (void)key;
+        total += value;
+    }
+    return static_cast<int>(total);
+}
+
+inline QStringList LearningPage::topApps() const {
+    std::map<std::string, int> counts;
+    for (const auto &row : appRows_) {
+        ++counts[row.app];
+    }
+    std::vector<std::pair<std::string, int>> ranked;
+    for (const auto &[app, count] : counts) {
+        ranked.emplace_back(app, count);
+    }
+    std::sort(ranked.begin(), ranked.end(),
+              [](const auto &a, const auto &b) {
+                  if (a.second != b.second) {
+                      return a.second > b.second;
+                  }
+                  return a.first < b.first;
+              });
+    QStringList out;
+    const std::size_t limit = std::min<std::size_t>(ranked.size(), 5);
+    for (std::size_t i = 0; i < limit; ++i) {
+        out << QStringLiteral("%1（%2 条，退格 %3）")
+                   .arg(QString::fromStdString(ranked[i].first))
+                   .arg(ranked[i].second)
+                   .arg([this, &ranked, i] {
+                       int total = 0;
+                       for (const auto &row : appRows_) {
+                           if (row.app == ranked[i].first &&
+                               (row.source == "retype" ||
+                                row.source == "retract")) {
+                               total += static_cast<int>(row.nEff);
+                           }
+                       }
+                       return total;
+                   }());
+    }
+    return out;
+}
+
+inline void LearningPage::updateOverview() {
+    if (totalLabel_) {
+        const int total = contextEntryCount() + appEntryCount() +
+                          globalEntryCount();
+        totalLabel_->setText(QString::number(total));
+    }
+    if (contextLabel_) {
+        contextLabel_->setText(QString::number(contextEntryCount()));
+    }
+    if (appLabel_) {
+        appLabel_->setText(QString::number(appEntryCount()));
+    }
+    if (globalLabel_) {
+        globalLabel_->setText(QString::number(globalEntryCount()));
+    }
+    if (backspaceLabel_) {
+        backspaceLabel_->setText(QString::number(totalBackspaceCount()));
+    }
+    if (topAppsLabel_) {
+        const QStringList apps = topApps();
+        topAppsLabel_->setText(apps.isEmpty()
+                                   ? QStringLiteral("暂无应用层数据")
+                                   : apps.join(QStringLiteral("\n")));
+    }
+}
+
+inline void LearningPage::refillAppFilter() {
+    if (appFilter_ == nullptr) {
+        return;
+    }
+    const QString current = appFilter_->currentData().toString();
+    QSignalBlocker blocker(appFilter_);
+    appFilter_->clear();
+    appFilter_->addItem(QStringLiteral("全部应用"), QString());
+    std::set<std::string> names;
+    for (const auto &row : appRows_) {
+        names.insert(row.app);
+    }
+    for (const auto &name : names) {
+        const QString app = QString::fromStdString(name);
+        appFilter_->addItem(app, app);
+    }
+    const int index = appFilter_->findData(current);
+    appFilter_->setCurrentIndex(index >= 0 ? index : 0);
+}
+
+inline void LearningPage::refreshWeightTable() {
+    if (weightTable_ == nullptr) {
+        return;
+    }
+    const QString search =
+        searchEdit_ ? searchEdit_->text().trimmed().toLower() : QString();
+    const QString appFilter =
+        appFilter_ ? appFilter_->currentData().toString() : QString();
+    const int sortColumn =
+        weightTable_->horizontalHeader()->sortIndicatorSection();
+    const Qt::SortOrder sortOrder =
+        weightTable_->horizontalHeader()->sortIndicatorOrder();
+    weightTable_->setSortingEnabled(false);
+    weightTable_->setRowCount(0);
+    int row = 0;
+    for (const auto &[key, agg] : aggregates_) {
+        (void)key;
+        if (!appFilter.isEmpty() && agg.appW.find(appFilter.toStdString()) ==
+                                        agg.appW.end()) {
+            continue;
+        }
+        if (!search.isEmpty()) {
+            const QString target =
+                QString::fromStdString(agg.target).toLower();
+            const QString pattern =
+                QString::fromStdString(agg.pattern).toLower();
+            if (!target.contains(search) && !pattern.contains(search)) {
+                continue;
+            }
+        }
+        weightTable_->insertRow(row);
+        auto *wordItem = new QTableWidgetItem(QString::fromStdString(agg.target));
+        wordItem->setData(Qt::UserRole,
+                          QString::fromStdString(agg.pattern) +
+                              QLatin1Char('\t') +
+                              QString::fromStdString(agg.target));
+        weightTable_->setItem(row, 0, wordItem);
+        weightTable_->setItem(
+            row, 1,
+            new QTableWidgetItem(QString::fromStdString(agg.pattern)));
+        if (agg.contextW >= 0.0) {
+            weightTable_->setItem(
+                row, 2,
+                new NumericItem(QString::number(agg.contextW, 'f', 4),
+                                agg.contextW));
+        } else {
+            weightTable_->setItem(row, 2,
+                                  new NumericItem(QStringLiteral("—"), -1.0));
+        }
+        double appWeight = -1.0;
+        QString appTip;
+        if (!appFilter.isEmpty()) {
+            const auto iter = agg.appW.find(appFilter.toStdString());
+            if (iter != agg.appW.end()) {
+                appWeight = iter->second;
+                appTip = appFilter + QStringLiteral(": ") +
+                         QString::number(appWeight, 'f', 4);
+            }
+        } else {
+            for (const auto &[app, value] : agg.appW) {
+                if (value > appWeight) {
+                    appWeight = value;
+                }
+                appTip += (appTip.isEmpty() ? QString() : QStringLiteral("  ")) +
+                          QString::fromStdString(app) + QStringLiteral(": ") +
+                          QString::number(value, 'f', 4);
+            }
+        }
+        if (appWeight >= 0.0) {
+            auto *item = new NumericItem(QString::number(appWeight, 'f', 4),
+                                         appWeight);
+            item->setToolTip(appTip);
+            weightTable_->setItem(row, 3, item);
+        } else {
+            weightTable_->setItem(row, 3,
+                                  new NumericItem(QStringLiteral("—"), -1.0));
+        }
+        if (agg.globalW >= 0.0) {
+            auto *item =
+                new NumericItem(QString::number(agg.globalW, 'f', 4),
+                                agg.globalW);
+            item->setToolTip(QString::fromStdString(agg.globalSource));
+            weightTable_->setItem(row, 4, item);
+        } else {
+            weightTable_->setItem(row, 4,
+                                  new NumericItem(QStringLiteral("—"), -1.0));
+        }
+        weightTable_->setItem(
+            row, 5,
+            new NumericItem(agg.picks >= 0 ? QString::number(agg.picks)
+                                           : QStringLiteral("—"),
+                            agg.picks >= 0 ? static_cast<double>(agg.picks)
+                                           : -1.0));
+        weightTable_->setItem(
+            row, 6, new QTableWidgetItem(QString::fromStdString(agg.last)));
+        ++row;
+    }
+    if (firstWeightFill_ && row > 0) {
+        weightTable_->sortItems(4, Qt::DescendingOrder);
+        firstWeightFill_ = false;
+    } else if (sortColumn >= 0) {
+        weightTable_->sortItems(sortColumn, sortOrder);
+    }
+    weightTable_->setSortingEnabled(true);
+}
+
+inline QString LearningPage::selectedWeightKey(QString &appOut) const {
+    appOut.clear();
+    if (weightTable_ == nullptr) {
+        return {};
+    }
+    const int row = weightTable_->currentRow();
+    if (row < 0) {
+        return {};
+    }
+    QTableWidgetItem *item = weightTable_->item(row, 0);
+    if (item == nullptr) {
+        return {};
+    }
+    if (appFilter_ != nullptr) {
+        appOut = appFilter_->currentData().toString();
+    }
+    return item->data(Qt::UserRole).toString();
+}
+
+inline void LearningPage::editWeightCell(int row, int column) {
+    if (column != 3 && column != 4) {
+        return;
+    }
+    QTableWidgetItem *keyItem = weightTable_->item(row, 0);
+    if (keyItem == nullptr) {
+        return;
+    }
+    const QString key = keyItem->data(Qt::UserRole).toString();
+    const int tab = key.indexOf(QLatin1Char('\t'));
+    if (tab < 0) {
+        return;
+    }
+    const std::string pattern = key.left(tab).toUtf8().toStdString();
+    const std::string target = key.mid(tab + 1).toUtf8().toStdString();
+    const auto iter = aggregates_.find(pattern + "\t" + target);
+    if (iter == aggregates_.end()) {
+        return;
+    }
+    const WordAggregate &agg = iter->second;
+    if (column == 4) {
+        if (agg.globalW < 0.0) {
+            setStatus(QStringLiteral("该词没有全局权重"), true);
+            return;
+        }
+        bool ok = false;
+        const double value = QInputDialog::getDouble(
+            this, QStringLiteral("修改 global 权重"),
+            QStringLiteral("%1 (%2)：")
+                .arg(QString::fromStdString(target),
+                     QString::fromStdString(pattern)),
+            agg.globalW, 0.0001, 1.0, 4, &ok);
+        if (!ok) {
+            return;
+        }
+        if (setGlobalWeight(QString::fromStdString(pattern),
+                            QString::fromStdString(target), value)) {
+            maybeReload(QStringLiteral("已修改 global 权重为 %1")
+                            .arg(QString::number(value, 'f', 4)));
+        } else {
+            setStatus(QStringLiteral("写回 weights.tsv 失败"), true);
+        }
+        return;
+    }
+    std::string app;
+    double current = -1.0;
+    if (!agg.appW.empty()) {
+        const QString selected =
+            appFilter_ ? appFilter_->currentData().toString() : QString();
+        if (!selected.isEmpty()) {
+            const auto found = agg.appW.find(selected.toStdString());
+            if (found != agg.appW.end()) {
+                app = found->first;
+                current = found->second;
+            }
+        }
+        if (app.empty()) {
+            for (const auto &[name, value] : agg.appW) {
+                if (value > current) {
+                    current = value;
+                    app = name;
+                }
+            }
+        }
+    }
+    if (app.empty() || current < 0.0) {
+        setStatus(QStringLiteral("该词没有应用层权重"), true);
+        return;
+    }
+    bool ok = false;
+    const double value = QInputDialog::getDouble(
+        this, QStringLiteral("修改 app 权重"),
+        QStringLiteral("%1 (%2) @ %3：")
+            .arg(QString::fromStdString(target),
+                 QString::fromStdString(pattern),
+                 QString::fromStdString(app)),
+        current, 0.0001, 1.0, 4, &ok);
+    if (!ok) {
+        return;
+    }
+    if (setAppWeight(QString::fromStdString(app),
+                     QString::fromStdString(pattern),
+                     QString::fromStdString(target), value)) {
+        maybeReload(QStringLiteral("已修改 app 权重为 %1")
+                        .arg(QString::number(value, 'f', 4)));
+    } else {
+        setStatus(QStringLiteral("写回 app-weights.tsv 失败"), true);
+    }
+}
+inline void LearningPage::rebuildAppCards() {
+    if (appsLayout_ == nullptr) {
+        return;
+    }
+    while (QLayoutItem *item = appsLayout_->takeAt(0)) {
+        if (QWidget *widget = item->widget()) {
+            widget->deleteLater();
+        }
+        delete item;
+    }
+    std::map<std::string, std::vector<const AppWeightRow *>> groups;
+    for (const auto &row : appRows_) {
+        groups[row.app].push_back(&row);
+    }
+    if (groups.empty()) {
+        auto *empty = new QLabel(
+            QStringLiteral("还没有应用层学习数据（app-weights.tsv 为空）。"),
+            appsHost_);
+        empty->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        appsLayout_->addWidget(empty);
+        appsLayout_->addStretch();
+        return;
+    }
+    for (const auto &[appName, rows] : groups) {
+        const QString app = QString::fromStdString(appName);
+        int corrections = 0;
+        double maxW = 0.0;
+        for (const AppWeightRow *row : rows) {
+            if (row->source == "retype" || row->source == "retract") {
+                corrections += static_cast<int>(row->nEff);
+            }
+            maxW = std::max(maxW, row->w);
+        }
+        auto *card = new QFrame(appsHost_);
+        card->setObjectName(QStringLiteral("learnCard"));
+        card->setFrameShape(QFrame::NoFrame);
+        auto *box = new QVBoxLayout(card);
+        box->setContentsMargins(14, 10, 14, 10);
+        box->setSpacing(6);
+        auto *head = new QHBoxLayout;
+        auto *name = new QLabel(app, card);
+        name->setStyleSheet(QStringLiteral(
+            "font-size: 14px; font-weight: bold; color: #1C2430;"));
+        head->addWidget(name);
+        auto *stats = new QLabel(
+            QStringLiteral("词条 %1 · 累计退格 %2 · 最高权重 %3")
+                .arg(rows.size())
+                .arg(corrections)
+                .arg(QString::number(maxW, 'f', 4)),
+            card);
+        stats->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        head->addWidget(stats);
+        head->addStretch();
+        box->addLayout(head);
+
+        auto *controls = new QHBoxLayout;
+        auto *factorSpin = new QDoubleSpinBox(card);
+        factorSpin->setRange(0.10, 2.00);
+        factorSpin->setDecimals(2);
+        factorSpin->setSingleStep(0.05);
+        factorSpin->setValue(1.00);
+        factorSpin->setToolTip(
+            QStringLiteral("整体权重系数：乘到该应用全部词条权重"));
+        auto *applyButton = new QPushButton(QStringLiteral("应用系数"), card);
+        auto *clearButton = new QPushButton(QStringLiteral("初始化该应用"), card);
+        auto *deleteButton = new QPushButton(QStringLiteral("删除该应用桶"), card);
+        deleteButton->setProperty("danger", true);
+        controls->addWidget(new QLabel(QStringLiteral("整体权重系数"), card));
+        controls->addWidget(factorSpin);
+        controls->addWidget(applyButton);
+        controls->addWidget(clearButton);
+        controls->addWidget(deleteButton);
+        controls->addStretch();
+        box->addLayout(controls);
+
+        connect(applyButton, &QPushButton::clicked, this,
+                [this, app, factorSpin, rows] {
+                    const double factor = factorSpin->value();
+                    if (!confirmAction(
+                            QStringLiteral("调整应用权重系数"),
+                            QStringLiteral("将应用「%1」的 %2 条权重乘以 %3 "
+                                           "并写回 app-weights.tsv？")
+                                .arg(app)
+                                .arg(rows.size())
+                                .arg(QString::number(factor, 'f', 2)))) {
+                        return;
+                    }
+                    if (scaleAppWeights(app, factor)) {
+                        maybeReload(QStringLiteral("已把应用 %1 的权重乘以 %2")
+                                        .arg(app, QString::number(factor, 'f', 2)));
+                    } else {
+                        setStatus(QStringLiteral("调整应用权重系数失败"), true);
+                    }
+                });
+        connect(clearButton, &QPushButton::clicked, this, [this, app, rows] {
+            if (!confirmAction(
+                    QStringLiteral("初始化该应用"),
+                    QStringLiteral("清空应用「%1」的 %2 条权重？全局层保留。")
+                        .arg(app)
+                        .arg(rows.size()))) {
+                return;
+            }
+            if (clearAppWeights(app)) {
+                maybeReload(QStringLiteral("已清空应用 %1 的权重").arg(app));
+            } else {
+                setStatus(QStringLiteral("初始化该应用失败"), true);
+            }
+        });
+        connect(deleteButton, &QPushButton::clicked, this, [this, app, rows] {
+            if (!confirmAction(
+                    QStringLiteral("删除该应用桶"),
+                    QStringLiteral("删除应用「%1」的 %2 条记录并从应用列表移除？")
+                        .arg(app)
+                        .arg(rows.size()))) {
+                return;
+            }
+            if (clearAppWeights(app)) {
+                maybeReload(QStringLiteral("已删除应用桶 %1").arg(app));
+            } else {
+                setStatus(QStringLiteral("删除该应用桶失败"), true);
+            }
+        });
+        appsLayout_->addWidget(card);
+    }
+    appsLayout_->addStretch();
+}
+
+inline double LearningPage::contextWeightFromDisk() const {
+    if (configPath_.isEmpty()) {
+        return huixin::kContextWeightDefault;
+    }
+    huixin::HuixinConfig config;
+    huixin::loadConfig(config, configPath_.toStdString());
+    return config.ContextWeight.value();
+}
+
+inline void LearningPage::refreshGreedyFromDisk() {
+    const double value = contextWeightFromDisk();
+    if (greedySpin_ == nullptr || greedySlider_ == nullptr) {
+        return;
+    }
+    greedySyncing_ = true;
+    greedySpin_->setValue(value);
+    greedySlider_->setValue(
+        static_cast<int>(std::lround(value * 100.0)));
+    greedySyncing_ = false;
+    updateGreedyLabel(value);
+}
+
+inline void LearningPage::updateGreedyLabel(double value) {
+    if (greedyValue_ != nullptr) {
+        greedyValue_->setText(
+            QStringLiteral("当前值：%1").arg(QString::number(value, 'f', 2)));
+    }
+}
+
+inline double LearningPage::contextWeight() const {
+    return contextWeightFromDisk();
+}
+
+inline bool LearningPage::setContextWeight(double value) {
+    if (configPath_.isEmpty()) {
+        return false;
+    }
+    const double clamped = std::clamp(value, huixin::kContextWeightMin,
+                                      huixin::kContextWeightMax);
+    huixin::HuixinConfig config;
+    huixin::loadConfig(config, configPath_.toStdString());
+    config.ContextWeight.setValue(clamped);
+    if (!huixin::saveConfig(config, configPath_.toStdString())) {
+        return false;
+    }
+    if (greedySpin_ != nullptr && greedySlider_ != nullptr) {
+        greedySyncing_ = true;
+        greedySpin_->setValue(clamped);
+        greedySlider_->setValue(
+            static_cast<int>(std::lround(clamped * 100.0)));
+        greedySyncing_ = false;
+    }
+    updateGreedyLabel(clamped);
+    return true;
+}
+
+inline bool LearningPage::commitContextWeightFromSpin() {
+    if (greedySpin_ == nullptr) {
+        return false;
+    }
+    const double value = greedySpin_->value();
+    if (!setContextWeight(value)) {
+        setStatus(QStringLiteral("写入 ContextWeight 失败"), true);
+        return false;
+    }
+    maybeReload(QStringLiteral("已保存 ContextWeight=%1")
+                    .arg(QString::number(value, 'f', 2)));
+    return true;
+}
+
+inline void LearningPage::refreshBackspace() {
+    if (chart_ == nullptr) {
+        return;
+    }
+    const auto counts = correctionCounts(globalRows_);
+    backspaceRows_.clear();
+    for (const auto &[key, count] : counts) {
+        const int tab = key.find('\t');
+        if (tab < 0) {
+            continue;
+        }
+        backspaceRows_.emplace_back(key.substr(0, tab), key.substr(tab + 1),
+                                    static_cast<int>(count));
+    }
+    std::sort(backspaceRows_.begin(), backspaceRows_.end(),
+              [](const auto &a, const auto &b) {
+                  if (std::get<2>(a) != std::get<2>(b)) {
+                      return std::get<2>(a) > std::get<2>(b);
+                  }
+                  const std::string aw = std::get<1>(a);
+                  const std::string bw = std::get<1>(b);
+                  if (aw != bw) {
+                      return aw < bw;
+                  }
+                  return std::get<0>(a) < std::get<0>(b);
+              });
+    if (backspaceRows_.size() > 20) {
+        backspaceRows_.resize(20);
+    }
+    std::vector<std::pair<QString, int>> rows;
+    rows.reserve(backspaceRows_.size());
+    for (const auto &row : backspaceRows_) {
+        rows.emplace_back(QString::fromStdString(std::get<1>(row)),
+                          std::get<2>(row));
+    }
+    selectedBackspace_ = -1;
+    if (deleteOnceButton_ != nullptr) {
+        deleteOnceButton_->setEnabled(false);
+    }
+    if (zeroWordButton_ != nullptr) {
+        zeroWordButton_->setEnabled(false);
+    }
+    chart_->setRows(rows);
+}
+
+inline void LearningPage::refreshAbbrevTable() {
+    if (abbrevTable_ == nullptr) {
+        return;
+    }
+    abbrevTable_->setRowCount(
+        static_cast<int>(abbrevEntries_.size()));
+    for (int row = 0; row < static_cast<int>(abbrevEntries_.size()); ++row) {
+        const AbbrevEntry &entry =
+            abbrevEntries_[static_cast<std::size_t>(row)];
+        abbrevTable_->setItem(
+            row, 0, new QTableWidgetItem(QString::fromStdString(entry.key)));
+        abbrevTable_->setItem(
+            row, 1, new QTableWidgetItem(QString::fromStdString(entry.word)));
+        abbrevTable_->setItem(
+            row, 2,
+            new NumericItem(QString::number(entry.weight, 'f', 4),
+                            entry.weight));
+        abbrevTable_->setItem(
+            row, 3,
+            new QTableWidgetItem(QString::fromStdString(entry.source)));
+    }
+}
+
+inline int LearningPage::abbrevCount() const {
+    return static_cast<int>(abbrevEntries_.size());
+}
+
+inline QStringList LearningPage::abbrevSummary() const {
+    QStringList out;
+    for (const AbbrevEntry &entry : abbrevEntries_) {
+        out << QStringLiteral("%1\t%2\t%3\t%4")
+                   .arg(QString::fromStdString(entry.key),
+                        QString::fromStdString(entry.word),
+                        QString::number(entry.weight, 'f', 4),
+                        QString::fromStdString(entry.source));
+    }
+    return out;
+}
+
+inline double LearningPage::globalWeightOf(const QString &pattern,
+                                           const QString &target) const {
+    const auto iter = aggregates_.find(pattern.toUtf8().toStdString() +
+                                       "\t" +
+                                       target.toUtf8().toStdString());
+    return iter == aggregates_.end() ? -1.0 : iter->second.globalW;
+}
+
+inline double LearningPage::appWeightOf(const QString &app,
+                                        const QString &pattern,
+                                        const QString &target) const {
+    const auto iter = aggregates_.find(pattern.toUtf8().toStdString() +
+                                       "\t" +
+                                       target.toUtf8().toStdString());
+    if (iter == aggregates_.end()) {
+        return -1.0;
+    }
+    const auto found = iter->second.appW.find(app.toUtf8().toStdString());
+    return found == iter->second.appW.end() ? -1.0 : found->second;
+}
+
+inline QString LearningPage::globalLineOf(const QString &pattern,
+                                          const QString &target) const {
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        return {};
+    }
+    const auto rows = parseGlobalRows(doc);
+    for (const auto &row : rows) {
+        if (!row.suppress &&
+            row.pattern == stripSeparatorsUi(pattern.toUtf8().toStdString()) &&
+            row.target == target.toUtf8().toStdString()) {
+            return QString::fromStdString(cleanFieldLine(doc.lines[row.line]));
+        }
+    }
+    return {};
+}
+inline bool LearningPage::setGlobalWeight(const QString &pattern,
+                                          const QString &target,
+                                          double value) {
+    if (!(value > 0.0) || value > 1.0) {
+        return false;
+    }
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    for (const auto &row : rows) {
+        if (row.suppress || row.pattern != norm ||
+            row.target != wantTarget || row.line < 0 ||
+            row.line >= static_cast<int>(doc.lines.size())) {
+            continue;
+        }
+        auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+        if (fields.size() < 3) {
+            continue;
+        }
+        fields[2] = formatWeight(value);
+        doc.lines[row.line] = joinTabFields(fields);
+        changed = true;
+        break;
+    }
+    if (!changed || !doc.save(weightsPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::setAppWeight(const QString &app,
+                                       const QString &pattern,
+                                       const QString &target, double value) {
+    if (!(value > 0.0) || value > 1.0) {
+        return false;
+    }
+    LearningFile doc;
+    if (!doc.load(appPath())) {
+        return false;
+    }
+    const auto rows = parseAppRows(doc);
+    const std::string wantApp = app.toUtf8().toStdString();
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    for (const auto &row : rows) {
+        if (row.app != wantApp || row.pattern != norm ||
+            row.target != wantTarget || row.line < 0 ||
+            row.line >= static_cast<int>(doc.lines.size())) {
+            continue;
+        }
+        auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+        if (fields.size() < 4) {
+            continue;
+        }
+        fields[3] = formatWeight(value);
+        doc.lines[row.line] = joinTabFields(fields);
+        changed = true;
+        break;
+    }
+    if (!changed || !doc.save(appPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::removeWord(const QString &pattern,
+                                     const QString &target) {
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    {
+        LearningFile doc;
+        if (!doc.load(weightsPath())) {
+            return false;
+        }
+        const auto rows = parseGlobalRows(doc);
+        std::set<int> erase;
+        for (const auto &row : rows) {
+            if (row.pattern == norm && row.target == wantTarget) {
+                erase.insert(row.line);
+            }
+        }
+        if (!erase.empty()) {
+            std::vector<std::string> kept;
+            kept.reserve(doc.lines.size() - erase.size());
+            for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+                if (erase.find(static_cast<int>(i)) == erase.end()) {
+                    kept.push_back(doc.lines[i]);
+                }
+            }
+            doc.lines = std::move(kept);
+            if (!doc.save(weightsPath())) {
+                return false;
+            }
+            changed = true;
+        }
+    }
+    {
+        LearningFile doc;
+        if (!doc.load(appPath())) {
+            return false;
+        }
+        const auto rows = parseAppRows(doc);
+        std::set<int> erase;
+        for (const auto &row : rows) {
+            if (row.pattern == norm && row.target == wantTarget) {
+                erase.insert(row.line);
+            }
+        }
+        if (!erase.empty()) {
+            std::vector<std::string> kept;
+            kept.reserve(doc.lines.size() - erase.size());
+            for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+                if (erase.find(static_cast<int>(i)) == erase.end()) {
+                    kept.push_back(doc.lines[i]);
+                }
+            }
+            doc.lines = std::move(kept);
+            if (!doc.save(appPath())) {
+                return false;
+            }
+            changed = true;
+        }
+    }
+    if (changed) {
+        reloadData();
+    }
+    return changed;
+}
+
+inline bool LearningPage::removeGlobalWeight(const QString &pattern,
+                                             const QString &target) {
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    std::set<int> erase;
+    for (const auto &row : rows) {
+        if (row.pattern == norm && row.target == wantTarget) {
+            erase.insert(row.line);
+        }
+    }
+    if (erase.empty()) {
+        return false;
+    }
+    std::vector<std::string> kept;
+    kept.reserve(doc.lines.size() - erase.size());
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        if (erase.find(static_cast<int>(i)) == erase.end()) {
+            kept.push_back(doc.lines[i]);
+        }
+    }
+    doc.lines = std::move(kept);
+    if (!doc.save(weightsPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::resetGlobalLearning() {
+    bool ok = true;
+    for (const QString &path :
+         {weightsPath(), weightsPath() + QStringLiteral(".bak"),
+          weightsPath() + QStringLiteral(".tmp"), undoPath(),
+          undoPath() + QStringLiteral(".tmp"), ngramPath()}) {
+        if (QFileInfo::exists(path) && !QFile::remove(path)) {
+            ok = false;
+        }
+    }
+    reloadData();
+    return ok;
+}
+
+inline bool LearningPage::scaleAppWeights(const QString &app, double factor) {
+    if (!(factor > 0.0)) {
+        return false;
+    }
+    LearningFile doc;
+    if (!doc.load(appPath())) {
+        return false;
+    }
+    const auto rows = parseAppRows(doc);
+    const std::string wantApp = app.toUtf8().toStdString();
+    bool changed = false;
+    for (const auto &row : rows) {
+        if (row.app != wantApp || row.line < 0 ||
+            row.line >= static_cast<int>(doc.lines.size())) {
+            continue;
+        }
+        auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+        if (fields.size() < 4) {
+            continue;
+        }
+        const double scaled =
+            std::clamp(row.w * factor, 0.0001, 1.0);
+        fields[3] = formatWeight(scaled);
+        doc.lines[row.line] = joinTabFields(fields);
+        changed = true;
+    }
+    if (!changed || !doc.save(appPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::clearAppWeights(const QString &app) {
+    LearningFile doc;
+    if (!doc.load(appPath())) {
+        return false;
+    }
+    const auto rows = parseAppRows(doc);
+    const std::string wantApp = app.toUtf8().toStdString();
+    std::set<int> erase;
+    for (const auto &row : rows) {
+        if (row.app == wantApp) {
+            erase.insert(row.line);
+        }
+    }
+    if (erase.empty()) {
+        return false;
+    }
+    std::vector<std::string> kept;
+    kept.reserve(doc.lines.size() - erase.size());
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        if (erase.find(static_cast<int>(i)) == erase.end()) {
+            kept.push_back(doc.lines[i]);
+        }
+    }
+    doc.lines = std::move(kept);
+    if (!doc.save(appPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::addAbbrev(const QString &key, const QString &word,
+                                    double weight, QString *reason) {
+    const std::string keyText = key.trimmed().toUtf8().toStdString();
+    const std::string wordText = word.trimmed().toUtf8().toStdString();
+    if (keyText.size() < 2 || keyText.size() > 6) {
+        if (reason) {
+            *reason = QStringLiteral("键必须是 2–6 个小写字母");
+        }
+        return false;
+    }
+    for (const char ch : keyText) {
+        if (ch < 'a' || ch > 'z') {
+            if (reason) {
+                *reason = QStringLiteral("键只能包含小写字母 a–z");
+            }
+            return false;
+        }
+    }
+    const auto units = utf8UnitsOf(wordText);
+    if (units.size() < 2 || units.size() > 4) {
+        if (reason) {
+            *reason = QStringLiteral("词形必须是 2–4 个字");
+        }
+        return false;
+    }
+    bool hasHanzi = false;
+    for (const std::string &unit : units) {
+        if (unit.size() >= 3) {
+            hasHanzi = true;
+        }
+        if (unit.find('\t') != std::string::npos ||
+            unit.find('\n') != std::string::npos) {
+            if (reason) {
+                *reason = QStringLiteral("词形不能含制表符或换行");
+            }
+            return false;
+        }
+    }
+    if (!hasHanzi) {
+        if (reason) {
+            *reason = QStringLiteral("词形需要包含汉字");
+        }
+        return false;
+    }
+    if (!(weight > 0.0) || weight > 1.0) {
+        if (reason) {
+            *reason = QStringLiteral("权重必须在 0–1 之间");
+        }
+        return false;
+    }
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        if (reason) {
+            *reason = QStringLiteral("打不开 weights.tsv");
+        }
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    bool updated = false;
+    for (const auto &row : rows) {
+        if (row.suppress || row.pattern != keyText ||
+            row.target != wordText || row.line < 0 ||
+            row.line >= static_cast<int>(doc.lines.size())) {
+            continue;
+        }
+        auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+        if (fields.size() < 8) {
+            continue;
+        }
+        fields[2] = formatWeight(weight);
+        if (fields.size() > 7) {
+            fields[7] = "manual";
+        }
+        doc.lines[row.line] = joinTabFields(fields);
+        updated = true;
+        break;
+    }
+    if (!updated) {
+        const std::string now =
+            huixin::platform::formatLocalIso(std::chrono::system_clock::now());
+        std::string line = keyText + "\t" + wordText + "\t" +
+                           formatWeight(weight) + "\t1\t1\t" + now + "\t" +
+                           now + "\tmanual\t1";
+        doc.lines.push_back(std::move(line));
+        doc.finalNewline = true;
+    }
+    if (!doc.save(weightsPath())) {
+        if (reason) {
+            *reason = QStringLiteral("写不进 weights.tsv");
+        }
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::removeAbbrev(const QString &key,
+                                       const QString &word) {
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    const auto entries = deriveAbbrevEntries(rows);
+    const std::string wantKey = key.toUtf8().toStdString();
+    const std::string wantWord = word.toUtf8().toStdString();
+    std::set<int> erase;
+    for (const AbbrevEntry &entry : entries) {
+        if (entry.key == wantKey && entry.word == wantWord) {
+            erase = entry.lines;
+            break;
+        }
+    }
+    if (erase.empty()) {
+        return false;
+    }
+    std::vector<std::string> kept;
+    kept.reserve(doc.lines.size() - erase.size());
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        if (erase.find(static_cast<int>(i)) == erase.end()) {
+            kept.push_back(doc.lines[i]);
+        }
+    }
+    doc.lines = std::move(kept);
+    if (!doc.save(weightsPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::clearAbbrevs() {
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    const auto entries = deriveAbbrevEntries(rows);
+    std::set<int> erase;
+    for (const AbbrevEntry &entry : entries) {
+        erase.insert(entry.lines.begin(), entry.lines.end());
+    }
+    if (erase.empty()) {
+        return false;
+    }
+    std::vector<std::string> kept;
+    kept.reserve(doc.lines.size() - erase.size());
+    for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+        if (erase.find(static_cast<int>(i)) == erase.end()) {
+            kept.push_back(doc.lines[i]);
+        }
+    }
+    doc.lines = std::move(kept);
+    if (!doc.save(weightsPath())) {
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::applyDeleteOnce(const QString &pattern,
+                                          const QString &target) {
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    {
+        LearningFile doc;
+        if (!doc.load(weightsPath())) {
+            return false;
+        }
+        const auto rows = parseGlobalRows(doc);
+        bool haveSuppress = false;
+        for (const auto &row : rows) {
+            if (row.pattern != norm || row.target != wantTarget ||
+                row.line < 0 ||
+                row.line >= static_cast<int>(doc.lines.size())) {
+                continue;
+            }
+            auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+            if (fields.size() < 8) {
+                continue;
+            }
+            if (row.suppress) {
+                fields[2] = formatWeight(0.3000);
+                haveSuppress = true;
+            } else {
+                fields[2] = formatWeight(std::max(0.0005, row.w - 0.0005));
+            }
+            doc.lines[row.line] = joinTabFields(fields);
+            changed = true;
+        }
+        if (!haveSuppress) {
+            const std::string now = huixin::platform::formatLocalIso(
+                std::chrono::system_clock::now());
+            doc.lines.push_back(norm + "\t" + wantTarget + "\t" +
+                                formatWeight(0.3000) + "\t0\t0\t" + now +
+                                "\t" + now + "\tsuppress\t0");
+            doc.finalNewline = true;
+            changed = true;
+        }
+        if (changed && !doc.save(weightsPath())) {
+            return false;
+        }
+    }
+    bool appChanged = false;
+    {
+        LearningFile doc;
+        if (!doc.load(appPath())) {
+            return false;
+        }
+        const auto rows = parseAppRows(doc);
+        for (const auto &row : rows) {
+            if (row.pattern != norm || row.target != wantTarget ||
+                row.line < 0 ||
+                row.line >= static_cast<int>(doc.lines.size())) {
+                continue;
+            }
+            auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+            if (fields.size() < 10) {
+                continue;
+            }
+            fields[3] = formatWeight(std::max(0.001, row.w - 0.01));
+            doc.lines[row.line] = joinTabFields(fields);
+            appChanged = true;
+        }
+        if (appChanged && !doc.save(appPath())) {
+            return false;
+        }
+    }
+    reloadData();
+    return changed || appChanged;
+}
+
+inline bool LearningPage::zeroWord(const QString &pattern,
+                                   const QString &target) {
+    const std::string norm = stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    {
+        LearningFile doc;
+        if (!doc.load(weightsPath())) {
+            return false;
+        }
+        const auto rows = parseGlobalRows(doc);
+        std::set<int> erase;
+        bool haveSuppress = false;
+        for (const auto &row : rows) {
+            if (row.pattern != norm || row.target != wantTarget) {
+                continue;
+            }
+            if (row.suppress) {
+                haveSuppress = true;
+                auto fields =
+                    splitTabFields(cleanFieldLine(doc.lines[row.line]));
+                if (fields.size() >= 3) {
+                    fields[2] = formatWeight(0.3000);
+                    doc.lines[row.line] = joinTabFields(fields);
+                    changed = true;
+                }
+            } else {
+                erase.insert(row.line);
+            }
+        }
+        if (!erase.empty()) {
+            std::vector<std::string> kept;
+            kept.reserve(doc.lines.size() - erase.size());
+            for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+                if (erase.find(static_cast<int>(i)) == erase.end()) {
+                    kept.push_back(doc.lines[i]);
+                }
+            }
+            doc.lines = std::move(kept);
+            changed = true;
+        }
+        if (!haveSuppress) {
+            const std::string now = huixin::platform::formatLocalIso(
+                std::chrono::system_clock::now());
+            doc.lines.push_back(norm + "\t" + wantTarget + "\t" +
+                                formatWeight(0.3000) + "\t0\t0\t" + now +
+                                "\t" + now + "\tsuppress\t0");
+            doc.finalNewline = true;
+            changed = true;
+        }
+        if (changed && !doc.save(weightsPath())) {
+            return false;
+        }
+    }
+    bool appChanged = false;
+    {
+        LearningFile doc;
+        if (!doc.load(appPath())) {
+            return false;
+        }
+        const auto rows = parseAppRows(doc);
+        std::set<int> erase;
+        for (const auto &row : rows) {
+            if (row.pattern == norm && row.target == wantTarget) {
+                erase.insert(row.line);
+            }
+        }
+        if (!erase.empty()) {
+            std::vector<std::string> kept;
+            kept.reserve(doc.lines.size() - erase.size());
+            for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+                if (erase.find(static_cast<int>(i)) == erase.end()) {
+                    kept.push_back(doc.lines[i]);
+                }
+            }
+            doc.lines = std::move(kept);
+            if (!doc.save(appPath())) {
+                return false;
+            }
+            appChanged = true;
+        }
+    }
+    reloadData();
+    return changed || appChanged;
+}
+
 // ---- 关于页 ----
 
 class AboutPage : public QWidget {
@@ -1652,6 +4407,7 @@ private:
 
 struct WindowOptions {
     QString configPath;
+    QString learningDir;
     QString phrasesPath;
     QString userDictPath;
     QString classicUiPath;
@@ -1668,6 +4424,9 @@ public:
         WindowOptions opts = options;
         if (opts.configPath.isEmpty()) {
             opts.configPath = defaultConfigFile();
+        }
+        if (opts.learningDir.isEmpty()) {
+            opts.learningDir = defaultLearningDir();
         }
         if (opts.phrasesPath.isEmpty()) {
             opts.phrasesPath = defaultPhrasesFile();
@@ -1688,6 +4447,7 @@ public:
     QListWidget *tabs() const { return tabs_; }
 
     GeneralPage *generalPage() const { return generalPage_; }
+    LearningPage *learnPage() const { return learnPage_; }
     PhrasePage *phrasePage() const { return phrasePage_; }
     SkinPage *skinPage() const { return skinPage_; }
     DictPage *dictPage() const { return dictPage_; }
@@ -1697,6 +4457,10 @@ private:
     void buildUi(const WindowOptions &opts) {
         setStyleSheet(QStringLiteral(R"(
 QWidget { background: #F4EEE2; color: #1C2430; font-size: 13px; }
+QLabel { background: transparent; }
+QFrame#learnCard {
+    background: #FFFDF8; border: 1px solid #E2DACA; border-radius: 8px;
+}
 QListWidget#settingsTabs {
     background: #EDE5D6; border: none; outline: 0; padding: 6px;
     border-radius: 8px;
@@ -1713,12 +4477,41 @@ QPushButton {
     border-radius: 6px; padding: 6px 12px;
 }
 QPushButton:hover { background: #EFDACC; }
+QPushButton:pressed { background: #E4D2C0; }
 QPushButton:disabled { color: #A89F8F; }
-QLineEdit, QSpinBox, QComboBox, QPlainTextEdit, QTableWidget {
+QPushButton[danger="true"] {
+    background: #F6E1DA; border-color: #DDA999; color: #9B2F1A;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit,
+QTableWidget, QSlider {
     background: #FAF7F0; border: 1px solid #D9D2C4;
     border-radius: 5px; padding: 3px;
 }
+QTableWidget {
+    alternate-background-color: #F8F3E9;
+    gridline-color: #EDE5D6; border-radius: 8px;
+    background: #FFFDF8;
+}
+QTableWidget::item { padding: 4px; }
 QTableWidget::item:selected { background: #EFDACC; color: #1C2430; }
+QTabWidget#learnTabs::pane {
+    border: 1px solid #D9D2C4; border-radius: 8px;
+    background: #FFFDF8; top: -1px;
+}
+QTabBar::tab {
+    background: #EDE5D6; color: #4B4439; border: none;
+    border-radius: 6px; padding: 6px 12px; margin-right: 4px;
+}
+QTabBar::tab:selected {
+    background: #EFDACC; color: #C9492F; font-weight: bold;
+}
+QSlider::groove:horizontal {
+    height: 6px; background: #E9E1D2; border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    width: 16px; height: 16px; margin: -6px 0;
+    background: #C9492F; border-radius: 8px;
+}
 QHeaderView::section {
     background: #EDE5D6; color: #1C2430; border: none;
     border-bottom: 1px solid #D9D2C4; padding: 4px;
@@ -1742,10 +4535,10 @@ QCheckBox { spacing: 8px; }
         tabs_->setObjectName(QStringLiteral("settingsTabs"));
         tabs_->setFixedWidth(132);
         tabs_->setFrameShape(QFrame::NoFrame);
-        const QStringList names = {QStringLiteral("常规"), QStringLiteral("短语"),
-                                   QStringLiteral("皮肤"),
-                                   QStringLiteral("词库导入"),
-                                   QStringLiteral("关于")};
+        const QStringList names = {
+            QStringLiteral("常规"),     QStringLiteral("学习"),
+            QStringLiteral("短语"),     QStringLiteral("皮肤"),
+            QStringLiteral("词库导入"), QStringLiteral("关于")};
         tabs_->addItems(names);
         side->addWidget(tabs_, 1);
         root->addLayout(side);
@@ -1753,11 +4546,14 @@ QCheckBox { spacing: 8px; }
         stack_ = new QStackedWidget(this);
         stack_->setObjectName(QStringLiteral("settingsStack"));
         generalPage_ = new GeneralPage(opts.configPath, opts.liveTools, this);
+        learnPage_ = new LearningPage(opts.configPath, opts.learningDir,
+                                      opts.liveTools, this);
         phrasePage_ = new PhrasePage(opts.phrasesPath, this);
         skinPage_ = new SkinPage(opts.classicUiPath, opts.liveTools, this);
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
         stack_->addWidget(generalPage_);
+        stack_->addWidget(learnPage_);
         stack_->addWidget(phrasePage_);
         stack_->addWidget(skinPage_);
         stack_->addWidget(dictPage_);
@@ -1772,6 +4568,7 @@ QCheckBox { spacing: 8px; }
     QListWidget *tabs_ = nullptr;
     QStackedWidget *stack_ = nullptr;
     GeneralPage *generalPage_ = nullptr;
+    LearningPage *learnPage_ = nullptr;
     PhrasePage *phrasePage_ = nullptr;
     SkinPage *skinPage_ = nullptr;
     DictPage *dictPage_ = nullptr;
@@ -1822,6 +4619,7 @@ int runSelftest() {
         }
         WindowOptions options;
         options.configPath = dir.filePath(QStringLiteral("huixin.conf"));
+        options.learningDir = dir.filePath(QStringLiteral("learning"));
         options.phrasesPath = dir.filePath(QStringLiteral("phrases.txt"));
         options.userDictPath = dir.filePath(QStringLiteral("userdict.txt"));
         options.classicUiPath = dir.filePath(QStringLiteral("classicui.conf"));
@@ -1830,13 +4628,38 @@ int runSelftest() {
         writeFileUtf8(options.phrasesPath, "demo\t示例\n");
         writeFileUtf8(options.classicUiPath,
                       "Theme=huixin\nFont=Sans 10\n");
+        writeFileUtf8(options.configPath, "ContextWeight=1.70\n");
+        QDir().mkpath(options.learningDir);
+        writeFileUtf8(options.learningDir + QStringLiteral("/weights.tsv"),
+                      "# huixin-weights v1\n"
+                      "anli\t按理\t0.4000\t3\t3\t2026-12-01T09:00:00\t"
+                      "2026-12-10T09:00:00\tretype\t3\n"
+                      "ni\t你\t0.3000\t2\t2\t2026-12-01T09:00:00\t"
+                      "2026-12-09T09:00:00\tselect\t2\n"
+                      "zg\t中国\t0.5000\t4\t4\t2026-12-01T09:00:00\t"
+                      "2026-12-10T09:00:00\tselect\t4\n"
+                      "zg\t中国\t0.3000\t0\t0\t2026-12-11T09:00:00\t"
+                      "2026-12-11T09:00:00\tsuppress\t0\n");
+        writeFileUtf8(options.learningDir +
+                          QStringLiteral("/app-weights.tsv"),
+                      "# huixin-app-weights v1\n"
+                      "editor\tanli\t按理\t0.5000\t4\t3\t"
+                      "2026-12-01T09:00:00\t2026-12-10T09:00:00\tselect\t4\n"
+                      "browser\tzg\t中国\t0.7000\t5\t4\t"
+                      "2026-12-01T09:00:00\t2026-12-10T09:00:00\tselect\t5\n");
+        writeFileUtf8(options.learningDir + QStringLiteral("/undo.tsv"),
+                      "H\t1\t0\tzg\t中国\n"
+                      "P\tzg\t中国\t0.6000\t5\t3\t2026-12-01T09:00:00\t"
+                      "2026-12-09T09:00:00\tselect\t5\n");
+        writeFileUtf8(options.learningDir + QStringLiteral("/ngram.tsv"),
+                      "# 前文\t后词\t次数\n我们\t中国\t3\n");
 
         SettingsWindow window(options);
         harness.check("pages",
-                      window.pageCount() == 5 && window.tabs()->count() == 5 &&
-                          window.generalPage() && window.phrasePage() &&
-                          window.skinPage() && window.dictPage() &&
-                          window.aboutPage(),
+                      window.pageCount() == 6 && window.tabs()->count() == 6 &&
+                          window.generalPage() && window.learnPage() &&
+                          window.phrasePage() && window.skinPage() &&
+                          window.dictPage() && window.aboutPage(),
                       QStringLiteral("count=%1").arg(window.pageCount()));
 
         bool switchOk = true;
@@ -1950,6 +4773,192 @@ int runSelftest() {
         harness.check("about", aboutOk,
                       window.aboutPage()->versionText());
 
+        LearningPage *learn = window.learnPage();
+        const QString weightsPath =
+            options.learningDir + QStringLiteral("/weights.tsv");
+        const QString appWeightsPath =
+            options.learningDir + QStringLiteral("/app-weights.tsv");
+        const int overviewRows = learn->weightRowCount();
+        const int overviewContext = learn->contextEntryCount();
+        const int overviewApp = learn->appEntryCount();
+        const int overviewGlobal = learn->globalEntryCount();
+        const int overviewBackspace = learn->totalBackspaceCount();
+        harness.check(
+            "learn-page",
+            overviewRows > 0 && overviewContext == 1 && overviewApp == 2 &&
+                overviewGlobal == 3 && overviewBackspace == 4 &&
+                learn->abbrevCount() > 0,
+            QStringLiteral("rows=%1 context=%2 app=%3 global=%4 backspace=%5 "
+                           "abbrev=%6")
+                .arg(overviewRows)
+                .arg(overviewContext)
+                .arg(overviewApp)
+                .arg(overviewGlobal)
+                .arg(overviewBackspace)
+                .arg(learn->abbrevCount()));
+        std::cout << "learn-overview: rows=" << overviewRows
+                  << " context=" << overviewContext
+                  << " app=" << overviewApp
+                  << " global=" << overviewGlobal
+                  << " backspace=" << overviewBackspace << '\n';
+
+        const QString weightBefore =
+            learn->globalLineOf(QStringLiteral("anli"), QStringLiteral("按理"));
+        std::cout << "weight-before: " << weightBefore.toStdString() << '\n';
+        const bool weightWritten = learn->setGlobalWeight(
+            QStringLiteral("anli"), QStringLiteral("按理"), 0.6125);
+        const QString weightAfter =
+            learn->globalLineOf(QStringLiteral("anli"), QStringLiteral("按理"));
+        std::cout << "weight-after: " << weightAfter.toStdString() << '\n';
+        std::string weightsText;
+        readFileUtf8(weightsPath, weightsText);
+        const double weightReadback =
+            learn->globalWeightOf(QStringLiteral("anli"), QStringLiteral("按理"));
+        harness.check(
+            "learn-weight-edit",
+            weightWritten &&
+                weightBefore.contains(QStringLiteral("\t0.4000\t")) &&
+                weightAfter.contains(QStringLiteral("\t0.6125\t")) &&
+                std::fabs(weightReadback - 0.6125) < 1e-4 &&
+                weightsText.find("anli\t按理\t0.6125\t") !=
+                    std::string::npos,
+            QStringLiteral("readback=%1").arg(weightReadback, 0, 'f', 4));
+
+        const bool appScaled =
+            learn->scaleAppWeights(QStringLiteral("editor"), 0.5);
+        const double appReadback = learn->appWeightOf(
+            QStringLiteral("editor"), QStringLiteral("anli"),
+            QStringLiteral("按理"));
+        std::string appText;
+        readFileUtf8(appWeightsPath, appText);
+        harness.check(
+            "learn-app-scale",
+            appScaled && std::fabs(appReadback - 0.25) < 1e-4 &&
+                appText.find("editor\tanli\t按理\t0.2500\t") !=
+                    std::string::npos,
+            QStringLiteral("editor_app_weight=%1").arg(appReadback, 0, 'f', 4));
+
+        const int rowsBeforeDelete = learn->weightRowCount();
+        const int linesBeforeDelete = static_cast<int>(
+            std::count(weightsText.begin(), weightsText.end(), '\n'));
+        const bool deleted = learn->removeWord(QStringLiteral("ni"),
+                                               QStringLiteral("你"));
+        const int rowsAfterDelete = learn->weightRowCount();
+        std::string weightsAfterDelete;
+        readFileUtf8(weightsPath, weightsAfterDelete);
+        const int linesAfterDelete = static_cast<int>(
+            std::count(weightsAfterDelete.begin(), weightsAfterDelete.end(),
+                       '\n'));
+        std::cout << "delete-rows: before=" << rowsBeforeDelete
+                  << " after=" << rowsAfterDelete << '\n';
+        std::cout << "delete-lines: before=" << linesBeforeDelete
+                  << " after=" << linesAfterDelete << '\n';
+        harness.check(
+            "learn-weight-delete",
+            deleted && rowsAfterDelete == rowsBeforeDelete - 1 &&
+                linesAfterDelete == linesBeforeDelete - 1 &&
+                learn->globalWeightOf(QStringLiteral("ni"),
+                                      QStringLiteral("你")) < 0.0,
+            QStringLiteral("rows=%1->%2 lines=%3->%4")
+                .arg(rowsBeforeDelete)
+                .arg(rowsAfterDelete)
+                .arg(linesBeforeDelete)
+                .arg(linesAfterDelete));
+
+        std::string confBefore;
+        readFileUtf8(options.configPath, confBefore);
+        QString contextBefore;
+        for (const QString &line :
+             QString::fromStdString(confBefore).split(QLatin1Char('\n'))) {
+            if (line.startsWith(QStringLiteral("ContextWeight="))) {
+                contextBefore = line;
+            }
+        }
+        if (contextBefore.isEmpty()) {
+            contextBefore = QStringLiteral("ContextWeight=(缺省 1.70)");
+        }
+        std::cout << "config-before: " << contextBefore.toStdString() << '\n';
+        const bool contextWritten = learn->setContextWeight(2.35);
+        std::string confAfter;
+        readFileUtf8(options.configPath, confAfter);
+        QString contextAfter;
+        for (const QString &line :
+             QString::fromStdString(confAfter).split(QLatin1Char('\n'))) {
+            if (line.startsWith(QStringLiteral("ContextWeight="))) {
+                contextAfter = line;
+            }
+        }
+        std::cout << "config-after: " << contextAfter.toStdString() << '\n';
+        huixin::HuixinConfig loadedConfig;
+        const bool loadedConfigOk =
+            huixin::loadConfig(loadedConfig, options.configPath.toStdString());
+        huixin::SessionRanker ranker;
+        ranker.setContextWeight(loadedConfig.ContextWeight.value());
+        const double rankerContext = ranker.contextWeight();
+        std::cout << "context_weight=" << QString::number(rankerContext, 'f', 4)
+                         .toStdString()
+                  << '\n';
+        harness.check(
+            "learn-greedy",
+            contextWritten && loadedConfigOk &&
+                contextAfter == QLatin1String("ContextWeight=2.35") &&
+                std::fabs(loadedConfig.ContextWeight.value() - 2.35) < 1e-6 &&
+                std::fabs(rankerContext - 2.35) < 1e-6 &&
+                std::fabs(huixin::SessionRanker::kContextWeight - 1.70) < 1e-6,
+            QStringLiteral("%1 -> %2 context_weight=%3")
+                .arg(contextBefore, contextAfter,
+                     QString::number(rankerContext, 'f', 4)));
+
+        const int abbrevBefore = learn->abbrevCount();
+        QString abbrevReason;
+        const bool abbrevAdded = learn->addAbbrev(
+            QStringLiteral("test"), QStringLiteral("测试"), 0.4200,
+            &abbrevReason);
+        std::string weightsAfterAbbrev;
+        readFileUtf8(weightsPath, weightsAfterAbbrev);
+        QString abbrevLine;
+        for (const QString &line :
+             QString::fromStdString(weightsAfterAbbrev)
+                 .split(QLatin1Char('\n'))) {
+            if (line.startsWith(QStringLiteral("test\t测试\t"))) {
+                abbrevLine = line;
+                break;
+            }
+        }
+        std::cout << "abbrev-add-line: " << abbrevLine.toStdString() << '\n';
+        const int abbrevAfterAdd = learn->abbrevCount();
+        const bool abbrevRemoved = learn->removeAbbrev(
+            QStringLiteral("test"), QStringLiteral("测试"));
+        std::string weightsAfterAbbrevDelete;
+        readFileUtf8(weightsPath, weightsAfterAbbrevDelete);
+        int testRowCount = 0;
+        for (const QString &line :
+             QString::fromStdString(weightsAfterAbbrevDelete)
+                 .split(QLatin1Char('\n'))) {
+            if (line.startsWith(QStringLiteral("test\t测试\t"))) {
+                ++testRowCount;
+            }
+        }
+        std::cout << "abbrev-delete-grep: " << testRowCount << '\n';
+        std::cout << "abbrev-counts: before=" << abbrevBefore
+                  << " after_add=" << abbrevAfterAdd
+                  << " after_delete=" << learn->abbrevCount() << '\n';
+        harness.check(
+            "learn-abbrev-edit",
+            abbrevAdded && !abbrevLine.isEmpty() &&
+                abbrevAfterAdd == abbrevBefore + 1 &&
+                abbrevRemoved && testRowCount == 0 &&
+                learn->abbrevCount() == abbrevBefore,
+            QStringLiteral("before=%1 after_add=%2 line=%3 after_delete=%4")
+                .arg(abbrevBefore)
+                .arg(abbrevAfterAdd)
+                .arg(abbrevLine, QString::number(testRowCount)));
+        const bool abbrevCleared = learn->clearAbbrevs();
+        std::cout << "abbrev-clear: count=" << learn->abbrevCount() << '\n';
+        harness.check("learn-abbrev-clear",
+                      abbrevCleared && learn->abbrevCount() == 0,
+                      QStringLiteral("count=%1").arg(learn->abbrevCount()));
+
         harness.check("offscreen",
                       QGuiApplication::platformName() ==
                           QLatin1String("offscreen"),
@@ -2015,7 +5024,8 @@ int main(int argc, char **argv) {
     app.setApplicationName(QStringLiteral("huixin-settings-ui"));
     app.setApplicationDisplayName(QStringLiteral("会心设置中心"));
     SettingsWindow window(WindowOptions{});
-    window.resize(820, 580);
+    window.setMinimumSize(760, 520);
+    window.resize(900, 640);
     window.show();
     return app.exec();
 }

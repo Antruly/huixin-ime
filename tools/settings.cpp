@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -240,6 +241,26 @@ bool applyValue(huixin::HuixinConfig &config, const std::string &key,
             return false;
         }
         config.RetopSeconds.setValue(value);
+        return true;
+    }
+    if (key == "ContextWeight") {
+        if (raw.empty()) {
+            reason = "ContextWeight 必须是数字: " + raw;
+            return false;
+        }
+        char *end = nullptr;
+        const double parsed = std::strtod(raw.c_str(), &end);
+        if (end == raw.c_str() || end == nullptr || *end != '\0' ||
+            !std::isfinite(parsed)) {
+            reason = "ContextWeight 必须是数字: " + raw;
+            return false;
+        }
+        if (parsed < huixin::kContextWeightMin ||
+            parsed > huixin::kContextWeightMax) {
+            reason = "ContextWeight 必须在 0–5 之间: " + raw;
+            return false;
+        }
+        config.ContextWeight.setValue(parsed);
         return true;
     }
     if (key == "Shuangpin") {

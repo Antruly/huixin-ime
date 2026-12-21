@@ -5,13 +5,23 @@
 #include <fcitx-config/option.h>
 #include <fcitx-config/rawconfig.h>
 
+#include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "core/config.h"
 #include "core/fuzzy.h"
 #include "core/session_rank.h"
 #include "core/shuangpin.h"
+
+namespace fcitx {
+template <>
+struct OptionTypeName<double> {
+    static std::string get() { return "String"; }
+};
+}
 
 namespace huixin {
 
@@ -29,6 +39,38 @@ using ToolTipBool =
 /// 带悬停说明的整数项，约束与页大小共用。
 using ToolTipInt =
     fcitx::Option<int, fcitx::IntConstrain, fcitx::DefaultMarshaller<int>,
+                   fcitx::ToolTipAnnotation>;
+
+/// 浮点配置项：fcitx5 只内置了 int / bool / string 的 marshaller，
+/// 这里把 double 按两位小数写成字符串，读回时完整解析。
+struct DoubleMarshaller {
+    void marshall(fcitx::RawConfig &config, double value) const {
+        char buffer[32];
+        std::snprintf(buffer, sizeof(buffer), "%.2f", value);
+        fcitx::marshallOption(config, std::string(buffer));
+    }
+    bool unmarshall(double &value, const fcitx::RawConfig &config,
+                    bool partial) const {
+        std::string text;
+        if (!fcitx::unmarshallOption(text, config, partial)) {
+            return false;
+        }
+        if (text.empty()) {
+            return false;
+        }
+        char *end = nullptr;
+        const double parsed = std::strtod(text.c_str(), &end);
+        if (end == text.c_str() || end == nullptr || *end != '\0' ||
+            !std::isfinite(parsed)) {
+            return false;
+        }
+        value = parsed;
+        return true;
+    }
+};
+
+using ToolTipDouble =
+    fcitx::Option<double, fcitx::NoConstrain<double>, DoubleMarshaller,
                    fcitx::ToolTipAnnotation>;
 
 /// 双拼方案：枚举本体在 core/config.h，这里只补 fcitx5 要的字符串映射。
@@ -160,7 +202,13 @@ FCITX_CONFIGURATION(
         this, "ProfLaw", "专业词库包（法律）",
         kCoreDefaults.ProfLaw.value(), {}, {},
         fcitx::ToolTipAnnotation("专业词库包，默认 false；打开后整串拼音命中"
-                                 "法律词条时在候选前部给出，标记「专」。")};);
+                                 "法律词条时在候选前部给出，标记「专」。")};
+    ToolTipDouble ContextWeight{
+        this, "ContextWeight", "贪心强度（上下文权重）",
+        kCoreDefaults.ContextWeight.value(), {}, {},
+        fcitx::ToolTipAnnotation(
+            "上下文（贪心）打分权重，取值 0–5，默认 1.70；"
+            "越高越优先采纳最近的上下文搭配与重打置顶。")};);
 
 /// 三个开关合成会话要的那一组。
 inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {

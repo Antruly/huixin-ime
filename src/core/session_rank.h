@@ -325,6 +325,10 @@ public:
     /// 应用项权重，默认 kAppWeight。
     void setAppWeight(double weight);
     double appWeight() const { return appWeight_; }
+    /// 上下文（贪心）项权重，默认 kContextWeight。
+    /// 由配置 ContextWeight 覆盖，范围 0–5。
+    void setContextWeight(double weight);
+    double contextWeight() const { return contextWeight_; }
 
     /// 重打置顶有效时长（秒）。0 表示关闭，只走加权。默认 90。
     void setRetopSeconds(int seconds);
@@ -426,6 +430,7 @@ private:
     AppPromotion appPromotion_;
     double globalWeight_ = kGlobalWeight;
     double appWeight_ = kAppWeight;
+    double contextWeight_ = kContextWeight;
     int retopSeconds_ = kRetopSecondsDefault;
     std::unordered_map<std::string, Evidence> evidence_;
     /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。

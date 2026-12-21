@@ -934,6 +934,10 @@ void SessionRanker::setAppWeight(double weight) {
     appWeight_ = std::clamp(weight, 0.0, 1.0);
 }
 
+void SessionRanker::setContextWeight(double weight) {
+    contextWeight_ = std::clamp(weight, 0.0, 5.0);
+}
+
 void SessionRanker::setRetopSeconds(int seconds) {
     retopSeconds_ = std::clamp(seconds, kRetopSecondsMin, kRetopSecondsMax);
 }
@@ -1222,7 +1226,7 @@ std::vector<RankedIndex> SessionRanker::rank(
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
-                       kContextWeight * ranked.context +
+                       contextWeight_ * ranked.context +
                        appWeight_ * ranked.app +
                        globalWeight_ * ranked.global -
                        kSuppressWeight * ranked.suppress;

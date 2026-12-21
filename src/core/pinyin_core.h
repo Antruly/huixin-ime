@@ -283,6 +283,14 @@ public:
         ranker_.setRetopSeconds(seconds);
         cacheValid_ = false;
     }
+    /// 上下文（贪心）打分权重，透传给排序器；变了几下的候选缓存失效。
+    void setContextWeight(double weight) {
+        if (ranker_.contextWeight() == weight) {
+            return;
+        }
+        ranker_.setContextWeight(weight);
+        cacheValid_ = false;
+    }
     /// 重打 / 撤回交给全局学习。会话里判定为纠错的每次上屏调用一次；
     /// 参数是串、上屏文本与被否掉的旧上屏文本（退格重打时为空）。
     /// 钩子只写内存，落盘走学习器自己的节流。空钩子什么都不记。
