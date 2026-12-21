@@ -298,7 +298,8 @@ huixin-theme check my-theme
 ```
 
 `my-theme` 换成主题目录名（`~/.local/share/fcitx5/themes/my-theme`）；
-也可以直接传目录路径，或省略名字一次查六套自带主题并顺带检查当前
+也可以直接传目录路径，或省略名字一次查自带六套主题，再加上系统与用户主题目录
+里额外的已装主题（含导入/自定义），按目录名去重、系统目录优先，并顺带检查当前
 `classicui.conf` 引用的主题。别名 `ink` / `ivory` / `contrast` / `fresh` /
 `neon` 同样可用。
 
@@ -328,9 +329,14 @@ huixin-theme check my-theme
 huixin-theme --quiet check my-theme
 # themes=1 checks=5 fail=0
 
+huixin-theme --quiet check
+# themes=7 checks=29 fail=0
+
 huixin-theme --json check my-theme
 # {"ok":true,"themes":[{"theme":"my-theme","dir":"...","checks":4,"fail":0,"items":[{"name":"theme.conf","ok":true},…]}],"summary":{"themes":1,"checks":5,"fail":0}}
 ```
+
+无参数时上面示例假设除自带六套外，主题目录里还有一套额外主题；退出码同样不变。
 
 ### 看一眼效果（preview）
 

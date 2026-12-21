@@ -8,6 +8,8 @@
 #   huixin-theme on [名字]      全局主题切到指定主题并写 Font=Sans Bold 10，原值记到 theme.prev
 #   huixin-theme off            按 theme.prev 恢复 Theme= 与 Font=
 #   huixin-theme check [名字|目录] 只读体检主题文件、必填色值与当前配置引用
+#                                （无名字查自带六套 + 主题目录里额外的已装主题，
+#                                含导入/自定义，按名字去重、系统目录优先）
 #   huixin-theme preview [名字] [输出文件] 按 theme.conf 色值画候选窗 SVG 色卡（默认 ./<名字>-preview.svg）
 #   huixin-theme export [名字] [输出文件] 先体检再打包主题为 tar.gz（默认 ./<名字>-theme.tar.gz）
 #   huixin-theme import [--force] <文件> [名字] 校验包结构与体检，通过后装到用户主题目录
@@ -103,7 +105,9 @@ usage() {
   on [名字]       切到指定主题（默认 huixin）并写 Font=Sans Bold 10，原值备份到 theme.prev
   off             从 theme.prev 恢复 Theme= 与 Font=
   check [名字|目录] 只读体检：校验 theme.conf 必填色值、两张 png 尺寸、四个 svg
-                  与当前配置引用的 Theme；无名字查六套，传目录按该目录单查一套
+                  与当前配置引用的 Theme；无名字查自带六套 + 主题目录里额外的
+                  已装主题（含导入/自定义），按名字去重、系统目录优先；
+                  传目录按该目录单查一套
   preview [名字] [输出文件] 只读：按 theme.conf 色值画一张 320×120 的候选窗 SVG 色卡
                   （默认 ./<名字>-preview.svg），不依赖 fcitx5
   export [名字] [输出文件] 先体检，再按固定文件集打包成 tar.gz（默认 ./<名字>-theme.tar.gz）
@@ -988,6 +992,20 @@ cmd_check() {
         for name in $names; do
             dir=$(theme_dir "$name") || dir="${theme_root}/${name}"
             check_theme_dir "$name" "$dir"
+        done
+        # 对齐 list：系统根先扫、按目录名去重，同名系统优先。
+        local seen=" " base extra_dir
+        for name in $names; do
+            seen="${seen}${name} "
+        done
+        for extra_dir in "${theme_root}"/* "${user_theme_root}"/*; do
+            [ -r "${extra_dir}/theme.conf" ] || continue
+            base=$(basename "$extra_dir")
+            case "$seen" in
+                *" ${base} "*) continue ;;
+            esac
+            seen="${seen}${base} "
+            check_theme_dir "$base" "$extra_dir"
         done
     fi
 
@@ -2030,6 +2048,30 @@ EOF
     st_check "check 未知名字退 2" "$([ "$st_rc" -eq 2 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && printf 1 || printf 0)"
     st_run 0 cmd_check "${selftest_tmp}/no-such-dir"
     st_check "check 不存在目录退 3" "$([ "$st_rc" -eq 3 ] && [ -z "$st_out" ] && [ -n "$st_err" ] && printf 1 || printf 0)"
+
+    # 无参数 check 覆盖用户/系统主题目录里额外的主题（去重、系统优先）。
+    cp -R "${fixture_src}/huixin" "${user_theme_root}/custom-a"
+    st_run 0 cmd_check
+    chk_last=${st_out##*$'\n'}
+    st_check "check 无参数含自定义主题" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=custom-a dir=${user_theme_root}/custom-a" && [ "$chk_last" = "themes=7 checks=29 fail=0" ] && printf 1 || printf 0)"
+
+    cp -R "${fixture_src}/huixin" "${user_theme_root}/huixin-ink"
+    st_run 0 cmd_check
+    chk_last=${st_out##*$'\n'}
+    chk_exp=$(printf '%s\n' "$st_out" | grep '^theme=huixin-ink ')
+    st_check "check 无参数同名去重系统优先" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -c '^theme=huixin-ink ')" -eq 1 ] && [ "$chk_exp" = "theme=huixin-ink dir=${theme_root}/huixin-ink" ] && [ "$chk_last" = "themes=7 checks=29 fail=0" ] && printf 1 || printf 0)"
+    rm -rf "${user_theme_root}/huixin-ink"
+
+    cp -R "${fixture_src}/huixin" "${user_theme_root}/custom-bad"
+    rm -f "${user_theme_root}/custom-bad/panel.png"
+    st_run 0 cmd_check
+    chk_last=${st_out##*$'\n'}
+    st_check "check 无参数坏夹具失败" "$([ "$st_rc" -eq 1 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=custom-bad dir=${user_theme_root}/custom-bad" && printf '%s\n' "$st_out" | grep -q '^item=panel.png ok=0' && [ "$chk_last" = "themes=8 checks=33 fail=1" ] && printf 1 || printf 0)"
+    rm -rf "${user_theme_root}/custom-bad"
+
+    st_run_quiet 0 cmd_check
+    st_check "check 无参数 quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "themes=7 checks=29 fail=0" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+    rm -rf "${user_theme_root}/custom-a"
 
     st_cli --json check huixin
     qref=$st_out; qref_rc=$st_rc; qref_err=$st_err
