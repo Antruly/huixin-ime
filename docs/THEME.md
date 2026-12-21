@@ -229,6 +229,9 @@ BorderColor=#C9492F                    # 选中项朱砂描边
 重复点会覆盖同名文件，目录里其它文件不动。
 
 想还原就点「还原原主题」（`huixin-theme off`），或切回六张卡片里的某一套。
+
+改完 `theme.conf` 或导入主题包后，可以点皮肤页的「体检当前主题」，它调
+`huixin-theme --json check` 检查当前主题；不通过时把失败项列在提示行里。
 不想留着这套自定义主题，直接删掉
 `~/.local/share/fcitx5/themes/huixin-custom/` 即可；
 如果当前 `Theme=` 还指向它，先切回别的主题或还原原主题再删。
