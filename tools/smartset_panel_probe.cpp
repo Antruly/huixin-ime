@@ -172,7 +172,9 @@ public:
         committed_ += text;
     }
     void deleteSurroundingTextImpl(int, unsigned int) override {}
-    void forwardKeyImpl(const fcitx::ForwardKeyEvent &) override {}
+    void forwardKeyImpl(const fcitx::ForwardKeyEvent &event) override {
+        forwarded_ = event.key().toString();
+    }
     void updatePreeditImpl() override {}
 
     std::string takeCommitted() {
@@ -180,9 +182,15 @@ public:
         committed_.clear();
         return out;
     }
+    std::string takeForwarded() {
+        std::string out = std::move(forwarded_);
+        forwarded_.clear();
+        return out;
+    }
 
 private:
     std::string committed_;
+    std::string forwarded_;
 };
 
 void press(huixin::Engine &engine, const fcitx::InputMethodEntry &entry,
@@ -329,6 +337,7 @@ int main() {
         state->session()->resetSession();
         state->smart.reset();
         inputContext.takeCommitted();
+        inputContext.takeForwarded();
     };
 
     resetSession();
@@ -423,6 +432,88 @@ int main() {
                " committed=" + composedWord + " ok=" +
                (composeOk ? "1" : "0"),
            composeOk);
+
+    // B313 软键盘走线：数字 commit、标点 key、Shift 大写 commit、退格 / 回车 key。
+    resetSession();
+    const std::string digitSocket = "commit {\"text\":\"7\"}";
+    const bool digitSent = sendSocketLine(pickPath, digitSocket);
+    engine.pollPanelPick();
+    const std::string digitCommitted = inputContext.takeCommitted();
+    const bool digitOk = digitSent && digitCommitted == "7" &&
+                         state->contextTail == "7";
+    std::printf("panel_msg: vkey 7 socket=%s committed=%s tail=%s ok=%d\n",
+                digitSocket.c_str(), digitCommitted.c_str(),
+                state->contextTail.c_str(), digitOk ? 1 : 0);
+    report("panel_msg: vkey 7 committed=" + digitCommitted + " ok=" +
+               (digitOk ? "1" : "0"),
+           digitOk);
+
+    resetSession();
+    const std::string commaSocket = "key {\"sym\":\"comma\"}";
+    const bool commaSent = sendSocketLine(pickPath, commaSocket);
+    engine.pollPanelPick();
+    const std::string commaCommitted = inputContext.takeCommitted();
+    const bool commaOk = commaSent && commaCommitted == "，" &&
+                         state->contextTail == "，" &&
+                         inputContext.takeForwarded().empty();
+    std::printf("panel_msg: vkey ， socket=%s committed=%s tail=%s ok=%d\n",
+                commaSocket.c_str(), commaCommitted.c_str(),
+                state->contextTail.c_str(), commaOk ? 1 : 0);
+    report("panel_msg: vkey comma committed=" + commaCommitted + " ok=" +
+               (commaOk ? "1" : "0"),
+           commaOk);
+
+    resetSession();
+    const std::string shiftSocket = "commit {\"text\":\"A\"}";
+    const bool shiftSent = sendSocketLine(pickPath, shiftSocket);
+    engine.pollPanelPick();
+    const std::string shiftCommitted = inputContext.takeCommitted();
+    const bool shiftOk = shiftSent && shiftCommitted == "A" &&
+                         state->contextTail == "A";
+    std::printf("panel_msg: vkey shift+a socket=%s committed=%s tail=%s ok=%d\n",
+                shiftSocket.c_str(), shiftCommitted.c_str(),
+                state->contextTail.c_str(), shiftOk ? 1 : 0);
+    report("panel_msg: vkey shift+a committed=" + shiftCommitted + " ok=" +
+               (shiftOk ? "1" : "0"),
+           shiftOk);
+
+    resetSession();
+    sendSocketLine(pickPath, "commit {\"text\":\"ab\"}");
+    engine.pollPanelPick();
+    inputContext.takeCommitted();
+    const std::string backspaceSocket = "key {\"sym\":\"BackSpace\"}";
+    const bool vkeyBackspaceSent = sendSocketLine(pickPath, backspaceSocket);
+    engine.pollPanelPick();
+    const std::string backspaceForwarded = inputContext.takeForwarded();
+    const bool vkeyBackspaceOk =
+        vkeyBackspaceSent && state->contextTail == "a" &&
+        backspaceForwarded == "BackSpace";
+    std::printf("panel_msg: vkey backspace socket=%s tail=%s forwarded=%s "
+                "ok=%d\n",
+                backspaceSocket.c_str(), state->contextTail.c_str(),
+                backspaceForwarded.c_str(), vkeyBackspaceOk ? 1 : 0);
+    report("panel_msg: vkey backspace tail=" + state->contextTail +
+               " forwarded=" + backspaceForwarded + " ok=" +
+               (vkeyBackspaceOk ? "1" : "0"),
+           vkeyBackspaceOk);
+
+    resetSession();
+    const std::string returnSocket = "key {\"sym\":\"Return\"}";
+    const bool returnKeySent = sendSocketLine(pickPath, returnSocket);
+    engine.pollPanelPick();
+    const std::string returnForwarded = inputContext.takeForwarded();
+    const bool returnKeyOk =
+        returnKeySent && state->contextTail == "\n" &&
+        returnForwarded == "Return";
+    std::printf("panel_msg: vkey return socket=%s tail_len=%zu forwarded=%s "
+                "ok=%d\n",
+                returnSocket.c_str(), state->contextTail.size(),
+                returnForwarded.c_str(), returnKeyOk ? 1 : 0);
+    report("panel_msg: vkey return tail_len=" +
+               std::to_string(state->contextTail.size()) +
+               " forwarded=" + returnForwarded + " ok=" +
+               (returnKeyOk ? "1" : "0"),
+           returnKeyOk);
 
     resetSession();
     const bool badSent =
