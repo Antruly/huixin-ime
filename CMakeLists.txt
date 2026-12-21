@@ -543,6 +543,7 @@ install(DIRECTORY data/themes/huixin
                   data/themes/huixin-ivory
                   data/themes/huixin-contrast
                   data/themes/huixin-fresh
+                  data/themes/huixin-neon
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/themes
         FILES_MATCHING PATTERN "*.conf" PATTERN "*.svg" PATTERN "*.png")
 

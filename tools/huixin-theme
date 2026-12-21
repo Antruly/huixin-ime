@@ -11,7 +11,7 @@
 #   huixin-theme --selftest     在临时目录里跑内置自检
 #
 # 名字别名：ink→huixin-ink、ivory→huixin-ivory、contrast→huixin-contrast、
-# fresh→huixin-fresh，
+# fresh→huixin-fresh、neon→huixin-neon，
 # 其它名字原样当目录名。不带名字时 on / install 用 huixin。
 #
 # 只改 classicui.conf 里的顶层 Theme= 与 Font= 两行，不碰其它键。
@@ -70,7 +70,7 @@ fi
 
 theme_name=huixin
 theme_font='Sans Bold 10'
-packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast huixin-fresh"
+packaged_themes="huixin huixin-ink huixin-ivory huixin-contrast huixin-fresh huixin-neon"
 if [ -n "${HUIXIN_THEME_ROOT:-}" ]; then
     theme_root=$HUIXIN_THEME_ROOT
 elif [ -n "${HUIXIN_THEME_DIR:-}" ]; then
@@ -91,7 +91,7 @@ usage() {
 
   （无参数）      打印当前 fcitx5 全局主题，形如 theme=default
   list            列出可用的会心主题
-  install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查五套）；
+  install [名字]  检查主题是否已安装，输出路径与文件清单（无名字查六套）；
                   通过后顺手启用默认皮肤（已有不同 Theme= 时跳过）
   setup           首次启用默认皮肤：没设过别的主题时写 Theme=huixin 与 Font=Sans Bold 10，
                   原值备份到 theme.prev；已有不同 Theme= 时跳过不覆盖
@@ -103,7 +103,7 @@ usage() {
   --selftest      在临时目录里跑内置自检
   退出码: 0 成功，1 读写失败，2 用法错误或名字不认识，3 主题文件缺失，4 没有备份可恢复
 
-名字可用 ink / ivory / contrast / fresh，即 huixin-ink / huixin-ivory / huixin-contrast / huixin-fresh。
+名字可用 ink / ivory / contrast / fresh / neon，即 huixin-ink / huixin-ivory / huixin-contrast / huixin-fresh / huixin-neon。
 theme.prev 在 ~/.local/share/huixin/theme.prev，格式为 Theme=… 与 Font=… 两行。
 EOF
 }
@@ -271,6 +271,7 @@ resolve_theme() {
         ivory) printf '%s\n' huixin-ivory ;;
         contrast) printf '%s\n' huixin-contrast ;;
         fresh) printf '%s\n' huixin-fresh ;;
+        neon) printf '%s\n' huixin-neon ;;
         *) printf '%s\n' "$1" ;;
     esac
 }
@@ -814,12 +815,14 @@ theme=huixin-contrast name=Huixin Contrast path=${theme_root}/huixin-contrast/th
 theme=huixin-fresh name=Huixin Fresh path=${theme_root}/huixin-fresh/theme.conf current=0
 theme=huixin-ink name=Huixin Ink path=${theme_root}/huixin-ink/theme.conf current=0
 theme=huixin-ivory name=Huixin Ivory path=${theme_root}/huixin-ivory/theme.conf current=0
-count=5"
-    exp_list_json="{\"count\":5,\"themes\":[{\"theme\":\"huixin\",\"name\":\"Huixin\",\"path\":\"${theme_root}/huixin/theme.conf\",\"current\":true},{\"theme\":\"huixin-contrast\",\"name\":\"Huixin Contrast\",\"path\":\"${theme_root}/huixin-contrast/theme.conf\",\"current\":false},{\"theme\":\"huixin-fresh\",\"name\":\"Huixin Fresh\",\"path\":\"${theme_root}/huixin-fresh/theme.conf\",\"current\":false},{\"theme\":\"huixin-ink\",\"name\":\"Huixin Ink\",\"path\":\"${theme_root}/huixin-ink/theme.conf\",\"current\":false},{\"theme\":\"huixin-ivory\",\"name\":\"Huixin Ivory\",\"path\":\"${theme_root}/huixin-ivory/theme.conf\",\"current\":false}]}"
+theme=huixin-neon name=Huixin Neon path=${theme_root}/huixin-neon/theme.conf current=0
+count=6"
+    exp_list_json="{\"count\":6,\"themes\":[{\"theme\":\"huixin\",\"name\":\"Huixin\",\"path\":\"${theme_root}/huixin/theme.conf\",\"current\":true},{\"theme\":\"huixin-contrast\",\"name\":\"Huixin Contrast\",\"path\":\"${theme_root}/huixin-contrast/theme.conf\",\"current\":false},{\"theme\":\"huixin-fresh\",\"name\":\"Huixin Fresh\",\"path\":\"${theme_root}/huixin-fresh/theme.conf\",\"current\":false},{\"theme\":\"huixin-ink\",\"name\":\"Huixin Ink\",\"path\":\"${theme_root}/huixin-ink/theme.conf\",\"current\":false},{\"theme\":\"huixin-ivory\",\"name\":\"Huixin Ivory\",\"path\":\"${theme_root}/huixin-ivory/theme.conf\",\"current\":false},{\"theme\":\"huixin-neon\",\"name\":\"Huixin Neon\",\"path\":\"${theme_root}/huixin-neon/theme.conf\",\"current\":false}]}"
     st_run 0 cmd_list
-    st_check "list 文本（五套，current 标记）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp_list" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+    st_check "list 文本（六套，current 标记）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp_list" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+    st_check "list 含 huixin-neon" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=huixin-neon name=Huixin Neon path=${theme_root}/huixin-neon/theme.conf current=0" && printf 1 || printf 0)"
     st_run 1 cmd_list
-    st_check "list JSON（五套，current 标记）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp_list_json" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+    st_check "list JSON（六套，current 标记）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp_list_json" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     mkdir -p "${selftest_tmp}/empty-themes"
     out_counts=$theme_root
@@ -863,7 +866,7 @@ hint=主题文件缺失：装 huixin-ime 包，或把 data/themes/<名字> 放�
     mv "${selftest_tmp}/theme.conf.bak" "${inst_dir}/theme.conf"
 
     st_run 1 cmd_install
-    st_check "install JSON 无名字列出五套" "$([ "$st_rc" -eq 0 ] && [ -z "$st_err" ] && [[ "$st_out" == '{"ok":true,"themes":[{"theme":"huixin",'*'"theme":"huixin-ink",'*'"theme":"huixin-ivory",'*'"theme":"huixin-contrast",'*'"theme":"huixin-fresh",'*']}' ]] && printf 1 || printf 0)"
+    st_check "install JSON 无名字列出六套" "$([ "$st_rc" -eq 0 ] && [ -z "$st_err" ] && [[ "$st_out" == '{"ok":true,"themes":[{"theme":"huixin",'*'"theme":"huixin-ink",'*'"theme":"huixin-ivory",'*'"theme":"huixin-contrast",'*'"theme":"huixin-fresh",'*'"theme":"huixin-neon",'*']}' ]] && printf 1 || printf 0)"
 
     # setup：安装/检查通过后启用默认皮肤，也可单独调用
     rm -f "$conf" "$backup" "$legacy_backup"
@@ -930,6 +933,11 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 1 cmd_on fresh
     exp="{\"theme\":\"huixin-fresh\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-fresh/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
     st_check "on 别名 fresh 展开为 huixin-fresh" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    st_run 1 cmd_on neon
+    exp="{\"theme\":\"huixin-neon\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-neon/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
+    st_check "on 别名 neon 展开为 huixin-neon" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on
@@ -1029,7 +1037,7 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     fixture_conf plain
     sed -i 's/^Theme=default$/Theme=huixin/' "$conf"
     st_run_quiet 0 cmd_list
-    st_check "list quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "count=5" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
+    st_check "list quiet" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "count=6" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     st_run_quiet 0 cmd_install ink
     st_check "install quiet 全有" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "themes=1 ok=1" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
@@ -1093,7 +1101,7 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_cli list --quiet
     qout=$st_out; qout_rc=$st_rc; qout_err=$st_err
     q_same
-    st_check "quiet 重复与位置无关" "$([ "$qjson_same" -eq 1 ] && [ "$qref_rc" -eq 0 ] && [ "$qref" = "count=5" ] && printf 1 || printf 0)"
+    st_check "quiet 重复与位置无关" "$([ "$qjson_same" -eq 1 ] && [ "$qref_rc" -eq 0 ] && [ "$qref" = "count=6" ] && printf 1 || printf 0)"
 
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
