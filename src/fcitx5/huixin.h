@@ -199,6 +199,9 @@ private:
 
     /// 启动时对齐 fcitx5 fullwidth addon 的状态，并订阅它的切换。
     void initFullwidth();
+    /// 把 initFullwidth 排到本轮 addon 加载结束之后；构造函数里不能直接拉
+    /// OnDemand addon，否则 AddonManager 会判重入。
+    void scheduleFullwidthInit();
     /// 切换全角/半角：有 fullwidth addon 时以它的 action 为准，两边同步。
     void toggleFullwidth(fcitx::InputContext *inputContext);
     /// 把当前全角状态排队推给面板。
@@ -301,8 +304,12 @@ private:
     int panelPickFd_ = -1;
     std::unique_ptr<fcitx::EventSourceIO> panelPickEvent_;
     std::string panelPickPath_;
+    /// fullwidth 初始化的 defer 事件源；事件源靠 unique_ptr 存活，回调里自毁。
+    std::unique_ptr<fcitx::EventSource> fullwidthInitEvent_;
     /// 全角/半角状态；与 fcitx5 fullwidth addon 的 action 同向。
     bool fullwidthActive_ = false;
+    /// initFullwidth 是否已经拿到 action 并订阅过 Update。
+    bool fullwidthReady_ = false;
     fcitx::ScopedConnection fullwidthConnection_;
 };
 
