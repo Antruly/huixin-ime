@@ -418,6 +418,7 @@ fcitx::InputContext *Engine::panelTargetContext() {
 }
 
 /// 面板软键盘的按键名到 fcitx KeySym 的白名单映射。
+/// 字母、数字、可见 ASCII 标点都认；多字符名只收标点键名。
 FcitxKeySym panelKeySym(std::string_view name) {
     if (name == "BackSpace") {
         return FcitxKey_BackSpace;
@@ -425,11 +426,62 @@ FcitxKeySym panelKeySym(std::string_view name) {
     if (name == "Return" || name == "Enter") {
         return FcitxKey_Return;
     }
+    if (name == "Tab") {
+        return FcitxKey_Tab;
+    }
     if (name == "space") {
         return FcitxKey_space;
     }
-    if (name.size() == 1 && name[0] >= 'a' && name[0] <= 'z') {
-        return static_cast<FcitxKeySym>(FcitxKey_a + (name[0] - 'a'));
+    if (name.size() == 1) {
+        const unsigned char ch = static_cast<unsigned char>(name[0]);
+        if (ch < 0x21 || ch > 0x7e) {
+            return FcitxKey_None;
+        }
+        if (ch >= 'a' && ch <= 'z') {
+            return static_cast<FcitxKeySym>(FcitxKey_a + (ch - 'a'));
+        }
+        if (ch >= 'A' && ch <= 'Z') {
+            return static_cast<FcitxKeySym>(FcitxKey_A + (ch - 'A'));
+        }
+        return static_cast<FcitxKeySym>(ch);
+    }
+    struct NamedSym {
+        std::string_view name;
+        FcitxKeySym sym;
+    };
+    static constexpr NamedSym kNamed[] = {
+        {"comma", FcitxKey_comma},
+        {"period", FcitxKey_period},
+        {"question", FcitxKey_question},
+        {"exclam", FcitxKey_exclam},
+        {"semicolon", FcitxKey_semicolon},
+        {"colon", FcitxKey_colon},
+        {"parenleft", FcitxKey_parenleft},
+        {"parenright", FcitxKey_parenright},
+        {"bracketleft", FcitxKey_bracketleft},
+        {"bracketright", FcitxKey_bracketright},
+        {"minus", FcitxKey_minus},
+        {"underscore", FcitxKey_underscore},
+        {"equal", FcitxKey_equal},
+        {"plus", FcitxKey_plus},
+        {"slash", FcitxKey_slash},
+        {"backslash", FcitxKey_backslash},
+        {"apostrophe", FcitxKey_apostrophe},
+        {"quotedbl", FcitxKey_quotedbl},
+        {"at", FcitxKey_at},
+        {"numbersign", FcitxKey_numbersign},
+        {"dollar", FcitxKey_dollar},
+        {"percent", FcitxKey_percent},
+        {"asciicircum", FcitxKey_asciicircum},
+        {"ampersand", FcitxKey_ampersand},
+        {"asterisk", FcitxKey_asterisk},
+        {"bar", FcitxKey_bar},
+        {"yen", FcitxKey_yen},
+    };
+    for (const auto &entry : kNamed) {
+        if (name == entry.name) {
+            return entry.sym;
+        }
     }
     return FcitxKey_None;
 }
@@ -512,6 +564,10 @@ void Engine::handlePanelKey(const std::string &sym) {
     }
     fcitx::KeyEvent event(inputContext, fcitx::Key(keySym));
     keyEvent(*entry, event);
+    if (!event.accepted()) {
+        // 面板直调 keyEvent，不经过 fcitx 的转发；没被插件接住的键在这里补发。
+        inputContext->forwardKey(fcitx::Key(keySym));
+    }
 }
 
 void Engine::queuePanelLine(std::string line) {

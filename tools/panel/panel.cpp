@@ -1323,13 +1323,20 @@ private:
     std::function<void(const QString &)> commitHandler_;
 };
 
-/// 软键盘：QWERTY 三行 + 中英 / 空格 / 退格 / 回车。
+/// 软键盘：数字行、符号行、QWERTY 三行、中文标点快捷与功能键；
+/// 「符」切到两页符号键盘，「ABC」切回字母。Shift 由面板状态转成
+/// 大写字母 / 上档符号，不走修饰键。
 class VirtualKeyboardOverlay : public OverlayWindow {
 public:
     explicit VirtualKeyboardOverlay(QWidget *parent = nullptr)
         : OverlayWindow(parent) {
         setWindowTitle(QStringLiteral("会心软键盘"));
-        buildKeys();
+        symbolItems_ =
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+        if (symbolItems_.size() < 48) {
+            symbolItems_ = fallbackSymbols();
+        }
+        rebuildKeys();
     }
 
     void setKeyHandler(std::function<void(const QString &)> handler) {
@@ -1338,12 +1345,25 @@ public:
     void setCommitHandler(std::function<void(const QString &)> handler) {
         commitHandler_ = std::move(handler);
     }
+    void setCloseHandler(std::function<void()> handler) {
+        closeHandler_ = std::move(handler);
+    }
+    void setSkin(const SkinPalette &palette) {
+        skin_ = palette;
+        hasSkin_ = true;
+        update();
+    }
+    bool hasSkin() const { return hasSkin_; }
 
     bool englishMode() const { return englishMode_; }
     void setEnglishMode(bool english) {
         englishMode_ = english;
         update();
     }
+    bool shiftActive() const { return shift_; }
+    bool symbolsMode() const { return mode_ == Mode::Symbols; }
+    int symbolPage() const { return symbolPage_; }
+
     int keyCount() const { return static_cast<int>(keys_.size()); }
     QRect keyRect(const QString &id) const {
         for (const Key &key : keys_) {
@@ -1354,6 +1374,14 @@ public:
         return {};
     }
     bool hasKey(const QString &id) const { return !keyRect(id).isEmpty(); }
+    QString keyLabel(const QString &id) const {
+        for (const Key &key : keys_) {
+            if (key.id == id) {
+                return key.label;
+            }
+        }
+        return {};
+    }
     QStringList letterKeys() const {
         QStringList letters;
         for (const Key &key : keys_) {
@@ -1362,6 +1390,27 @@ public:
             }
         }
         return letters;
+    }
+    QStringList digitKeys() const {
+        QStringList digits;
+        for (const Key &key : keys_) {
+            if (key.kind == KeyKind::Digit) {
+                digits << key.id;
+            }
+        }
+        return digits;
+    }
+    bool allKeysAtLeast(int minWidth, int minHeight) const {
+        if (keys_.empty()) {
+            return false;
+        }
+        for (const Key &key : keys_) {
+            if (key.rect.width() < minWidth ||
+                key.rect.height() < minHeight) {
+                return false;
+            }
+        }
+        return true;
     }
     QString keyIdAt(const QPoint &pos) const {
         for (const Key &key : keys_) {
@@ -1375,26 +1424,48 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
-        paintFrame(painter);
+        const QColor frameBackground =
+            hasSkin_ ? skin_.background : altBackground();
+        const QColor frameBorder = hasSkin_ ? skin_.border : altBorder();
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box(rect());
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(frameBackground);
+        painter.drawRoundedRect(box, kAltRadius, kAltRadius);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(frameBorder, 1));
+        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
+                                kAltRadius, kAltRadius);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
+        const QColor normalBackground =
+            hasSkin_ ? skin_.buttonBackground : QColor(0xe9, 0xe1, 0xd2);
+        const QColor hoverBackground =
+            hasSkin_ ? skin_.buttonHover : altSelectedBackground();
+        const QColor keyBorder = hasSkin_ ? skin_.border : altBorder();
+        const QColor textColor = hasSkin_ ? skin_.text : altText();
+        const QColor accentColor = hasSkin_ ? skin_.accent : altAccent();
         for (const Key &key : keys_) {
-            QColor background(0xe9, 0xe1, 0xd2);
-            QColor foreground = altText();
-            if (key.kind == KeyKind::Lang && englishMode_) {
-                background = altAccent();
-                foreground = QColor(Qt::white);
-            }
-            if (key.id == hoverId_) {
-                background = altSelectedBackground();
+            const bool active =
+                (key.kind == KeyKind::Lang && englishMode_) ||
+                (key.kind == KeyKind::Shift && shift_);
+            QColor background = normalBackground;
+            QColor foreground = textColor;
+            if (active) {
+                background = accentColor;
+                foreground = accentColor.lightness() > 160
+                                 ? QColor(0x1c, 0x24, 0x30)
+                                 : QColor(Qt::white);
+            } else if (key.id == hoverId_) {
+                background = hoverBackground;
             }
             painter.setPen(Qt::NoPen);
             painter.setBrush(background);
             painter.drawRoundedRect(key.rect, 6, 6);
-            painter.setPen(QPen(altBorder(), 1));
+            painter.setPen(QPen(keyBorder, 1));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(key.rect.adjusted(0, 0, -1, -1), 6, 6);
             QFont keyFont = font();
-            keyFont.setPixelSize(key.kind == KeyKind::Letter ? 14 : 11);
+            keyFont.setPixelSize(labelFontPx(key.kind));
             painter.setFont(keyFont);
             painter.setPen(foreground);
             painter.drawText(key.rect, Qt::AlignCenter, key.label);
@@ -1420,22 +1491,83 @@ protected:
             QWidget::mousePressEvent(event);
             return;
         }
-        KeyKind kind = KeyKind::Lang;
-        for (const Key &key : keys_) {
-            if (key.id == id) {
-                kind = key.kind;
+        Key key;
+        bool found = false;
+        for (const Key &candidate : keys_) {
+            if (candidate.id == id) {
+                key = candidate;
+                found = true;
                 break;
             }
         }
-        switch (kind) {
+        if (!found) {
+            QWidget::mousePressEvent(event);
+            return;
+        }
+        switch (key.kind) {
         case KeyKind::Letter:
-            if (englishMode_) {
+            if (shift_) {
                 if (commitHandler_) {
-                    commitHandler_(id);
+                    commitHandler_(key.id.toUpper());
+                }
+            } else if (englishMode_) {
+                if (commitHandler_) {
+                    commitHandler_(key.id);
                 }
             } else if (keyHandler_) {
-                keyHandler_(id);
+                keyHandler_(key.id);
             }
+            break;
+        case KeyKind::Digit:
+            if (!key.commitText.isEmpty()) {
+                if (commitHandler_) {
+                    commitHandler_(key.commitText);
+                }
+            } else if (!key.sym.isEmpty() && keyHandler_) {
+                keyHandler_(key.sym);
+            }
+            break;
+        case KeyKind::Symbol:
+            if (!key.sym.isEmpty() && keyHandler_) {
+                keyHandler_(key.sym);
+            }
+            break;
+        case KeyKind::Punct:
+            if (!key.commitText.isEmpty()) {
+                if (commitHandler_) {
+                    commitHandler_(key.commitText);
+                }
+            } else if (!key.sym.isEmpty() && keyHandler_) {
+                keyHandler_(key.sym);
+            }
+            break;
+        case KeyKind::SymbolItem:
+            if (commitHandler_) {
+                commitHandler_(key.label);
+            }
+            break;
+        case KeyKind::Shift:
+            shift_ = !shift_;
+            rebuildKeys();
+            break;
+        case KeyKind::Symbols:
+            mode_ = Mode::Symbols;
+            symbolPage_ = 0;
+            shift_ = false;
+            rebuildKeys();
+            break;
+        case KeyKind::Alpha:
+            mode_ = Mode::Letters;
+            shift_ = false;
+            rebuildKeys();
+            break;
+        case KeyKind::Page:
+            symbolPage_ = symbolPage_ == 0 ? 1 : 0;
+            rebuildKeys();
+            break;
+        case KeyKind::Lang:
+            englishMode_ = !englishMode_;
+            update();
             break;
         case KeyKind::Space:
             if (keyHandler_) {
@@ -1452,77 +1584,332 @@ protected:
                 keyHandler_(QStringLiteral("Return"));
             }
             break;
-        case KeyKind::Lang:
-            englishMode_ = !englishMode_;
-            update();
+        case KeyKind::Close:
+            if (closeHandler_) {
+                closeHandler_();
+            }
             break;
         }
         event->accept();
     }
 
 private:
-    enum class KeyKind { Letter, Space, BackSpace, Return, Lang };
+    enum class KeyKind {
+        Letter,
+        Digit,
+        Symbol,
+        Punct,
+        SymbolItem,
+        Space,
+        BackSpace,
+        Return,
+        Lang,
+        Shift,
+        Symbols,
+        Alpha,
+        Page,
+        Close,
+    };
+    enum class Mode { Letters, Symbols };
     struct Key {
         QString id;
         QString label;
         KeyKind kind;
         QRect rect;
+        QString sym;
+        QString commitText;
+    };
+    struct RowKey {
+        QString id;
+        QString label;
+        KeyKind kind;
+        int width;
+        QString sym;
+        QString commitText;
     };
 
     static constexpr int kKeyPad = 10;
     static constexpr int kKeyGap = 5;
-    static constexpr int kKeyW = 34;
-    static constexpr int kKeyH = 34;
+    static constexpr int kKeyW = 36;
+    static constexpr int kKeyH = 36;
+    static constexpr int kMaxCols = 11;
+    static constexpr int kInnerW =
+        kMaxCols * kKeyW + (kMaxCols - 1) * kKeyGap;
+    static constexpr int kWidth = kInnerW + kKeyPad * 2;
+    static constexpr int kSymbolPageCols = 10;
+    static constexpr int kSymbolPageRows = 4;
+    static constexpr int kSymbolPageSize =
+        kSymbolPageCols * kSymbolPageRows;
 
-    void buildKeys() {
+    static int labelFontPx(KeyKind kind) {
+        switch (kind) {
+        case KeyKind::Letter:
+        case KeyKind::Digit:
+        case KeyKind::Symbol:
+        case KeyKind::Punct:
+        case KeyKind::SymbolItem:
+            return 14;
+        case KeyKind::Shift:
+        case KeyKind::BackSpace:
+        case KeyKind::Return:
+            return 16;
+        default:
+            return 12;
+        }
+    }
+
+    static QStringList fallbackSymbols() {
+        return {
+            QStringLiteral("，"), QStringLiteral("。"),
+            QStringLiteral("？"), QStringLiteral("！"),
+            QStringLiteral("；"), QStringLiteral("："),
+            QStringLiteral("、"), QStringLiteral("（"),
+            QStringLiteral("）"), QStringLiteral("【"),
+            QStringLiteral("】"), QStringLiteral("《"),
+            QStringLiteral("》"), QStringLiteral("「"),
+            QStringLiteral("」"), QStringLiteral("“"),
+            QStringLiteral("”"), QStringLiteral("‘"),
+            QStringLiteral("’"), QStringLiteral("…"),
+            QStringLiteral("—"), QStringLiteral("＋"),
+            QStringLiteral("－"), QStringLiteral("×"),
+            QStringLiteral("÷"), QStringLiteral("＝"),
+            QStringLiteral("≠"), QStringLiteral("≈"),
+            QStringLiteral("≤"), QStringLiteral("≥"),
+            QStringLiteral("∞"), QStringLiteral("√"),
+            QStringLiteral("←"), QStringLiteral("→"),
+            QStringLiteral("↑"), QStringLiteral("↓"),
+            QStringLiteral("★"), QStringLiteral("☆"),
+            QStringLiteral("●"), QStringLiteral("○"),
+            QStringLiteral("◆"), QStringLiteral("◇"),
+            QStringLiteral("■"), QStringLiteral("□"),
+            QStringLiteral("①"), QStringLiteral("②"),
+            QStringLiteral("③"), QStringLiteral("④"),
+        };
+    }
+
+    void placeRow(int row, const std::vector<RowKey> &rowKeys) {
+        int totalWidth = 0;
+        for (const RowKey &key : rowKeys) {
+            totalWidth += key.width;
+        }
+        if (!rowKeys.empty()) {
+            totalWidth +=
+                (static_cast<int>(rowKeys.size()) - 1) * kKeyGap;
+        }
+        int x = kKeyPad + (kInnerW - totalWidth) / 2;
+        const int y = kKeyPad + row * (kKeyH + kKeyGap);
+        for (const RowKey &key : rowKeys) {
+            keys_.push_back(Key{key.id, key.label, key.kind,
+                                QRect(x, y, key.width, kKeyH), key.sym,
+                                key.commitText});
+            x += key.width + kKeyGap;
+        }
+    }
+
+    void rebuildKeys() {
         keys_.clear();
-        const int width = kKeyPad * 2 + kKeyW * 10 + kKeyGap * 9;
+        hoverId_.clear();
+        if (mode_ == Mode::Symbols) {
+            buildSymbolKeys();
+        } else {
+            buildLetterKeys();
+        }
+        update();
+    }
+
+    void buildLetterKeys() {
+        struct DigitDef {
+            const char *id;
+            const char *shiftLabel;
+            const char *shiftSym;
+        };
+        static constexpr DigitDef kDigits[] = {
+            {"1", "!", "exclam"},      {"2", "@", "at"},
+            {"3", "#", "numbersign"},  {"4", "$", "dollar"},
+            {"5", "%", "percent"},     {"6", "^", "asciicircum"},
+            {"7", "&", "ampersand"},   {"8", "*", "asterisk"},
+            {"9", "(", "parenleft"},   {"0", ")", "parenright"},
+        };
+        std::vector<RowKey> row;
+        for (const DigitDef &digit : kDigits) {
+            const QString id = QString::fromLatin1(digit.id);
+            if (shift_) {
+                row.push_back(RowKey{id,
+                                     QString::fromLatin1(digit.shiftLabel),
+                                     KeyKind::Digit, kKeyW,
+                                     QString::fromLatin1(digit.shiftSym), {}});
+            } else {
+                row.push_back(RowKey{id, id, KeyKind::Digit, kKeyW, {}, id});
+            }
+        }
+        placeRow(0, row);
+
+        struct SymbolDef {
+            const char *id;
+            const char *label;
+            const char *sym;
+        };
+        static constexpr SymbolDef kSymbols[] = {
+            {"at", "@", "at"},
+            {"numbersign", "#", "numbersign"},
+            {"yen", "\xC2\xA5", "yen"},
+            {"percent", "%", "percent"},
+            {"ampersand", "&", "ampersand"},
+            {"asterisk", "*", "asterisk"},
+            {"parenleft", "(", "parenleft"},
+            {"parenright", ")", "parenright"},
+            {"minus", "-", "minus"},
+            {"plus", "+", "plus"},
+            {"equal", "=", "equal"},
+        };
+        row.clear();
+        for (const SymbolDef &symbol : kSymbols) {
+            row.push_back(RowKey{QString::fromLatin1(symbol.id),
+                                 QString::fromUtf8(symbol.label),
+                                 KeyKind::Symbol, kKeyW,
+                                 QString::fromLatin1(symbol.sym), {}});
+        }
+        placeRow(1, row);
+
         const QStringList rows = {QStringLiteral("qwertyuiop"),
                                   QStringLiteral("asdfghjkl"),
                                   QStringLiteral("zxcvbnm")};
-        const int innerW = width - kKeyPad * 2;
-        for (int row = 0; row < rows.size(); ++row) {
-            const QString &letters = rows.at(row);
-            const int rowWidth =
-                letters.size() * kKeyW + (letters.size() - 1) * kKeyGap;
-            int x = kKeyPad + (innerW - rowWidth) / 2;
-            const int y = kKeyPad + row * (kKeyH + kKeyGap);
+        const int letterRows[3] = {2, 3, 4};
+        for (int index = 0; index < rows.size(); ++index) {
+            row.clear();
+            if (index == 2) {
+                row.push_back(RowKey{QStringLiteral("shift"),
+                                     QStringLiteral("⇧"), KeyKind::Shift,
+                                     54, {}, {}});
+            }
+            const QString &letters = rows.at(index);
             for (const QChar ch : letters) {
                 const QString id(ch);
-                keys_.push_back(
-                    Key{id, id, KeyKind::Letter,
-                        QRect(x, y, kKeyW, kKeyH)});
-                x += kKeyW + kKeyGap;
+                row.push_back(RowKey{
+                    id, shift_ ? id.toUpper() : id, KeyKind::Letter, kKeyW,
+                    {}, {}});
             }
+            if (index == 2) {
+                row.push_back(RowKey{QStringLiteral("backspace"),
+                                     QStringLiteral("⌫"),
+                                     KeyKind::BackSpace, 54, {}, {}});
+            }
+            placeRow(letterRows[index], row);
         }
-        const int bottomY = kKeyPad + 3 * (kKeyH + kKeyGap);
-        const int specialW = 52;
-        const int spaceW = innerW - specialW * 3 - kKeyGap * 3;
-        int x = kKeyPad;
-        keys_.push_back(Key{QStringLiteral("lang"), QStringLiteral("中英"),
-                            KeyKind::Lang,
-                            QRect(x, bottomY, specialW, kKeyH)});
-        x += specialW + kKeyGap;
-        keys_.push_back(Key{QStringLiteral("space"), QStringLiteral("空格"),
-                            KeyKind::Space,
-                            QRect(x, bottomY, spaceW, kKeyH)});
-        x += spaceW + kKeyGap;
-        keys_.push_back(Key{QStringLiteral("backspace"),
-                            QStringLiteral("⌫"), KeyKind::BackSpace,
-                            QRect(x, bottomY, specialW, kKeyH)});
-        x += specialW + kKeyGap;
-        keys_.push_back(Key{QStringLiteral("return"),
-                            QStringLiteral("⏎"), KeyKind::Return,
-                            QRect(x, bottomY, specialW, kKeyH)});
-        const int height = kKeyPad * 2 + kKeyH * 4 + kKeyGap * 3;
-        setFixedSize(width, height);
+
+        row.clear();
+        struct PunctDef {
+            const char *id;
+            const char *label;
+            const char *sym;
+            const char *commitText;
+        };
+        static constexpr PunctDef kPunct[] = {
+            {"comma", "\xEF\xBC\x8C", "comma", ""},
+            {"period", "\xE3\x80\x82", "period", ""},
+            {"question", "\xEF\xBC\x9F", "question", ""},
+            {"exclam", "\xEF\xBC\x81", "exclam", ""},
+            {"enumeration", "\xE3\x80\x81", "", "\xE3\x80\x81"},
+            {"semicolon", "\xEF\xBC\x9B", "semicolon", ""},
+            {"colon", "\xEF\xBC\x9A", "colon", ""},
+        };
+        for (const PunctDef &punct : kPunct) {
+            row.push_back(RowKey{QString::fromLatin1(punct.id),
+                                 QString::fromUtf8(punct.label),
+                                 KeyKind::Punct, 44,
+                                 QString::fromLatin1(punct.sym),
+                                 QString::fromUtf8(punct.commitText)});
+        }
+        placeRow(5, row);
+
+        const int fixedWidth = 54 + 48 + 52 + 54 + 54 + 5 * kKeyGap;
+        const int spaceWidth = kInnerW - fixedWidth;
+        row.clear();
+        row.push_back(RowKey{QStringLiteral("lang"), QStringLiteral("中英"),
+                             KeyKind::Lang, 54, {}, {}});
+        row.push_back(RowKey{QStringLiteral("symbols"),
+                             QStringLiteral("符"), KeyKind::Symbols, 48,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("alpha"),
+                             QStringLiteral("ABC"), KeyKind::Alpha, 52,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("space"),
+                             QStringLiteral("空格"), KeyKind::Space,
+                             spaceWidth, {}, {}});
+        row.push_back(RowKey{QStringLiteral("return"),
+                             QStringLiteral("⏎"), KeyKind::Return, 54,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("close"),
+                             QStringLiteral("收起"), KeyKind::Close, 54,
+                             {}, {}});
+        placeRow(6, row);
+
+        const int rowsCount = 7;
+        setFixedSize(kWidth,
+                     kKeyPad * 2 + rowsCount * kKeyH +
+                         (rowsCount - 1) * kKeyGap);
+    }
+
+    void buildSymbolKeys() {
+        const int start = symbolPage_ * kSymbolPageSize;
+        const int end =
+            std::min(start + kSymbolPageSize,
+                     static_cast<int>(symbolItems_.size()));
+        for (int i = start; i < end; ++i) {
+            const int local = i - start;
+            const int row = local / kSymbolPageCols;
+            const int col = local % kSymbolPageCols;
+            const int x = kKeyPad + col * (kKeyW + kKeyGap);
+            const int y = kKeyPad + row * (kKeyH + kKeyGap);
+            keys_.push_back(Key{
+                QStringLiteral("sym%1").arg(local),
+                symbolItems_.at(i), KeyKind::SymbolItem,
+                QRect(x, y, kKeyW, kKeyH), {}, {}});
+        }
+        const int fixedWidth =
+            64 + 56 + 52 + 54 + 54 + 54 + 6 * kKeyGap;
+        const int spaceWidth = kInnerW - fixedWidth;
+        std::vector<RowKey> row;
+        row.push_back(RowKey{QStringLiteral("page"),
+                             symbolPage_ == 0 ? QStringLiteral("下一页")
+                                              : QStringLiteral("上一页"),
+                             KeyKind::Page, 64, {}, {}});
+        row.push_back(RowKey{QStringLiteral("alpha"),
+                             QStringLiteral("ABC"), KeyKind::Alpha, 56,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("lang"), QStringLiteral("中英"),
+                             KeyKind::Lang, 52, {}, {}});
+        row.push_back(RowKey{QStringLiteral("space"),
+                             QStringLiteral("空格"), KeyKind::Space,
+                             spaceWidth, {}, {}});
+        row.push_back(RowKey{QStringLiteral("backspace"),
+                             QStringLiteral("⌫"), KeyKind::BackSpace, 54,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("return"),
+                             QStringLiteral("⏎"), KeyKind::Return, 54,
+                             {}, {}});
+        row.push_back(RowKey{QStringLiteral("close"),
+                             QStringLiteral("收起"), KeyKind::Close, 54,
+                             {}, {}});
+        placeRow(kSymbolPageRows, row);
+        const int rowsCount = kSymbolPageRows + 1;
+        setFixedSize(kWidth,
+                     kKeyPad * 2 + rowsCount * kKeyH +
+                         (rowsCount - 1) * kKeyGap);
     }
 
     std::vector<Key> keys_;
+    QStringList symbolItems_;
     QString hoverId_;
     bool englishMode_ = false;
+    bool shift_ = false;
+    Mode mode_ = Mode::Letters;
+    int symbolPage_ = 0;
+    bool hasSkin_ = false;
+    SkinPalette skin_;
     std::function<void(const QString &)> keyHandler_;
     std::function<void(const QString &)> commitHandler_;
+    std::function<void()> closeHandler_;
 };
 
 QString readConfiguredTheme(const QString &configPath) {
@@ -1975,6 +2362,7 @@ void Panel::toggleVirtualKeyboard() {
     }
     if (!keyboardOverlay_) {
         keyboardOverlay_ = std::make_unique<VirtualKeyboardOverlay>();
+        keyboardOverlay_->setSkin(palette_);
         keyboardOverlay_->setKeyHandler([this](const QString &sym) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
             sendPanelKey(sym);
@@ -1982,6 +2370,12 @@ void Panel::toggleVirtualKeyboard() {
         keyboardOverlay_->setCommitHandler([this](const QString &text) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
             sendCommitText(text);
+        });
+        keyboardOverlay_->setCloseHandler([this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (keyboardOverlay_) {
+                keyboardOverlay_->hide();
+            }
         });
     }
     keyboardOverlay_->placeNear(
@@ -2021,6 +2415,9 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
     }
     if (toast_) {
         toast_->setStyleSheet(toastStyle(palette_));
+    }
+    if (keyboardOverlay_) {
+        keyboardOverlay_->setSkin(palette_);
     }
     update();
 }
@@ -3161,11 +3558,36 @@ bool vkeyboardChecks() {
     if (!overlayNoFocus(keyboard)) {
         return false;
     }
+    keyboard.setSkin(skinPaletteForTheme(QStringLiteral("huixin-ink")));
+    const int keyCount = keyboard.keyCount();
+    const QStringList digits = keyboard.digitKeys();
     const QStringList letters = keyboard.letterKeys();
-    if (letters.size() != 26 || !keyboard.hasKey(QStringLiteral("space")) ||
-        !keyboard.hasKey(QStringLiteral("backspace")) ||
-        !keyboard.hasKey(QStringLiteral("return")) ||
-        !keyboard.hasKey(QStringLiteral("lang"))) {
+    const bool layoutOk =
+        keyCount >= 50 && digits.size() == 10 &&
+        digits.join(QString()) == QLatin1String("1234567890") &&
+        letters.size() == 26 &&
+        keyboard.hasKey(QStringLiteral("space")) &&
+        keyboard.hasKey(QStringLiteral("backspace")) &&
+        keyboard.hasKey(QStringLiteral("return")) &&
+        keyboard.hasKey(QStringLiteral("lang")) &&
+        keyboard.hasKey(QStringLiteral("shift")) &&
+        keyboard.hasKey(QStringLiteral("symbols")) &&
+        keyboard.hasKey(QStringLiteral("alpha")) &&
+        keyboard.keyLabel(QStringLiteral("shift")) == QStringLiteral("⇧") &&
+        keyboard.keyLabel(QStringLiteral("backspace")) == QStringLiteral("⌫") &&
+        keyboard.keyLabel(QStringLiteral("return")) == QStringLiteral("⏎") &&
+        keyboard.keyLabel(QStringLiteral("space")) == QStringLiteral("空格") &&
+        keyboard.keyLabel(QStringLiteral("symbols")) == QStringLiteral("符") &&
+        keyboard.keyLabel(QStringLiteral("alpha")) == QStringLiteral("ABC") &&
+        keyboard.allKeysAtLeast(34, 34) && keyboard.hasSkin();
+    std::cout << "vkeyboard: keys=" << keyCount
+              << " digits=" << digits.size()
+              << " digits_row=" << digits.join(QString()).toStdString()
+              << " letters=" << letters.size()
+              << " min_key>=34="
+              << (keyboard.allKeysAtLeast(34, 34) ? 1 : 0)
+              << " required=" << (layoutOk ? "ok" : "fail") << "\n";
+    if (!layoutOk) {
         return false;
     }
     QString keySym;
@@ -3205,7 +3627,100 @@ bool vkeyboardChecks() {
         return false;
     }
     clickAt(&keyboard, keyboard.keyRect(QStringLiteral("lang")).center());
-    return !keyboard.englishMode();
+    if (keyboard.englishMode()) {
+        return false;
+    }
+
+    // 数字行：单独 commit，不进拼音组句。
+    keySym.clear();
+    committed.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("7")).center());
+    if (keySym != QString() || committed != QLatin1String("7")) {
+        return false;
+    }
+    // 中文标点快捷与符号行都发 key，让插件按情境标点处理。
+    keySym.clear();
+    committed.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("comma")).center());
+    if (keySym != QLatin1String("comma") || !committed.isEmpty()) {
+        return false;
+    }
+    keySym.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("parenleft")).center());
+    if (keySym != QLatin1String("parenleft")) {
+        return false;
+    }
+
+    // Shift 切换：字母显示变大写，点击发大写 commit；再点取消。
+    if (keyboard.shiftActive() ||
+        keyboard.keyLabel(QStringLiteral("a")) != QLatin1String("a")) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("shift")).center());
+    if (!keyboard.shiftActive() ||
+        keyboard.keyLabel(QStringLiteral("a")) != QLatin1String("A")) {
+        return false;
+    }
+    keySym.clear();
+    committed.clear();
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("a")).center());
+    const bool shiftOk =
+        keySym.isEmpty() && committed == QLatin1String("A");
+    std::cout << "vkeyboard: shift label="
+              << keyboard.keyLabel(QStringLiteral("a")).toStdString()
+              << " committed=" << committed.toStdString()
+              << " ok=" << (shiftOk ? 1 : 0) << "\n";
+    if (!shiftOk) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("shift")).center());
+    if (keyboard.shiftActive() ||
+        keyboard.keyLabel(QStringLiteral("a")) != QLatin1String("a")) {
+        return false;
+    }
+
+    // 符 → 两页符号键盘；ABC 切回字母。
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("symbols")).center());
+    if (!keyboard.symbolsMode() || keyboard.symbolPage() != 0 ||
+        !keyboard.hasKey(QStringLiteral("alpha")) ||
+        keyboard.keyLabel(QStringLiteral("alpha")) != QLatin1String("ABC") ||
+        !keyboard.hasKey(QStringLiteral("page")) ||
+        !keyboard.hasKey(QStringLiteral("sym0"))) {
+        return false;
+    }
+    keySym.clear();
+    committed.clear();
+    const QString firstSymbol = keyboard.keyLabel(QStringLiteral("sym0"));
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("sym0")).center());
+    if (firstSymbol.isEmpty() || committed != firstSymbol) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("page")).center());
+    if (keyboard.symbolPage() != 1 ||
+        !keyboard.hasKey(QStringLiteral("sym0"))) {
+        return false;
+    }
+    const QString secondFirst = keyboard.keyLabel(QStringLiteral("sym0"));
+    if (secondFirst.isEmpty() || secondFirst == firstSymbol) {
+        return false;
+    }
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("alpha")).center());
+    if (keyboard.symbolsMode() || keyboard.letterKeys().size() != 26) {
+        return false;
+    }
+
+    // 收起键回调。
+    bool closed = false;
+    keyboard.setCloseHandler([&closed] { closed = true; });
+    clickAt(&keyboard, keyboard.keyRect(QStringLiteral("close")).center());
+    if (!closed) {
+        return false;
+    }
+    std::cout << "vkeyboard: pages=2 symbol1="
+              << firstSymbol.toStdString()
+              << " symbol2=" << secondFirst.toStdString()
+              << " close=ok ok=1\n";
+    return true;
 }
 
 bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
