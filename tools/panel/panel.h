@@ -174,6 +174,8 @@ private:
     void switchToHuixin();
     void openSettings();
     void updateFullwidthButton();
+    void updatePinyinButton();
+    void togglePinyinMode();
     void showContextMenu(const QPoint &globalPos);
     void togglePicker(bool emoji);
     void toggleEmojiPicker();
@@ -196,6 +198,8 @@ private:
     std::unique_ptr<QSettings> settings_;
     std::vector<QToolButton *> buttons_;
     QToolButton *fullwidthButton_ = nullptr;
+    QToolButton *pinyinButton_ = nullptr;
+    QString lastShuangpinScheme_;
     QLabel *logo_ = nullptr;
     QLabel *toast_ = nullptr;
     std::unique_ptr<AltOverlay> altOverlay_;
