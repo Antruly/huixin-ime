@@ -8,6 +8,7 @@
 #include "core/config.h"
 #include "core/event_log.h"
 #include "core/expr_eval.h"
+#include "core/fullwidth.h"
 #include "core/global_learner.h"
 #include "core/key.h"
 #include "core/money.h"
@@ -397,6 +398,11 @@ public:
 
     bool keyEvent(ProbeInputContext &context, KeySym sym);
 
+    /// 全角/半角切换，等价于面板发 `toggle_fullwidth`。
+    void toggleFullwidth() { fullwidth_ = !fullwidth_; }
+    void setFullwidth(bool enabled) { fullwidth_ = enabled; }
+    bool fullwidth() const { return fullwidth_; }
+
     /// 短语表文件变化后手动重读，探针用来跑「不存在 / 空文件 / 有内容」三态。
     void refreshPhrases() { phrases_.refreshIfChanged(); }
 
@@ -440,6 +446,7 @@ private:
     std::unique_ptr<huixin::GlobalLearner> learner_;
     bool envLearning_ = false;
     bool envLogging_ = false;
+    bool fullwidth_ = false;
     std::uint64_t nextCommitId_ = 1;
 };
 
@@ -1152,6 +1159,21 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                     }
                 }
             }
+        }
+    }
+
+    // 全角模式：ASCII 直接转全角上屏，不进拼音组句，也不被标点/选词拦截。
+    if (fullwidth_) {
+        if (const std::string fw = huixin::fullwidthForKeySym(sym);
+            !fw.empty()) {
+            // 组句中的拼音先上屏，别把旧缓冲留在 preedit 里。
+            if (!session->empty()) {
+                commitCandidate(context, state, 0);
+            }
+            context.commitString(commitText(fw));
+            detail::appendContextTail(state, fw);
+            state.session()->tracker().noteContext(fw);
+            return true;
         }
     }
 

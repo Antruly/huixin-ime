@@ -34,6 +34,8 @@ public:
         std::function<std::string()> emoji;
         /// 三组模糊音一起翻，返回翻完是否全开。
         std::function<bool()> toggleFuzzy;
+        /// 切换全角/半角，返回切完是否全角。没接时动作只显示提示。
+        std::function<bool()> toggleFullwidth;
         /// 启动外部程序，argv[0] 是程序名。默认走平台层拉起进程。
         std::function<void(const std::vector<std::string> &)> launch;
     };

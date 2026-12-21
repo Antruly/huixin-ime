@@ -78,6 +78,8 @@ add_library(huixin_core STATIC
   src/core/expr_eval.h
   src/core/fuzzy.cpp
   src/core/fuzzy.h
+  src/core/fullwidth.cpp
+  src/core/fullwidth.h
   src/core/global_learner.cpp
   src/core/global_learner.h
   src/core/key.h

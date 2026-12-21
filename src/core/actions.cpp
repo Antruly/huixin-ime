@@ -55,7 +55,7 @@ ActionsCore::ActionsCore(Hooks hooks, Paths paths)
     add("huixin-emoji", "表情", "插入常用表情", "Ctrl+.",
         Key(kSymPeriod, KeyStates(KeyState::Ctrl)));
     add("huixin-fullwidth", "全角",
-        "全角/半角沿用系统 Shift+Space，本动作只作提示", "", Key{});
+        "切换全角/半角（☀ 全角 / ☾ 半角），默认 Shift+Space", "", Key{});
     add("huixin-vkeyboard", "键盘",
         "软键盘切换交给 virtualkeyboard 自带快捷键，本动作只作提示", "",
         Key{});
@@ -160,6 +160,10 @@ void ActionsCore::handle(std::size_t index,
     } else if (name == "huixin-emoji") {
         if (hooks_.emoji) {
             commit(hooks_.emoji());
+        }
+    } else if (name == "huixin-fullwidth") {
+        if (hooks_.toggleFullwidth) {
+            hooks_.toggleFullwidth();
         }
     } else if (name == "huixin-fuzzy") {
         if (hooks_.toggleFuzzy) {

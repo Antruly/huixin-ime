@@ -7,7 +7,9 @@
 //   4. 发 commit 消息：假 inputContext 收到 commitString，上下文尾巴更新；
 //      密码框不接；JSON 转义还原；
 //   5. 发 key 消息：BackSpace / Return / space / 字母走 keyEvent 路径，
-//      字母能组句；未知按键名静默忽略。
+//      字母能组句；未知按键名静默忽略；
+//   6. 发 toggle_fullwidth / fullwidth_query：插件推 fullwidth_state，
+//      全角时 abc/123 直接上屏 ａｂｃ１２３。
 // 逐行打印 `alt_overlay: ... ok=0|1`，末行 total=<n> pass=<n> fail=<n>。
 // 退出码：0 全过，1 有失败，3 词库不可用。
 
@@ -595,6 +597,53 @@ int main() {
                " first=" + firstDate + " committed=" + dateCommitted +
                " ok=" + std::to_string(datesOk ? 1 : 0),
            datesOk);
+
+    // B318 全角：toggle_fullwidth / fullwidth_query 与全角上屏。
+    resetSession();
+    panelSocket.lines.clear();
+    sendSocketLine(pickPath, "fullwidth_query");
+    engine.pollPanelPick();
+    engine.flushPanelNotify();
+    panelSocket.drain();
+    const std::string queryState = panelSocket.takeLast();
+    const bool queryOk = queryState == "fullwidth_state 0";
+
+    const bool toggleOnSent =
+        sendSocketLine(pickPath, "toggle_fullwidth");
+    engine.pollPanelPick();
+    engine.flushPanelNotify();
+    panelSocket.drain();
+    const std::string onState = panelSocket.takeLast();
+    const bool onStateOk = onState == "fullwidth_state 1";
+
+    typeWord(engine, entry, inputContext, "abc");
+    typeWord(engine, entry, inputContext, "123");
+    const std::string fwCommitted = inputContext.takeCommitted();
+    const bool fwTypingOk =
+        fwCommitted == "ａｂｃ１２３" && state->session()->empty() &&
+        state->contextTail.find("ａｂｃ１２３") != std::string::npos;
+
+    const bool toggleOffSent =
+        sendSocketLine(pickPath, "toggle_fullwidth");
+    engine.pollPanelPick();
+    engine.flushPanelNotify();
+    panelSocket.drain();
+    const std::string offState = panelSocket.takeLast();
+    const bool offStateOk = offState == "fullwidth_state 0";
+
+    resetSession();
+    typeWord(engine, entry, inputContext, "ni");
+    const bool offTypingOk = state->session()->keys() == "ni";
+    press(engine, entry, inputContext, FcitxKey_Escape);
+
+    const bool fullwidthOk = queryOk && toggleOnSent && onStateOk &&
+                             fwTypingOk && toggleOffSent && offStateOk &&
+                             offTypingOk;
+    report("b318: fullwidth query=" + queryState + " on=" + onState +
+               " committed=" + fwCommitted + " off=" + offState +
+               " pinyin=" + state->session()->keys() +
+               " ok=" + std::to_string(fullwidthOk ? 1 : 0),
+           fullwidthOk);
 
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;

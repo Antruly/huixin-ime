@@ -59,6 +59,12 @@ bool sendCommitText(const QString &text);
 /// 给插件回发 `key {"sym":"BackSpace"}`，交给插件的 keyEvent 处理。
 bool sendPanelKey(const QString &sym);
 
+/// 给插件发 `toggle_fullwidth`，切换全角/半角。
+bool sendToggleFullwidth();
+
+/// 给插件发 `fullwidth_query`，让它回推当前全角状态。
+bool sendFullwidthQuery();
+
 /// 面板窗口标志：无边框、工具窗、置顶，且不接受焦点。
 Qt::WindowFlags panelWindowFlags();
 
