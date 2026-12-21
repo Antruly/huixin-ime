@@ -8,8 +8,8 @@
 
 ## 已核实事实
 
-- `tools/settings_ui/main.cpp` 5699 行（当前 `origin/main` 367dbcc），只链 `huixin_host` 与 `Qt5::Widgets`（`CMakeLists.txt:511`）；**没有** Qt5Svg，预览必须用 `QPainter` 手绘。
-- `struct ThemeSpec` :2067（4 个色字段：`theme`/`title`/`background`/`border`/`text`/`accent`）；`themeSpecs()` :2076 六套主题的顺序是 `huixin`、`huixin-ink`、`huixin-ivory`、`huixin-contrast`、`huixin-fresh`、`huixin-neon`。
+- `tools/settings_ui/main.cpp` 5699 行（当前 `origin/main` 5c7823b），只链 `huixin_host` 与 `Qt5::Widgets`（`CMakeLists.txt:511`）；**没有** Qt5Svg，预览必须用 `QPainter` 手绘。
+- `struct ThemeSpec` :2067（字段 `theme`/`title`/`background`/`border`/`text`/`accent`，4 个色字段）；`themeSpecs()` :2076 六套主题的顺序是 `huixin`、`huixin-ink`、`huixin-ivory`、`huixin-contrast`、`huixin-fresh`、`huixin-neon`。**现有 4 个色字段只有 `huixin` 与 `theme.conf` 一致**，另 5 套有 8 处过期：`huixin-ink` accent `#C9492F`→`#E8E3D9`；`huixin-ivory` border `#D9D2C4`→`#2B3442`、accent `#C9492F`→`#2B3442`；`huixin-contrast` accent `#C9492F`→`#000000`；`huixin-fresh` text `#1F6FD0`→`#1B3A5C`、accent `#DCEBFA`→`#1F6FD0`；`huixin-neon` text `#2CF2FF`→`#C9D6F2`、accent `#0E2C3F`→`#2CF2FF`。
 - `data/themes/<名>/theme.conf` 六色实际值（`InputPanel:NormalColor` / `CandidateLabelColor` / `HighlightCandidateColor` / `HighlightBackgroundColor` / 面板 `Color` / `BorderColor`）：
   - `huixin`：#1C2430 / #7C7568 / #C9492F / #EFDACC / #F4EEE2 / #D9D2C4
   - `huixin-ink`：#E8E3D9 / #D9D2C4 / #E8E3D9 / #3A2F2A / #1C2027 / #2B3442
@@ -24,7 +24,7 @@
 
 ## 要做
 
-1. 在 `ThemeCard` 之后、`SkinPage` 之前加 `ThemeSpec` 两个色字段 `label`、`hlBg` 并填上面六套的值；`ThemeCard` 加 `const ThemeSpec &spec() const { return spec_; }`。
+1. 把 `ThemeSpec` 现有 4 个色字段按上面 `theme.conf` 表纠正（`background`=面板 `Color`、`border`=BorderColor、`text`=NormalColor、`accent`=HighlightCandidateColor），并加 `label`（CandidateLabelColor）、`hlBg`（HighlightBackgroundColor）两个字段，六套主题的 6 个色字段全部按表填写；`ThemeCard` 加 `const ThemeSpec &spec() const { return spec_; }`（主题卡片的色样/标题随之用新值，属预期）。
 2. 新类 `SkinPreview : public QWidget`（放 `SkinPage` 前）：
    - 构造 `SkinPreview(const std::array<QColor, 6> &colors, QWidget *parent = nullptr)`，`setObjectName(QStringLiteral("skinPreview"))`，`setFixedSize(320, 120)`；
    - `void setColors(const std::array<QColor, 6> &colors)` 更新并 `update()`；`std::array<QColor, 6> colors() const`；
@@ -39,7 +39,7 @@
    - `skin->findChild<QWidget *>("skinPreview")` 存在且 `size() == QSize(320, 120)`；
    - 用 `preview->grab().toImage()` 数像素：huixin 六色 `#F4EEE2 #D9D2C4 #1C2430 #7C7568 #C9492F #EFDACC` 每种像素数 > 0；
    - 调 `preview->setColors({#102030,#405060,#F0F0F0,#80A0C0,#FF8800,#334455})` 后再抓图，这六色每种像素数 > 0（证明 `setColors` 生效）；
-   - 找一个 `themeCard_huixin-neon` 按钮 `click()`，再抓图，霓虹六色 `#0B1020 #1E2A44 #C9D6F2 #5F7BA8 #2CF2FF #0E2C3F` 每种像素数 > 0（`liveTools_` 为 false 时 `applyTheme` 只提示不切皮肤，不影响预览）；
+   - 找一个 `themeCard_huixin-neon` 按钮 `click()`，再抓图，霓虹六色 `#0B1020 #1E2A44 #C9D6F2 #5F7BA8 #2CF2FF #0E2C3F` 每种像素数 > 0（纠正后 `ThemeSpec` 为 bg #0B1020 / border #1E2A44 / text #C9D6F2 / label #5F7BA8 / accent #2CF2FF / hlBg #0E2C3F；`liveTools_` 为 false 时 `applyTheme` 只提示不切皮肤，不影响预览）；
    - 自检总数 19 → 20。
 5. `VERSION` 第三位 +1（现读再 +1）。
 
@@ -54,7 +54,7 @@
 
 ## 交付物
 
-- `tools/settings_ui/main.cpp`：`ThemeSpec` 两色字段、`SkinPreview`、`SkinPage` 预览联动、selftest 新增 `skin-preview`。
+- `tools/settings_ui/main.cpp`：`ThemeSpec` 现有色字段按 `theme.conf` 纠正 + 新增 `label`/`hlBg` 两色字段、`SkinPreview`、`SkinPage` 预览联动、selftest 新增 `skin-preview`。
 - `VERSION` 第三位 +1。
 - `docs/verification/b310.md`，必须有 `## 3. 原始输出`（PR 正文会自动摘这一节）：
   - `./scripts/build.sh` 末尾 8 行；
