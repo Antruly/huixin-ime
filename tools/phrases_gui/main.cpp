@@ -2,13 +2,16 @@
 // 只读写短语文件本身，不调用 fcitx5，也不发 D-Bus。
 
 #include "single_instance.h"
+#include "theme_palette.h"
 
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QThread>
+#include <QTimer>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -41,6 +44,69 @@
 #endif
 
 namespace {
+
+using huixin::theme::Palette;
+using huixin::theme::colorCss;
+
+QString phrasesStyleSheet(const Palette &p) {
+    const QString bg = colorCss(p.bg);
+    const QString border = colorCss(p.border);
+    const QString fg = colorCss(p.fg);
+    const QString fgDim = colorCss(p.fgDim);
+    const QString accent = colorCss(p.accent);
+    const QString hlBg = colorCss(p.hlBg);
+    const QString hover = colorCss(p.hover);
+    const QString surface = colorCss(huixin::theme::surfaceColor(p));
+    const QString subtle = colorCss(huixin::theme::subtleColor(p));
+    const QString zebra = colorCss(huixin::theme::zebraColor(p));
+    const QString inputBg =
+        colorCss(p.light ? huixin::theme::mixRgb(p.bg, QColor(Qt::white), 0.72)
+                         : huixin::theme::mixRgb(p.bg, p.fg, 0.05));
+    const QString pressed = colorCss(
+        p.light ? huixin::theme::mixRgb(p.bg, p.fg, 0.16)
+                : huixin::theme::mixRgb(p.bg, p.fg, 0.18));
+    return QStringLiteral(R"(
+QWidget { background: %1; color: %3; font-size: 13px; }
+QLabel { background: transparent; }
+QLineEdit {
+    background: %9; color: %3; border: 1px solid %2;
+    border-radius: 5px; padding: 4px;
+    selection-background-color: %6; selection-color: %3;
+}
+QPushButton {
+    background: %11; color: %3; border: 1px solid %2;
+    border-radius: 6px; padding: 6px 12px;
+}
+QPushButton:hover { background: %7; }
+QPushButton:pressed { background: %8; }
+QPushButton:disabled { color: %4; }
+QLineEdit:focus, QPushButton:focus { border: 1px solid %5; }
+QTableWidget {
+    background: %10; alternate-background-color: %12;
+    gridline-color: %11; border: 1px solid %2; border-radius: 8px;
+    color: %3;
+    selection-background-color: %6; selection-color: %3;
+}
+QTableWidget::item { padding: 4px; }
+QTableWidget::item:selected { background: %6; color: %3; }
+QHeaderView::section {
+    background: %11; color: %3; border: none;
+    border-bottom: 1px solid %2; padding: 4px;
+}
+)")
+        .arg(bg)
+        .arg(border)
+        .arg(fg)
+        .arg(fgDim)
+        .arg(accent)
+        .arg(hlBg)
+        .arg(hover)
+        .arg(pressed)
+        .arg(inputBg)
+        .arg(surface)
+        .arg(subtle)
+        .arg(zebra);
+}
 
 constexpr int kExitOk = 0;
 constexpr int kExitFail = 1;
@@ -604,6 +670,41 @@ int runSelftest() {
                  : "dirty 判定不符");
     }
 
+    // 6.5 主题调色板生成 QSS：六套主题都有配色，含表格/按钮/底色。
+    {
+        const char *themes[] = {"huixin", "huixin-ink", "huixin-ivory",
+                                "huixin-contrast", "huixin-fresh",
+                                "huixin-neon"};
+        bool paletteOk = true;
+        int count = 0;
+        for (const char *theme : themes) {
+            const Palette p =
+                huixin::theme::paletteForTheme(QString::fromLatin1(theme));
+            const QString qss = phrasesStyleSheet(p);
+            const bool ok = !p.isFallback && p.bg.isValid() &&
+                            qss.contains(colorCss(p.bg)) &&
+                            qss.contains(colorCss(p.fg)) &&
+                            qss.contains(colorCss(p.accent)) &&
+                            qss.contains(QStringLiteral("QTableWidget")) &&
+                            qss.contains(QStringLiteral("QPushButton"));
+            if (ok) {
+                ++count;
+            }
+            paletteOk = paletteOk && ok;
+        }
+        const QString huixinQss = phrasesStyleSheet(
+            huixin::theme::paletteForTheme(QStringLiteral("huixin")));
+        const QString neonQss = phrasesStyleSheet(
+            huixin::theme::paletteForTheme(QStringLiteral("huixin-neon")));
+        paletteOk = paletteOk &&
+                    huixinQss.contains(QStringLiteral("#F4EEE2")) &&
+                    huixinQss.contains(QStringLiteral("#1C2430")) &&
+                    neonQss.contains(QStringLiteral("#0B1020")) &&
+                    neonQss.contains(QStringLiteral("#2CF2FF"));
+        check("palette", paletteOk,
+              "themes=" + std::to_string(count) + "/6");
+    }
+
     // 7. 单独 --json：预扫未处理，parseArgs 仍报未知参数。
     {
         std::ostringstream out;
@@ -702,9 +803,31 @@ class PhraseWindow : public QWidget {
 public:
     explicit PhraseWindow(std::string path, QWidget *parent = nullptr)
         : QWidget(parent), path_(std::move(path)) {
+        currentTheme_ = huixin::theme::readConfiguredTheme(
+            huixin::theme::classicUiConfigPath());
+        palette_ = huixin::theme::paletteForTheme(currentTheme_);
         buildUi();
+        setStyleSheet(phrasesStyleSheet(palette_));
+        setupThemeWatcher();
         reloadFromDisk();
     }
+
+    bool applyConfiguredTheme() {
+        const QString theme = huixin::theme::readConfiguredTheme(
+            huixin::theme::classicUiConfigPath());
+        if (theme == currentTheme_) {
+            return false;
+        }
+        currentTheme_ = theme;
+        palette_ = huixin::theme::paletteForTheme(theme);
+        setStyleSheet(phrasesStyleSheet(palette_));
+        if (hint_) {
+            setHint(hint_->text(), hintError_);
+        }
+        return true;
+    }
+
+    QString currentTheme() const { return currentTheme_; }
 
     /// 已有实例收到 raise 请求时调用；也供自检断言 raiseRequested。
     void raiseToFront() {
@@ -789,8 +912,11 @@ private:
     }
 
     void setHint(const QString &text, bool error) {
-        hint_->setStyleSheet(error ? QStringLiteral("color: #b00020;")
-                                   : QStringLiteral("color: #333333;"));
+        hintError_ = error;
+        const QColor color =
+            error ? huixin::theme::dangerColor(palette_) : palette_.fgDim;
+        hint_->setStyleSheet(QStringLiteral("color: ") + colorCss(color) +
+                             QLatin1Char(';'));
         hint_->setText(text);
     }
 
@@ -1022,6 +1148,42 @@ private:
         setHint(QStringLiteral("已导出 %1 条").arg(static_cast<int>(entries_.size())), false);
     }
 
+    void watchThemeFile() {
+        if (!themeWatcher_) {
+            return;
+        }
+        const QString path = huixin::theme::classicUiConfigPath();
+        if (QFileInfo::exists(path) &&
+            !themeWatcher_->files().contains(path)) {
+            themeWatcher_->addPath(path);
+        }
+        const QString dir = QFileInfo(path).absolutePath();
+        if (QFileInfo(dir).isDir() &&
+            !themeWatcher_->directories().contains(dir)) {
+            themeWatcher_->addPath(dir);
+        }
+    }
+
+    void setupThemeWatcher() {
+        themeWatcher_ = new QFileSystemWatcher(this);
+        connect(themeWatcher_, &QFileSystemWatcher::fileChanged, this,
+                [this](const QString &) {
+                    applyConfiguredTheme();
+                    watchThemeFile();
+                });
+        connect(themeWatcher_, &QFileSystemWatcher::directoryChanged, this,
+                [this](const QString &) {
+                    watchThemeFile();
+                    applyConfiguredTheme();
+                });
+        watchThemeFile();
+        themeTimer_ = new QTimer(this);
+        themeTimer_->setInterval(1000);
+        connect(themeTimer_, &QTimer::timeout, this,
+                [this] { applyConfiguredTheme(); });
+        themeTimer_->start();
+    }
+
     std::string path_;
     Document doc_;
     /// 上次读盘或保存的内容，用来判断保存按钮是否该亮。
@@ -1034,6 +1196,11 @@ private:
     QLabel *hint_ = nullptr;
     QLabel *pathLabel_ = nullptr;
     QPushButton *saveButton_ = nullptr;
+    QString currentTheme_;
+    Palette palette_;
+    bool hintError_ = false;
+    QFileSystemWatcher *themeWatcher_ = nullptr;
+    QTimer *themeTimer_ = nullptr;
 };
 
 } // namespace

@@ -154,7 +154,7 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok fullwidth_icon=ok pinyin_toggle=ok context_menu=ok$' "$theme_out"; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_tint=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok fullwidth_icon=ok pinyin_toggle=ok context_menu=ok$' "$theme_out"; then
         pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）"
     else
         fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）" "输出字段不符"
@@ -168,10 +168,11 @@ if "$root_dir/usr/bin/huixin-settings-ui" --selftest > "$theme_out" 2>&1; then
     settings_last=$(awk 'NF { line = $0 } END { print line }' "$theme_out")
     if [[ "$settings_last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]] \
         && [ "${BASH_REMATCH[1]}" -ge 1 ] \
-        && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ]; then
+        && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ] \
+        && grep -Fq $'PASS\tpalette\t' "$theme_out"; then
         pass "huixin-settings-ui --selftest ($settings_last)"
     else
-        fail "huixin-settings-ui --selftest" "汇总行不符: ${settings_last:-<空>}"
+        fail "huixin-settings-ui --selftest" "汇总行不符或缺 palette 断言: ${settings_last:-<空>}"
     fi
 else
     fail "huixin-settings-ui --selftest" "退出码非零或无法运行"

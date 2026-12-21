@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+class QFileSystemWatcher;
 class QLabel;
 class QSettings;
 class QSocketNotifier;
@@ -97,7 +98,10 @@ struct SkinPalette {
     QColor background;
     QColor border;
     QColor text;
+    QColor dimText;
     QColor accent;
+    QColor highlightBackground;
+    QColor highlightText;
     QColor buttonBackground;
     QColor buttonHover;
     QColor buttonPressed;
@@ -191,6 +195,7 @@ private:
     void applySkinFromConfig();
     void applySkin(const QString &theme, const SkinPalette &palette);
     void checkExternalThemeChange();
+    void watchThemeConfig();
     /// 按钮做不到的动作在条上给一句可见反馈，不静默。
     void showToast(const QString &text);
 
@@ -213,6 +218,7 @@ private:
     std::unique_ptr<VirtualKeyboardOverlay> keyboardOverlay_;
     QTimer *toastTimer_ = nullptr;
     QTimer *skinTimer_ = nullptr;
+    QFileSystemWatcher *themeWatcher_ = nullptr;
 
     SkinPalette palette_;
     QString currentTheme_;
