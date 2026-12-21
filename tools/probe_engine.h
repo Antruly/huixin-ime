@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -98,7 +99,10 @@ public:
         pageSize_ = pageSize > 0 ? pageSize : 1;
         page_ = 0;
         cursor_ = -1;
-        setGlobalCursorIndex(0);
+        // 空列表不设光标：与 fcitx5 CommonCandidateList 一致，0 条会抛异常。
+        if (!items_.empty()) {
+            setGlobalCursorIndex(0);
+        }
     }
 
     bool hasList() const { return hasList_; }
@@ -148,6 +152,11 @@ public:
     int currentPage() const { return page_; }
     int cursorIndex() const { return cursor_; }
     void setGlobalCursorIndex(int globalIndex) {
+        if (globalIndex < 0 ||
+            globalIndex >= static_cast<int>(items_.size())) {
+            throw std::invalid_argument(
+                "CommonCandidateList: invalid global index");
+        }
         const int start = page_ * pageSize_;
         const int local = globalIndex - start;
         cursor_ = (local >= 0 && local < size()) ? local : -1;
@@ -387,6 +396,9 @@ public:
     }
 
     bool keyEvent(ProbeInputContext &context, KeySym sym);
+
+    /// 短语表文件变化后手动重读，探针用来跑「不存在 / 空文件 / 有内容」三态。
+    void refreshPhrases() { phrases_.refreshIfChanged(); }
 
     huixin::PinyinCore &core() { return core_; }
     const huixin::CoreConfig &config() const { return config_; }

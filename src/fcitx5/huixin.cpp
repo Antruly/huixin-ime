@@ -1364,6 +1364,11 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
             texts = &vmenuCategoryLabels();
             pageSize = texts->size();
         }
+        // 空分类（短语表未启用或为空、日期生成失败）也要能展示 v/，
+        // 但 CommonCandidateList 空表上设光标会抛异常，0 条时不设。
+        if (pageSize == 0) {
+            pageSize = 1;
+        }
         list->setPageSize(static_cast<int>(pageSize));
         list->setSelectionKey(selectionKeys());
         for (std::size_t i = 0; i < texts->size(); ++i) {
@@ -1371,7 +1376,9 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
                 this, state, i, fcitx::Text((*texts)[i]), false,
                 std::string(), pageSize, false, false, false, true);
         }
-        list->setGlobalCursorIndex(0);
+        if (!texts->empty()) {
+            list->setGlobalCursorIndex(0);
+        }
         panel.setCandidateList(std::move(list));
         notifyAltPanel(inputContext, state, false);
         inputContext->updatePreedit();

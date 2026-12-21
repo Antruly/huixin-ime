@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 namespace {
@@ -550,6 +551,166 @@ int main() {
               passwordOut == firstKaomoji &&
                   !passwordContext.state.vmenu.active,
               "committed=" + passwordOut);
+
+        // v/ → 4 短语：phrases.txt 不存在时表未启用，条目为空但不能崩。
+        const std::filesystem::path phrasePath =
+            configHome / "huixin" / "phrases.txt";
+        std::error_code removeEc;
+        std::filesystem::remove(phrasePath, removeEc);
+        engine.refreshPhrases();
+        const auto openVMenu = [&] {
+            resetLine(engine, inputContext);
+            state = stateOf(inputContext);
+            state->vmenu.reset();
+            typeWord(engine, inputContext, "v");
+            press(engine, inputContext, probe::kKeySlash);
+        };
+        openVMenu();
+        press(engine, inputContext, static_cast<huixin::KeySym>('4'));
+        const bool absentLayer =
+            state->vmenu.active && state->vmenu.entries &&
+            state->vmenu.category == 3 && inputContext.panel.empty() &&
+            inputContext.panel.size() == 0 &&
+            inputContext.panel.preedit() == "v/";
+        const bool absentPaging =
+            press(engine, inputContext, probe::kKeyEqual) &&
+            press(engine, inputContext, probe::kKeyMinus);
+        const bool absentDigit =
+            press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string absentOut = inputContext.take();
+        const bool absentBack =
+            press(engine, inputContext, probe::kKeyEscape) &&
+            state->vmenu.active && !state->vmenu.entries &&
+            inputContext.panel.size() == 5 &&
+            candidateText(inputContext, 0) == "颜文字";
+        const bool absentExit =
+            press(engine, inputContext, probe::kKeyEscape) &&
+            !state->vmenu.active && inputContext.panel.empty();
+        check("vmenu phrases missing table",
+              absentLayer && absentPaging && absentDigit &&
+                  absentOut.empty() && absentBack && absentExit,
+              "layer=" + flag(absentLayer) +
+                  " paging=" + flag(absentPaging) +
+                  " digit=" + flag(absentDigit) +
+                  " out=" + absentOut + " back=" + flag(absentBack) +
+                  " exit=" + flag(absentExit));
+
+        // v/ → 4 短语：phrases.txt 是空文件，表启用但 0 条，同样不能崩。
+        std::filesystem::create_directories(phrasePath.parent_path());
+        {
+            std::ofstream out(phrasePath,
+                              std::ios::binary | std::ios::trunc);
+        }
+        engine.refreshPhrases();
+        openVMenu();
+        press(engine, inputContext, static_cast<huixin::KeySym>('4'));
+        const bool emptyLayer =
+            state->vmenu.active && state->vmenu.entries &&
+            state->vmenu.category == 3 && inputContext.panel.empty() &&
+            inputContext.panel.preedit() == "v/";
+        const bool emptyDigit =
+            press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const bool emptyPaging =
+            press(engine, inputContext, probe::kKeyEqual) &&
+            press(engine, inputContext, probe::kKeyMinus);
+        const std::string emptyOut = inputContext.take();
+        const bool emptyBack =
+            press(engine, inputContext, probe::kKeyEscape) &&
+            state->vmenu.active && !state->vmenu.entries &&
+            inputContext.panel.size() == 5;
+        const bool emptyExit =
+            press(engine, inputContext, probe::kKeyEscape) &&
+            !state->vmenu.active && inputContext.panel.empty();
+        check("vmenu phrases empty file",
+              emptyLayer && emptyDigit && emptyPaging &&
+                  emptyOut.empty() && emptyBack && emptyExit,
+              "layer=" + flag(emptyLayer) +
+                  " digit=" + flag(emptyDigit) +
+                  " paging=" + flag(emptyPaging) +
+                  " out=" + emptyOut + " back=" + flag(emptyBack) +
+                  " exit=" + flag(emptyExit));
+
+        // v/ → 4 短语：有 7 条时按 PageSize 分页，翻页后仍能选中上屏。
+        {
+            std::ofstream out(phrasePath,
+                              std::ios::binary | std::ios::trunc);
+            out << "dz\t短语一\n"
+                   "dz\t短语二\n"
+                   "dz\t短语三\n"
+                   "dz\t短语四\n"
+                   "dz\t短语五\n"
+                   "dz\t短语六\n"
+                   "dz\t短语七\n";
+        }
+        engine.refreshPhrases();
+        openVMenu();
+        press(engine, inputContext, static_cast<huixin::KeySym>('4'));
+        const bool phrasesPage1 =
+            state->vmenu.active && state->vmenu.entries &&
+            state->vmenu.category == 3 && inputContext.panel.size() == 5 &&
+            candidateText(inputContext, 0) == "短语一" &&
+            inputContext.panel.preedit() == "v/";
+        press(engine, inputContext, probe::kKeyEqual);
+        const std::string phrasesPage2First = candidateText(inputContext, 0);
+        const bool phrasesPage2 = inputContext.panel.size() == 2 &&
+                                  phrasesPage2First == "短语六";
+        press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string phrasesCommitted = inputContext.take();
+        const bool phrasesCommit =
+            phrasesCommitted == "短语六" && !state->vmenu.active &&
+            inputContext.panel.empty() &&
+            state->contextTail == "短语六";
+        check("vmenu phrases paging and commit",
+              phrasesPage1 && phrasesPage2 && phrasesCommit,
+              "page1=" + flag(phrasesPage1) +
+                  " page2_first=" + phrasesPage2First +
+                  " size2=" +
+                  std::to_string(phrasesPage2 ? 2 : -1) +
+                  " committed=" + phrasesCommitted +
+                  " tail=" + state->contextTail);
+
+        // v/ → 5 常用日期：4 条（明天 / 后天各两种写法），翻页与选中不崩。
+        const auto looksIsoDate = [](const std::string &text) {
+            return text.size() == 10 && text[4] == '-' && text[7] == '-';
+        };
+        const auto looksCnDate = [](const std::string &text) {
+            return text.find("月") != std::string::npos &&
+                   text.find("日") != std::string::npos;
+        };
+        openVMenu();
+        press(engine, inputContext, static_cast<huixin::KeySym>('5'));
+        const std::string date0 = candidateText(inputContext, 0);
+        const std::string date1 = candidateText(inputContext, 1);
+        const std::string date2 = candidateText(inputContext, 2);
+        const std::string date3 = candidateText(inputContext, 3);
+        const bool dateLayer =
+            state->vmenu.active && state->vmenu.entries &&
+            state->vmenu.category == 4 && inputContext.panel.size() == 4 &&
+            inputContext.panel.preedit() == "v/" && looksIsoDate(date0) &&
+            looksCnDate(date1) && looksIsoDate(date2) &&
+            looksCnDate(date3) && date0 != date2 && date1 != date3;
+        const bool datePaging =
+            press(engine, inputContext, probe::kKeyEqual) &&
+            press(engine, inputContext, probe::kKeyMinus);
+        press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string dateCommitted = inputContext.take();
+        const bool dateCommit =
+            dateCommitted == date0 && !state->vmenu.active &&
+            inputContext.panel.empty() &&
+            state->contextTail == date0;
+        openVMenu();
+        press(engine, inputContext, static_cast<huixin::KeySym>('5'));
+        press(engine, inputContext, static_cast<huixin::KeySym>('2'));
+        const std::string dateCommitted2 = inputContext.take();
+        const bool dateCommit2 =
+            dateCommitted2 == date1 && !state->vmenu.active &&
+            state->contextTail == date1;
+        check("vmenu dates layer and commit",
+              dateLayer && datePaging && dateCommit && dateCommit2,
+              "layer=" + flag(dateLayer) + " dates=" + date0 + "/" + date1 +
+                  "/" + date2 + "/" + date3 +
+                  " paging=" + flag(datePaging) +
+                  " committed=" + dateCommitted + "/" + dateCommitted2);
     }
     // Engine 已析构：日志线程刷完并停掉。
 
