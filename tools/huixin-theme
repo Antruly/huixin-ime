@@ -21,7 +21,8 @@
 # 其它名字原样当目录名。不带名字时 on / install 用 huixin。
 #
 # 只改 classicui.conf 里的顶层 Theme= 与 Font= 两行，不碰其它键。
-# 写完后调 fcitx5 的 Controller1.ReloadConfig 热重载配置，不重启输入法，
+# 写完后调 fcitx5 的 Controller1.ReloadAddonConfig("classicui") 热重载 classicui
+# 主题配置，不重启输入法，
 # 不调用 fcitx5 / fcitx5-remote / dpkg / apt / systemctl；
 # 总线不可用时只在提示里让用户自己执行 fcitx5 -rd。
 #
@@ -356,18 +357,20 @@ effective_theme() {
     printf '%s\n' "$name"
 }
 
-# 通过 D-Bus 让运行中的 fcitx5 重载配置。
+# 通过 D-Bus 让运行中的 fcitx5 重载 classicui 附加组件配置。
+# ReloadConfig 只重读 fcitx5 全局配置，不重读 classicui.conf；
+# 必须调 ReloadAddonConfig("classicui")，classicui 才会重新读主题。
 # 输出 ok（调用成功）/ fail（命令在但调用失败）/ skip（busctl 与 gdbus 都没有）。
-# 只调 Controller1.ReloadConfig，不重启也不杀进程。
+# 只调 Controller1.ReloadAddonConfig，不重启也不杀进程。
 reload_fcitx_config() {
     local rc
     if command -v busctl >/dev/null 2>&1; then
         if command -v timeout >/dev/null 2>&1; then
-            timeout 2 busctl --user call org.fcitx.Fcitx /controller \
-                org.fcitx.Fcitx.Controller1 ReloadConfig >/dev/null 2>&1
+            timeout 2 busctl --user call org.fcitx.Fcitx5 /controller \
+                org.fcitx.Fcitx.Controller1 ReloadAddonConfig s classicui >/dev/null 2>&1
         else
-            busctl --user call org.fcitx.Fcitx /controller \
-                org.fcitx.Fcitx.Controller1 ReloadConfig >/dev/null 2>&1
+            busctl --user call org.fcitx.Fcitx5 /controller \
+                org.fcitx.Fcitx.Controller1 ReloadAddonConfig s classicui >/dev/null 2>&1
         fi
         rc=$?
         if [ "$rc" -eq 0 ]; then
@@ -379,13 +382,13 @@ reload_fcitx_config() {
     fi
     if command -v gdbus >/dev/null 2>&1; then
         if command -v timeout >/dev/null 2>&1; then
-            timeout 2 gdbus call --session --dest org.fcitx.Fcitx \
+            timeout 2 gdbus call --session --dest org.fcitx.Fcitx5 \
                 --object-path /controller \
-                --method org.fcitx.Fcitx.Controller1.ReloadConfig >/dev/null 2>&1
+                --method org.fcitx.Fcitx.Controller1.ReloadAddonConfig classicui >/dev/null 2>&1
         else
-            gdbus call --session --dest org.fcitx.Fcitx \
+            gdbus call --session --dest org.fcitx.Fcitx5 \
                 --object-path /controller \
-                --method org.fcitx.Fcitx.Controller1.ReloadConfig >/dev/null 2>&1
+                --method org.fcitx.Fcitx.Controller1.ReloadAddonConfig classicui >/dev/null 2>&1
         fi
         rc=$?
         if [ "$rc" -eq 0 ]; then
@@ -1821,7 +1824,7 @@ EOF
     PATH="${fake_bin}:${sandbox_bin}"
     st_run 0 cmd_on ink
     last_line=${st_out##*$'\n'}
-    st_check "on reload ok 调 busctl 记录参数" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=ok')" -eq 1 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fqx -- '--user call org.fcitx.Fcitx /controller org.fcitx.Fcitx.Controller1 ReloadConfig' "$busctl_log" && printf 1 || printf 0)"
+    st_check "on reload ok 调 busctl 记录参数" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=ok')" -eq 1 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fqx -- '--user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 ReloadAddonConfig s classicui' "$busctl_log" && printf 1 || printf 0)"
     st_run 0 cmd_off
     last_line=${st_out##*$'\n'}
     st_check "off reload ok 提示热重载" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=ok')" -eq 1 ] && [ "$last_line" = "hint=候选窗已热重载" ] && printf 1 || printf 0)"
@@ -1856,7 +1859,7 @@ EOF
     PATH="${gdbus_bin}:${sandbox_bin}"
     st_run 0 cmd_on ink
     last_line=${st_out##*$'\n'}
-    st_check "on 无 busctl 回退 gdbus" "$([ "$st_rc" -eq 0 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fq 'org.fcitx.Fcitx.Controller1.ReloadConfig' "$gdbus_log" && printf 1 || printf 0)"
+    st_check "on 无 busctl 回退 gdbus" "$([ "$st_rc" -eq 0 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fq 'org.fcitx.Fcitx.Controller1.ReloadAddonConfig classicui' "$gdbus_log" && grep -Fq 'org.fcitx.Fcitx5' "$gdbus_log" && printf 1 || printf 0)"
 
     PATH="$sandbox_bin"
 
@@ -2072,6 +2075,19 @@ EOF
     st_run_quiet 0 cmd_check
     st_check "check 无参数 quiet 只剩汇总行" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "themes=7 checks=29 fail=0" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
     rm -rf "${user_theme_root}/custom-a"
+
+    # 用户主题目录（~/.local/share/fcitx5/themes/<名字>）里的主题：list / check 都认得。
+    cp -R "${fixture_src}/huixin" "${user_theme_root}/user-custom"
+    st_run 0 cmd_list
+    chk_last=${st_out##*$'\n'}
+    st_check "list 识别用户目录主题" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=user-custom name=Huixin path=${user_theme_root}/user-custom/theme.conf current=0" && [ "$chk_last" = "count=7" ] && printf 1 || printf 0)"
+    fixture_conf plain
+    sed -i 's/^Theme=default$/Theme=user-custom/' "$conf"
+    st_run 0 cmd_check user-custom
+    chk_last=${st_out##*$'\n'}
+    st_check "check 识别用户目录主题且配置引用通过" "$([ "$st_rc" -eq 0 ] && printf '%s\n' "$st_out" | grep -Fqx "theme=user-custom dir=${user_theme_root}/user-custom" && printf '%s\n' "$st_out" | grep -Fqx 'item=config ok=1' && [ "$chk_last" = "themes=1 checks=5 fail=0" ] && printf 1 || printf 0)"
+    rm -rf "${user_theme_root}/user-custom"
+    fixture_conf plain
 
     st_cli --json check huixin
     qref=$st_out; qref_rc=$st_rc; qref_err=$st_err

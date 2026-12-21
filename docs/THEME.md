@@ -37,8 +37,10 @@ huixin-theme --version  # 打版本号
 
 `huixin-theme` 只写你配置里的顶层 `Theme=` 与 `Font=`（`on` 同时写
 `Font=Sans Bold 10`），不会重启输入法，也不会碰输入法列表、快捷键这些设置。
-写完后它会通过 D-Bus 调 fcitx5 的 `Controller1.ReloadConfig` 热重载配置，
-候选窗当场换色；输出里的 `reload=ok` 表示已热重载，并提示 `hint=候选窗已热重载`。
+写完后它会通过 D-Bus 调 fcitx5 的 `Controller1.ReloadAddonConfig("classicui")`
+热重载 classicui 附加组件配置，候选窗当场换色（`ReloadConfig` 只重读 fcitx5 全局配置，
+不会重读 `classicui.conf`）；输出里的 `reload=ok` 表示已热重载，并提示
+`hint=候选窗已热重载`。
 如果总线不可用（`reload=fail` 或 `reload=skip`），才按提示手动执行：
 
 ```bash
@@ -151,7 +153,8 @@ huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 - 菜单打开期间不会因输入法切换把工具条藏掉。
 
 菜单里的操作只改 `classicui.conf`，面板自己会跟着重绘；`huixin-theme`
-写完配置后会自动调 `Controller1.ReloadConfig` 热重载 classicui，候选窗即时换色。
+写完配置后会自动调 `Controller1.ReloadAddonConfig("classicui")` 让 classicui
+重读主题，候选窗即时换色。
 总线不可用时脚本输出 `reload=fail` 或 `reload=skip` 并提示手动 `fcitx5 -r -d`
 （也可以点菜单里的「重启输入法」），设置中心沿用同一套输出与提示口径。
 
@@ -255,7 +258,7 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
 4. 在 fcitx5 配置工具里选 `mytheme`，或把 `Theme=mytheme` 写进
    `~/.config/fcitx5/conf/classicui.conf`，再执行
    `huixin-theme on mytheme`（或者写完配置后通过 D-Bus 调
-   `Controller1.ReloadConfig` 热重载；只有总线不可用时才手动
+   `Controller1.ReloadAddonConfig("classicui")` 热重载；只有总线不可用时才手动
    `fcitx5 -rd`）。
 
 ### 分享给朋友（export / import）
@@ -377,6 +380,8 @@ theme=huixin file=./huixin-preview.svg bytes=...
 - 脚本改了 `Theme=` 却像没生效：确认改的是当前用户的
   `~/.config/fcitx5/conf/classicui.conf`，看输出里的 `reload=`；
   `reload=fail` 或 `reload=skip` 说明总线不可用，手动 `fcitx5 -rd` 一次。
+  设置中心皮肤页会解析同一份 `--json` 输出，重载失败时在提示行标红提示重启，
+  不再把「写进配置但没热重载」显示成成功。
 - 想退回安装前的主题与字体：`huixin-theme off`；备份文件在
   `~/.local/share/huixin/theme.prev`，格式是 `Theme=…`、`Font=…` 两行。
 
