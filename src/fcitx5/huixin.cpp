@@ -220,7 +220,11 @@ public:
         // 标签加粗：主题里序号与正文同色，靠字重区分（`CandidateLabelColor`）。
         const std::size_t position =
             pageSize > 0 ? index % pageSize : index;
-        const std::string label = candidateLabel(position, badge);
+        std::string label = candidateLabel(position, badge);
+        if (calc_ && !label.empty()) {
+            // 算式候选序号后带冒号（`1: =24`），与数字后的小数点区分开。
+            label += ":";
+        }
         if (!label.empty()) {
             setCustomLabel(
                 fcitx::Text(label, fcitx::TextFormatFlag::Bold));
@@ -885,13 +889,23 @@ void Engine::commitCalc(fcitx::InputContext *inputContext, State *state,
         return;
     }
     const std::string result = state->calcResults[index];
-    if (index == 0) {
+    const std::string expr = state->calcKeys;
+    const bool replace = index != 0;
+    // 先收起候选/预编辑，再改客户端文本：否则真实客户端里还挂着
+    // calcKeys 的 clientPreedit，deleteSurroundingText 可能删不到算式。
+    state->calcKeys.clear();
+    state->calcActive = false;
+    state->calcResults.clear();
+    state->composing = false;
+    state->hasLastCommit = false;
+    state->retractPending = false;
+    updateUI(inputContext);
+    if (!replace) {
         // 1 号：在已上屏算式后面追加 `=结果`，不删原有文本。
         inputContext->commitString(commitText(result));
         appendContextTail(state, result);
     } else {
         // 2 号：删掉已上屏的算式，再写结果。
-        const std::string expr = state->calcKeys;
         inputContext->deleteSurroundingText(
             -static_cast<int>(expr.size()),
             static_cast<unsigned int>(expr.size()));
@@ -905,13 +919,6 @@ void Engine::commitCalc(fcitx::InputContext *inputContext, State *state,
         inputContext->commitString(commitText(result));
         appendContextTail(state, result);
     }
-    // 算式候选不写学习权重，也不挂撤回 / 联想。
-    state->calcKeys.clear();
-    state->calcActive = false;
-    state->calcResults.clear();
-    state->composing = false;
-    state->hasLastCommit = false;
-    state->retractPending = false;
     updateUI(inputContext);
 }
 
@@ -1995,6 +2002,11 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             keyEvent.filterAndAccept();
             return;
         }
+        if (key.check(FcitxKey_space)) {
+            commitCalc(inputContext, state, 0);
+            keyEvent.filterAndAccept();
+            return;
+        }
         // 别的键：先收起候选，把 `=` 按字面交给应用，再照常处理这一键。
         flushCalcRaw(inputContext, state);
         calcFlushed = true;
@@ -2277,6 +2289,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     }
 
     if (key.check(FcitxKey_space)) {
+        // 算式候选：空格选默认第一条（追加 `=结果`），不把空格漏给应用。
+        if (state->calcActive) {
+            commitCalc(inputContext, state, 0);
+            keyEvent.filterAndAccept();
+            return;
+        }
         // 空格收起联想，照常交给应用。
         if (state->assocActive) {
             state->assocActive = false;

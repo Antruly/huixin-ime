@@ -1138,8 +1138,8 @@ int runCalc(std::ostream &out) {
               filtered && ctx.panel.size() == 2 &&
                   ctx.panel.textAt(0) == "=24" &&
                   ctx.panel.textAt(1) == "24" &&
-                  ctx.panel.labelAt(0) == "1" &&
-                  ctx.panel.labelAt(1) == "2" && ctx.state.calcActive &&
+                  ctx.panel.labelAt(0) == "1:" &&
+                  ctx.panel.labelAt(1) == "2:" && ctx.state.calcActive &&
                   ctx.state.calcKeys == "12+12" &&
                   ctx.panel.preedit() == "12+12" &&
                   ctx.surrounding == "12+12" && ctx.take().empty(),
@@ -1155,6 +1155,27 @@ int runCalc(std::ostream &out) {
                   ctx.surrounding == "12+12=24" && ctx.panel.empty() &&
                   !ctx.state.calcActive && !ctx.state.hasLastCommit,
               "commit=" + committed + " surrounding=" + ctx.surrounding);
+    }
+
+    // 1b. 空格选默认第一条：12+12= + 空格 → 12+12=24（空格不上屏）。
+    {
+        auto ctx = fresh();
+        type(engine, ctx, "12+12");
+        ctx.takeClientOrder();
+        ctx.takeForwarded();
+        press(engine, ctx, probe::kKeyEqual);
+        ctx.take();
+        const bool filteredSpace =
+            press(engine, ctx, static_cast<huixin::KeySym>(0x20));
+        const std::string committed = ctx.take();
+        const std::string forwarded = ctx.takeForwarded();
+        check("space commits default calc result",
+              filteredSpace && committed == "=24" &&
+                  ctx.surrounding == "12+12=24" && ctx.panel.empty() &&
+                  !ctx.state.calcActive && !ctx.state.hasLastCommit &&
+                  forwarded.empty(),
+              "commit=" + committed + " surrounding=" + ctx.surrounding +
+                  " forwarded=" + forwarded);
     }
 
     // 2. 候选 2：删掉算式再写结果。

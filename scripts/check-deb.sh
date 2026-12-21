@@ -154,7 +154,7 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok context_menu=ok$' "$theme_out"; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok pinyin_toggle=ok context_menu=ok$' "$theme_out"; then
         pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）"
     else
         fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）" "输出字段不符"

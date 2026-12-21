@@ -31,6 +31,7 @@
 #include <QPixmap>
 #include <QProcess>
 #include <QScreen>
+#include <QSaveFile>
 #include <QSet>
 #include <QSettings>
 #include <QSocketNotifier>
@@ -402,6 +403,117 @@ bool toggleFullwidth(bool current) { return !current; }
 QString fullwidthTooltip(bool full) {
     return full ? QStringLiteral("全半切换（当前：全角）")
                 : QStringLiteral("全半切换（当前：半角）");
+}
+
+// ---- 全拼 / 双拼切换（悬浮栏 logo 右侧文字按钮） ----
+QString huixinConfigPath() {
+    const QByteArray xdg = qgetenv("XDG_CONFIG_HOME");
+    const QString base =
+        (!xdg.isEmpty() && QDir::isAbsolutePath(QString::fromLocal8Bit(xdg)))
+            ? QString::fromLocal8Bit(xdg)
+            : QDir::homePath() + QStringLiteral("/.config");
+    return base + QStringLiteral("/fcitx5/conf/huixin.conf");
+}
+
+bool validShuangpinScheme(const QString &scheme) {
+    return scheme == QLatin1String("none") ||
+           scheme == QLatin1String("flypy") ||
+           scheme == QLatin1String("ms") ||
+           scheme == QLatin1String("abc");
+}
+
+bool shuangpinEnabled(const QString &scheme) {
+    return validShuangpinScheme(scheme) && scheme != QLatin1String("none");
+}
+
+QString readShuangpinScheme(const QString &configPath) {
+    QFile file(configPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return QStringLiteral("none");
+    }
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (!line.startsWith(QLatin1String("Shuangpin="))) {
+            continue;
+        }
+        const QString value = line.mid(10).trimmed();
+        return validShuangpinScheme(value) ? value : QStringLiteral("none");
+    }
+    return QStringLiteral("none");
+}
+
+bool writeShuangpinScheme(const QString &configPath, const QString &scheme) {
+    if (!validShuangpinScheme(scheme)) {
+        return false;
+    }
+    QFile in(configPath);
+    QStringList lines;
+    if (in.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        while (!in.atEnd()) {
+            lines << QString::fromUtf8(in.readLine());
+        }
+        in.close();
+    }
+    bool replaced = false;
+    for (QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1String("Shuangpin="))) {
+            line = QStringLiteral("Shuangpin=") + scheme + QLatin1Char('\n');
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        if (!lines.isEmpty() && !lines.last().endsWith(QLatin1Char('\n'))) {
+            lines.last() += QLatin1Char('\n');
+        }
+        lines << QStringLiteral("Shuangpin=") + scheme + QLatin1Char('\n');
+    }
+    QDir().mkpath(QFileInfo(configPath).absolutePath());
+    QSaveFile out(configPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    for (const QString &line : lines) {
+        out.write(line.toUtf8());
+    }
+    return out.commit();
+}
+
+QString pinyinModeLabel(bool enabled) {
+    return enabled ? QStringLiteral("双") : QStringLiteral("全");
+}
+
+QString pinyinModeName(const QString &scheme) {
+    if (scheme == QLatin1String("flypy")) {
+        return QStringLiteral("小鹤双拼");
+    }
+    if (scheme == QLatin1String("ms")) {
+        return QStringLiteral("微软双拼");
+    }
+    if (scheme == QLatin1String("abc")) {
+        return QStringLiteral("智能 ABC 双拼");
+    }
+    return QStringLiteral("全拼");
+}
+
+QString pinyinModeTooltip(bool enabled, const QString &scheme) {
+    if (enabled) {
+        return QStringLiteral("全/双拼切换（当前：") + pinyinModeName(scheme) +
+               QStringLiteral("）");
+    }
+    return QStringLiteral("全/双拼切换（当前：全拼，点击切双拼）");
+}
+
+QString toggledShuangpinScheme(const QString &current, const QString &last) {
+    if (shuangpinEnabled(current)) {
+        return QStringLiteral("none");
+    }
+    if (last == QLatin1String("flypy") || last == QLatin1String("ms") ||
+        last == QLatin1String("abc")) {
+        return last;
+    }
+    return QStringLiteral("flypy");
 }
 
 QString buttonTooltip(const QString &action) {
@@ -1672,6 +1784,14 @@ Panel::Panel(const QString &configPath, QWidget *parent)
 
     QDir().mkpath(QFileInfo(configPath_).absolutePath());
     settings_ = std::make_unique<QSettings>(configPath_, QSettings::IniFormat);
+    lastShuangpinScheme_ =
+        settings_->value(QStringLiteral("shuangpin/scheme"),
+                         QStringLiteral("flypy"))
+            .toString();
+    if (!validShuangpinScheme(lastShuangpinScheme_) ||
+        lastShuangpinScheme_ == QLatin1String("none")) {
+        lastShuangpinScheme_ = QStringLiteral("flypy");
+    }
 
     buildUi();
     altOverlay_ = std::make_unique<AltOverlay>();
@@ -1718,6 +1838,23 @@ void Panel::buildUi() {
     logo_->setToolTip(QStringLiteral("会心输入法 · 打开项目主页"));
     logo_->setFocusPolicy(Qt::NoFocus);
     layout->addWidget(logo_);
+
+    // 全/双拼切换：紧挨 logo 右侧显示「全」或「双」，点一下切换并请求引擎重载。
+    pinyinButton_ = new QToolButton(this);
+    pinyinButton_->setObjectName(QStringLiteral("panelPinyinMode"));
+    pinyinButton_->setFixedSize(30, kIconButtonHeight);
+    pinyinButton_->setCursor(Qt::PointingHandCursor);
+    pinyinButton_->setFocusPolicy(Qt::NoFocus);
+    pinyinButton_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(pinyinButton_, &QWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) {
+                if (pinyinButton_) {
+                    showContextMenu(pinyinButton_->mapToGlobal(pos));
+                }
+            });
+    connect(pinyinButton_, &QToolButton::clicked, this,
+            [this] { togglePinyinMode(); });
+    layout->addWidget(pinyinButton_);
 
     for (const auto &spec : buttonSpecs()) {
         auto *button = new QToolButton(this);
@@ -1868,7 +2005,11 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
             button->setStyleSheet(style);
         }
     }
+    if (pinyinButton_) {
+        pinyinButton_->setStyleSheet(style);
+    }
     updateFullwidthButton();
+    updatePinyinButton();
     if (logo_) {
         logo_->clear();
         const QPixmap pixmap =
@@ -1888,6 +2029,8 @@ void Panel::checkExternalThemeChange() {
     const QString theme = readConfiguredTheme(classicUiConfigPath());
     if (theme != currentTheme_) {
         applySkinFromConfig();
+    } else {
+        updatePinyinButton();
     }
 }
 
@@ -1924,6 +2067,83 @@ void Panel::updateFullwidthButton() {
     fullwidthButton_->setText(fullwidthLabel(fullwidth_));
     fullwidthButton_->setToolTip(fullwidthTooltip(fullwidth_));
     fullwidthButton_->setStyleSheet(buttonStyle(palette_, fullwidth_));
+}
+
+void Panel::updatePinyinButton() {
+    if (!pinyinButton_) {
+        return;
+    }
+    const QString scheme = readShuangpinScheme(huixinConfigPath());
+    const bool enabled = shuangpinEnabled(scheme);
+    if (enabled) {
+        lastShuangpinScheme_ = scheme;
+        if (settings_) {
+            settings_->setValue(QStringLiteral("shuangpin/scheme"), scheme);
+        }
+    }
+    pinyinButton_->setText(pinyinModeLabel(enabled));
+    pinyinButton_->setToolTip(pinyinModeTooltip(enabled, scheme));
+    pinyinButton_->setStyleSheet(buttonStyle(palette_, enabled));
+}
+
+void Panel::togglePinyinMode() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    const QString path = huixinConfigPath();
+    const QString current = readShuangpinScheme(path);
+    const QString target = toggledShuangpinScheme(current, lastShuangpinScheme_);
+    const bool wasEnabled = shuangpinEnabled(current);
+    bool ok = false;
+    const QString cli = toolExecutable(QStringLiteral("huixin-settings"));
+    if (!cli.isEmpty()) {
+        QProcess process;
+        process.start(cli, {QStringLiteral("set"), QStringLiteral("Shuangpin"),
+                            target});
+        if (process.waitForStarted(1500) && process.waitForFinished(2500) &&
+            process.exitStatus() == QProcess::NormalExit &&
+            process.exitCode() == 0) {
+            ok = true;
+        } else if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(500);
+        }
+    }
+    if (!ok) {
+        ok = writeShuangpinScheme(path, target);
+    }
+    if (!ok) {
+        showToast(QStringLiteral("方案切换失败：写不进配置"));
+        return;
+    }
+    QDBusInterface iface(kService, kControllerPath, kControllerInterface,
+                         QDBusConnection::sessionBus());
+    iface.setTimeout(500);
+    bool reloaded = false;
+    if (iface.isValid()) {
+        const QDBusMessage reply =
+            iface.call(QStringLiteral("ReloadAddonConfig"),
+                       QStringLiteral("huixin"));
+        reloaded = reply.type() == QDBusMessage::ReplyMessage;
+    }
+    if (!reloaded) {
+        QProcess::startDetached(QStringLiteral("dbus-send"),
+                                {QStringLiteral("--session"),
+                                 QStringLiteral("--type=method_call"),
+                                 QStringLiteral("--dest=org.fcitx.Fcitx5"),
+                                 QStringLiteral("/controller"),
+                                 QStringLiteral("org.fcitx.Fcitx.Controller1."
+                                                "ReloadAddonConfig"),
+                                 QStringLiteral("string:huixin")});
+    }
+    if (settings_) {
+        settings_->sync();
+    }
+    updatePinyinButton();
+    if (wasEnabled) {
+        showToast(QStringLiteral("输入方案：全拼"));
+    } else {
+        showToast(QStringLiteral("输入方案：") +
+                  pinyinModeName(target));
+    }
 }
 
 void Panel::showContextMenu(const QPoint &globalPos) {
@@ -2500,6 +2720,41 @@ bool selftestFullwidthToggle() {
     return once && !state;
 }
 
+bool selftestPinyinToggle() {
+    if (pinyinModeLabel(false) != QStringLiteral("全") ||
+        pinyinModeLabel(true) != QStringLiteral("双") ||
+        pinyinModeLabel(false) == pinyinModeLabel(true)) {
+        return false;
+    }
+    if (toggledShuangpinScheme(QStringLiteral("none"),
+                               QStringLiteral("ms")) !=
+            QStringLiteral("ms") ||
+        toggledShuangpinScheme(QStringLiteral("flypy"),
+                               QStringLiteral("flypy")) !=
+            QStringLiteral("none") ||
+        toggledShuangpinScheme(QStringLiteral("none"),
+                               QStringLiteral("bad")) !=
+            QStringLiteral("flypy")) {
+        return false;
+    }
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString path = dir.filePath(QStringLiteral("huixin.conf"));
+    if (!writeShuangpinScheme(path, QStringLiteral("ms")) ||
+        readShuangpinScheme(path) != QStringLiteral("ms") ||
+        !writeShuangpinScheme(path, QStringLiteral("none")) ||
+        readShuangpinScheme(path) != QStringLiteral("none") ||
+        writeShuangpinScheme(path, QStringLiteral("bogus"))) {
+        return false;
+    }
+    return pinyinModeTooltip(true, QStringLiteral("flypy")).contains(
+               QStringLiteral("小鹤")) &&
+           pinyinModeTooltip(false, QStringLiteral("none")).contains(
+               QStringLiteral("全拼"));
+}
+
 bool selftestContextMenu() {
     std::unique_ptr<QMenu> menu(buildPanelContextMenu(
         nullptr, skinPaletteForTheme(QStringLiteral("huixin")),
@@ -3029,6 +3284,7 @@ int runSelftest() {
     const bool mapOk = selftestMap();
     const bool iconsOk = selftestIcons();
     const bool fullwidthOk = selftestFullwidthToggle();
+    const bool pinyinOk = selftestPinyinToggle();
     const bool clickHidesOk = selftestClickHides();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
     const bool logoOk = selftestLogo();
@@ -3065,20 +3321,21 @@ int runSelftest() {
               << " phrases_gui=" << (phrasesGuiOk ? "ok" : "fail")
               << " icons=" << (iconsOk ? "ok" : "fail")
               << " fullwidth_toggle=" << (fullwidthOk ? "ok" : "fail")
+              << " pinyin_toggle=" << (pinyinOk ? "ok" : "fail")
               << " context_menu=" << (contextMenuOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
         (configOk ? 1 : 0) + (lockOk ? 1 : 0) + (dbusOk ? 1 : 0) +
         (mapOk ? 1 : 0) + (iconsOk ? 1 : 0) + (fullwidthOk ? 1 : 0) +
-        (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
+        (pinyinOk ? 1 : 0) + (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
         (logoOk ? 1 : 0) + (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
         (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
         (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
         (altOverlayOk ? 1 : 0) + (phrasesGuiOk ? 1 : 0) +
         (contextMenuOk ? 1 : 0);
-    const int failCount = 18 - passCount;
-    std::cout << "total=18 pass=" << passCount << " fail=" << failCount
+    const int failCount = 19 - passCount;
+    std::cout << "total=19 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -3095,6 +3352,9 @@ int runSelftest() {
     }
     if (!fullwidthOk) {
         std::cerr << "selftest: 全半切换失败\n";
+    }
+    if (!pinyinOk) {
+        std::cerr << "selftest: 全/双拼切换失败\n";
     }
     if (!dbusOk) {
         std::cerr << "selftest: D-Bus 状态异常\n";
@@ -3139,7 +3399,7 @@ int runSelftest() {
             noAcceptFocusOk && logoOk && emojiGridOk && kaomojiOk &&
             vkeyboardOk && themeMenuOk && skinFollowOk && logoPxOk &&
             altOverlayOk && phrasesGuiOk && iconsOk && fullwidthOk &&
-            contextMenuOk)
+            pinyinOk && contextMenuOk)
                ? 0
                : 1;
 }

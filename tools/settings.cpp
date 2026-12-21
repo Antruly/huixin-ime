@@ -806,16 +806,19 @@ bool executableOnPath(std::string_view name, std::string_view pathEnv) {
 
 /// 按 PATH 挑 reload 命令。自检只比这个结果，不执行。
 std::vector<std::string> reloadCommand(std::string_view pathEnv) {
-    if (executableOnPath("fcitx5-remote", pathEnv)) {
-        return {"fcitx5-remote", "-r"};
-    }
+    // ReloadConfig 只重读 fcitx5 全局配置，不会重新加载 addon 的 huixin.conf；
+    // 必须调 ReloadAddonConfig("huixin")，引擎的 reloadConfig() 才会重读配置。
     if (executableOnPath("dbus-send", pathEnv)) {
         return {"dbus-send",
                 "--session",
                 "--type=method_call",
                 "--dest=org.fcitx.Fcitx5",
                 "/controller",
-                "org.fcitx.Fcitx.Controller1.ReloadConfig"};
+                "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
+                "string:huixin"};
+    }
+    if (executableOnPath("fcitx5-remote", pathEnv)) {
+        return {"fcitx5-remote", "-r"};
     }
     return {};
 }
@@ -2522,7 +2525,10 @@ int selftest() {
             "--type=method_call",
             "--dest=org.fcitx.Fcitx5",
             "/controller",
-            "org.fcitx.Fcitx.Controller1.ReloadConfig"};
+            "org.fcitx.Fcitx.Controller1.ReloadAddonConfig",
+            "string:huixin"};
+        // 有 dbus-send 时优先 ReloadAddonConfig（重载 addon 配置）；
+        // 只有 fcitx5-remote 时退回 -r。
         harness.check("reload 命令拼装 dry-run",
                       made && remote == wantRemote && dbus == wantDbus &&
                           none.empty());
