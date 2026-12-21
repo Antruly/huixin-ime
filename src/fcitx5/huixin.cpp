@@ -360,11 +360,15 @@ Engine::Engine(fcitx::Instance *instance)
     }
     registerActions();
     startPanelPickListener();
-    initFullwidth();
+    scheduleFullwidthInit();
 }
 
 Engine::~Engine() {
     fullwidthConnection_.disconnect();
+    if (fullwidthInitEvent_) {
+        fullwidthInitEvent_->setEnabled(false);
+        fullwidthInitEvent_.reset();
+    }
     flushPanelNotify();
     if (panelPickEvent_) {
         panelPickEvent_->setEnabled(false);
@@ -835,8 +839,23 @@ void Engine::activate(const fcitx::InputMethodEntry &,
     maybeHintMigration();
 }
 
-void Engine::initFullwidth() {
+void Engine::scheduleFullwidthInit() {
     if (!instance_) {
+        return;
+    }
+    // 构造函数还在 fcitx5 loadAddons 的调用栈里，此时 addon(..., true) 会被
+    // AddonManager 当成重入直接抛异常，整个插件加载失败。fullwidth addon
+    // 是 OnDemand，等本轮加载收尾后从事件循环里拉起。
+    fullwidthInitEvent_ = instance_->eventLoop().addDeferEvent(
+        [this](fcitx::EventSource *) {
+            fullwidthInitEvent_.reset();
+            initFullwidth();
+            return false;
+        });
+}
+
+void Engine::initFullwidth() {
+    if (fullwidthReady_ || !instance_) {
         return;
     }
     // fullwidth addon 是 OnDemand：先拉起，才有 action 可对齐状态。
@@ -845,6 +864,7 @@ void Engine::initFullwidth() {
     if (!action) {
         return;
     }
+    fullwidthReady_ = true;
     fullwidthActive_ = addonFullwidthActive(action);
     fullwidthConnection_ = action->connect<fcitx::Action::Update>(
         [this](fcitx::InputContext *) {
