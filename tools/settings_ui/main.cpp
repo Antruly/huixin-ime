@@ -11,6 +11,8 @@
 #include <QAbstractButton>
 #include <QApplication>
 #include <QCheckBox>
+#include <QColor>
+#include <QColorDialog>
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDir>
@@ -24,6 +26,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QImage>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
@@ -53,6 +56,7 @@
 #include <QWidget>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
@@ -1797,6 +1801,267 @@ private:
     QPushButton *saveButton_ = nullptr;
 };
 
+// ---- 自定义皮肤生成 ----
+
+QString colorHex(const QColor &color) {
+    return color.name(QColor::HexRgb).toUpper();
+}
+
+bool renderThemePng(const QString &path, const QColor &fill,
+                    const QColor &border, qreal radius, bool withBorder) {
+    constexpr int kSize = 48;
+    constexpr int kScale = 8;
+    QImage hi(kSize * kScale, kSize * kScale,
+              QImage::Format_ARGB32_Premultiplied);
+    hi.fill(Qt::transparent);
+    QPainter painter(&hi);
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.scale(kScale, kScale);
+    if (withBorder) {
+        painter.setPen(QPen(border, 1.0));
+        painter.setBrush(fill);
+        painter.drawRoundedRect(QRectF(0.5, 0.5, kSize - 1.0, kSize - 1.0),
+                                radius, radius);
+    } else {
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(fill);
+        painter.drawRoundedRect(QRectF(0, 0, kSize, kSize), radius, radius);
+    }
+    painter.end();
+    const QImage out = hi.scaled(kSize, kSize, Qt::IgnoreAspectRatio,
+                                 Qt::SmoothTransformation)
+                           .convertToFormat(QImage::Format_ARGB32);
+    return out.save(path, "PNG");
+}
+
+QString customThemeConf(const QColor &background, const QColor &border,
+                        const QColor &text, const QColor &label,
+                        const QColor &highlightText,
+                        const QColor &highlightBg) {
+    QString conf = QStringLiteral(R"(# 会心自定义主题：由设置中心生成。
+# 颜色可在设置中心「皮肤 → 自定义皮肤」里重新调。
+
+[Metadata]
+Name=Huixin Custom
+Name[zh_CN]=自定义
+Version=1
+Author=zhuweiye
+Description=Custom palette
+ScaleWithDPI=True
+
+[InputPanel]
+NormalColor=@TEXT@
+HighlightColor=@TEXT@
+HighlightBackgroundColor=@HLBG@
+HighlightCandidateColor=@HLTEXT@
+CandidateLabelColor=@LABEL@
+HighlightCandidateLabelColor=@HLTEXT@
+LabelTextSizeFactor=90
+PageButtonAlignment=Last Candidate
+
+[InputPanel/TextMargin]
+Left=10
+Right=10
+Top=6
+Bottom=6
+
+[InputPanel/ContentMargin]
+Left=2
+Right=2
+Top=2
+Bottom=2
+
+[InputPanel/Background]
+Image=panel.png
+Color=@BG@
+BorderColor=@BORDER@
+BorderWidth=1
+
+[InputPanel/Background/Margin]
+Left=10
+Right=10
+Top=10
+Bottom=10
+
+[InputPanel/Highlight]
+Image=highlight.png
+Color=@HLBG@
+BorderColor=@HLBG@
+BorderWidth=0
+
+[InputPanel/Highlight/Margin]
+Left=10
+Right=10
+Top=10
+Bottom=10
+
+[InputPanel/PrevPage]
+Image=prev.svg
+
+[InputPanel/PrevPage/ClickMargin]
+Left=5
+Right=5
+Top=4
+Bottom=4
+
+[InputPanel/NextPage]
+Image=next.svg
+
+[InputPanel/NextPage/ClickMargin]
+Left=5
+Right=5
+Top=4
+Bottom=4
+
+[Menu]
+NormalColor=@TEXT@
+HighlightCandidateColor=@HLTEXT@
+Spacing=6
+
+[Menu/Background]
+Color=@BG@
+BorderColor=@BORDER@
+BorderWidth=1
+
+[Menu/Background/Margin]
+Left=10
+Right=10
+Top=10
+Bottom=10
+
+[Menu/ContentMargin]
+Left=6
+Right=6
+Top=6
+Bottom=6
+
+[Menu/CheckBox]
+Image=radio.svg
+
+[Menu/SubMenu]
+Image=arrow.svg
+
+[Menu/Highlight]
+Color=@HLBG@
+BorderColor=@HLBG@
+BorderWidth=0
+
+[Menu/Highlight/Margin]
+Left=10
+Right=10
+Top=10
+Bottom=10
+
+[Menu/Separator]
+Color=@BORDER@
+
+[Menu/TextMargin]
+Left=10
+Right=10
+Top=6
+Bottom=6
+
+[AccentColorField]
+0=Input Panel Border
+1=Menu Border
+2=Menu Separator
+3=Menu Selected Item Background
+)");
+    conf.replace(QStringLiteral("@BG@"), colorHex(background));
+    conf.replace(QStringLiteral("@BORDER@"), colorHex(border));
+    conf.replace(QStringLiteral("@TEXT@"), colorHex(text));
+    conf.replace(QStringLiteral("@LABEL@"), colorHex(label));
+    conf.replace(QStringLiteral("@HLTEXT@"), colorHex(highlightText));
+    conf.replace(QStringLiteral("@HLBG@"), colorHex(highlightBg));
+    return conf;
+}
+
+bool generateCustomTheme(const QString &dataRoot, const QColor &background,
+                         const QColor &border, const QColor &text,
+                         const QColor &label, const QColor &highlightText,
+                         const QColor &highlightBg, QString *error = nullptr) {
+    const QColor colors[] = {background, border, text,
+                             label, highlightText, highlightBg};
+    for (const QColor &color : colors) {
+        if (!color.isValid()) {
+            if (error) {
+                *error = QStringLiteral("颜色无效");
+            }
+            return false;
+        }
+    }
+    const QString themeDir = QDir(dataRoot).filePath(
+        QStringLiteral("fcitx5/themes/huixin-custom"));
+    if (!QDir().mkpath(themeDir)) {
+        if (error) {
+            *error = QStringLiteral("建不了目录: ") + themeDir;
+        }
+        return false;
+    }
+
+    const QString textHex = colorHex(text);
+    const QMap<QString, QString> svgs = {
+        {QStringLiteral("arrow.svg"),
+         QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                        "width=\"12\" height=\"12\" viewBox=\"0 0 12 12\">\n"
+                        "  <path d=\"M4 2 L8.5 6 L4 10 Z\" fill=\"") +
+             textHex + QStringLiteral("\"/>\n</svg>\n")},
+        {QStringLiteral("next.svg"),
+         QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                        "width=\"16\" height=\"20\" viewBox=\"0 0 16 20\">\n"
+                        "  <path d=\"M5 5 L11 10 L5 15 Z\" fill=\"") +
+             textHex + QStringLiteral("\"/>\n</svg>\n")},
+        {QStringLiteral("prev.svg"),
+         QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                        "width=\"16\" height=\"20\" viewBox=\"0 0 16 20\">\n"
+                        "  <path d=\"M11 5 L5 10 L11 15 Z\" fill=\"") +
+             textHex + QStringLiteral("\"/>\n</svg>\n")},
+        {QStringLiteral("radio.svg"),
+         QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                        "<svg xmlns=\"http://www.w3.org/2000/svg\" "
+                        "width=\"16\" height=\"16\" viewBox=\"0 0 16 16\">\n"
+                        "  <circle cx=\"8\" cy=\"8\" r=\"6.2\" fill=\"none\" "
+                        "stroke=\"") +
+             textHex + QStringLiteral("\" stroke-width=\"1.4\"/>\n"
+                                      "  <circle cx=\"8\" cy=\"8\" r=\"3.2\" "
+                                      "fill=\"") +
+             textHex + QStringLiteral("\"/>\n</svg>\n")},
+    };
+
+    const auto fail = [&](const QString &what) {
+        if (error) {
+            *error = what;
+        }
+        return false;
+    };
+
+    if (!writeFileUtf8(themeDir + QStringLiteral("/theme.conf"),
+                       customThemeConf(background, border, text, label,
+                                       highlightText, highlightBg)
+                           .toStdString())) {
+        return fail(QStringLiteral("写不了 theme.conf"));
+    }
+    if (!renderThemePng(themeDir + QStringLiteral("/panel.png"), background,
+                        border, 8, true)) {
+        return fail(QStringLiteral("写不了 panel.png"));
+    }
+    if (!renderThemePng(themeDir + QStringLiteral("/highlight.png"),
+                        highlightBg, highlightBg, 6, false)) {
+        return fail(QStringLiteral("写不了 highlight.png"));
+    }
+    for (auto it = svgs.constBegin(); it != svgs.constEnd(); ++it) {
+        if (!writeFileUtf8(themeDir + QLatin1Char('/') + it.key(),
+                           it.value().toStdString())) {
+            return fail(QStringLiteral("写不了 ") + it.key());
+        }
+    }
+    return true;
+}
+
 // ---- 皮肤页 ----
 
 struct ThemeSpec {
@@ -1963,6 +2228,33 @@ public:
         return true;
     }
 
+    void setCustomDataRoot(const QString &root) { customDataRoot_ = root; }
+
+    bool applyCustomTheme() {
+        const QString root = customDataRoot_.isEmpty()
+                                 ? xdgDir("XDG_DATA_HOME", ".local/share")
+                                 : customDataRoot_;
+        QString error;
+        if (!generateCustomTheme(root, customColors_[0], customColors_[1],
+                                 customColors_[2], customColors_[3],
+                                 customColors_[4], customColors_[5], &error)) {
+            setStatus(QStringLiteral("生成自定义皮肤失败: ") + error, true);
+            return false;
+        }
+        if (!liveTools_) {
+            setStatus(QStringLiteral("已生成自定义皮肤: huixin-custom"), false);
+            return true;
+        }
+        if (!runThemeTool(
+                {QStringLiteral("on"), QStringLiteral("huixin-custom")})) {
+            setStatus(QStringLiteral("应用自定义皮肤失败: huixin-custom"), true);
+            return false;
+        }
+        refreshCurrent();
+        setStatus(QStringLiteral("已应用自定义皮肤: huixin-custom"), false);
+        return true;
+    }
+
 private:
     void buildUi() {
         auto *layout = new QVBoxLayout(this);
@@ -1998,6 +2290,66 @@ private:
         cardsRow->addStretch();
         layout->addLayout(cardsRow);
 
+        auto *customTitle = new QLabel(QStringLiteral("自定义皮肤"), this);
+        customTitle->setStyleSheet(QStringLiteral(
+            "font-size: 14px; font-weight: bold; color: #1C2430;"));
+        layout->addWidget(customTitle);
+
+        auto *colorRow = new QHBoxLayout;
+        colorRow->setSpacing(10);
+        struct ColorEntry {
+            const char *label;
+            const char *initial;
+        };
+        static const ColorEntry entries[6] = {
+            {"背景", "#F4EEE2"},     {"描边", "#D9D2C4"},
+            {"文字", "#1C2430"},     {"序号", "#7C7568"},
+            {"高亮文字", "#C9492F"}, {"高亮底", "#EFDACC"},
+        };
+        for (int i = 0; i < 6; ++i) {
+            auto *column = new QVBoxLayout;
+            column->setSpacing(3);
+            auto *label = new QLabel(QString::fromUtf8(entries[i].label), this);
+            label->setAlignment(Qt::AlignHCenter);
+            label->setStyleSheet(QStringLiteral("color: #4B4439;"));
+            auto *swatch = new QPushButton(this);
+            swatch->setObjectName(QStringLiteral("skinCustomColor%1").arg(i));
+            swatch->setFixedSize(52, 24);
+            swatch->setCursor(Qt::PointingHandCursor);
+            swatch->setToolTip(QStringLiteral("点击选择") +
+                               QString::fromUtf8(entries[i].label) +
+                               QStringLiteral("颜色"));
+            customColors_[i] = QColor(QString::fromLatin1(entries[i].initial));
+            customSwatches_[i] = swatch;
+            updateSwatch(swatch, customColors_[i]);
+            const QString colorName = QString::fromUtf8(entries[i].label);
+            connect(swatch, &QPushButton::clicked, this,
+                    [this, i, colorName, swatch] {
+                        const QColor picked = QColorDialog::getColor(
+                            customColors_[i], this,
+                            QStringLiteral("选择") + colorName);
+                        if (picked.isValid()) {
+                            customColors_[i] = picked;
+                            updateSwatch(swatch, picked);
+                        }
+                    });
+            column->addWidget(label);
+            column->addWidget(swatch);
+            colorRow->addLayout(column);
+        }
+        colorRow->addStretch();
+        layout->addLayout(colorRow);
+
+        auto *customActions = new QHBoxLayout;
+        auto *customApplyButton =
+            new QPushButton(QStringLiteral("生成并应用"), this);
+        customApplyButton->setObjectName(QStringLiteral("skinCustomApply"));
+        connect(customApplyButton, &QPushButton::clicked, this,
+                [this] { applyCustomTheme(); });
+        customActions->addWidget(customApplyButton);
+        customActions->addStretch();
+        layout->addLayout(customActions);
+
         auto *actions = new QHBoxLayout;
         auto *restoreButton = new QPushButton(QStringLiteral("还原原主题"), this);
         restoreButton->setObjectName(QStringLiteral("skinRestore"));
@@ -2014,6 +2366,16 @@ private:
         hint_->setWordWrap(true);
         layout->addWidget(hint_);
         layout->addStretch();
+    }
+
+    void updateSwatch(QPushButton *swatch, const QColor &color) {
+        const QString hex = colorHex(color);
+        swatch->setStyleSheet(
+            QStringLiteral("QPushButton { background-color: %1; "
+                           "border: 1px solid #8A8170; border-radius: 4px; "
+                           "padding: 0; }")
+                .arg(hex));
+        swatch->setText(QString());
     }
 
     void setStatus(const QString &text, bool error) {
@@ -2055,6 +2417,9 @@ private:
 
     QString classicUiPath_;
     bool liveTools_ = true;
+    QString customDataRoot_;
+    std::array<QColor, 6> customColors_;
+    std::array<QPushButton *, 6> customSwatches_{};
     QString currentTheme_;
     std::vector<ThemeCard *> cards_;
     QLabel *hint_ = nullptr;
@@ -4756,6 +5121,103 @@ int runSelftest() {
             skin->currentTheme() == QLatin1String("huixin");
         harness.check("skin-cards", skinOk,
                       skins.join(QStringLiteral(",")));
+
+        const QString customRoot = dir.filePath(QStringLiteral("custom-data"));
+        const QString customDir =
+            customRoot + QStringLiteral("/fcitx5/themes/huixin-custom");
+        QDir().mkpath(customDir);
+        writeFileUtf8(customDir + QStringLiteral("/keep.txt"), "keep\n");
+        const QColor cBg(QStringLiteral("#102030"));
+        const QColor cBorder(QStringLiteral("#405060"));
+        const QColor cText(QStringLiteral("#F0F0F0"));
+        const QColor cLabel(QStringLiteral("#80A0C0"));
+        const QColor cHlText(QStringLiteral("#FF8800"));
+        const QColor cHlBg(QStringLiteral("#334455"));
+        QString customError;
+        const bool customGenerated = generateCustomTheme(
+            customRoot, cBg, cBorder, cText, cLabel, cHlText, cHlBg,
+            &customError);
+        const QStringList themeFiles = {
+            QStringLiteral("theme.conf"), QStringLiteral("panel.png"),
+            QStringLiteral("highlight.png"), QStringLiteral("arrow.svg"),
+            QStringLiteral("next.svg"), QStringLiteral("prev.svg"),
+            QStringLiteral("radio.svg")};
+        QStringList customMissing;
+        for (const QString &name : themeFiles) {
+            const QFileInfo info(customDir + QLatin1Char('/') + name);
+            if (!info.exists() || info.size() <= 0) {
+                customMissing << name;
+            }
+        }
+        std::string customConfRaw;
+        readFileUtf8(customDir + QStringLiteral("/theme.conf"), customConfRaw);
+        const QString customConf = QString::fromStdString(customConfRaw);
+        QStringList customAbsent;
+        for (const QColor &color :
+             {cBg, cBorder, cText, cLabel, cHlText, cHlBg}) {
+            if (!customConf.contains(colorHex(color))) {
+                customAbsent << colorHex(color);
+            }
+        }
+        const QImage panelImg(customDir + QStringLiteral("/panel.png"));
+        const QImage highlightImg(customDir + QStringLiteral("/highlight.png"));
+        const auto cornersClear = [](const QImage &img) {
+            return img.pixelColor(0, 0).alpha() == 0 &&
+                   img.pixelColor(47, 0).alpha() == 0 &&
+                   img.pixelColor(0, 47).alpha() == 0 &&
+                   img.pixelColor(47, 47).alpha() == 0;
+        };
+        const bool customPngOk =
+            panelImg.size() == QSize(48, 48) &&
+            panelImg.pixelColor(24, 24) == cBg && cornersClear(panelImg) &&
+            highlightImg.size() == QSize(48, 48) &&
+            highlightImg.pixelColor(24, 24) == cHlBg &&
+            cornersClear(highlightImg);
+        QStringList customSvgMissing;
+        for (const QString &name :
+             {QStringLiteral("arrow.svg"), QStringLiteral("next.svg"),
+              QStringLiteral("prev.svg"), QStringLiteral("radio.svg")}) {
+            std::string svgRaw;
+            readFileUtf8(customDir + QLatin1Char('/') + name, svgRaw);
+            if (!QString::fromStdString(svgRaw).contains(colorHex(cText))) {
+                customSvgMissing << name;
+            }
+        }
+        const bool customKeepOk =
+            QFileInfo::exists(customDir + QStringLiteral("/keep.txt"));
+        // liveTools=false：只生成，不调外部脚本。
+        const QString uiCustomRoot =
+            dir.filePath(QStringLiteral("custom-ui-data"));
+        skin->setCustomDataRoot(uiCustomRoot);
+        const bool uiCustomApplied = skin->applyCustomTheme();
+        const bool uiCustomFiles =
+            QFileInfo::exists(uiCustomRoot +
+                              QStringLiteral("/fcitx5/themes/huixin-custom/"
+                                             "theme.conf")) &&
+            QFileInfo::exists(uiCustomRoot +
+                              QStringLiteral("/fcitx5/themes/huixin-custom/"
+                                             "panel.png"));
+        const bool uiCustomButton =
+            skin->findChild<QPushButton *>(QStringLiteral(
+                "skinCustomApply")) != nullptr;
+        const bool customOk =
+            customGenerated && customMissing.isEmpty() &&
+            customAbsent.isEmpty() && customPngOk &&
+            customSvgMissing.isEmpty() && customKeepOk && uiCustomApplied &&
+            uiCustomFiles && uiCustomButton;
+        harness.check(
+            "skin-custom", customOk,
+            QStringLiteral("files=%1 colors=%2 png=%3 svgs=%4 ui=%5")
+                .arg(7 - customMissing.size())
+                .arg(customAbsent.isEmpty() ? QStringLiteral("ok")
+                                            : customAbsent.join(QLatin1Char(',')))
+                .arg(customPngOk ? QStringLiteral("ok") : QStringLiteral("bad"))
+                .arg(customSvgMissing.isEmpty()
+                         ? QStringLiteral("ok")
+                         : customSvgMissing.join(QLatin1Char(',')))
+                .arg(uiCustomApplied && uiCustomFiles && uiCustomButton
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad")));
 
         const QString importFile = dir.filePath(QStringLiteral("words.txt"));
         writeFileUtf8(importFile,
