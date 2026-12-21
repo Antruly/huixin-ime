@@ -955,8 +955,9 @@ std::vector<std::string> Corrector::transpositions(std::string_view keys,
             candidate[i] = b;
             candidate[i + 1] = a;
             if (isValidPinyin(candidate)) {
-                // 同音节内的换位更像手滑；有这类读法时跨音节的
-                // 合法串（jaing 换出的 ajing → 啊经）不混进来。
+                // 同音节内的换位更像手滑，排前面；跨音节的合法串
+                // （jaing 换出的 ajing）排后面一起保留——丢掉会改变
+                // 既有候选集合（hauzhi 的画质会掉到第 1 名）。
                 if (swapInsideOneSyllable(candidate, i)) {
                     pushUnique(sameSyllable, candidate);
                 } else {
@@ -975,10 +976,8 @@ std::vector<std::string> Corrector::transpositions(std::string_view keys,
     for (auto &value : sameSyllable) {
         out.push_back(std::move(value));
     }
-    if (sameSyllable.empty()) {
-        for (auto &value : crossSyllable) {
-            out.push_back(std::move(value));
-        }
+    for (auto &value : crossSyllable) {
+        out.push_back(std::move(value));
     }
     for (auto &value : unparsed) {
         out.push_back(std::move(value));
