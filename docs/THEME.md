@@ -255,8 +255,34 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
    `Controller1.ReloadConfig` 热重载；只有总线不可用时才手动
    `fcitx5 -rd`）。
 
-做完想发出来，把整个文件夹打包即可——里面只有 `theme.conf` 和几张图，
-别人解压到自己的 `~/.local/share/fcitx5/themes/` 就能用。
+### 分享给朋友（export / import）
+
+做完想发出来，用 `export` 打包（不带名字默认导出 `huixin`，名字和
+`check` 一样认别名；第二个参数可指定输出文件，缺省是
+`./<名字>-theme.tar.gz`）：
+
+```bash
+huixin-theme export mytheme
+huixin-theme export mytheme ~/mytheme-theme.tar.gz
+```
+
+导出前会先体检主题，有失败项就不打包、退出码 `1`。包里只收
+`theme.conf`、`*.png`、`*.svg`，同样内容两次导出字节一致。
+
+朋友拿到包后：
+
+```bash
+huixin-theme import mytheme-theme.tar.gz [新名字]
+huixin-theme import --force mytheme-theme.tar.gz
+```
+
+导入会先检查包内成员，只允许 `<主题目录>/theme.conf`、`*.png`、`*.svg`，
+拒绝绝对路径、`..`、链接与其它文件；再解到临时目录自动体检，通过才放到
+`~/.local/share/fcitx5/themes/<名字>`。不给新名字就用包里的顶层目录名；
+目标已存在时默认退出码 `4`，`--force` 只认在文件名之前，会替换旧主题。
+
+退出码：`0` 成功；`1` 体检或导入失败；`2` 用法错误或包不合法；
+`3` 要导出的主题目录不存在；`4` 导入目标已存在（加 `--force` 覆盖）。
 
 ### 验一下
 
