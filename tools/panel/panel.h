@@ -82,10 +82,17 @@ constexpr int kLogoPixels = 24;
 constexpr int kIconButtonWidth = 36;
 constexpr int kIconButtonHeight = 30;
 
-/// 输入法不是会心时是否该隐藏面板。
+/// 当前输入法是否 fcitx5 的键盘/英文布局（keyboard-*、pinyin 等）。
+bool isEnglishLayoutIm(const QString &im);
+
+/// 当前输入法下悬浮条是否保持显示：会心或英文态（HideOnEnglish 关闭时）。
+bool shouldShowForIm(const QString &im, bool hideOnEnglish);
+
+/// 输入法不是会心/英文时是否该隐藏面板。
 /// 点击保护期内或拖拽中不隐藏。
 bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
-                     qint64 lastClickMs, bool dragging);
+                     qint64 lastClickMs, bool dragging,
+                     bool hideOnEnglish = false);
 
 /// 版本行：huixin-panel <版本>，不带换行。
 std::string versionText();
@@ -175,13 +182,16 @@ private:
 
     void wireDbus();
     bool autoShow() const;
+    bool hideOnEnglish() const;
     QString currentInputMethod() const;
     void applyAutoShow();
+    void autoHideIfNeeded();
 
     void applyAltMessage(const QString &payload);
     void onAltPick(int index);
 
     void switchToHuixin();
+    void switchToHuixinIfNeeded();
     void openSettings();
     void updateFullwidthButton();
     void updatePinyinButton();

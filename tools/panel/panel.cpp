@@ -1265,7 +1265,7 @@ public:
         rebuildKeys();
     }
 
-    void setKeyHandler(std::function<void(const QString &)> handler) {
+    void setKeyHandler(std::function<void(const QString &, bool)> handler) {
         keyHandler_ = std::move(handler);
     }
     void setCommitHandler(std::function<void(const QString &)> handler) {
@@ -1442,7 +1442,7 @@ protected:
                     commitHandler_(key.id);
                 }
             } else if (keyHandler_) {
-                keyHandler_(key.id);
+                keyHandler_(key.id, false);
             }
             break;
         case KeyKind::Digit:
@@ -1451,12 +1451,12 @@ protected:
                     commitHandler_(key.commitText);
                 }
             } else if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, false);
             }
             break;
         case KeyKind::Symbol:
             if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, false);
             }
             break;
         case KeyKind::Punct:
@@ -1465,7 +1465,7 @@ protected:
                     commitHandler_(key.commitText);
                 }
             } else if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, true);
             }
             break;
         case KeyKind::SymbolItem:
@@ -1498,17 +1498,17 @@ protected:
             break;
         case KeyKind::Space:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("space"));
+                keyHandler_(QStringLiteral("space"), false);
             }
             break;
         case KeyKind::BackSpace:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("BackSpace"));
+                keyHandler_(QStringLiteral("BackSpace"), false);
             }
             break;
         case KeyKind::Return:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("Return"));
+                keyHandler_(QStringLiteral("Return"), false);
             }
             break;
         case KeyKind::Close:
@@ -1834,7 +1834,7 @@ private:
     int symbolPage_ = 0;
     bool hasSkin_ = false;
     SkinPalette skin_;
-    std::function<void(const QString &)> keyHandler_;
+    std::function<void(const QString &, bool)> keyHandler_;
     std::function<void(const QString &)> commitHandler_;
     std::function<void()> closeHandler_;
 };
@@ -1891,12 +1891,28 @@ Qt::WindowFlags panelWindowFlags() {
            Qt::WindowDoesNotAcceptFocus;
 }
 
-bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
-                     qint64 lastClickMs, bool dragging) {
-    if (!autoShowEnabled || im.isEmpty() || dragging) {
+bool isEnglishLayoutIm(const QString &im) {
+    return im == QLatin1String("pinyin") ||
+           im == QLatin1String("keyboard") ||
+           im.startsWith(QLatin1String("keyboard-"));
+}
+
+bool shouldShowForIm(const QString &im, bool hideOnEnglish) {
+    if (im.isEmpty()) {
         return false;
     }
     if (im == QLatin1String("huixin")) {
+        return true;
+    }
+    return isEnglishLayoutIm(im) && !hideOnEnglish;
+}
+
+bool shouldHideForIm(const QString &im, bool autoShowEnabled, qint64 nowMs,
+                     qint64 lastClickMs, bool dragging, bool hideOnEnglish) {
+    if (!autoShowEnabled || im.isEmpty() || dragging) {
+        return false;
+    }
+    if (shouldShowForIm(im, hideOnEnglish)) {
         return false;
     }
     if (nowMs - lastClickMs < kClickGuardMs) {
@@ -1982,6 +1998,29 @@ QByteArray keyProtocolLine(const QString &sym) {
     const QByteArray json =
         QJsonDocument(object).toJson(QJsonDocument::Compact);
     return QByteArray("key ") + json;
+}
+
+bool isChinesePunctKeySym(const QString &sym) {
+    static const char *const kSyms[] = {
+        "comma", "period", "question", "exclam",
+        "semicolon", "colon", "enumeration",
+    };
+    for (const char *name : kSyms) {
+        if (sym == QLatin1String(name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 软键盘上需要会心处理（组句/中文标点）的键才切回会心；
+/// 英文态下只有中文标点行的键切回，字母/数字/符号/空格/退格/回车不强制切换。
+bool keyboardKeyNeedsChinese(const QString &sym, bool chinesePunctKey,
+                             bool englishMode) {
+    if (englishMode) {
+        return chinesePunctKey && isChinesePunctKeySym(sym);
+    }
+    return true;
 }
 
 } // namespace
@@ -2187,9 +2226,8 @@ void Panel::onButtonClicked(const QString &action) {
         hidePanel();
         return;
     }
-    // 设置先保证当前输入法是会心，再交给自有设置中心。
+    // 设置中心是纯界面操作，英文态也直接打开，不强制切回中文。
     if (action == QLatin1String("huixin-settings")) {
-        switchToHuixin();
         openSettings();
     } else if (action == QLatin1String("huixin-symbols")) {
         toggleSymbolPicker();
@@ -2261,8 +2299,14 @@ void Panel::toggleVirtualKeyboard() {
     if (!keyboardOverlay_) {
         keyboardOverlay_ = std::make_unique<VirtualKeyboardOverlay>();
         keyboardOverlay_->setSkin(palette_);
-        keyboardOverlay_->setKeyHandler([this](const QString &sym) {
+        keyboardOverlay_->setKeyHandler([this](const QString &sym,
+                                               bool chinesePunctKey) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            const bool english =
+                keyboardOverlay_ && keyboardOverlay_->englishMode();
+            if (keyboardKeyNeedsChinese(sym, chinesePunctKey, english)) {
+                switchToHuixinIfNeeded();
+            }
             sendPanelKey(sym);
         });
         keyboardOverlay_->setCommitHandler([this](const QString &text) {
@@ -2468,7 +2512,6 @@ void Panel::showContextMenu(const QPoint &globalPos) {
         [] { QCoreApplication::quit(); },
         [this] {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
-            switchToHuixin();
             openSettings();
         },
         [this] {
@@ -2496,6 +2539,14 @@ void Panel::switchToHuixin() {
     // 兜底：命令行工具存在就用它，失败也静默。
     QProcess::startDetached(QStringLiteral("fcitx5-remote"),
                             {QStringLiteral("-s"), QStringLiteral("huixin")});
+}
+
+void Panel::switchToHuixinIfNeeded() {
+    const QString im = currentInputMethod();
+    if (im.isEmpty() || im == QLatin1String("huixin")) {
+        return;
+    }
+    switchToHuixin();
 }
 
 QString Panel::currentInputMethod() const {
@@ -2561,6 +2612,10 @@ bool Panel::autoShow() const {
     return settings_->value(QStringLiteral("AutoShow"), true).toBool();
 }
 
+bool Panel::hideOnEnglish() const {
+    return settings_->value(QStringLiteral("HideOnEnglish"), false).toBool();
+}
+
 void Panel::applyAutoShow() {
     if (!autoShow()) {
         return;
@@ -2570,14 +2625,34 @@ void Panel::applyAutoShow() {
         // fcitx5 不在，保持现状，别把一个空条子翻来翻去。
         return;
     }
-    if (im == QLatin1String("huixin")) {
+    if (shouldShowForIm(im, hideOnEnglish())) {
         showPanel();
     } else if (!menuOpen_ &&
                shouldHideForIm(im, true,
                                QDateTime::currentMSecsSinceEpoch(),
-                               lastClickMs_, dragging_)) {
+                               lastClickMs_, dragging_, hideOnEnglish())) {
         hidePanel();
     }
+}
+
+void Panel::autoHideIfNeeded() {
+    if (!autoShow() || dragging_ || menuOpen_) {
+        return;
+    }
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (now - lastClickMs_ < kClickGuardMs) {
+        return;
+    }
+    const QString im = currentInputMethod();
+    if (im.isEmpty()) {
+        // fcitx5 不可达/查询超时，保持现状。
+        return;
+    }
+    // 切到英文键盘/拼音英文态时保持显示；其它输入法才收起。
+    if (shouldShowForIm(im, hideOnEnglish())) {
+        return;
+    }
+    hidePanel();
 }
 
 void Panel::applyInitial(Mode mode) {
@@ -2600,7 +2675,7 @@ void Panel::applyInitial(Mode mode) {
         }
         const QString im = currentInputMethod();
         // 开机时没有 fcitx5 就先藏着，等 NameOwnerChanged 再说。
-        if (!im.isEmpty() && im == QLatin1String("huixin")) {
+        if (!im.isEmpty() && shouldShowForIm(im, hideOnEnglish())) {
             showPanel();
         } else {
             hidePanel();
@@ -2691,7 +2766,8 @@ void Panel::handleCommand(const QString &command) {
         if (autoShow()) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
             if (!dragging_ && !menuOpen_ && now - lastClickMs_ >= kClickGuardMs) {
-                hidePanel();
+                // 等切换落定再查当前输入法，英文态不收起。
+                QTimer::singleShot(80, this, [this] { autoHideIfNeeded(); });
             }
         }
     } else if (cmd == QLatin1String("toggle")) {
@@ -3565,7 +3641,7 @@ bool vkeyboardChecks() {
     QString keySym;
     QString committed;
     keyboard.setKeyHandler(
-        [&keySym](const QString &sym) { keySym = sym; });
+        [&keySym](const QString &sym, bool) { keySym = sym; });
     keyboard.setCommitHandler(
         [&committed](const QString &text) { committed = text; });
 
@@ -3737,11 +3813,40 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
 }
 
 bool selftestClickHides() {
-    return !shouldHideForIm(QStringLiteral("pinyin"), true, 1000, 400,
+    return !shouldHideForIm(QStringLiteral("rime"), true, 1000, 400,
                             false) &&
-           shouldHideForIm(QStringLiteral("pinyin"), true, 1400, 400, false) &&
-           !shouldHideForIm(QStringLiteral("pinyin"), true, 99999, 0, true) &&
+           shouldHideForIm(QStringLiteral("rime"), true, 1400, 400, false) &&
+           !shouldHideForIm(QStringLiteral("rime"), true, 99999, 0, true) &&
            !shouldHideForIm(QStringLiteral("huixin"), true, 99999, 0, false);
+}
+
+bool selftestShowOnEnglish() {
+    // 模拟 currentInputMethod=keyboard-us：英文态仍判定为显示。
+    const bool englishShown =
+        shouldShowForIm(QStringLiteral("keyboard-us"), false) &&
+        !shouldHideForIm(QStringLiteral("keyboard-us"), true, 99999, 0, false,
+                         false) &&
+        shouldShowForIm(QStringLiteral("keyboard-gb"), false) &&
+        shouldShowForIm(QStringLiteral("pinyin"), false) &&
+        shouldShowForIm(QStringLiteral("huixin"), false);
+    // HideOnEnglish=true 保底恢复英文态隐藏。
+    const bool fallbackOff =
+        !shouldShowForIm(QStringLiteral("keyboard-us"), true) &&
+        shouldHideForIm(QStringLiteral("keyboard-us"), true, 99999, 0, false,
+                        true);
+    // 其它输入法仍按原规则隐藏。
+    const bool otherHidden =
+        !shouldShowForIm(QStringLiteral("rime"), false) &&
+        shouldHideForIm(QStringLiteral("rime"), true, 99999, 0, false,
+                        false);
+    // 英文态只有中文标点行切回会心；符号行、上档符号与松手键不切换。
+    const bool keySwitchOk =
+        keyboardKeyNeedsChinese(QStringLiteral("comma"), true, true) &&
+        keyboardKeyNeedsChinese(QStringLiteral("q"), false, false) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("equal"), false, true) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("exclam"), false, true) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("space"), false, true);
+    return englishShown && fallbackOff && otherHidden && keySwitchOk;
 }
 
 } // namespace
@@ -3774,6 +3879,7 @@ int runSelftest() {
     const bool fullwidthIconOk = selftestFullwidthIcon();
     const bool pinyinOk = selftestPinyinToggle();
     const bool clickHidesOk = selftestClickHides();
+    const bool showOnEnglishOk = selftestShowOnEnglish();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
     const bool logoOk = selftestLogo();
     const bool logoTintOk = selftestLogoTint();
@@ -3797,6 +3903,7 @@ int runSelftest() {
               << " dbus=" << dbusState.toStdString()
               << " map=" << (mapOk ? "ok" : "fail")
               << " click_hides=" << (clickHidesOk ? "0" : "1")
+              << " show_on_english=" << (showOnEnglishOk ? "ok" : "fail")
               << " no_accept_focus=" << (noAcceptFocusOk ? "1" : "0")
               << " logo=" << (logoOk ? "ok" : "fail")
               << " emoji_grid=" << (emojiGridOk ? "ok" : "fail")
@@ -3824,10 +3931,11 @@ int runSelftest() {
         (logoOk ? 1 : 0) + (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
         (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
         (skinFollowOk ? 1 : 0) + (logoTintOk ? 1 : 0) +
+        (showOnEnglishOk ? 1 : 0) +
         (logoPxOk ? 1 : 0) + (altOverlayOk ? 1 : 0) +
         (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0);
-    const int failCount = 21 - passCount;
-    std::cout << "total=21 pass=" << passCount << " fail=" << failCount
+    const int failCount = 22 - passCount;
+    std::cout << "total=22 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -3856,6 +3964,9 @@ int runSelftest() {
     }
     if (!clickHidesOk) {
         std::cerr << "selftest: 点击保护判定失败\n";
+    }
+    if (!showOnEnglishOk) {
+        std::cerr << "selftest: 英文态保持显示判定失败\n";
     }
     if (!noAcceptFocusOk) {
         std::cerr << "selftest: 窗口标志失败\n";
@@ -3894,7 +4005,8 @@ int runSelftest() {
         std::cerr << "selftest: 右键菜单失败\n";
     }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
-            noAcceptFocusOk && logoOk && logoTintOk && emojiGridOk &&
+            showOnEnglishOk && noAcceptFocusOk && logoOk && logoTintOk &&
+            emojiGridOk &&
             kaomojiOk && vkeyboardOk && themeMenuOk && skinFollowOk &&
             logoPxOk &&
             altOverlayOk && phrasesGuiOk && iconsOk && fullwidthOk &&
