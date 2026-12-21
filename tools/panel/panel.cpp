@@ -70,12 +70,23 @@ constexpr char kControllerInterface[] = "org.fcitx.Fcitx.Controller1";
 constexpr int kToastMs = 2400;
 
 constexpr char kLogoResource[] = ":/huixin/icons/huixin-24.png";
-constexpr char kMonoLogoResource[] = ":/huixin/icons/huixin-mono-24.png";
-constexpr char kLegacyLogoResource[] = ":/huixin/icons/huixin-22.png";
+constexpr char kBrightLogoResource[] = ":/huixin/icons/huixin-bright-24.png";
+constexpr char kLogoFile[] = "huixin-24.png";
+constexpr char kBrightLogoFile[] = "huixin-bright-24.png";
+constexpr char kLogoStyleAuto[] = "auto";
 
-/// 面板 logo：仓库里的图标缩到 kLogoPixels。
+/// 面板 logo：仓库里的图标缩到 kLogoPixels；资源为空时退回主题图标。
 QPixmap logoScaledPixmap(const QString &resource) {
-    QPixmap source(resource);
+    QPixmap source;
+    if (resource.isEmpty()) {
+        const QIcon icon = QIcon::fromTheme(QStringLiteral("huixin"));
+        if (icon.isNull()) {
+            return {};
+        }
+        source = icon.pixmap(kLogoPixels, kLogoPixels);
+    } else {
+        source = QPixmap(resource);
+    }
     if (source.isNull()) {
         return {};
     }
@@ -321,22 +332,26 @@ QString themeConfValue(const QString &path, const QString &section,
     return {};
 }
 
-QString logoResourceFor(const SkinPalette &palette) {
-    if (palette.lightBackground) {
-        if (QFile::exists(QString::fromLatin1(kMonoLogoResource))) {
-            return QString::fromLatin1(kMonoLogoResource);
-        }
-        if (QFile::exists(QStringLiteral(":/huixin/icons/huixin-16.png"))) {
-            return QStringLiteral(":/huixin/icons/huixin-16.png");
-        }
-        if (QFile::exists(QString::fromLatin1(kLogoResource))) {
-            return QString::fromLatin1(kLogoResource);
-        }
+/// 深色主题用亮色 logo，其余（含未知/空主题）用彩色默认。
+QString logoFileForTheme(const QString &theme) {
+    if (theme == QLatin1String("huixin-ink") ||
+        theme == QLatin1String("huixin-neon")) {
+        return QString::fromLatin1(kBrightLogoFile);
+    }
+    return QString::fromLatin1(kLogoFile);
+}
+
+/// 加载顺序：目标内嵌 logo → 内嵌 huixin-24.png → 空（交给主题图标兜底）。
+QString logoResourceForTheme(const QString &theme) {
+    const QString target =
+        QStringLiteral(":/huixin/icons/") + logoFileForTheme(theme);
+    if (QFile::exists(target)) {
+        return target;
     }
     if (QFile::exists(QString::fromLatin1(kLogoResource))) {
         return QString::fromLatin1(kLogoResource);
     }
-    return QString::fromLatin1(kLegacyLogoResource);
+    return {};
 }
 
 QString colorCss(const QColor &color) {
@@ -1856,7 +1871,8 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
     updateFullwidthButton();
     if (logo_) {
         logo_->clear();
-        const QPixmap pixmap = logoScaledPixmap(logoResourceFor(palette_));
+        const QPixmap pixmap =
+            logoScaledPixmap(logoResourceForTheme(theme));
         if (!pixmap.isNull()) {
             logo_->setPixmap(pixmap);
         }
@@ -2648,16 +2664,44 @@ bool selftestNoAcceptFocus() {
 }
 
 bool selftestLogo() {
-    QImage source(QString::fromLatin1(kLogoResource));
-    if (source.isNull()) {
+    // 浅色与未知主题用彩色，深色主题用亮色。
+    if (logoFileForTheme(QStringLiteral("huixin")) !=
+            QLatin1String("huixin-24.png") ||
+        logoFileForTheme(QStringLiteral("huixin-fresh")) !=
+            QLatin1String("huixin-24.png") ||
+        logoFileForTheme(QStringLiteral("huixin-ivory")) !=
+            QLatin1String("huixin-24.png") ||
+        logoFileForTheme(QStringLiteral("huixin-contrast")) !=
+            QLatin1String("huixin-24.png") ||
+        logoFileForTheme(QStringLiteral("huixin-ink")) !=
+            QLatin1String("huixin-bright-24.png") ||
+        logoFileForTheme(QStringLiteral("huixin-neon")) !=
+            QLatin1String("huixin-bright-24.png") ||
+        logoFileForTheme(QStringLiteral("no-such-theme")) !=
+            QLatin1String("huixin-24.png") ||
+        logoFileForTheme(QString()) != QLatin1String("huixin-24.png")) {
         return false;
     }
-    const QImage scaled = source.scaled(kLogoPixels, kLogoPixels,
-                                        Qt::KeepAspectRatio,
-                                        Qt::SmoothTransformation);
-    if (scaled.isNull() || scaled.width() != kLogoPixels ||
-        scaled.height() != kLogoPixels) {
+    if (logoResourceForTheme(QStringLiteral("huixin")) !=
+            QLatin1String(kLogoResource) ||
+        logoResourceForTheme(QStringLiteral("huixin-ink")) !=
+            QLatin1String(kBrightLogoResource) ||
+        logoResourceForTheme(QStringLiteral("no-such-theme")) !=
+            QLatin1String(kLogoResource)) {
         return false;
+    }
+    for (const char *resource : {kLogoResource, kBrightLogoResource}) {
+        QImage source(QString::fromLatin1(resource));
+        if (source.isNull()) {
+            return false;
+        }
+        const QImage scaled = source.scaled(kLogoPixels, kLogoPixels,
+                                            Qt::KeepAspectRatio,
+                                            Qt::SmoothTransformation);
+        if (scaled.isNull() || scaled.width() != kLogoPixels ||
+            scaled.height() != kLogoPixels) {
+            return false;
+        }
     }
     return QUrl(QString::fromLatin1(kRepositoryUrl)) ==
            QUrl(QStringLiteral("https://github.com/Antruly/huixin-ime"));
@@ -3015,6 +3059,7 @@ int runSelftest() {
               << " vkeyboard=" << (vkeyboardOk ? "ok" : "fail")
               << " theme_menu=" << (themeMenuOk ? "ok" : "fail")
               << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
+              << " logo_style=" << kLogoStyleAuto
               << " logo_px=" << logoPx
               << " alt_overlay=" << (altOverlayOk ? "ok" : "fail")
               << " phrases_gui=" << (phrasesGuiOk ? "ok" : "fail")

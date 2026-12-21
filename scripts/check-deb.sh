@@ -154,7 +154,7 @@ fi
 
 # 面板自检要带上皮肤跟随与菜单字段。
 if "$root_dir/usr/bin/huixin-panel" --selftest > "$theme_out" 2>&1; then
-    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok context_menu=ok$' "$theme_out"; then
+    if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok context_menu=ok$' "$theme_out"; then
         pass "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）"
     else
         fail "huixin-panel --selftest（选择器/软键盘/皮肤菜单/跟随/图标/右键菜单）" "输出字段不符"
@@ -232,6 +232,22 @@ for size in 16 22 24 48 128 256; do
         pass "图标 ${size}x${size}"
     else
         fail "图标 ${size}x${size}" "尺寸不符: $dims"
+    fi
+done
+
+# 深色主题悬浮条用的亮色 logo，三档小尺寸都在。
+for size in 16 22 24; do
+    icon="./usr/share/icons/hicolor/${size}x${size}/apps/huixin-bright-${size}.png"
+    if ! list_has "$icon"; then
+        fail "亮色图标 ${size}x${size}" "清单里没有 $icon"
+        continue
+    fi
+    png="$root_dir/usr/share/icons/hicolor/${size}x${size}/apps/huixin-bright-${size}.png"
+    dims=$(file "$png")
+    if [[ "$dims" == *" ${size} x ${size},"* ]]; then
+        pass "亮色图标 ${size}x${size}"
+    else
+        fail "亮色图标 ${size}x${size}" "尺寸不符: $dims"
     fi
 done
 
