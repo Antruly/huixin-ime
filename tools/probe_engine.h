@@ -595,7 +595,7 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
         items.reserve(state.calcResults.size());
         for (std::size_t i = 0; i < state.calcResults.size(); ++i) {
             items.push_back({state.calcResults[i],
-                             huixin::candidateLabel(i, ""), i});
+                             huixin::candidateLabel(i, "") + ":", i});
         }
         context.panel.setCandidates(
             std::move(items),
@@ -670,11 +670,19 @@ inline void ProbeEngine::commitCalc(ProbeInputContext &context,
         return;
     }
     const std::string result = state.calcResults[index];
-    if (index == 0) {
+    const std::string expr = state.calcKeys;
+    const bool replace = index != 0;
+    state.calcKeys.clear();
+    state.calcActive = false;
+    state.calcResults.clear();
+    state.composing = false;
+    state.hasLastCommit = false;
+    state.retractPending = false;
+    updateUI(context, state);
+    if (!replace) {
         context.commitString(commitText(result));
         detail::appendContextTail(state, result);
     } else {
-        const std::string expr = state.calcKeys;
         context.deleteSurroundingText(-static_cast<int>(expr.size()),
                                       static_cast<unsigned int>(expr.size()));
         const std::string suffix =
@@ -687,12 +695,6 @@ inline void ProbeEngine::commitCalc(ProbeInputContext &context,
         context.commitString(commitText(result));
         detail::appendContextTail(state, result);
     }
-    state.calcKeys.clear();
-    state.calcActive = false;
-    state.calcResults.clear();
-    state.composing = false;
-    state.hasLastCommit = false;
-    state.retractPending = false;
     updateUI(context, state);
 }
 
@@ -1109,6 +1111,10 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         const int calcIndex = detail::selectionIndex(sym);
         if (calcIndex == 0 || calcIndex == 1) {
             commitCalc(context, state, static_cast<std::size_t>(calcIndex));
+            return true;
+        }
+        if (sym == 0x20) {
+            commitCalc(context, state, 0);
             return true;
         }
         flushCalcRaw(context, state);
