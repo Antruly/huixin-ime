@@ -1,8 +1,14 @@
 // huixin-phrases-gui：用户短语表图形编辑器。
 // 只读写短语文件本身，不调用 fcitx5，也不发 D-Bus。
 
+#include "single_instance.h"
+
 #include <QAbstractItemView>
 #include <QApplication>
+#include <QCoreApplication>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QThread>
 #include <QFileDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -613,6 +619,78 @@ int runSelftest() {
                  : "rc=" + std::to_string(rc) + " err=" + err);
     }
 
+    // 8. 单实例：第二实例只发 raise 请求，退出后清掉 socket/lock。
+    {
+        bool secondExits = false;
+        bool raiseRequested = false;
+        bool cleanupOk = false;
+        bool secondWindowCreated = false;
+        int raiseCalls = 0;
+        {
+            static int qtArgc = 1;
+            static char arg0[] = "huixin-phrases-gui";
+            static char *qtArgv[] = {arg0, nullptr};
+            QCoreApplication app(qtArgc, qtArgv);
+            const std::string socketPath = dir + "/phrases-instance.sock";
+            const std::string lockPath = dir + "/phrases-instance.lock";
+            {
+                huixin::SingleInstanceGuard primary(
+                    QString::fromStdString(socketPath),
+                    QString::fromStdString(lockPath));
+                QString instanceError;
+                const auto firstResult = primary.acquire(&instanceError);
+                primary.setRaiseHandler([&raiseRequested, &raiseCalls] {
+                    raiseRequested = true;
+                    ++raiseCalls;
+                });
+                huixin::SingleInstanceGuard second(
+                    QString::fromStdString(socketPath),
+                    QString::fromStdString(lockPath));
+                const auto secondResult = second.acquire(&instanceError);
+                if (secondResult ==
+                    huixin::SingleInstanceGuard::AcquireResult::Primary) {
+                    secondWindowCreated = true;
+                }
+                const bool notified =
+                    secondResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Existing &&
+                    second.notifyExisting(&instanceError);
+                QElapsedTimer timer;
+                timer.start();
+                while (raiseCalls == 0 && timer.elapsed() < 2000) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QThread::msleep(5);
+                }
+                secondExits =
+                    firstResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Primary &&
+                    secondResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Existing &&
+                    !secondWindowCreated && !second.isPrimary() && notified;
+            }
+            const bool socketGone = !QFileInfo::exists(
+                QString::fromStdString(socketPath));
+            const bool lockGone = !QFileInfo::exists(
+                QString::fromStdString(lockPath));
+            huixin::SingleInstanceGuard again(
+                QString::fromStdString(socketPath),
+                QString::fromStdString(lockPath));
+            QString instanceError;
+            const bool reacquired =
+                again.acquire(&instanceError) ==
+                huixin::SingleInstanceGuard::AcquireResult::Primary;
+            cleanupOk = socketGone && lockGone && reacquired;
+        }
+        check("phrases-single-instance-second-exits", secondExits,
+              secondExits ? "created=0" : "第二实例判定不符");
+        check("phrases-single-instance-raise-requested",
+              raiseRequested && raiseCalls >= 1,
+              raiseRequested ? "raiseRequested=1" : "未收到 raise 请求");
+        check("phrases-single-instance-cleanup", cleanupOk,
+              cleanupOk ? "socket=0 lock=0 reacquire=1"
+                        : "清理或再次获取失败");
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::cout << "total=" << total << " pass=" << pass << " fail=" << fail
@@ -627,6 +705,14 @@ public:
         buildUi();
         reloadFromDisk();
     }
+
+    /// 已有实例收到 raise 请求时调用；也供自检断言 raiseRequested。
+    void raiseToFront() {
+        raiseRequested = true;
+        huixin::bringWindowToFront(this);
+    }
+
+    bool raiseRequested = false;
 
 private:
     void buildUi() {
@@ -976,18 +1062,36 @@ int main(int argc, char **argv) {
         return runSelftest();
     }
 
-    const std::string path = resolvePath(options);
-    if (path.empty()) {
-        std::cerr << "找不到用户配置目录\n";
-        return kExitFail;
-    }
-
     int qtArgc = 1;
     char *qtArgv[] = {argv[0], nullptr};
     QApplication app(qtArgc, qtArgv);
     app.setApplicationName(QStringLiteral("huixin-phrases-gui"));
     app.setApplicationDisplayName(QStringLiteral("会心短语编辑器"));
+    huixin::SingleInstanceGuard instance(
+        QStringLiteral("huixin-phrases-gui"));
+    QString instanceError;
+    const auto acquired = instance.acquire(&instanceError);
+    if (acquired == huixin::SingleInstanceGuard::AcquireResult::Existing) {
+        if (!instance.notifyExisting(&instanceError) &&
+            !instanceError.isEmpty()) {
+            std::cerr << "huixin-phrases-gui: "
+                      << instanceError.toStdString() << '\n';
+        }
+        return kExitOk;
+    }
+    if (acquired == huixin::SingleInstanceGuard::AcquireResult::Error) {
+        std::cerr << "huixin-phrases-gui: 无法建立单实例通道: "
+                  << instanceError.toStdString() << '\n';
+        return kExitFail;
+    }
+
+    const std::string path = resolvePath(options);
+    if (path.empty()) {
+        std::cerr << "找不到用户配置目录\n";
+        return kExitFail;
+    }
     PhraseWindow window(path);
+    instance.setRaiseHandler([&window] { window.raiseToFront(); });
     window.show();
     return app.exec();
 }
