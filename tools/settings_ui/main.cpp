@@ -37,6 +37,7 @@
 #include <QSlider>
 #include <QStringList>
 #include <QPainter>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
@@ -2071,22 +2072,24 @@ struct ThemeSpec {
     const char *border;
     const char *text;
     const char *accent;
+    const char *label;
+    const char *hlBg;
 };
 
 const std::vector<ThemeSpec> &themeSpecs() {
     static const std::vector<ThemeSpec> specs = {
         {"huixin", "会心·纸墨", "#F4EEE2", "#D9D2C4", "#1C2430",
-         "#C9492F"},
+         "#C9492F", "#7C7568", "#EFDACC"},
         {"huixin-ink", "会心·墨", "#1C2027", "#2B3442", "#E8E3D9",
-         "#C9492F"},
-        {"huixin-ivory", "会心·象牙", "#FAF7F0", "#D9D2C4", "#2B3442",
-         "#C9492F"},
+         "#E8E3D9", "#D9D2C4", "#3A2F2A"},
+        {"huixin-ivory", "会心·象牙", "#FAF7F0", "#2B3442", "#2B3442",
+         "#2B3442", "#2B3442", "#EDE3C8"},
         {"huixin-contrast", "会心·高对比", "#000000", "#FFFFFF", "#FFFFFF",
-         "#C9492F"},
-        {"huixin-fresh", "会心·清新", "#F7FBFF", "#D3E2F0", "#1F6FD0",
-         "#DCEBFA"},
-        {"huixin-neon", "会心·霓虹", "#0B1020", "#1E2A44", "#2CF2FF",
-         "#0E2C3F"},
+         "#000000", "#FFFFFF", "#FFD400"},
+        {"huixin-fresh", "会心·清新", "#F7FBFF", "#D3E2F0", "#1B3A5C",
+         "#1F6FD0", "#1B3A5C", "#DCEBFA"},
+        {"huixin-neon", "会心·霓虹", "#0B1020", "#1E2A44", "#C9D6F2",
+         "#2CF2FF", "#5F7BA8", "#0E2C3F"},
     };
     return specs;
 }
@@ -2109,6 +2112,8 @@ public:
     }
 
     QString title() const { return QString::fromUtf8(spec_.title); }
+
+    const ThemeSpec &spec() const { return spec_; }
 
 protected:
     void paintEvent(QPaintEvent *) override {
@@ -2176,6 +2181,67 @@ private:
     ThemeSpec spec_;
 };
 
+class SkinPreview : public QWidget {
+public:
+    explicit SkinPreview(const std::array<QColor, 6> &colors,
+                         QWidget *parent = nullptr)
+        : QWidget(parent), colors_(colors) {
+        setObjectName(QStringLiteral("skinPreview"));
+        setFixedSize(320, 120);
+    }
+
+    void setColors(const std::array<QColor, 6> &colors) {
+        colors_ = colors;
+        update();
+    }
+
+    std::array<QColor, 6> colors() const { return colors_; }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+
+        // 面板：底 [0]，2px 描边 [1]。
+        const QRectF panel(5, 5, 310, 110);
+        painter.setPen(QPen(colors_[1], 2));
+        painter.setBrush(colors_[0]);
+        painter.drawRoundedRect(panel, 10, 10);
+
+        // 一行四格候选。
+        QFont ordinalFont = font();
+        ordinalFont.setPixelSize(12);
+        QFont candidateFont = font();
+        candidateFont.setPixelSize(15);
+        static const char *const ordinals[4] = {"1", "2", "3", "4"};
+        for (int i = 0; i < 4; ++i) {
+            const QRectF cell(18 + i * 72, 26, 66, 68);
+            if (i == 0) {
+                painter.setPen(Qt::NoPen);
+                painter.setBrush(colors_[5]);
+                painter.drawRoundedRect(cell, 6, 6);
+            }
+            const QColor ordinalColor = i == 0 ? colors_[4] : colors_[3];
+            const QColor wordColor = i == 0 ? colors_[4] : colors_[2];
+            painter.setFont(ordinalFont);
+            painter.setPen(ordinalColor);
+            painter.drawText(QRectF(cell.left() + 6, cell.top() + 6, 20, 16),
+                             Qt::AlignLeft | Qt::AlignVCenter,
+                             QString::fromLatin1(ordinals[i]));
+            painter.setFont(candidateFont);
+            painter.setPen(wordColor);
+            painter.drawText(
+                QRectF(cell.left(), cell.top() + 26, cell.width(), 32),
+                Qt::AlignHCenter | Qt::AlignVCenter,
+                i == 0 ? QStringLiteral("会心")
+                       : QStringLiteral("主题预览"));
+        }
+    }
+
+private:
+    std::array<QColor, 6> colors_;
+};
+
 class SkinPage : public QWidget {
 public:
     explicit SkinPage(const QString &classicUiPath, bool liveTools,
@@ -2199,6 +2265,8 @@ public:
     }
 
     QString currentTheme() const { return currentTheme_; }
+
+    SkinPreview *preview() const { return preview_; }
 
     bool applyTheme(const QString &theme) {
         if (!liveTools_) {
@@ -2336,7 +2404,16 @@ private:
                     ? QStringLiteral("neon")
                     : theme;
             connect(card, &QAbstractButton::clicked, this,
-                    [this, command] { applyTheme(command); });
+                    [this, command, spec] {
+                        preview_->setColors(
+                            {QColor(QString::fromLatin1(spec.background)),
+                             QColor(QString::fromLatin1(spec.border)),
+                             QColor(QString::fromLatin1(spec.text)),
+                             QColor(QString::fromLatin1(spec.label)),
+                             QColor(QString::fromLatin1(spec.accent)),
+                             QColor(QString::fromLatin1(spec.hlBg))});
+                        applyTheme(command);
+                    });
             cardsRow->addWidget(card);
             cards_.push_back(card);
         }
@@ -2383,6 +2460,7 @@ private:
                             QStringLiteral("选择") + colorName);
                         if (picked.isValid()) {
                             customColors_[i] = picked;
+                            preview_->setColors(customColors_);
                             updateSwatch(swatch, picked);
                         }
                     });
@@ -2392,6 +2470,9 @@ private:
         }
         colorRow->addStretch();
         layout->addLayout(colorRow);
+
+        preview_ = new SkinPreview(customColors_, this);
+        layout->addWidget(preview_);
 
         auto *customActions = new QHBoxLayout;
         auto *customApplyButton =
@@ -2526,6 +2607,7 @@ private:
     QString customDataRoot_;
     std::array<QColor, 6> customColors_;
     std::array<QPushButton *, 6> customSwatches_{};
+    SkinPreview *preview_ = nullptr;
     QString currentTheme_;
     int lastExitCode_ = -1;
     std::vector<ThemeCard *> cards_;
@@ -5228,6 +5310,109 @@ int runSelftest() {
             skin->currentTheme() == QLatin1String("huixin");
         harness.check("skin-cards", skinOk,
                       skins.join(QStringLiteral(",")));
+
+        SkinPreview *preview = skin->preview();
+        QWidget *previewWidget =
+            skin->findChild<QWidget *>(QStringLiteral("skinPreview"));
+        const std::array<QColor, 6> huixinColors = {
+            QColor(QStringLiteral("#F4EEE2")),
+            QColor(QStringLiteral("#D9D2C4")),
+            QColor(QStringLiteral("#1C2430")),
+            QColor(QStringLiteral("#7C7568")),
+            QColor(QStringLiteral("#C9492F")),
+            QColor(QStringLiteral("#EFDACC"))};
+        const std::array<QColor, 6> customColors = {
+            QColor(QStringLiteral("#102030")),
+            QColor(QStringLiteral("#405060")),
+            QColor(QStringLiteral("#F0F0F0")),
+            QColor(QStringLiteral("#80A0C0")),
+            QColor(QStringLiteral("#FF8800")),
+            QColor(QStringLiteral("#334455"))};
+        const std::array<QColor, 6> neonColors = {
+            QColor(QStringLiteral("#0B1020")),
+            QColor(QStringLiteral("#1E2A44")),
+            QColor(QStringLiteral("#C9D6F2")),
+            QColor(QStringLiteral("#5F7BA8")),
+            QColor(QStringLiteral("#2CF2FF")),
+            QColor(QStringLiteral("#0E2C3F"))};
+        const auto countPixels = [](const QImage &img, const QColor &want) {
+            int count = 0;
+            for (int y = 0; y < img.height(); ++y) {
+                for (int x = 0; x < img.width(); ++x) {
+                    if (img.pixelColor(x, y) == want) {
+                        ++count;
+                    }
+                }
+            }
+            return count;
+        };
+        const bool hasCjkFont =
+            previewWidget != nullptr &&
+            QFontMetrics(previewWidget->font()).inFont(QChar(0x4F1A));
+        const auto pixelsOk = [&](const QImage &img,
+                                  const std::array<QColor, 6> &want) {
+            if (img.isNull()) {
+                return false;
+            }
+            const bool fills =
+                countPixels(img, want[0]) > 0 &&
+                countPixels(img, want[1]) > 0 &&
+                countPixels(img, want[5]) > 0;
+            const bool glyphs =
+                countPixels(img, want[3]) > 0 &&
+                countPixels(img, want[4]) > 0 &&
+                (!hasCjkFont || countPixels(img, want[2]) > 0);
+            return fills && glyphs;
+        };
+        const bool previewPresent =
+            preview != nullptr && preview == previewWidget &&
+            previewWidget->size() == QSize(320, 120);
+        const bool huixinColorsOk =
+            preview != nullptr && preview->colors() == huixinColors;
+        const QImage huixinImg =
+            preview != nullptr ? preview->grab().toImage() : QImage();
+        const bool huixinPixelsOk = pixelsOk(huixinImg, huixinColors);
+        if (preview != nullptr) {
+            preview->setColors(customColors);
+        }
+        const bool customColorsOk =
+            preview != nullptr && preview->colors() == customColors;
+        const QImage customImg =
+            preview != nullptr ? preview->grab().toImage() : QImage();
+        const bool customPixelsOk = pixelsOk(customImg, customColors);
+        QAbstractButton *neonCard = skin->findChild<QAbstractButton *>(
+            QStringLiteral("themeCard_huixin-neon"));
+        if (neonCard != nullptr) {
+            neonCard->click();
+        }
+        const bool neonColorsOk =
+            preview != nullptr && preview->colors() == neonColors;
+        const QImage neonImg =
+            preview != nullptr ? preview->grab().toImage() : QImage();
+        const bool neonPixelsOk = pixelsOk(neonImg, neonColors);
+        const bool previewOk =
+            previewPresent && huixinColorsOk && huixinPixelsOk &&
+            customColorsOk && customPixelsOk && neonColorsOk &&
+            neonPixelsOk;
+        harness.check(
+            "skin-preview", previewOk,
+            QStringLiteral("huixin=%1 custom=%2 neon=%3 size=%4 font=%5")
+                .arg(huixinColorsOk && huixinPixelsOk
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad"))
+                .arg(customColorsOk && customPixelsOk
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad"))
+                .arg(neonColorsOk && neonPixelsOk
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad"))
+                .arg(previewWidget != nullptr
+                         ? QStringLiteral("%1x%2")
+                               .arg(previewWidget->width())
+                               .arg(previewWidget->height())
+                         : QStringLiteral("none"))
+                .arg(hasCjkFont ? QStringLiteral("cjk")
+                                : QStringLiteral("no-cjk")));
 
         const QString customRoot = dir.filePath(QStringLiteral("custom-data"));
         const QString customDir =
