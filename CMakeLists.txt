@@ -482,6 +482,7 @@ add_executable(huixin-panel
   tools/panel/panel.cpp
   tools/panel/panel.h
   tools/panel/panel.qrc
+  tools/theme_palette.h
 )
 set_target_properties(huixin-panel PROPERTIES AUTOMOC ON AUTORCC ON)
 target_link_libraries(huixin-panel PRIVATE Qt5::Widgets Qt5::DBus)
@@ -494,13 +495,15 @@ target_compile_definitions(huixin-panel PRIVATE
 install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 短语编辑器：独立 Qt5 Widgets 进程，只读写短语文件，不碰输入法进程。
-add_executable(huixin-phrases-gui tools/phrases_gui/main.cpp)
+add_executable(huixin-phrases-gui tools/phrases_gui/main.cpp
+               tools/theme_palette.h)
 target_include_directories(huixin-phrases-gui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tools)
 target_link_libraries(huixin-phrases-gui PRIVATE Qt5::Widgets Qt5::Network)
 target_compile_options(huixin-phrases-gui PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-phrases-gui PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+  HUIXIN_VERSION="${PROJECT_VERSION}"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-phrases-gui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(FILES data/huixin-phrases-gui.desktop
@@ -508,14 +511,15 @@ install(FILES data/huixin-phrases-gui.desktop
 
 # 自有设置中心：常规 / 短语 / 皮肤 / 词库导入 / 关于，独立 Qt5 Widgets 进程。
 add_executable(huixin-settings-ui tools/settings_ui/main.cpp
-               tools/config_keys.cpp)
+               tools/config_keys.cpp tools/theme_palette.h)
 target_include_directories(huixin-settings-ui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tools
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(huixin-settings-ui PRIVATE huixin_host Qt5::Widgets Qt5::Network)
 target_compile_options(huixin-settings-ui PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-settings-ui PRIVATE
-  HUIXIN_VERSION="${PROJECT_VERSION}")
+  HUIXIN_VERSION="${PROJECT_VERSION}"
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
 
 install(TARGETS huixin-settings-ui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

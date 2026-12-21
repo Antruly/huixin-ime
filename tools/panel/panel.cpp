@@ -1,5 +1,7 @@
 #include "panel.h"
 
+#include "../theme_palette.h"
+
 #include <QAction>
 #include <QApplication>
 #include <QContextMenuEvent>
@@ -13,6 +15,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QFontMetrics>
@@ -70,29 +73,52 @@ constexpr char kControllerInterface[] = "org.fcitx.Fcitx.Controller1";
 /// 按钮做不到的动作在条上停留这么久，够看清一行的快捷键。
 constexpr int kToastMs = 2400;
 
-constexpr char kLogoResource[] = ":/huixin/icons/huixin-24.png";
-constexpr char kBrightLogoResource[] = ":/huixin/icons/huixin-bright-24.png";
-constexpr char kLogoFile[] = "huixin-24.png";
-constexpr char kBrightLogoFile[] = "huixin-bright-24.png";
+/// 无色剪影：由 huixin-mono-small.svg 光栅化的透明底黑图，运行时按主题填色。
+constexpr char kMonoLogoHiResource[] = ":/huixin/icons/huixin-mono-96.png";
+constexpr char kMonoLogoResource[] = ":/huixin/icons/huixin-mono-24.png";
 constexpr char kLogoStyleAuto[] = "auto";
 
-/// 面板 logo：仓库里的图标缩到 kLogoPixels；资源为空时退回主题图标。
-QPixmap logoScaledPixmap(const QString &resource) {
-    QPixmap source;
-    if (resource.isEmpty()) {
-        const QIcon icon = QIcon::fromTheme(QStringLiteral("huixin"));
-        if (icon.isNull()) {
-            return {};
+QImage monoLogoSource() {
+    for (const char *resource : {kMonoLogoHiResource, kMonoLogoResource}) {
+        QImage image(QString::fromLatin1(resource));
+        if (!image.isNull()) {
+            return image;
         }
-        source = icon.pixmap(kLogoPixels, kLogoPixels);
-    } else {
-        source = QPixmap(resource);
     }
-    if (source.isNull()) {
+    return {};
+}
+
+/// 用透明剪影渲染主题色 logo；像素尺寸随 24 逻辑像素 × DPR。
+QImage logoTintedImage(const QColor &tint, qreal dpr) {
+    const QImage source = monoLogoSource();
+    if (source.isNull() || !tint.isValid()) {
         return {};
     }
-    return source.scaled(kLogoPixels, kLogoPixels, Qt::KeepAspectRatio,
-                         Qt::SmoothTransformation);
+    const qreal scale = dpr > 0.0 ? dpr : 1.0;
+    const int pixels = std::max(kLogoPixels, qRound(kLogoPixels * scale));
+    QImage canvas(pixels, pixels, QImage::Format_ARGB32_Premultiplied);
+    canvas.fill(Qt::transparent);
+    QPainter painter(&canvas);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+    painter.drawImage(QRect(0, 0, pixels, pixels), source);
+    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+    painter.fillRect(canvas.rect(), tint);
+    painter.end();
+    return canvas;
+}
+
+QPixmap logoTintedPixmap(const QColor &tint, qreal dpr) {
+    const QImage image = logoTintedImage(tint, dpr);
+    if (image.isNull()) {
+        return {};
+    }
+    QPixmap pixmap = QPixmap::fromImage(image);
+    pixmap.setDevicePixelRatio(dpr > 0.0 ? dpr : 1.0);
+    return pixmap;
+}
+
+QColor logoColorForTheme(const QString &theme) {
+    return theme::logoColor(theme::paletteForTheme(theme));
 }
 
 QString homeDir() {
@@ -223,157 +249,48 @@ QStringList loadKaomojiItems(const QString &path) {
     return items;
 }
 
-QColor withAlpha(QColor color, int alpha) {
-    color.setAlpha(alpha);
-    return color;
-}
-
-SkinPalette fallbackPalette() {
+SkinPalette skinPaletteFromThemePalette(const theme::Palette &source) {
     SkinPalette p;
-    p.background = QColor(26, 26, 30, 235);
-    p.border = QColor(255, 255, 255, 55);
-    p.text = QColor(0xf4, 0xf4, 0xf5);
-    p.accent = QColor(0xc9, 0x49, 0x2f);
-    p.buttonBackground = QColor(255, 255, 255, 18);
-    p.buttonHover = QColor(255, 255, 255, 52);
-    p.buttonPressed = QColor(255, 255, 255, 90);
-    p.toastBackground = QColor(26, 26, 30, 235);
-    p.toastForeground = QColor(0xf4, 0xf4, 0xf5);
-    p.toastBorder = QColor(255, 255, 255, 55);
-    p.lightBackground = false;
-    p.isFallback = true;
+    p.background = source.bg;
+    p.border = source.border;
+    p.text = source.fg;
+    p.dimText = source.fgDim;
+    p.accent = source.accent;
+    p.highlightBackground = source.hlBg;
+    p.highlightText = source.hlText;
+    if (source.light) {
+        p.buttonBackground = theme::withAlpha(source.fg, 12);
+        p.buttonHover = source.hover;
+        p.buttonPressed = theme::withAlpha(source.fg, 46);
+        p.toastBackground = source.fg;
+        p.toastForeground = source.bg;
+        p.toastBorder = source.accent;
+    } else {
+        p.buttonBackground = QColor(255, 255, 255, 18);
+        p.buttonHover = source.hover;
+        p.buttonPressed =
+            theme::withAlpha(source.fg, std::min(255, source.hover.alpha() * 2));
+        p.toastBackground = theme::withAlpha(source.bg, 240);
+        p.toastForeground = source.fg;
+        p.toastBorder = source.accent;
+    }
+    p.lightBackground = source.light;
+    p.isFallback = source.isFallback;
     return p;
 }
 
-SkinPalette lightPalette(const QColor &background, const QColor &border,
-                         const QColor &text, const QColor &accent) {
-    SkinPalette p;
-    p.background = background;
-    p.border = border;
-    p.text = text;
-    p.accent = accent;
-    p.buttonBackground = withAlpha(text, 12);
-    p.buttonHover = withAlpha(text, 26);
-    p.buttonPressed = withAlpha(text, 46);
-    p.toastBackground = text;
-    p.toastForeground = background;
-    p.toastBorder = accent;
-    p.lightBackground = true;
-    p.isFallback = false;
-    return p;
-}
-
-SkinPalette darkPalette(const QColor &background, const QColor &border,
-                        const QColor &text, const QColor &accent) {
-    SkinPalette p;
-    p.background = background;
-    p.border = border;
-    p.text = text;
-    p.accent = accent;
-    p.buttonBackground = QColor(255, 255, 255, 18);
-    p.buttonHover = withAlpha(text, 26);
-    p.buttonPressed = withAlpha(text, 51);
-    p.toastBackground = QColor(15, 17, 21, 240);
-    p.toastForeground = text;
-    p.toastBorder = accent;
-    p.lightBackground = false;
-    p.isFallback = false;
-    return p;
-}
-
-QString themeConfPath(const QString &theme) {
-    const QStringList candidates = {
-        xdgDir("XDG_DATA_HOME", ".local/share") +
-            QStringLiteral("/fcitx5/themes/%1/theme.conf").arg(theme),
-        QStringLiteral("/usr/share/fcitx5/themes/%1/theme.conf").arg(theme),
-#ifdef HUIXIN_SOURCE_DIR
-        QStringLiteral(HUIXIN_SOURCE_DIR) +
-            QStringLiteral("/data/themes/%1/theme.conf").arg(theme)
-#endif
-    };
-    for (const QString &path : candidates) {
-        if (QFileInfo(path).isReadable()) {
-            return path;
-        }
-    }
-    return {};
-}
-
-QString themeConfValue(const QString &path, const QString &section,
-                       const QString &key) {
-    QFile file(path);
-    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        return {};
-    }
-    const QStringList lines =
-        QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
-    QString current;
-    for (QString line : lines) {
-        line.remove(QLatin1Char('\r'));
-        const QString trimmed = line.trimmed();
-        if (trimmed.startsWith(QLatin1Char('[')) &&
-            trimmed.endsWith(QLatin1Char(']'))) {
-            current = trimmed.mid(1, trimmed.size() - 2).trimmed();
-            continue;
-        }
-        if (current != section) {
-            continue;
-        }
-        const int eq = line.indexOf(QLatin1Char('='));
-        if (eq < 0 || line.left(eq).trimmed() != key) {
-            continue;
-        }
-        QString value = line.mid(eq + 1).trimmed();
-        if (value.size() >= 2 && value.startsWith(QLatin1Char('"')) &&
-            value.endsWith(QLatin1Char('"'))) {
-            value = value.mid(1, value.size() - 2);
-        }
-        return value;
-    }
-    return {};
-}
-
-/// 深色主题用亮色 logo，其余（含未知/空主题）用彩色默认。
-QString logoFileForTheme(const QString &theme) {
-    if (theme == QLatin1String("huixin-ink") ||
-        theme == QLatin1String("huixin-neon")) {
-        return QString::fromLatin1(kBrightLogoFile);
-    }
-    return QString::fromLatin1(kLogoFile);
-}
-
-/// 加载顺序：目标内嵌 logo → 内嵌 huixin-24.png → 空（交给主题图标兜底）。
-QString logoResourceForTheme(const QString &theme) {
-    const QString target =
-        QStringLiteral(":/huixin/icons/") + logoFileForTheme(theme);
-    if (QFile::exists(target)) {
-        return target;
-    }
-    if (QFile::exists(QString::fromLatin1(kLogoResource))) {
-        return QString::fromLatin1(kLogoResource);
-    }
-    return {};
-}
-
-QString colorCss(const QColor &color) {
-    if (color.alpha() == 255) {
-        return color.name(QColor::HexRgb);
-    }
-    return QStringLiteral("rgba(%1, %2, %3, %4)")
-        .arg(color.red())
-        .arg(color.green())
-        .arg(color.blue())
-        .arg(color.alpha());
-}
+QString colorCss(const QColor &color) { return theme::colorCss(color); }
 
 QString buttonStyle(const SkinPalette &palette, bool highlight = false) {
     const QColor foreground = highlight ? palette.accent : palette.text;
     const QColor background =
-        highlight ? withAlpha(palette.accent, 42) : palette.buttonBackground;
+        highlight ? theme::withAlpha(palette.accent, 42)
+                  : palette.buttonBackground;
     const QColor hover =
-        highlight ? withAlpha(palette.accent, 76) : palette.buttonHover;
-    const QColor pressed =
-        highlight ? withAlpha(palette.accent, 110) : palette.buttonPressed;
+        highlight ? theme::withAlpha(palette.accent, 76) : palette.buttonHover;
+    const QColor pressed = highlight
+                               ? theme::withAlpha(palette.accent, 110)
+                               : palette.buttonPressed;
     return QStringLiteral(
                "QToolButton {"
                "  color: %1;"
@@ -688,18 +605,20 @@ constexpr int kAltRowHeight = 32;
 constexpr int kAltBottomMargin = 24;
 constexpr int kAltMaxWidth = 520;
 
-QColor altBackground() { return QColor(0xf4, 0xee, 0xe2); }
-QColor altBorder() { return QColor(0xd9, 0xd2, 0xc4); }
-QColor altText() { return QColor(0x1c, 0x24, 0x30); }
-QColor altSelectedBackground() { return QColor(0xef, 0xda, 0xcc); }
-QColor altAccent() { return QColor(0xc9, 0x49, 0x2f); }
+/// 浮层默认纸墨配色；挂到面板后由 setSkin 换成当前主题。
+const SkinPalette &defaultOverlaySkin() {
+    static const SkinPalette skin =
+        skinPaletteForTheme(QStringLiteral("huixin"));
+    return skin;
+}
 
 } // namespace
 
 /// 浮层基类：无边框小窗，纸墨配色圆角 8px，不抢输入框焦点。
 class OverlayWindow : public QWidget {
 public:
-    explicit OverlayWindow(QWidget *parent = nullptr) : QWidget(parent) {
+    explicit OverlayWindow(QWidget *parent = nullptr)
+        : QWidget(parent), skin_(defaultOverlaySkin()) {
         setWindowFlags(Qt::FramelessWindowHint | Qt::Tool |
                        Qt::WindowStaysOnTopHint |
                        Qt::WindowDoesNotAcceptFocus);
@@ -710,6 +629,12 @@ public:
         setMouseTracking(true);
         setCursor(Qt::ArrowCursor);
     }
+
+    void setSkin(const SkinPalette &palette) {
+        skin_ = palette;
+        update();
+    }
+    const SkinPalette &skin() const { return skin_; }
 
     /// 贴到锚点窗口上方；上方放不下就放下方，并夹在当前屏可用区域内。
     void placeNear(const QRect &anchor) {
@@ -743,13 +668,15 @@ protected:
         painter.setRenderHint(QPainter::Antialiasing, true);
         const QRectF box(rect());
         painter.setPen(Qt::NoPen);
-        painter.setBrush(altBackground());
+        painter.setBrush(skin_.background);
         painter.drawRoundedRect(box, kAltRadius, kAltRadius);
         painter.setBrush(Qt::NoBrush);
-        painter.setPen(QPen(altBorder(), 1));
+        painter.setPen(QPen(skin_.border, 1));
         painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
                                 kAltRadius, kAltRadius);
     }
+
+    SkinPalette skin_;
 };
 
 /// 备用集浮层：无边框小窗，贴输入光标上方。只由 alt 消息驱动显隐。
@@ -875,7 +802,7 @@ protected:
             QFont headerFont = font();
             headerFont.setPixelSize(11);
             painter.setFont(headerFont);
-            painter.setPen(altText());
+            painter.setPen(skin_.text);
             const QFontMetrics metrics(headerFont);
             const QRect headerRect(kAltPadX, kAltPadY,
                                    width() - kAltPadX * 2, kAltHeaderHeight);
@@ -894,19 +821,19 @@ protected:
             const bool selected = i == (highlight_ >= 0 ? highlight_ : 0);
             if (selected) {
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(altSelectedBackground());
+                painter.setBrush(skin_.highlightBackground);
                 painter.drawRoundedRect(row, 6, 6);
             }
             const AltItem &item = items_[static_cast<std::size_t>(i)];
             const QRect labelRect(row.left() + 8, row.top(), 34, row.height());
-            painter.setPen(altAccent());
+            painter.setPen(skin_.accent);
             painter.drawText(labelRect,
                              Qt::AlignVCenter | Qt::AlignLeft,
                              metrics.elidedText(item.label, Qt::ElideRight,
                                                 labelRect.width()));
             const QRect textRect(row.left() + 46, row.top(),
                                  row.width() - 54, row.height());
-            painter.setPen(selected ? altAccent() : altText());
+            painter.setPen(selected ? skin_.accent : skin_.text);
             painter.drawText(
                 textRect, Qt::AlignVCenter | Qt::AlignLeft,
                 metrics.elidedText(item.text, Qt::ElideRight,
@@ -1140,10 +1067,10 @@ protected:
                 const QRect rect = tabRect(tab);
                 const bool active = tab == currentTab_;
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(active ? altSelectedBackground()
-                                        : QColor(0xec, 0xe5, 0xd8));
+                painter.setBrush(active ? skin_.highlightBackground
+                                        : skin_.buttonBackground);
                 painter.drawRoundedRect(rect, 6, 6);
-                painter.setPen(active ? altAccent() : altText());
+                painter.setPen(active ? skin_.accent : skin_.text);
                 painter.drawText(rect, Qt::AlignCenter, labels.at(tab));
             }
         }
@@ -1162,10 +1089,10 @@ protected:
             const QRect rect = cellRect(i);
             if (i == hoverIndex_) {
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(altSelectedBackground());
+                painter.setBrush(skin_.highlightBackground);
                 painter.drawRoundedRect(rect, 6, 6);
             }
-            painter.setPen(altText());
+            painter.setPen(skin_.text);
             const QString text = itemText(i);
             if (spec.cellW < 60) {
                 painter.drawText(rect, Qt::AlignCenter, text);
@@ -1181,13 +1108,12 @@ protected:
         painter.setFont(footerFont);
         const QRect prev = prevRect();
         const QRect next = nextRect();
-        painter.setPen(currentPage() > 0 ? altAccent()
-                                         : QColor(0xa8, 0x9f, 0x8f));
+        painter.setPen(currentPage() > 0 ? skin_.accent : skin_.dimText);
         painter.drawText(prev, Qt::AlignCenter, QStringLiteral("上一页"));
-        painter.setPen(currentPage() + 1 < pageCount() ? altAccent()
-                                                       : QColor(0xa8, 0x9f, 0x8f));
+        painter.setPen(currentPage() + 1 < pageCount() ? skin_.accent
+                                                       : skin_.dimText);
         painter.drawText(next, Qt::AlignCenter, QStringLiteral("下一页"));
-        painter.setPen(altText());
+        painter.setPen(skin_.text);
         painter.drawText(QRect(prev.right() + 1, footerTop(),
                                next.left() - prev.right() - 2,
                                kPickerFooterHeight),
@@ -1424,9 +1350,9 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
-        const QColor frameBackground =
-            hasSkin_ ? skin_.background : altBackground();
-        const QColor frameBorder = hasSkin_ ? skin_.border : altBorder();
+        const SkinPalette &paletteRef = hasSkin_ ? skin_ : defaultOverlaySkin();
+        const QColor frameBackground = paletteRef.background;
+        const QColor frameBorder = paletteRef.border;
         painter.setRenderHint(QPainter::Antialiasing, true);
         const QRectF box(rect());
         painter.setPen(Qt::NoPen);
@@ -1437,13 +1363,11 @@ protected:
         painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5),
                                 kAltRadius, kAltRadius);
         painter.setRenderHint(QPainter::TextAntialiasing, true);
-        const QColor normalBackground =
-            hasSkin_ ? skin_.buttonBackground : QColor(0xe9, 0xe1, 0xd2);
-        const QColor hoverBackground =
-            hasSkin_ ? skin_.buttonHover : altSelectedBackground();
-        const QColor keyBorder = hasSkin_ ? skin_.border : altBorder();
-        const QColor textColor = hasSkin_ ? skin_.text : altText();
-        const QColor accentColor = hasSkin_ ? skin_.accent : altAccent();
+        const QColor normalBackground = paletteRef.buttonBackground;
+        const QColor hoverBackground = paletteRef.buttonHover;
+        const QColor keyBorder = paletteRef.border;
+        const QColor textColor = paletteRef.text;
+        const QColor accentColor = paletteRef.accent;
         for (const Key &key : keys_) {
             const bool active =
                 (key.kind == KeyKind::Lang && englishMode_) ||
@@ -1452,9 +1376,12 @@ protected:
             QColor foreground = textColor;
             if (active) {
                 background = accentColor;
-                foreground = accentColor.lightness() > 160
-                                 ? QColor(0x1c, 0x24, 0x30)
-                                 : QColor(Qt::white);
+                const QColor white(Qt::white);
+                foreground =
+                    theme::contrastRatio(white, accentColor) >=
+                            theme::contrastRatio(paletteRef.background, accentColor)
+                        ? white
+                        : paletteRef.background;
             } else if (key.id == hoverId_) {
                 background = hoverBackground;
             }
@@ -1946,71 +1873,7 @@ QString readConfiguredTheme(const QString &configPath) {
 }
 
 SkinPalette skinPaletteForTheme(const QString &theme) {
-    if (theme == QLatin1String("huixin")) {
-        return lightPalette(QColor(QStringLiteral("#F4EEE2")),
-                            QColor(QStringLiteral("#D9D2C4")),
-                            QColor(QStringLiteral("#1C2430")),
-                            QColor(QStringLiteral("#C9492F")));
-    }
-    if (theme == QLatin1String("huixin-ink")) {
-        return darkPalette(QColor(QStringLiteral("#1C2027")),
-                           QColor(QStringLiteral("#2B3442")),
-                           QColor(QStringLiteral("#E8E3D9")),
-                           QColor(QStringLiteral("#C9492F")));
-    }
-    if (theme == QLatin1String("huixin-ivory")) {
-        return lightPalette(QColor(QStringLiteral("#FAF7F0")),
-                            QColor(QStringLiteral("#D9D2C4")),
-                            QColor(QStringLiteral("#2B3442")),
-                            QColor(QStringLiteral("#C9492F")));
-    }
-    if (theme == QLatin1String("huixin-fresh")) {
-        return lightPalette(QColor(QStringLiteral("#F7FBFF")),
-                            QColor(QStringLiteral("#D3E2F0")),
-                            QColor(QStringLiteral("#1B3A5C")),
-                            QColor(QStringLiteral("#1F6FD0")));
-    }
-    if (theme == QLatin1String("huixin-neon")) {
-        SkinPalette p = darkPalette(QColor(QStringLiteral("#0B1020")),
-                                    QColor(QStringLiteral("#1E2A44")),
-                                    QColor(QStringLiteral("#C9D6F2")),
-                                    QColor(QStringLiteral("#2CF2FF")));
-        p.buttonHover = QColor(44, 242, 255, 36);
-        p.buttonPressed = QColor(44, 242, 255, 72);
-        p.toastBackground = QColor(11, 16, 32, 240);
-        return p;
-    }
-    if (theme == QLatin1String("huixin-contrast")) {
-        const QString path = themeConfPath(theme);
-        if (path.isEmpty()) {
-            return fallbackPalette();
-        }
-        const QColor background(
-            themeConfValue(path, QStringLiteral("InputPanel/Background"),
-                           QStringLiteral("Color")));
-        const QColor text(themeConfValue(path, QStringLiteral("InputPanel"),
-                                         QStringLiteral("NormalColor")));
-        if (!background.isValid() || !text.isValid()) {
-            return fallbackPalette();
-        }
-        QColor border(themeConfValue(path,
-                                     QStringLiteral("InputPanel/Background"),
-                                     QStringLiteral("BorderColor")));
-        if (!border.isValid()) {
-            border = text;
-        }
-        QColor accent(themeConfValue(path,
-                                     QStringLiteral("InputPanel/Highlight"),
-                                     QStringLiteral("Color")));
-        if (!accent.isValid()) {
-            accent = QColor(QStringLiteral("#C9492F"));
-        }
-        if (background.lightness() > 128) {
-            return lightPalette(background, border, text, accent);
-        }
-        return darkPalette(background, border, text, accent);
-    }
-    return fallbackPalette();
+    return skinPaletteFromThemePalette(theme::paletteForTheme(theme));
 }
 
 QString panelConfigPath() { return configBaseDir() + "/huixin/panel.conf"; }
@@ -2196,12 +2059,40 @@ Panel::Panel(const QString &configPath, QWidget *parent)
     restorePosition();
     wireDbus();
 
-    // 外部改了 classicui.conf 的 Theme=（例如另一处跑 huixin-theme on）也要换肤。
+    // 盯 classicui.conf 即时换肤；定时轮询只作兜底。
+    themeWatcher_ = new QFileSystemWatcher(this);
+    connect(themeWatcher_, &QFileSystemWatcher::fileChanged, this,
+            [this](const QString &) {
+                checkExternalThemeChange();
+                watchThemeConfig();
+            });
+    connect(themeWatcher_, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString &) {
+                watchThemeConfig();
+                checkExternalThemeChange();
+            });
+    watchThemeConfig();
     skinTimer_ = new QTimer(this);
     skinTimer_->setInterval(1000);
     connect(skinTimer_, &QTimer::timeout, this,
             &Panel::checkExternalThemeChange);
     skinTimer_->start();
+}
+
+void Panel::watchThemeConfig() {
+    if (!themeWatcher_) {
+        return;
+    }
+    const QString path = classicUiConfigPath();
+    if (QFileInfo::exists(path) &&
+        !themeWatcher_->files().contains(path)) {
+        themeWatcher_->addPath(path);
+    }
+    const QString dir = QFileInfo(path).absolutePath();
+    if (QFileInfo(dir).isDir() &&
+        !themeWatcher_->directories().contains(dir)) {
+        themeWatcher_->addPath(dir);
+    }
 }
 
 Panel::~Panel() {
@@ -2340,6 +2231,7 @@ void Panel::togglePicker(bool emoji) {
     }
     if (!pickerOverlay_) {
         pickerOverlay_ = std::make_unique<PickerOverlay>();
+        pickerOverlay_->setSkin(palette_);
         pickerOverlay_->setCommitHandler([this](const QString &text) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
             sendCommitText(text);
@@ -2412,15 +2304,27 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
     updatePinyinButton();
     if (logo_) {
         logo_->clear();
+        const qreal dpr = std::max<qreal>(1.0, logo_->devicePixelRatioF());
         const QPixmap pixmap =
-            logoScaledPixmap(logoResourceForTheme(theme));
+            logoTintedPixmap(logoColorForTheme(theme), dpr);
         if (!pixmap.isNull()) {
             logo_->setPixmap(pixmap);
+        } else {
+            const QIcon icon = QIcon::fromTheme(QStringLiteral("huixin"));
+            if (!icon.isNull()) {
+                logo_->setPixmap(icon.pixmap(kLogoPixels, kLogoPixels));
+            }
         }
         logo_->setFixedSize(kLogoPixels, kLogoPixels);
     }
     if (toast_) {
         toast_->setStyleSheet(toastStyle(palette_));
+    }
+    if (altOverlay_) {
+        altOverlay_->setSkin(palette_);
+    }
+    if (pickerOverlay_) {
+        pickerOverlay_->setSkin(palette_);
     }
     if (keyboardOverlay_) {
         keyboardOverlay_->setSkin(palette_);
@@ -3348,49 +3252,85 @@ bool selftestNoAcceptFocus() {
 }
 
 bool selftestLogo() {
-    // 浅色与未知主题用彩色，深色主题用亮色。
-    if (logoFileForTheme(QStringLiteral("huixin")) !=
-            QLatin1String("huixin-24.png") ||
-        logoFileForTheme(QStringLiteral("huixin-fresh")) !=
-            QLatin1String("huixin-24.png") ||
-        logoFileForTheme(QStringLiteral("huixin-ivory")) !=
-            QLatin1String("huixin-24.png") ||
-        logoFileForTheme(QStringLiteral("huixin-contrast")) !=
-            QLatin1String("huixin-24.png") ||
-        logoFileForTheme(QStringLiteral("huixin-ink")) !=
-            QLatin1String("huixin-bright-24.png") ||
-        logoFileForTheme(QStringLiteral("huixin-neon")) !=
-            QLatin1String("huixin-bright-24.png") ||
-        logoFileForTheme(QStringLiteral("no-such-theme")) !=
-            QLatin1String("huixin-24.png") ||
-        logoFileForTheme(QString()) != QLatin1String("huixin-24.png")) {
+    // 无色剪影资源在，透明底黑图；运行时按主题填色。
+    const QImage source = monoLogoSource();
+    if (source.isNull() ||
+        !QFile::exists(QString::fromLatin1(kMonoLogoHiResource)) ||
+        !QFile::exists(QString::fromLatin1(kMonoLogoResource))) {
         return false;
     }
-    if (logoResourceForTheme(QStringLiteral("huixin")) !=
-            QLatin1String(kLogoResource) ||
-        logoResourceForTheme(QStringLiteral("huixin-ink")) !=
-            QLatin1String(kBrightLogoResource) ||
-        logoResourceForTheme(QStringLiteral("no-such-theme")) !=
-            QLatin1String(kLogoResource)) {
-        return false;
+    bool hasOpaque = false;
+    for (int y = 0; y < source.height() && !hasOpaque; ++y) {
+        for (int x = 0; x < source.width(); ++x) {
+            if (source.pixelColor(x, y).alpha() > 0) {
+                hasOpaque = true;
+                break;
+            }
+        }
     }
-    for (const char *resource : {kLogoResource, kBrightLogoResource}) {
-        QImage source(QString::fromLatin1(resource));
-        if (source.isNull()) {
-            return false;
-        }
-        const QImage scaled = source.scaled(kLogoPixels, kLogoPixels,
-                                            Qt::KeepAspectRatio,
-                                            Qt::SmoothTransformation);
-        if (scaled.isNull() || scaled.width() != kLogoPixels ||
-            scaled.height() != kLogoPixels) {
-            return false;
-        }
+    if (!hasOpaque) {
+        return false;
     }
     return QUrl(QString::fromLatin1(kRepositoryUrl)) ==
            QUrl(QStringLiteral("https://github.com/Antruly/huixin-ime"));
 }
 
+bool selftestLogoTint() {
+    const QColor lightTint = logoColorForTheme(QStringLiteral("huixin"));
+    const QColor inkTint = logoColorForTheme(QStringLiteral("huixin-ink"));
+    const QColor neonTint = logoColorForTheme(QStringLiteral("huixin-neon"));
+    const QColor contrastTint =
+        logoColorForTheme(QStringLiteral("huixin-contrast"));
+    if (lightTint != QColor(QStringLiteral("#1C2430")) ||
+        inkTint != QColor(QStringLiteral("#E8E3D9")) ||
+        neonTint != QColor(QStringLiteral("#2CF2FF")) ||
+        contrastTint != QColor(QStringLiteral("#FFFFFF"))) {
+        return false;
+    }
+    if (lightTint == inkTint || lightTint == neonTint) {
+        return false;
+    }
+    const QImage one = logoTintedImage(lightTint, 1.0);
+    const QImage two = logoTintedImage(inkTint, 2.0);
+    if (one.isNull() || two.isNull() || one.size() != QSize(24, 24) ||
+        two.size() != QSize(48, 48)) {
+        return false;
+    }
+    // 填色后不透明像素的 RGB 都是主题色，透明像素保持透明。
+    bool sawOpaque = false;
+    bool sawTransparent = false;
+    for (int y = 0; y < one.height(); ++y) {
+        for (int x = 0; x < one.width(); ++x) {
+            const QColor c = one.pixelColor(x, y);
+            if (c.alpha() == 0) {
+                sawTransparent = true;
+            } else if (c.alpha() == 255) {
+                sawOpaque = true;
+                if (c.red() != lightTint.red() ||
+                    c.green() != lightTint.green() ||
+                    c.blue() != lightTint.blue()) {
+                    return false;
+                }
+            }
+        }
+    }
+    bool twoOpaque = false;
+    for (int y = 0; y < two.height() && !twoOpaque; ++y) {
+        for (int x = 0; x < two.width(); ++x) {
+            const QColor c = two.pixelColor(x, y);
+            if (c.alpha() == 255) {
+                twoOpaque = true;
+                if (c.red() != inkTint.red() ||
+                    c.green() != inkTint.green() ||
+                    c.blue() != inkTint.blue()) {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    return sawOpaque && sawTransparent && twoOpaque;
+}
 bool altOverlayChecks() {
     AltOverlay overlay;
     const Qt::WindowFlags flags = overlay.windowFlags();
@@ -3836,6 +3776,7 @@ int runSelftest() {
     const bool clickHidesOk = selftestClickHides();
     const bool noAcceptFocusOk = selftestNoAcceptFocus();
     const bool logoOk = selftestLogo();
+    const bool logoTintOk = selftestLogoTint();
     const bool themeMenuOk = selftestThemeMenu();
     const bool skinFollowOk = selftestSkinFollow();
     const bool phrasesGuiOk = selftestPhrasesGui();
@@ -3863,6 +3804,7 @@ int runSelftest() {
               << " vkeyboard=" << (vkeyboardOk ? "ok" : "fail")
               << " theme_menu=" << (themeMenuOk ? "ok" : "fail")
               << " skin_follow=" << (skinFollowOk ? "ok" : "fail")
+              << " logo_tint=" << (logoTintOk ? "ok" : "fail")
               << " logo_style=" << kLogoStyleAuto
               << " logo_px=" << logoPx
               << " alt_overlay=" << (altOverlayOk ? "ok" : "fail")
@@ -3881,11 +3823,11 @@ int runSelftest() {
         (pinyinOk ? 1 : 0) + (clickHidesOk ? 1 : 0) + (noAcceptFocusOk ? 1 : 0) +
         (logoOk ? 1 : 0) + (emojiGridOk ? 1 : 0) + (kaomojiOk ? 1 : 0) +
         (vkeyboardOk ? 1 : 0) + (themeMenuOk ? 1 : 0) +
-        (skinFollowOk ? 1 : 0) + (logoPxOk ? 1 : 0) +
-        (altOverlayOk ? 1 : 0) + (phrasesGuiOk ? 1 : 0) +
-        (contextMenuOk ? 1 : 0);
-    const int failCount = 20 - passCount;
-    std::cout << "total=20 pass=" << passCount << " fail=" << failCount
+        (skinFollowOk ? 1 : 0) + (logoTintOk ? 1 : 0) +
+        (logoPxOk ? 1 : 0) + (altOverlayOk ? 1 : 0) +
+        (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0);
+    const int failCount = 21 - passCount;
+    std::cout << "total=21 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -3921,6 +3863,9 @@ int runSelftest() {
     if (!logoOk) {
         std::cerr << "selftest: logo 资源或链接失败\n";
     }
+    if (!logoTintOk) {
+        std::cerr << "selftest: logo 主题着色失败\n";
+    }
     if (!themeMenuOk) {
         std::cerr << "selftest: 皮肤菜单失败\n";
     }
@@ -3949,8 +3894,9 @@ int runSelftest() {
         std::cerr << "selftest: 右键菜单失败\n";
     }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
-            noAcceptFocusOk && logoOk && emojiGridOk && kaomojiOk &&
-            vkeyboardOk && themeMenuOk && skinFollowOk && logoPxOk &&
+            noAcceptFocusOk && logoOk && logoTintOk && emojiGridOk &&
+            kaomojiOk && vkeyboardOk && themeMenuOk && skinFollowOk &&
+            logoPxOk &&
             altOverlayOk && phrasesGuiOk && iconsOk && fullwidthOk &&
             fullwidthIconOk && pinyinOk && contextMenuOk)
                ? 0

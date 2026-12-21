@@ -4,6 +4,7 @@
 
 #include "config_keys.h"
 #include "single_instance.h"
+#include "theme_palette.h"
 #include "core/platform.h"
 #include "core/session_rank.h"
 #include "core/user_dict.h"
@@ -22,6 +23,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
@@ -54,10 +56,12 @@
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QTableWidget>
 #include <QTableWidgetItem>
 #include <QTabWidget>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -121,6 +125,149 @@ QString xdgDir(const char *variable, const char *fallback) {
 }
 
 QString configBaseDir() { return xdgDir("XDG_CONFIG_HOME", ".config"); }
+
+namespace ui_theme {
+
+using huixin::theme::Palette;
+using huixin::theme::colorCss;
+
+void setRole(QWidget *widget, const char *role) {
+    if (widget) {
+        widget->setProperty("hxRole", QString::fromLatin1(role));
+    }
+}
+
+void setErrorState(QWidget *widget, bool error) {
+    if (!widget) {
+        return;
+    }
+    if (widget->property("hxError").toBool() == error &&
+        widget->property("hxError").isValid()) {
+        return;
+    }
+    widget->setProperty("hxError", error);
+    if (QStyle *style = widget->style()) {
+        style->unpolish(widget);
+        style->polish(widget);
+    }
+    widget->update();
+}
+
+QString windowStyleSheet(const Palette &p) {
+    const QString bg = colorCss(p.bg);
+    const QString border = colorCss(p.border);
+    const QString fg = colorCss(p.fg);
+    const QString fgDim = colorCss(p.fgDim);
+    const QString accent = colorCss(p.accent);
+    const QString hlBg = colorCss(p.hlBg);
+    const QString hover = colorCss(p.hover);
+    const QString surface = colorCss(huixin::theme::surfaceColor(p));
+    const QString subtle = colorCss(huixin::theme::subtleColor(p));
+    const QString zebra = colorCss(huixin::theme::zebraColor(p));
+    const QString inputBg =
+        colorCss(p.light ? huixin::theme::mixRgb(p.bg, QColor(Qt::white), 0.72)
+                         : huixin::theme::mixRgb(p.bg, p.fg, 0.05));
+    const QColor pressedColor =
+        p.light ? huixin::theme::mixRgb(p.bg, p.fg, 0.16)
+                : huixin::theme::mixRgb(p.bg, p.fg, 0.18);
+    const QString pressed = colorCss(pressedColor);
+    const QColor red(QStringLiteral("#B00020"));
+    const QString danger = colorCss(huixin::theme::dangerColor(p));
+    const QString dangerBg = colorCss(
+        huixin::theme::mixRgb(p.bg, red, p.light ? 0.08 : 0.22));
+    const QString dangerBorder = colorCss(
+        huixin::theme::mixRgb(p.border, red, p.light ? 0.45 : 0.55));
+    return QStringLiteral(R"(
+QWidget { background: %1; color: %3; font-size: 13px; }
+QLabel { background: transparent; }
+QLabel[hxRole="brandTitle"] { font-size: 16px; font-weight: bold; color: %5; }
+QLabel[hxRole="pageTitle"] { font-size: 18px; font-weight: bold; color: %3; }
+QLabel[hxRole="sectionTitle"] { font-size: 14px; font-weight: bold; color: %3; }
+QLabel[hxRole="subTitle"] { font-size: 15px; font-weight: bold; color: %3; }
+QLabel[hxRole="metric"] { font-size: 20px; font-weight: bold; color: %3; }
+QLabel[hxRole="accentMetric"] { font-size: 22px; font-weight: bold; color: %5; }
+QLabel[hxRole="muted"] { color: %4; }
+QLabel[hxRole="mutedSmall"] { color: %4; font-size: 12px; }
+QLabel[hxError="true"] { color: %13; }
+QFrame#learnCard {
+    background: %10; border: 1px solid %2; border-radius: 8px;
+}
+QListWidget#settingsTabs {
+    background: %11; border: none; outline: 0; padding: 6px;
+    border-radius: 8px;
+}
+QListWidget#settingsTabs::item {
+    padding: 10px 12px; border-radius: 6px; margin: 2px 0;
+}
+QListWidget#settingsTabs::item:selected {
+    background: %6; color: %5; font-weight: bold;
+}
+QListWidget#settingsTabs::item:hover:!selected { background: %7; }
+QPushButton {
+    background: %11; color: %3; border: 1px solid %2;
+    border-radius: 6px; padding: 6px 12px;
+}
+QPushButton:hover { background: %7; }
+QPushButton:pressed { background: %8; }
+QPushButton:disabled { color: %4; }
+QPushButton[danger="true"] {
+    background: %14; border-color: %15; color: %13;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit,
+QTableWidget, QSlider {
+    background: %9; color: %3; border: 1px solid %2;
+    border-radius: 5px; padding: 3px;
+    selection-background-color: %6; selection-color: %3;
+}
+QTableWidget {
+    alternate-background-color: %12;
+    gridline-color: %11; border-radius: 8px;
+    background: %10;
+}
+QTableWidget::item { padding: 4px; }
+QTableWidget::item:selected { background: %6; color: %3; }
+QTabWidget#learnTabs::pane {
+    border: 1px solid %2; border-radius: 8px;
+    background: %10; top: -1px;
+}
+QTabBar::tab {
+    background: %11; color: %4; border: none;
+    border-radius: 6px; padding: 6px 12px; margin-right: 4px;
+}
+QTabBar::tab:selected {
+    background: %6; color: %5; font-weight: bold;
+}
+QSlider::groove:horizontal {
+    height: 6px; background: %11; border-radius: 3px;
+}
+QSlider::handle:horizontal {
+    width: 16px; height: 16px; margin: -6px 0;
+    background: %5; border-radius: 8px;
+}
+QHeaderView::section {
+    background: %11; color: %3; border: none;
+    border-bottom: 1px solid %2; padding: 4px;
+}
+QCheckBox { spacing: 8px; }
+)")
+        .arg(bg)
+        .arg(border)
+        .arg(fg)
+        .arg(fgDim)
+        .arg(accent)
+        .arg(hlBg)
+        .arg(hover)
+        .arg(pressed)
+        .arg(inputBg)
+        .arg(surface)
+        .arg(subtle)
+        .arg(zebra)
+        .arg(danger)
+        .arg(dangerBg)
+        .arg(dangerBorder);
+}
+
+} // namespace ui_theme
 
 QString defaultConfigFile() {
     const std::string path = huixin::defaultConfigPath();
@@ -822,10 +969,16 @@ private:
 class CorrectionBarChart : public QWidget {
 public:
     explicit CorrectionBarChart(QWidget *parent = nullptr)
-        : QWidget(parent) {
+        : QWidget(parent),
+          palette_(huixin::theme::paletteForTheme(QStringLiteral("huixin"))) {
         setObjectName(QStringLiteral("learnBarChart"));
         setMinimumHeight(120);
         setCursor(Qt::PointingHandCursor);
+    }
+
+    void setThemePalette(const huixin::theme::Palette &palette) {
+        palette_ = palette;
+        update();
     }
 
     void setRows(const std::vector<std::pair<QString, int>> &rows) {
@@ -853,9 +1006,10 @@ protected:
     void paintEvent(QPaintEvent *) override {
         QPainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing, true);
-        painter.fillRect(rect(), QColor(QStringLiteral("#FFFDF8")));
+        const huixin::theme::Palette &p = palette_;
+        painter.fillRect(rect(), huixin::theme::surfaceColor(p));
         if (rows_.empty()) {
-            painter.setPen(QColor(QStringLiteral("#8A8172")));
+            painter.setPen(p.fgDim);
             painter.drawText(rect(), Qt::AlignCenter,
                              QStringLiteral("暂无退格 / 纠正记录"));
             return;
@@ -877,12 +1031,12 @@ protected:
             const QRect rowRect(4, y, width() - 8, rowHeight - 2);
             if (static_cast<int>(i) == selected_) {
                 painter.setPen(Qt::NoPen);
-                painter.setBrush(QColor(QStringLiteral("#EFDACC")));
+                painter.setBrush(p.hlBg);
                 painter.drawRoundedRect(rowRect, 4, 4);
             }
             const QString &label = rows_[i].first;
             const int count = rows_[i].second;
-            painter.setPen(QColor(QStringLiteral("#1C2430")));
+            painter.setPen(p.fg);
             const QString elided = QFontMetrics(labelFont).elidedText(
                 label, Qt::ElideRight, labelWidth - 12);
             painter.drawText(QRect(12, y, labelWidth - 16, rowHeight - 2),
@@ -892,9 +1046,9 @@ protected:
             const qreal barWidth = std::max<qreal>(4.0, ratio * barArea);
             const QRectF bar(8 + labelWidth, y + 6, barWidth, rowHeight - 14);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(QStringLiteral("#C9492F")));
+            painter.setBrush(p.accent);
             painter.drawRoundedRect(bar, 4, 4);
-            painter.setPen(QColor(QStringLiteral("#4B4439")));
+            painter.setPen(p.fgDim);
             painter.drawText(
                 QRect(8 + labelWidth + barArea + 6, y, countWidth, rowHeight - 2),
                 Qt::AlignRight | Qt::AlignVCenter, QString::number(count));
@@ -918,6 +1072,7 @@ protected:
 
 private:
     std::vector<std::pair<QString, int>> rows_;
+    huixin::theme::Palette palette_;
     int selected_ = -1;
 };
 
@@ -1151,13 +1306,12 @@ private:
         layout->setSpacing(10);
 
         auto *title = new QLabel(QStringLiteral("常规"), this);
-        title->setStyleSheet(QStringLiteral(
-            "font-size: 18px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(title, "pageTitle");
         layout->addWidget(title);
 
         auto *subtitle = new QLabel(
             QStringLiteral("修改即写入 huixin.conf 并请求输入法重载。"), this);
-        subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(subtitle, "muted");
         layout->addWidget(subtitle);
 
         auto *scroll = new QScrollArea(this);
@@ -1231,6 +1385,7 @@ private:
         status_ = new QLabel(QStringLiteral("就绪"), this);
         status_->setObjectName(QStringLiteral("generalStatus"));
         status_->setWordWrap(true);
+        ui_theme::setRole(status_, "muted");
         layout->addWidget(status_);
     }
 
@@ -1238,9 +1393,7 @@ private:
         if (!status_) {
             return;
         }
-        status_->setStyleSheet(
-            error ? QStringLiteral("color: #B00020;")
-                  : QStringLiteral("color: #4B4439;"));
+        ui_theme::setErrorState(status_, error);
         status_->setText(text);
     }
 
@@ -1608,14 +1761,13 @@ private:
         layout->setSpacing(10);
 
         auto *title = new QLabel(QStringLiteral("短语"), this);
-        title->setStyleSheet(QStringLiteral(
-            "font-size: 18px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(title, "pageTitle");
         layout->addWidget(title);
 
         auto *subtitle = new QLabel(
             QStringLiteral("保存到用户短语表，文件变化后输入法下一次按键自动重载。"),
             this);
-        subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(subtitle, "muted");
         layout->addWidget(subtitle);
 
         auto *form = new QHBoxLayout;
@@ -1662,11 +1814,12 @@ private:
         hint_ = new QLabel(this);
         hint_->setObjectName(QStringLiteral("phraseHint"));
         hint_->setWordWrap(true);
+        ui_theme::setRole(hint_, "muted");
         layout->addWidget(hint_);
 
         pathLabel_ = new QLabel(path_, this);
         pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        pathLabel_->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(pathLabel_, "muted");
         layout->addWidget(pathLabel_);
 
         connect(addButton, &QPushButton::clicked, this, [this] { onAdd(); });
@@ -1679,8 +1832,7 @@ private:
     }
 
     void setHint(const QString &text, bool error) {
-        hint_->setStyleSheet(error ? QStringLiteral("color: #B00020;")
-                                   : QStringLiteral("color: #4B4439;"));
+        ui_theme::setErrorState(hint_, error);
         hint_->setText(text);
     }
 
@@ -2353,6 +2505,10 @@ public:
 
     SkinPreview *preview() const { return preview_; }
 
+    void setThemeChangedHandler(std::function<void()> handler) {
+        onThemeChanged_ = std::move(handler);
+    }
+
     bool applyTheme(const QString &theme) {
         if (!liveTools_) {
             setStatus(QStringLiteral("自检模式不切换皮肤"), false);
@@ -2367,6 +2523,7 @@ public:
         }
         const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        notifyThemeChanged();
         if (reload != QLatin1String("ok")) {
             setStatus(QStringLiteral("已切换皮肤: %1；重载失败（请重启输入法）")
                           .arg(theme),
@@ -2390,6 +2547,7 @@ public:
         }
         const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        notifyThemeChanged();
         if (reload != QLatin1String("ok")) {
             setStatus(
                 QStringLiteral("已还原原主题；重载失败（请重启输入法）"), true);
@@ -2517,6 +2675,7 @@ public:
         }
         const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        notifyThemeChanged();
         if (reload != QLatin1String("ok")) {
             setStatus(
                 QStringLiteral(
@@ -2535,14 +2694,13 @@ private:
         layout->setSpacing(12);
 
         auto *title = new QLabel(QStringLiteral("皮肤"), this);
-        title->setStyleSheet(QStringLiteral(
-            "font-size: 18px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(title, "pageTitle");
         layout->addWidget(title);
 
         auto *subtitle = new QLabel(
             QStringLiteral("一键切换会心皮肤（写入 classicui.conf 的 Theme 与 Font）。"),
             this);
-        subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(subtitle, "muted");
         subtitle->setWordWrap(true);
         layout->addWidget(subtitle);
 
@@ -2573,8 +2731,7 @@ private:
         layout->addLayout(cardsRow);
 
         auto *customTitle = new QLabel(QStringLiteral("自定义皮肤"), this);
-        customTitle->setStyleSheet(QStringLiteral(
-            "font-size: 14px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(customTitle, "sectionTitle");
         layout->addWidget(customTitle);
 
         auto *colorRow = new QHBoxLayout;
@@ -2593,7 +2750,7 @@ private:
             column->setSpacing(3);
             auto *label = new QLabel(QString::fromUtf8(entries[i].label), this);
             label->setAlignment(Qt::AlignHCenter);
-            label->setStyleSheet(QStringLiteral("color: #4B4439;"));
+            ui_theme::setRole(label, "muted");
             auto *swatch = new QPushButton(this);
             swatch->setObjectName(QStringLiteral("skinCustomColor%1").arg(i));
             swatch->setFixedSize(52, 24);
@@ -2701,7 +2858,7 @@ private:
                            "悬浮条每秒读取主题并跟随换肤。"),
             this);
         hint_->setObjectName(QStringLiteral("skinHint"));
-        hint_->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(hint_, "muted");
         hint_->setWordWrap(true);
         layout->addWidget(hint_);
         layout->addStretch();
@@ -2721,8 +2878,7 @@ private:
         if (!hint_) {
             return;
         }
-        hint_->setStyleSheet(error ? QStringLiteral("color: #B00020;")
-                                   : QStringLiteral("color: #4B4439;"));
+        ui_theme::setErrorState(hint_, error);
         hint_->setText(text);
     }
 
@@ -2732,6 +2888,12 @@ private:
             const QSignalBlocker blocker(card);
             card->setChecked(card->themeName() == currentTheme_);
             card->update();
+        }
+    }
+
+    void notifyThemeChanged() {
+        if (onThemeChanged_) {
+            onThemeChanged_();
         }
     }
 
@@ -2779,6 +2941,7 @@ private:
     int lastExitCode_ = -1;
     std::vector<ThemeCard *> cards_;
     QLabel *hint_ = nullptr;
+    std::function<void()> onThemeChanged_;
 };
 
 // ---- 词库导入页 ----
@@ -2940,14 +3103,13 @@ private:
         layout->setSpacing(10);
 
         auto *title = new QLabel(QStringLiteral("词库导入"), this);
-        title->setStyleSheet(QStringLiteral(
-            "font-size: 18px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(title, "pageTitle");
         layout->addWidget(title);
 
         auto *subtitle = new QLabel(
             QStringLiteral("选一个 txt 文件导入常用词，每行「词<TAB>拼音」；也支持导出文件头行。"),
             this);
-        subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(subtitle, "muted");
         subtitle->setWordWrap(true);
         layout->addWidget(subtitle);
 
@@ -2970,11 +3132,12 @@ private:
         status_ = new QLabel(this);
         status_->setObjectName(QStringLiteral("dictStatus"));
         status_->setWordWrap(true);
+        ui_theme::setRole(status_, "muted");
         layout->addWidget(status_);
 
         pathLabel_ = new QLabel(dictPath_, this);
         pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-        pathLabel_->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(pathLabel_, "muted");
         layout->addWidget(pathLabel_);
 
         connect(importButton, &QPushButton::clicked, this, [this] {
@@ -2996,8 +3159,7 @@ private:
         if (!status_) {
             return;
         }
-        status_->setStyleSheet(error ? QStringLiteral("color: #B00020;")
-                                     : QStringLiteral("color: #4B4439;"));
+        ui_theme::setErrorState(status_, error);
         status_->setText(text);
     }
 
@@ -3100,6 +3262,12 @@ public:
     double contextWeight() const;
     QString learningDir() const { return learningDir_; }
 
+    void applyThemePalette(const huixin::theme::Palette &palette) {
+        if (chart_) {
+            chart_->setThemePalette(palette);
+        }
+    }
+
 private:
     QString weightsPath() const {
         return learningDir_ + QStringLiteral("/weights.tsv");
@@ -3197,15 +3365,14 @@ inline void LearningPage::buildUi() {
     layout->setSpacing(10);
 
     auto *title = new QLabel(QStringLiteral("学习"), this);
-    title->setStyleSheet(QStringLiteral(
-        "font-size: 18px; font-weight: bold; color: #1C2430;"));
+    ui_theme::setRole(title, "pageTitle");
     layout->addWidget(title);
 
     auto *subtitle = new QLabel(
         QStringLiteral("可视化学习权重、应用桶、贪心强度、退格频次与简拼表；"
                        "修改直接写回 learning 目录现有文件。"),
         this);
-    subtitle->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(subtitle, "muted");
     subtitle->setWordWrap(true);
     layout->addWidget(subtitle);
 
@@ -3223,7 +3390,7 @@ inline void LearningPage::buildUi() {
     status_ = new QLabel(QStringLiteral("数据目录：") + learningDir_, this);
     status_->setObjectName(QStringLiteral("learnStatus"));
     status_->setWordWrap(true);
-    status_->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(status_, "muted");
     layout->addWidget(status_);
 }
 
@@ -3236,11 +3403,10 @@ inline QFrame *LearningPage::makeCard(const QString &title,
     box->setContentsMargins(14, 10, 14, 10);
     box->setSpacing(4);
     auto *caption = new QLabel(title, card);
-    caption->setStyleSheet(QStringLiteral("color: #6B6358; font-size: 12px;"));
+    ui_theme::setRole(caption, "mutedSmall");
     box->addWidget(caption);
     valueLabel = new QLabel(QStringLiteral("—"), card);
-    valueLabel->setStyleSheet(QStringLiteral(
-        "font-size: 20px; font-weight: bold; color: #1C2430;"));
+    ui_theme::setRole(valueLabel, "metric");
     box->addWidget(valueLabel);
     return card;
 }
@@ -3272,11 +3438,10 @@ inline QWidget *LearningPage::buildOverviewPage() {
     auto *appsBox = new QVBoxLayout(appsCard);
     appsBox->setContentsMargins(14, 10, 14, 10);
     auto *caption = new QLabel(QStringLiteral("常用应用 Top5"), appsCard);
-    caption->setStyleSheet(QStringLiteral("color: #6B6358; font-size: 12px;"));
+    ui_theme::setRole(caption, "mutedSmall");
     appsBox->addWidget(caption);
     topAppsLabel_ = new QLabel(QStringLiteral("—"), appsCard);
     topAppsLabel_->setWordWrap(true);
-    topAppsLabel_->setStyleSheet(QStringLiteral("color: #1C2430;"));
     appsBox->addWidget(topAppsLabel_);
     layout->addWidget(appsCard);
 
@@ -3286,7 +3451,7 @@ inline QWidget *LearningPage::buildOverviewPage() {
                        "退格/纠正次数 = retype/retract 行的 nEff + 抑制行数。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     auto *buttons = new QHBoxLayout;
@@ -3330,7 +3495,7 @@ inline QWidget *LearningPage::buildWeightsPage() {
     actions->addWidget(deleteGlobal);
     auto *hint = new QLabel(
         QStringLiteral("双击 app / global 权重格可手动改权重；排序点表头。"), page);
-    hint->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(hint, "muted");
     actions->addWidget(hint);
     actions->addStretch();
     layout->addLayout(actions);
@@ -3420,7 +3585,7 @@ inline QWidget *LearningPage::buildAppsPage() {
                        "确认后乘到该应用全部词条并写回 app-weights.tsv。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     auto *scroll = new QScrollArea(page);
@@ -3447,7 +3612,7 @@ inline QWidget *LearningPage::buildGlobalPage() {
                        "保留 app-weights.tsv 应用层。此操作不可撤销。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     auto *resetRow = new QHBoxLayout;
@@ -3485,8 +3650,7 @@ inline QWidget *LearningPage::buildGlobalPage() {
     deleteLayout->setSpacing(6);
     auto *deleteTitle =
         new QLabel(QStringLiteral("删除指定词条的全局权重"), deleteBox);
-    deleteTitle->setStyleSheet(
-        QStringLiteral("font-weight: bold; color: #1C2430;"));
+    ui_theme::setRole(deleteTitle, "sectionTitle");
     deleteLayout->addWidget(deleteTitle);
     auto *form = new QHBoxLayout;
     auto *patternEdit = new QLineEdit(deleteBox);
@@ -3538,20 +3702,18 @@ inline QWidget *LearningPage::buildGreedyPage() {
 
     auto *title = new QLabel(
         QStringLiteral("贪心强度（上下文权重 ContextWeight）"), page);
-    title->setStyleSheet(
-        QStringLiteral("font-size: 15px; font-weight: bold; color: #1C2430;"));
+    ui_theme::setRole(title, "subTitle");
     layout->addWidget(title);
     auto *note = new QLabel(
         QStringLiteral("写入 huixin.conf 的 ContextWeight，默认 1.70，"
                        "范围 0–5；插件按键时读取并作用到会话排序器。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     greedyValue_ = new QLabel(QStringLiteral("当前值：1.70"), page);
-    greedyValue_->setStyleSheet(QStringLiteral(
-        "font-size: 22px; font-weight: bold; color: #C9492F;"));
+    ui_theme::setRole(greedyValue_, "accentMetric");
     layout->addWidget(greedyValue_);
 
     greedySlider_ = new QSlider(Qt::Horizontal, page);
@@ -3627,7 +3789,7 @@ inline QWidget *LearningPage::buildBackspacePage() {
                        "点一条后可 Delete 一次（按层降权）或置零。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     auto *scroll = new QScrollArea(page);
@@ -3718,7 +3880,7 @@ inline QWidget *LearningPage::buildAbbrevPage() {
                        "规则派生；添加/删除写回 weights.tsv 原格式。"),
         page);
     note->setWordWrap(true);
-    note->setStyleSheet(QStringLiteral("color: #6B6358;"));
+    ui_theme::setRole(note, "muted");
     layout->addWidget(note);
 
     auto *form = new QHBoxLayout;
@@ -3826,9 +3988,7 @@ inline void LearningPage::setStatus(const QString &text, bool error) {
     if (!status_) {
         return;
     }
-    status_->setStyleSheet(
-        error ? QStringLiteral("color: #B00020;")
-              : QStringLiteral("color: #4B4439;"));
+    ui_theme::setErrorState(status_, error);
     status_->setText(text);
 }
 
@@ -4211,7 +4371,7 @@ inline void LearningPage::rebuildAppCards() {
         auto *empty = new QLabel(
             QStringLiteral("还没有应用层学习数据（app-weights.tsv 为空）。"),
             appsHost_);
-        empty->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(empty, "muted");
         appsLayout_->addWidget(empty);
         appsLayout_->addStretch();
         return;
@@ -4234,8 +4394,7 @@ inline void LearningPage::rebuildAppCards() {
         box->setSpacing(6);
         auto *head = new QHBoxLayout;
         auto *name = new QLabel(app, card);
-        name->setStyleSheet(QStringLiteral(
-            "font-size: 14px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(name, "sectionTitle");
         head->addWidget(name);
         auto *stats = new QLabel(
             QStringLiteral("词条 %1 · 累计退格 %2 · 最高权重 %3")
@@ -4243,7 +4402,7 @@ inline void LearningPage::rebuildAppCards() {
                 .arg(corrections)
                 .arg(QString::number(maxW, 'f', 4)),
             card);
-        stats->setStyleSheet(QStringLiteral("color: #6B6358;"));
+        ui_theme::setRole(stats, "muted");
         head->addWidget(stats);
         head->addStretch();
         box->addLayout(head);
@@ -5090,13 +5249,11 @@ public:
         layout->setSpacing(12);
 
         auto *title = new QLabel(QStringLiteral("关于"), this);
-        title->setStyleSheet(QStringLiteral(
-            "font-size: 18px; font-weight: bold; color: #1C2430;"));
+        ui_theme::setRole(title, "pageTitle");
         layout->addWidget(title);
 
         auto *name = new QLabel(QStringLiteral("会心输入法"), this);
-        name->setStyleSheet(QStringLiteral(
-            "font-size: 22px; font-weight: bold; color: #C9492F;"));
+        ui_theme::setRole(name, "accentMetric");
         layout->addWidget(name);
 
         versionLabel_ = new QLabel(
@@ -5107,7 +5264,7 @@ public:
 
         auto *description = new QLabel(
             QStringLiteral("会从你的退格、重选和撤回里学习的拼音输入法。"), this);
-        description->setStyleSheet(QStringLiteral("color: #4B4439;"));
+        ui_theme::setRole(description, "muted");
         description->setWordWrap(true);
         layout->addWidget(description);
 
@@ -5168,8 +5325,30 @@ public:
         if (opts.classicUiPath.isEmpty()) {
             opts.classicUiPath = defaultClassicUiFile();
         }
+        classicUiPath_ = opts.classicUiPath;
+        currentTheme_ = readTopLevelTheme(classicUiPath_);
+        palette_ = huixin::theme::paletteForTheme(currentTheme_);
         buildUi(opts);
+        setupThemeWatcher();
     }
+
+    /// 按 classicui.conf 当前 Theme= 换整套配色；变化返回 true。
+    bool applyConfiguredTheme() {
+        const QString theme = readTopLevelTheme(classicUiPath_);
+        if (theme == currentTheme_) {
+            return false;
+        }
+        currentTheme_ = theme;
+        palette_ = huixin::theme::paletteForTheme(theme);
+        setStyleSheet(ui_theme::windowStyleSheet(palette_));
+        if (learnPage_) {
+            learnPage_->applyThemePalette(palette_);
+        }
+        return true;
+    }
+
+    QString currentTheme() const { return currentTheme_; }
+    const huixin::theme::Palette &themePalette() const { return palette_; }
 
     /// 已有实例收到 raise 请求时调用；也供自检断言 raiseRequested。
     void raiseToFront() {
@@ -5194,69 +5373,7 @@ public:
 
 private:
     void buildUi(const WindowOptions &opts) {
-        setStyleSheet(QStringLiteral(R"(
-QWidget { background: #F4EEE2; color: #1C2430; font-size: 13px; }
-QLabel { background: transparent; }
-QFrame#learnCard {
-    background: #FFFDF8; border: 1px solid #E2DACA; border-radius: 8px;
-}
-QListWidget#settingsTabs {
-    background: #EDE5D6; border: none; outline: 0; padding: 6px;
-    border-radius: 8px;
-}
-QListWidget#settingsTabs::item {
-    padding: 10px 12px; border-radius: 6px; margin: 2px 0;
-}
-QListWidget#settingsTabs::item:selected {
-    background: #EFDACC; color: #C9492F; font-weight: bold;
-}
-QListWidget#settingsTabs::item:hover:!selected { background: #F4EEE2; }
-QPushButton {
-    background: #E9E1D2; border: 1px solid #D9D2C4;
-    border-radius: 6px; padding: 6px 12px;
-}
-QPushButton:hover { background: #EFDACC; }
-QPushButton:pressed { background: #E4D2C0; }
-QPushButton:disabled { color: #A89F8F; }
-QPushButton[danger="true"] {
-    background: #F6E1DA; border-color: #DDA999; color: #9B2F1A;
-}
-QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit,
-QTableWidget, QSlider {
-    background: #FAF7F0; border: 1px solid #D9D2C4;
-    border-radius: 5px; padding: 3px;
-}
-QTableWidget {
-    alternate-background-color: #F8F3E9;
-    gridline-color: #EDE5D6; border-radius: 8px;
-    background: #FFFDF8;
-}
-QTableWidget::item { padding: 4px; }
-QTableWidget::item:selected { background: #EFDACC; color: #1C2430; }
-QTabWidget#learnTabs::pane {
-    border: 1px solid #D9D2C4; border-radius: 8px;
-    background: #FFFDF8; top: -1px;
-}
-QTabBar::tab {
-    background: #EDE5D6; color: #4B4439; border: none;
-    border-radius: 6px; padding: 6px 12px; margin-right: 4px;
-}
-QTabBar::tab:selected {
-    background: #EFDACC; color: #C9492F; font-weight: bold;
-}
-QSlider::groove:horizontal {
-    height: 6px; background: #E9E1D2; border-radius: 3px;
-}
-QSlider::handle:horizontal {
-    width: 16px; height: 16px; margin: -6px 0;
-    background: #C9492F; border-radius: 8px;
-}
-QHeaderView::section {
-    background: #EDE5D6; color: #1C2430; border: none;
-    border-bottom: 1px solid #D9D2C4; padding: 4px;
-}
-QCheckBox { spacing: 8px; }
-)"));
+        setStyleSheet(ui_theme::windowStyleSheet(palette_));
 
         auto *root = new QHBoxLayout(this);
         root->setContentsMargins(0, 0, 0, 0);
@@ -5266,8 +5383,7 @@ QCheckBox { spacing: 8px; }
         side->setContentsMargins(14, 16, 10, 16);
         side->setSpacing(10);
         auto *brand = new QLabel(QStringLiteral("会心设置中心"), this);
-        brand->setStyleSheet(QStringLiteral(
-            "font-size: 16px; font-weight: bold; color: #C9492F;"));
+        ui_theme::setRole(brand, "brandTitle");
         side->addWidget(brand);
 
         tabs_ = new QListWidget(this);
@@ -5289,6 +5405,7 @@ QCheckBox { spacing: 8px; }
                                       opts.liveTools, this);
         phrasePage_ = new PhrasePage(opts.phrasesPath, this);
         skinPage_ = new SkinPage(opts.classicUiPath, opts.liveTools, this);
+        skinPage_->setThemeChangedHandler([this] { applyConfiguredTheme(); });
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
         stack_->addWidget(generalPage_);
@@ -5302,8 +5419,49 @@ QCheckBox { spacing: 8px; }
         connect(tabs_, &QListWidget::currentRowChanged, stack_,
                 &QStackedWidget::setCurrentIndex);
         tabs_->setCurrentRow(0);
+        learnPage_->applyThemePalette(palette_);
     }
 
+    void watchThemeFile() {
+        if (!themeWatcher_) {
+            return;
+        }
+        if (QFileInfo::exists(classicUiPath_) &&
+            !themeWatcher_->files().contains(classicUiPath_)) {
+            themeWatcher_->addPath(classicUiPath_);
+        }
+        const QString dir = QFileInfo(classicUiPath_).absolutePath();
+        if (QFileInfo(dir).isDir() &&
+            !themeWatcher_->directories().contains(dir)) {
+            themeWatcher_->addPath(dir);
+        }
+    }
+
+    void setupThemeWatcher() {
+        themeWatcher_ = new QFileSystemWatcher(this);
+        connect(themeWatcher_, &QFileSystemWatcher::fileChanged, this,
+                [this](const QString &) {
+                    applyConfiguredTheme();
+                    watchThemeFile();
+                });
+        connect(themeWatcher_, &QFileSystemWatcher::directoryChanged, this,
+                [this](const QString &) {
+                    watchThemeFile();
+                    applyConfiguredTheme();
+                });
+        watchThemeFile();
+        themeTimer_ = new QTimer(this);
+        themeTimer_->setInterval(1000);
+        connect(themeTimer_, &QTimer::timeout, this,
+                [this] { applyConfiguredTheme(); });
+        themeTimer_->start();
+    }
+
+    QString classicUiPath_;
+    QString currentTheme_;
+    huixin::theme::Palette palette_;
+    QFileSystemWatcher *themeWatcher_ = nullptr;
+    QTimer *themeTimer_ = nullptr;
     QListWidget *tabs_ = nullptr;
     QStackedWidget *stack_ = nullptr;
     GeneralPage *generalPage_ = nullptr;
@@ -5485,6 +5643,145 @@ int runSelftest() {
             skin->currentTheme() == QLatin1String("huixin");
         harness.check("skin-cards", skinOk,
                       skins.join(QStringLiteral(",")));
+
+        {
+            const QStringList paletteThemes = {
+                QStringLiteral("huixin"), QStringLiteral("huixin-ink"),
+                QStringLiteral("huixin-ivory"),
+                QStringLiteral("huixin-contrast"),
+                QStringLiteral("huixin-fresh"),
+                QStringLiteral("huixin-neon")};
+            bool paletteOk = true;
+            int paletteCount = 0;
+            QString paletteReason;
+            for (const QString &theme : paletteThemes) {
+                const huixin::theme::Palette p =
+                    huixin::theme::paletteForTheme(theme);
+                const QString confPath = huixin::theme::themeConfPath(theme);
+                const QColor confBg =
+                    huixin::theme::confColor(
+                        confPath,
+                        QStringLiteral("InputPanel/Background"),
+                        QStringLiteral("Color"));
+                const QString qss = ui_theme::windowStyleSheet(p);
+                const bool ok =
+                    !p.isFallback && !confPath.isEmpty() &&
+                    confBg.isValid() && confBg == p.bg &&
+                    qss.contains(huixin::theme::colorCss(p.bg)) &&
+                    qss.contains(huixin::theme::colorCss(p.fg)) &&
+                    qss.contains(huixin::theme::colorCss(p.accent)) &&
+                    qss.contains(huixin::theme::colorCss(p.hlBg));
+                if (!ok && paletteReason.isEmpty()) {
+                    paletteReason = theme;
+                }
+                paletteOk = paletteOk && ok;
+                if (ok) {
+                    ++paletteCount;
+                }
+            }
+            const QString huixinQss = ui_theme::windowStyleSheet(
+                huixin::theme::paletteForTheme(QStringLiteral("huixin")));
+            const QString neonQss = ui_theme::windowStyleSheet(
+                huixin::theme::paletteForTheme(QStringLiteral("huixin-neon")));
+            paletteOk = paletteOk &&
+                        huixinQss.contains(QStringLiteral("#F4EEE2")) &&
+                        huixinQss.contains(QStringLiteral("#1C2430")) &&
+                        neonQss.contains(QStringLiteral("#0B1020")) &&
+                        neonQss.contains(QStringLiteral("#2CF2FF"));
+
+            // 换肤后窗口不重启也立刻换整套 QSS。
+            const bool initialOk =
+                window.styleSheet().contains(QStringLiteral("#F4EEE2")) &&
+                window.styleSheet().contains(QStringLiteral("#1C2430"));
+            writeFileUtf8(options.classicUiPath,
+                          "Theme=huixin-neon\nFont=Sans 10\n");
+            const bool switched = window.applyConfiguredTheme();
+            const bool neonOk =
+                switched &&
+                window.styleSheet().contains(QStringLiteral("#0B1020")) &&
+                window.styleSheet().contains(QStringLiteral("#2CF2FF")) &&
+                window.currentTheme() == QLatin1String("huixin-neon");
+            writeFileUtf8(options.classicUiPath,
+                          "Theme=huixin\nFont=Sans 10\n");
+            const bool restored = window.applyConfiguredTheme();
+            const bool backOk =
+                restored &&
+                window.styleSheet().contains(QStringLiteral("#F4EEE2")) &&
+                window.currentTheme() == QLatin1String("huixin");
+
+            // 自定义主题读 XDG_DATA_HOME 下 theme.conf；缺键回退。
+            QTemporaryDir customData;
+            const QByteArray oldData = qgetenv("XDG_DATA_HOME");
+            const bool hadData = qEnvironmentVariableIsSet("XDG_DATA_HOME");
+            const QString customThemeDir =
+                customData.filePath(
+                    QStringLiteral("fcitx5/themes/custom-b319"));
+            QDir().mkpath(customThemeDir);
+            writeFileUtf8(
+                customThemeDir + QStringLiteral("/theme.conf"),
+                "[InputPanel]\n"
+                "NormalColor=#123456\n"
+                "CandidateLabelColor=#445566\n"
+                "HighlightCandidateColor=#AA3300\n"
+                "[InputPanel/Background]\n"
+                "Color=#F0F1F2\n"
+                "BorderColor=#CCCCCC\n"
+                "[InputPanel/Highlight]\n"
+                "Color=#E0E0E0\n");
+            const QString partialDir =
+                customData.filePath(
+                    QStringLiteral("fcitx5/themes/custom-partial"));
+            QDir().mkpath(partialDir);
+            writeFileUtf8(partialDir + QStringLiteral("/theme.conf"),
+                          "[InputPanel]\nNormalColor=#202020\n"
+                          "[InputPanel/Background]\nColor=#FAFAFA\n");
+            qputenv("XDG_DATA_HOME", customData.path().toUtf8());
+            const huixin::theme::Palette custom =
+                huixin::theme::paletteForTheme(
+                    QStringLiteral("custom-b319"));
+            const huixin::theme::Palette partial =
+                huixin::theme::paletteForTheme(
+                    QStringLiteral("custom-partial"));
+            if (hadData) {
+                qputenv("XDG_DATA_HOME", oldData);
+            } else {
+                qunsetenv("XDG_DATA_HOME");
+            }
+            const bool customOk =
+                !custom.isFallback && custom.light &&
+                custom.bg == QColor(QStringLiteral("#F0F1F2")) &&
+                custom.fg == QColor(QStringLiteral("#123456")) &&
+                custom.fgDim == QColor(QStringLiteral("#445566")) &&
+                custom.accent == QColor(QStringLiteral("#AA3300")) &&
+                custom.hlBg == QColor(QStringLiteral("#E0E0E0")) &&
+                custom.border == QColor(QStringLiteral("#CCCCCC")) &&
+                !partial.isFallback &&
+                partial.border == partial.fg &&
+                partial.fgDim == partial.fg && partial.hlBg.isValid() &&
+                partial.accent.isValid();
+            paletteOk = paletteOk && customOk && initialOk && neonOk &&
+                        backOk;
+            const QString detail =
+                QStringLiteral("themes=%1/6 qss_huixin=%2 qss_neon=%3 "
+                               "live=%4 custom=%5%6")
+                    .arg(paletteCount)
+                    .arg(huixinQss.contains(QStringLiteral("#F4EEE2")) &&
+                                 huixinQss.contains(QStringLiteral("#1C2430"))
+                             ? QStringLiteral("ok")
+                             : QStringLiteral("bad"))
+                    .arg(neonQss.contains(QStringLiteral("#0B1020")) &&
+                                 neonQss.contains(QStringLiteral("#2CF2FF"))
+                             ? QStringLiteral("ok")
+                             : QStringLiteral("bad"))
+                    .arg(initialOk && neonOk && backOk ? QStringLiteral("ok")
+                                                       : QStringLiteral("bad"))
+                    .arg(customOk ? QStringLiteral("ok")
+                                  : QStringLiteral("bad"))
+                    .arg(paletteReason.isEmpty()
+                             ? QString()
+                             : QStringLiteral(" fail=") + paletteReason);
+            harness.check("palette", paletteOk, detail);
+        }
 
         SkinPreview *preview = skin->preview();
         QWidget *previewWidget =
