@@ -106,6 +106,12 @@ inline constexpr int kRetopSecondsDefault = 90;
 inline constexpr int kRetopSecondsMin = 0;
 inline constexpr int kRetopSecondsMax = 600;
 
+/// 删除 / 退格短时记忆：TTL 秒数、表上限与全局层小加成。
+/// 全局加成取默认 stepGlobal=0.012 的 4 倍，作用在全局项 [0,1] 上。
+inline constexpr int kDeletedMemoryTtlSeconds = 8;
+inline constexpr std::size_t kDeletedMemoryMax = 8;
+inline constexpr double kDeletedGlobalBoost = 0.048;
+
 /// 重排结果，baseIndex 指向基础列表。
 struct RankedIndex {
     std::size_t baseIndex = 0;
@@ -124,6 +130,8 @@ struct RankedIndex {
     double suppress = 0.0;
     /// 本次重打置顶命中，展示层据此给第一条带 ●。
     bool retop = false;
+    /// 删除 / 退格短时记忆命中：上下文顶格、置顶同级，同样显示 ●。
+    bool deleted = false;
 };
 
 /// 全局权重查询：(pattern, target) → [0,1]。调用方保证值域，ranker 再夹一次。
@@ -358,6 +366,22 @@ public:
     /// 撤销动作不经过 observe，不当作负面样本累计。
     /// 返回会话里是否确实有被清掉的东西（证据或置顶）。
     bool unlearn(const std::string &pattern, const std::string &text);
+
+    /// 删除 / 退格短时记忆：记下被删词的 keys、简拼、文本与时刻。
+    /// armed=false 时等当前组合结束（armDeletedMemory）后才参与命中，
+    /// 免得 Delete 当下立刻把刚降权的词又顶回去。表上限
+    /// kDeletedMemoryMax，过期项按 TTL 清理；同 keys+text 刷新为新。
+    void noteDeleted(const std::string &keys, const std::string &text,
+                     const std::string &abbrev = {}, bool armed = true);
+    /// 当前组合结束，短时记忆从下一次输入起可命中。
+    void armDeletedMemory();
+    /// 清空短时记忆（会话重开、密码框、删空整段时用）。
+    void clearDeletedMemory();
+    /// TTL 秒数，默认 kDeletedMemoryTtlSeconds；0 表示关闭。
+    void setDeletedMemoryTtlSeconds(int seconds);
+    int deletedMemoryTtlSeconds() const { return deletedMemoryTtlSeconds_; }
+    /// 未过期的短时记忆条数，probe 断言用。
+    std::size_t deletedMemoryCount() const;
     /// 该 (pattern, text) 是否被撤销过；展示层据此打撤销标记。
     bool suppressed(const std::string &pattern,
                     const std::string &text) const;
@@ -420,6 +444,16 @@ private:
     void prune(Evidence &evidence) const;
     /// 写置顶表并清过期项；noteRetype 与 noteRepeatSelection 共用。
     void setRetop(const std::string &pattern, const std::string &text);
+    /// 清掉短时记忆里的过期项；rank 是 const，表本身 mutable。
+    void pruneDeleted(std::chrono::steady_clock::time_point current) const;
+
+    struct DeletedMemory {
+        std::string keys;
+        std::string abbrev;
+        std::string text;
+        std::chrono::steady_clock::time_point at{};
+        bool armed = true;
+    };
 
     SessionClock clock_;
     GlobalLookup globalLookup_;
@@ -432,6 +466,9 @@ private:
     double appWeight_ = kAppWeight;
     double contextWeight_ = kContextWeight;
     int retopSeconds_ = kRetopSecondsDefault;
+    int deletedMemoryTtlSeconds_ = kDeletedMemoryTtlSeconds;
+    /// 删除 / 退格短时记忆。rank() 命中时消费一条，只活会话内存。
+    mutable std::vector<DeletedMemory> deleted_;
     std::unordered_map<std::string, Evidence> evidence_;
     /// 被重打过的目标。正向证据只对它们生效，避免相邻输入的偏好互相污染。
     std::unordered_set<std::string> retyped_;
@@ -495,6 +532,10 @@ public:
     std::size_t prefixTruncations() const { return prefixTruncations_; }
     /// 上一次上屏文本，上下文 bigram 的前文。没有上屏时为空。
     const std::string &lastCommittedText() const { return lastCommitText_; }
+    /// 上一次上屏用的按键串，退格短时记忆要它。
+    const std::string &lastCommittedKeys() const { return lastCommitKeys_; }
+    /// 上一次上屏是否还在撤回窗口内，且文本非空。
+    bool lastCommitWithinRetractWindow() const;
     /// 本会话已上屏文本的尾巴。上下文按词取后缀，标点断链在读的时候做。
     const std::string &contextText() const { return contextText_; }
 
@@ -596,6 +637,7 @@ private:
     bool lastCommitValid_ = false;
     bool retractPending_ = false;
     std::string lastCommitText_;
+    std::string lastCommitKeys_;
     std::chrono::steady_clock::time_point lastCommitAt_;
 
     // 连续删除

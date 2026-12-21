@@ -1799,6 +1799,7 @@ bool PinyinSession::typeLower(std::string_view text) {
             // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
             if (before.empty()) {
                 resetUnlearnGuard();
+                ranker_.armDeletedMemory();
             }
             cacheValid_ = false;
             return true;
@@ -1820,6 +1821,7 @@ bool PinyinSession::typeLower(std::string_view text) {
     // 从空缓冲起一个新串：上一次输入的撤销额度不再算数。
     if (keys_.empty()) {
         resetUnlearnGuard();
+        ranker_.armDeletedMemory();
     }
     keys_.append(text);
     // 已经分叉的串要同步追键：后面还可能有小写。未分叉时不动 rawKeys_，
@@ -1861,6 +1863,9 @@ bool PinyinSession::backspace() {
     }
     if (learning_) {
         tracker_.noteBackspace(before, keys_);
+    }
+    if (keys_.empty()) {
+        ranker_.armDeletedMemory();
     }
     cacheValid_ = false;
     return true;
@@ -1989,6 +1994,8 @@ void PinyinSession::clear() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     decodeCache_.clear();
+    // 缓冲清空表示这一轮组合结束：Delete 记下的短时记忆开始可命中。
+    ranker_.armDeletedMemory();
     if (!context_) {
         return;
     }
@@ -3853,7 +3860,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                         [](const RankedIndex &row) {
                             return row.session <= 0.0 && row.global <= 0.0 &&
                                    row.context <= 0.0 && row.suppress <= 0.0 &&
-                                   !row.retop;
+                                   !row.retop && !row.deleted;
                         });
         if (coldRank && corrector_ != nullptr && !decodeKeys.empty() &&
             keys_.find(kKeySeparator) == std::string::npos &&
@@ -4330,7 +4337,8 @@ void PinyinSession::rerank() const {
                                   return !base_[index].fuzzy;
                               });
         // 置顶目标本身是模糊候选时，用户刚纠正的就是它，仍留在第一条。
-        if (!ranked_.empty() && ranked_.front().retop) {
+        if (!ranked_.empty() &&
+            (ranked_.front().retop || ranked_.front().deleted)) {
             const std::size_t target = ranked_.front().baseIndex;
             const auto found = std::find(order.begin(), order.end(), target);
             if (found != order.end() && found != order.begin()) {
@@ -4356,13 +4364,22 @@ void PinyinSession::rerank() const {
     } else if (!ranked_.empty() && ranked_.front().session > 0.0) {
         mark(ranked_.front().baseIndex, "●");
     }
-    // 重打置顶的第一条同样带 ●，与双轨的单轨标记一致。
-    if (!ranked_.empty() && ranked_.front().retop) {
+    // 重打置顶与删除短时记忆的第一条同样带 ●，与双轨的单轨标记一致。
+    if (!ranked_.empty() &&
+        (ranked_.front().retop || ranked_.front().deleted)) {
         mark(ranked_.front().baseIndex, "●");
     }
     // 按 Delete 撤销过的候选：本次仍显示，但把已有标记换成撤销标记，
     // 让用户当场看到撤销生效。它不是屏蔽，重打同一个串就恢复。
+    // 删除短时记忆命中的那条本次压过撤销标记，仍显示 ●。
+    const std::size_t deletedBase =
+        !ranked_.empty() && ranked_.front().deleted
+            ? ranked_.front().baseIndex
+            : base_.size();
     for (std::size_t i = 0; i < order.size(); ++i) {
+        if (order[i] == deletedBase) {
+            continue;
+        }
         if (ranker_.suppressed(keys_, base_[order[i]].text)) {
             badges[i] = std::string(kUndoBadge);
         }
@@ -4676,6 +4693,7 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     // 整段上屏即组句结束：撤销额度复位，下一串可以重新撤 3 个。
     if (done) {
         resetUnlearnGuard();
+        ranker_.armDeletedMemory();
     }
     // 部分上屏不算一次选词证据，只有整段选完才记。短语与表情不进学习，
     // 但上屏文本要并进上下文尾巴，后面的候选才看得到它们。
@@ -4709,6 +4727,13 @@ void PinyinSession::deleteCommitted(std::size_t count) {
     if (!learning_) {
         return;
     }
+    // 退格删掉刚上屏的字/词：记一条短时记忆，紧接着重打同键或简拼时大幅加权。
+    // 放在 noteDelete 之前：删除计数超限会 reset 清空整张表。
+    if (count > 0 && tracker_.lastCommitWithinRetractWindow()) {
+        const std::string text = tracker_.lastCommittedText();
+        const std::string keys = tracker_.lastCommittedKeys();
+        ranker_.noteDeleted(keys, text, jianpinOfDeleted(keys, text), true);
+    }
     tracker_.noteDelete(count);
     cacheValid_ = false;
 }
@@ -4739,6 +4764,10 @@ bool PinyinSession::unlearn(const std::string &pattern,
     if (unlearnHook_) {
         unlearnHook_(pattern, text);
     }
+    // Delete 降权的词也记短时记忆：当前组合还没结束先不命中，
+    // 等缓冲清空或下一串输入时再生效。
+    ranker_.noteDeleted(pattern, text, jianpinOfDeleted(pattern, text),
+                        false);
     // 只有过了门、真执行撤销的那次才算额度：冷却从这一刻起算。
     // 会话里没东西可清、但全局写了抑制，同样算一次。
     ++unlearnUsed_;
@@ -4751,6 +4780,71 @@ bool PinyinSession::unlearn(const std::string &pattern,
 void PinyinSession::resetUnlearnGuard() {
     unlearnUsed_ = 0;
     hasUnlearn_ = false;
+}
+
+std::string PinyinSession::jianpinOfDeleted(std::string_view keys,
+                                            std::string_view text) const {
+    const std::string plain = stripKeySeparators(keys);
+    if (plain.empty()) {
+        return {};
+    }
+    // 全拼键串：按音节取首字母。带撇号时按撇号断音节。
+    std::vector<std::string> syllables;
+    if (keys.find(kKeySeparator) != std::string_view::npos) {
+        std::size_t start = 0;
+        while (start <= keys.size()) {
+            const auto quote = keys.find(kKeySeparator, start);
+            const auto end =
+                quote == std::string_view::npos ? keys.size() : quote;
+            if (end > start) {
+                syllables.emplace_back(keys.substr(start, end - start));
+            }
+            if (quote == std::string_view::npos) {
+                break;
+            }
+            start = quote + 1;
+        }
+    } else {
+        syllables = parseSyllables(plain);
+    }
+    if (syllables.size() >= 2) {
+        std::string out;
+        out.reserve(syllables.size());
+        for (const auto &syllable : syllables) {
+            if (!syllable.empty()) {
+                out.push_back(syllable.front());
+            }
+        }
+        if (out.size() >= 2 && out.size() <= kMaxAbbrevKeyLength &&
+            out != plain) {
+            return out;
+        }
+    }
+    // 按键串本身已是简拼或取不出音节：按目标文本逐字查读音表取声母。
+    if (charPinyin_ != nullptr) {
+        const auto units = utf8Units(text);
+        if (units.size() >= 2 && units.size() <= kMaxAbbrevKeyLength) {
+            std::string out;
+            out.reserve(units.size());
+            bool ok = true;
+            for (const auto unit : units) {
+                const auto iter = charPinyin_->find(std::string(unit));
+                if (iter == charPinyin_->end() || iter->second.empty() ||
+                    iter->second.front().empty()) {
+                    ok = false;
+                    break;
+                }
+                out.push_back(iter->second.front().front());
+            }
+            if (ok && out.size() >= 2 && out != plain) {
+                return out;
+            }
+        }
+    }
+    if (isAbbreviatedKeys(plain)) {
+        return plain;
+    }
+    return {};
 }
 
 void PinyinSession::expireSession() {

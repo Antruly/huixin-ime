@@ -938,6 +938,85 @@ void SessionRanker::setContextWeight(double weight) {
     contextWeight_ = std::clamp(weight, 0.0, 5.0);
 }
 
+void SessionRanker::pruneDeleted(
+    std::chrono::steady_clock::time_point current) const {
+    if (deletedMemoryTtlSeconds_ <= 0) {
+        deleted_.clear();
+        return;
+    }
+    const double ttl = static_cast<double>(deletedMemoryTtlSeconds_);
+    for (auto iter = deleted_.begin(); iter != deleted_.end();) {
+        const double age =
+            std::chrono::duration<double>(current - iter->at).count();
+        if (age < 0.0 || age > ttl) {
+            iter = deleted_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+void SessionRanker::noteDeleted(const std::string &keys,
+                                const std::string &text,
+                                const std::string &abbrev, bool armed) {
+    if (keys.empty() || text.empty() || deletedMemoryTtlSeconds_ <= 0) {
+        return;
+    }
+    const auto current = now();
+    pruneDeleted(current);
+    DeletedMemory entry;
+    entry.keys = stripKeySeparators(keys);
+    entry.abbrev = stripKeySeparators(abbrev);
+    if (entry.abbrev.empty()) {
+        entry.abbrev = abbreviationKey(entry.keys);
+        if (entry.abbrev.empty() && isAbbreviatedKeys(entry.keys)) {
+            entry.abbrev = entry.keys;
+        }
+    }
+    if (entry.keys.empty()) {
+        return;
+    }
+    entry.text = text;
+    entry.at = current;
+    entry.armed = armed;
+    // 同一 (keys, text) 刷新到最新，不占第二条名额。
+    for (auto iter = deleted_.begin(); iter != deleted_.end();) {
+        if (iter->keys == entry.keys && iter->text == entry.text) {
+            iter = deleted_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    while (deleted_.size() >= kDeletedMemoryMax) {
+        auto oldest = deleted_.begin();
+        for (auto iter = deleted_.begin(); iter != deleted_.end(); ++iter) {
+            if (iter->at < oldest->at) {
+                oldest = iter;
+            }
+        }
+        deleted_.erase(oldest);
+    }
+    deleted_.push_back(std::move(entry));
+}
+
+void SessionRanker::armDeletedMemory() {
+    for (auto &entry : deleted_) {
+        entry.armed = true;
+    }
+}
+
+void SessionRanker::clearDeletedMemory() { deleted_.clear(); }
+
+void SessionRanker::setDeletedMemoryTtlSeconds(int seconds) {
+    deletedMemoryTtlSeconds_ = std::clamp(seconds, 0, 600);
+    pruneDeleted(now());
+}
+
+std::size_t SessionRanker::deletedMemoryCount() const {
+    pruneDeleted(now());
+    return deleted_.size();
+}
+
 void SessionRanker::setRetopSeconds(int seconds) {
     retopSeconds_ = std::clamp(seconds, kRetopSecondsMin, kRetopSecondsMax);
 }
@@ -1080,6 +1159,46 @@ std::vector<RankedIndex> SessionRanker::rank(
     // 重打置顶：只认完全相同的输入串，且目标必须在候选里。
     const std::string patternText(pattern);
     const std::string retop = retopTarget(patternText);
+
+    // 删除 / 退格短时记忆：只认完全相同的 keys 或简拼，命中即消费一条。
+    // 多条匹配按时间最近者优先；目标不在本次候选里就不消费。
+    const auto currentDeleted = now();
+    pruneDeleted(currentDeleted);
+    std::size_t deletedIndex = items.size();
+    const std::string lookup = stripKeySeparators(pattern);
+    if (!lookup.empty() && !deleted_.empty()) {
+        std::size_t best = deleted_.size();
+        for (std::size_t e = 0; e < deleted_.size(); ++e) {
+            const auto &entry = deleted_[e];
+            if (!entry.armed) {
+                continue;
+            }
+            const bool keyMatch = entry.keys == lookup;
+            const bool abbrevMatch =
+                !entry.abbrev.empty() && entry.abbrev == lookup;
+            if (!keyMatch && !abbrevMatch) {
+                continue;
+            }
+            std::size_t index = items.size();
+            for (std::size_t i = 0; i < items.size(); ++i) {
+                if (items[i].text == entry.text) {
+                    index = i;
+                    break;
+                }
+            }
+            if (index == items.size()) {
+                continue;
+            }
+            if (best == deleted_.size() || entry.at > deleted_[best].at ||
+                (entry.at == deleted_[best].at && e > best)) {
+                best = e;
+                deletedIndex = index;
+            }
+        }
+        if (best < deleted_.size()) {
+            deleted_.erase(deleted_.begin() + static_cast<std::ptrdiff_t>(best));
+        }
+    }
     // 会话证据或全局权重，二者都没有时不动顺序。
     // 三层打分：上下文 > 应用 > 全局；应用与全局只调排序，不设 retop。
     std::vector<double> apps(items.size(), 0.0);
@@ -1106,6 +1225,11 @@ std::vector<RankedIndex> SessionRanker::rank(
                 anyGlobal = true;
             }
         }
+    }
+    // 删除短时记忆命中：全局层只加一小档（默认步长 4 倍），不落盘。
+    if (deletedIndex < items.size()) {
+        globals[deletedIndex] =
+            std::min(1.0, globals[deletedIndex] + kDeletedGlobalBoost);
     }
     // 全局抑制：候选上按过 Delete 的词。按现有半衰期衰减，
     // 与全局加成一起决定要不要重排。
@@ -1223,6 +1347,14 @@ std::vector<RankedIndex> SessionRanker::rank(
                                                   ranked.global));
         }
         ranked.retop = i == retopIndex;
+        ranked.deleted = i == deletedIndex;
+        if (ranked.deleted) {
+            // 短时记忆命中：上下文（贪心）与会话权重都顶格，置顶同级；
+            // 本次命中不再扣撤销抑制，展示层同样给 ●。
+            ranked.context = 1.0;
+            ranked.session = 1.0;
+            ranked.suppress = 0.0;
+        }
         ranked.score = ranked.base + kSourceWeight * ranked.source +
                        kSessionWeight * ranked.session -
                        kPenaltyWeight * ranked.penalty +
@@ -1232,12 +1364,15 @@ std::vector<RankedIndex> SessionRanker::rank(
                        kSuppressWeight * ranked.suppress;
         out.push_back(ranked);
     }
-    if (retopIndex < items.size()) {
-        // 置顶优先于其余信号：重打意图是用户直接指令，排序保持第一条。
+    if (retopIndex < items.size() || deletedIndex < items.size()) {
+        // 置顶优先于其余信号：重打意图与删除短时记忆都是用户直接指令。
+        // 两者同为 1● 级，命中短时记忆的候选分数也更高。
         std::stable_sort(out.begin(), out.end(),
                          [](const RankedIndex &a, const RankedIndex &b) {
-                             if (a.retop != b.retop) {
-                                 return a.retop;
+                             const bool aTop = a.retop || a.deleted;
+                             const bool bTop = b.retop || b.deleted;
+                             if (aTop != bTop) {
+                                 return aTop;
                              }
                              if (a.score != b.score) {
                                  return a.score > b.score;
@@ -1408,6 +1543,7 @@ void SessionRanker::reset() {
     retyped_.clear();
     retypedPatterns_.clear();
     retop_.clear();
+    deleted_.clear();
     lastChoice_.clear();
     unlearned_.clear();
     sourceCounts_.clear();
@@ -1846,8 +1982,18 @@ void SessionTracker::noteCommit(const std::string &text,
 
     lastCommitValid_ = true;
     lastCommitText_ = committed;
+    lastCommitKeys_ = keys;
     lastCommitAt_ = current;
     lastActivity_ = current;
+}
+
+bool SessionTracker::lastCommitWithinRetractWindow() const {
+    if (!lastCommitValid_ || lastCommitText_.empty() ||
+        lastCommitKeys_.empty()) {
+        return false;
+    }
+    const auto current = now();
+    return current - lastCommitAt_ <= kRetractWindow;
 }
 
 bool SessionTracker::emitSplit() {
@@ -1948,6 +2094,7 @@ void SessionTracker::reset() {
     retractPending_ = false;
     lastCommitValid_ = false;
     lastCommitText_.clear();
+    lastCommitKeys_.clear();
     deleteRun_ = 0;
     lastDeleteAt_ = {};
     lastActivity_ = now();

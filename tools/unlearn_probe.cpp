@@ -489,14 +489,18 @@ void runEngine(probe::ProbeEngine &engine,
            before == 0 && deleteFiltered && committed.empty() && after > 0 &&
                labelAfter.size() >= 2 && labelAfter.ends_with("´"));
 
-    // 重打同一个串：目标不再占第一。
+    // 重打同一个串：B321 删除短时记忆命中，目标回到首条并带 ●；
+    // 撤销时的 ´ 标记本次被顶格加成压过。
     press(engine, inputContext, probe::kKeyEscape);
     typeWord(engine, inputContext, "zg");
     const long retyped = listRank(inputContext, target);
+    const std::string retypedLabel =
+        retyped >= 0 ? listLabel(inputContext, static_cast<int>(retyped))
+                     : std::string();
     report("unlearn: engine keys=zg word=" + target + " before_rank=" +
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
-           before == 0 && retyped > 0);
+           before == 0 && retyped == 0 && retypedLabel == "1●");
 }
 
 } // namespace
