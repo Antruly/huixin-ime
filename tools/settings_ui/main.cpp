@@ -2228,6 +2228,59 @@ public:
         return true;
     }
 
+    bool exportThemeTo(const QString &file) {
+        lastExitCode_ = -1;
+        if (!liveTools_) {
+            setStatus(QStringLiteral("自检不导出主题"), true);
+            return false;
+        }
+        const QString theme = currentTheme_.isEmpty()
+                                  ? QStringLiteral("huixin")
+                                  : currentTheme_;
+        int exitCode = -1;
+        if (!runThemeTool(
+                {QStringLiteral("export"), theme, file}, &exitCode)) {
+            lastExitCode_ = exitCode;
+            setStatus(QStringLiteral("导出失败: ") + file, true);
+            return false;
+        }
+        lastExitCode_ = exitCode;
+        setStatus(QStringLiteral("已导出: ") + file, false);
+        return true;
+    }
+
+    bool importThemeFrom(const QString &file, bool force) {
+        lastExitCode_ = -1;
+        if (!liveTools_) {
+            setStatus(QStringLiteral("自检不导入主题"), true);
+            return false;
+        }
+        QStringList args;
+        args << QStringLiteral("import");
+        if (force) {
+            args << QStringLiteral("--force");
+        }
+        args << file;
+        int exitCode = -1;
+        const bool ok = runThemeTool(args, &exitCode);
+        lastExitCode_ = exitCode;
+        if (!ok) {
+            if (exitCode == 4) {
+                setStatus(QStringLiteral("导入失败: 主题已存在"), true);
+            } else if (exitCode == 1) {
+                setStatus(QStringLiteral("导入失败: 体检未通过"), true);
+            } else if (exitCode == 2) {
+                setStatus(QStringLiteral("导入失败: 包不合法"), true);
+            } else {
+                setStatus(QStringLiteral("导入失败: ") + file, true);
+            }
+            return false;
+        }
+        refreshCurrent();
+        setStatus(QStringLiteral("已导入主题包: ") + file, false);
+        return true;
+    }
+
     void setCustomDataRoot(const QString &root) { customDataRoot_ = root; }
 
     bool applyCustomTheme() {
@@ -2356,12 +2409,58 @@ private:
         connect(restoreButton, &QPushButton::clicked, this,
                 [this] { restoreTheme(); });
         actions->addWidget(restoreButton);
+        auto *exportButton =
+            new QPushButton(QStringLiteral("导出当前皮肤…"), this);
+        exportButton->setObjectName(QStringLiteral("skinExport"));
+        connect(exportButton, &QPushButton::clicked, this, [this] {
+            if (!liveTools_) {
+                exportThemeTo(QString());
+                return;
+            }
+            const QString theme = currentTheme_.isEmpty()
+                                      ? QStringLiteral("huixin")
+                                      : currentTheme_;
+            const QString file = QFileDialog::getSaveFileName(
+                this, QStringLiteral("导出当前皮肤"),
+                theme + QStringLiteral("-theme.tar.gz"),
+                QStringLiteral("主题包 (*.tar.gz)"));
+            if (file.isEmpty()) {
+                return;
+            }
+            exportThemeTo(file);
+        });
+        actions->addWidget(exportButton);
+        auto *importButton =
+            new QPushButton(QStringLiteral("导入主题包…"), this);
+        importButton->setObjectName(QStringLiteral("skinImport"));
+        connect(importButton, &QPushButton::clicked, this, [this] {
+            if (!liveTools_) {
+                importThemeFrom(QString(), false);
+                return;
+            }
+            const QString file = QFileDialog::getOpenFileName(
+                this, QStringLiteral("导入主题包"), QString(),
+                QStringLiteral("主题包 (*.tar.gz)"));
+            if (file.isEmpty()) {
+                return;
+            }
+            if (!importThemeFrom(file, false) && lastExitCode_ == 4) {
+                const auto answer = QMessageBox::question(
+                    this, QStringLiteral("导入主题包"),
+                    QStringLiteral("覆盖已存在的主题？"));
+                if (answer == QMessageBox::Yes) {
+                    importThemeFrom(file, true);
+                }
+            }
+        });
+        actions->addWidget(importButton);
         actions->addStretch();
         layout->addLayout(actions);
 
         hint_ = new QLabel(
             QStringLiteral("切换后需重启输入法生效；悬浮条每秒读取主题并跟随换肤。"),
             this);
+        hint_->setObjectName(QStringLiteral("skinHint"));
         hint_->setStyleSheet(QStringLiteral("color: #6B6358;"));
         hint_->setWordWrap(true);
         layout->addWidget(hint_);
@@ -2396,7 +2495,10 @@ private:
         }
     }
 
-    bool runThemeTool(const QStringList &args) {
+    bool runThemeTool(const QStringList &args, int *exitCode = nullptr) {
+        if (exitCode) {
+            *exitCode = -1;
+        }
         const QString exe = toolExecutable(QStringLiteral("huixin-theme"));
         if (exe.isEmpty()) {
             return false;
@@ -2411,8 +2513,12 @@ private:
             process.waitForFinished(500);
             return false;
         }
-        return process.exitStatus() == QProcess::NormalExit &&
-               process.exitCode() == 0;
+        const bool normalExit = process.exitStatus() == QProcess::NormalExit;
+        const int code = normalExit ? process.exitCode() : -1;
+        if (exitCode) {
+            *exitCode = code;
+        }
+        return normalExit && code == 0;
     }
 
     QString classicUiPath_;
@@ -2421,6 +2527,7 @@ private:
     std::array<QColor, 6> customColors_;
     std::array<QPushButton *, 6> customSwatches_{};
     QString currentTheme_;
+    int lastExitCode_ = -1;
     std::vector<ThemeCard *> cards_;
     QLabel *hint_ = nullptr;
 };
@@ -5218,6 +5325,93 @@ int runSelftest() {
                 .arg(uiCustomApplied && uiCustomFiles && uiCustomButton
                          ? QStringLiteral("ok")
                          : QStringLiteral("bad")));
+
+        const QString selfPkg = dir.filePath(QStringLiteral("self.tar.gz"));
+        const bool shareButtons =
+            skin->findChild<QPushButton *>(QStringLiteral("skinExport")) !=
+                nullptr &&
+            skin->findChild<QPushButton *>(QStringLiteral("skinImport")) !=
+                nullptr;
+        QLabel *skinHint =
+            skin->findChild<QLabel *>(QStringLiteral("skinHint"));
+        const bool shareExport =
+            !skin->exportThemeTo(selfPkg) && !QFileInfo::exists(selfPkg);
+        const bool shareImport = !skin->importThemeFrom(selfPkg, false);
+        const bool shareOk =
+            shareButtons && skinHint != nullptr && shareExport && shareImport &&
+            skinHint->text().contains(QStringLiteral("自检"));
+        harness.check(
+            "skin-share", shareOk,
+            QStringLiteral("buttons=%1 file=%2 hint=%3")
+                .arg(shareButtons ? QStringLiteral("ok")
+                                  : QStringLiteral("bad"))
+                .arg(QFileInfo::exists(selfPkg) ? QStringLiteral("exists")
+                                                : QStringLiteral("absent"))
+                .arg(skinHint ? skinHint->text()
+                              : QStringLiteral("(none)")));
+
+        const QString shareRoot = dir.filePath(QStringLiteral("share-root"));
+        const QString shareData = dir.filePath(QStringLiteral("share-data"));
+        const QString sourceTheme =
+            QFileInfo::exists(QCoreApplication::applicationDirPath() +
+                              QStringLiteral(
+                                  "/../data/themes/huixin/theme.conf"))
+                ? QCoreApplication::applicationDirPath() +
+                      QStringLiteral("/../data/themes/huixin")
+                : QCoreApplication::applicationDirPath() +
+                      QStringLiteral("/../share/fcitx5/themes/huixin");
+        QDir().mkpath(shareRoot + QStringLiteral("/huixin"));
+        QDir().mkpath(shareData);
+        bool copyOk = true;
+        const QDir sourceDir(sourceTheme);
+        const QStringList sourceFiles = sourceDir.entryList(QDir::Files);
+        for (const QString &name : sourceFiles) {
+            if (!QFile::copy(sourceDir.filePath(name),
+                             shareRoot + QStringLiteral("/huixin/") + name)) {
+                copyOk = false;
+            }
+        }
+        const QByteArray oldThemeRoot = qgetenv("HUIXIN_THEME_ROOT");
+        const QByteArray oldDataHome = qgetenv("XDG_DATA_HOME");
+        qputenv("HUIXIN_THEME_ROOT", shareRoot.toLocal8Bit());
+        qputenv("XDG_DATA_HOME", shareData.toLocal8Bit());
+        SkinPage live(options.classicUiPath, true);
+        const QString livePkg = dir.filePath(QStringLiteral("pkg.tar.gz"));
+        const bool liveExport =
+            live.exportThemeTo(livePkg) && QFileInfo(livePkg).size() > 0;
+        const QString liveConf =
+            shareData + QStringLiteral("/fcitx5/themes/huixin/theme.conf");
+        const bool liveImport =
+            live.importThemeFrom(livePkg, false) &&
+            QFileInfo::exists(liveConf);
+        const bool liveExists = !live.importThemeFrom(livePkg, false);
+        const bool liveForce = live.importThemeFrom(livePkg, true);
+        if (oldThemeRoot.isEmpty()) {
+            qunsetenv("HUIXIN_THEME_ROOT");
+        } else {
+            qputenv("HUIXIN_THEME_ROOT", oldThemeRoot);
+        }
+        if (oldDataHome.isEmpty()) {
+            qunsetenv("XDG_DATA_HOME");
+        } else {
+            qputenv("XDG_DATA_HOME", oldDataHome);
+        }
+        const bool liveOk = copyOk && sourceFiles.size() >= 7 && liveExport &&
+                            liveImport && liveExists && liveForce;
+        harness.check(
+            "skin-share-live", liveOk,
+            QStringLiteral("copy=%1 files=%2 export=%3 import=%4 exists=%5 "
+                           "force=%6 bytes=%7")
+                .arg(copyOk ? QStringLiteral("ok") : QStringLiteral("bad"))
+                .arg(sourceFiles.size())
+                .arg(liveExport ? QStringLiteral("ok")
+                                : QStringLiteral("bad"))
+                .arg(liveImport ? QStringLiteral("ok")
+                                : QStringLiteral("bad"))
+                .arg(liveExists ? QStringLiteral("ok")
+                                : QStringLiteral("bad"))
+                .arg(liveForce ? QStringLiteral("ok") : QStringLiteral("bad"))
+                .arg(QFileInfo(livePkg).size()));
 
         const QString importFile = dir.filePath(QStringLiteral("words.txt"));
         writeFileUtf8(importFile,
