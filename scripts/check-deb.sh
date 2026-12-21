@@ -87,6 +87,7 @@ for f in usr/share/fcitx5/addon/huixin.conf \
          usr/share/huixin/typos.tsv \
          usr/share/huixin/kaomoji.tsv \
          usr/share/fcitx5/themes/huixin/theme.conf \
+         usr/share/fcitx5/themes/huixin-fresh/theme.conf \
          usr/bin/huixin-theme; do
     if list_has "./$f"; then
         pass "包含 $f"
@@ -102,6 +103,16 @@ if [ -r "$theme_conf" ] && grep -qx 'Name=Huixin' "$theme_conf"; then
 else
     fail "主题 theme.conf 可读且 Name=Huixin" "文件缺失或没有该行"
 fi
+
+# 清新主题的面板与高亮圆角图随包发布。
+for png in panel.png highlight.png; do
+    png_rel="usr/share/fcitx5/themes/huixin-fresh/$png"
+    if list_has "./$png_rel" && [ -s "$root_dir/$png_rel" ]; then
+        pass "包含 $png_rel"
+    else
+        fail "包含 $png_rel" "清单里没有或文件为空"
+    fi
+done
 
 # 切换脚本要可执行，装上才能直接跑。
 if [ -x "$root_dir/usr/bin/huixin-theme" ]; then

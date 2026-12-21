@@ -1818,6 +1818,8 @@ const std::vector<ThemeSpec> &themeSpecs() {
          "#C9492F"},
         {"huixin-contrast", "会心·高对比", "#000000", "#FFFFFF", "#FFFFFF",
          "#C9492F"},
+        {"huixin-fresh", "会心·清新", "#F7FBFF", "#D3E2F0", "#1F6FD0",
+         "#DCEBFA"},
     };
     return specs;
 }
@@ -1887,10 +1889,12 @@ protected:
                          QString::fromLatin1(spec_.theme));
 
         if (isChecked()) {
-            painter.setPen(QPen(accent, 2));
+            const QColor ring =
+                accent.lightness() > 225 ? text : accent;
+            painter.setPen(QPen(ring, 2));
             painter.setBrush(Qt::NoBrush);
             painter.drawRoundedRect(box.adjusted(1, 1, -1, -1), 8, 8);
-            painter.setPen(accent);
+            painter.setPen(ring);
             QFont badgeFont = font();
             badgeFont.setPixelSize(11);
             badgeFont.setBold(true);
@@ -4736,11 +4740,12 @@ int runSelftest() {
         SkinPage *skin = window.skinPage();
         const QStringList skins = skin->themeNames();
         const bool skinOk =
-            skin->cardCount() == 4 &&
+            skin->cardCount() == 5 &&
             skins.contains(QStringLiteral("huixin")) &&
             skins.contains(QStringLiteral("huixin-ink")) &&
             skins.contains(QStringLiteral("huixin-ivory")) &&
             skins.contains(QStringLiteral("huixin-contrast")) &&
+            skins.contains(QStringLiteral("huixin-fresh")) &&
             skin->currentTheme() == QLatin1String("huixin");
         harness.check("skin-cards", skinOk,
                       skins.join(QStringLiteral(",")));
