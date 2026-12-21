@@ -28,6 +28,10 @@
 #include <QHeaderView>
 #include <QImage>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonParseError>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -2242,6 +2246,72 @@ private:
     std::array<QColor, 6> colors_;
 };
 
+struct ThemeCheckSummary {
+    bool parsed = false;
+    bool ok = false;
+    QString theme;
+    int checks = 0;
+    int fail = 0;
+    QStringList failedItems;
+};
+
+// 解析 `huixin-theme --json check` 的 stdout。
+ThemeCheckSummary parseThemeCheckOutput(const QString &text) {
+    ThemeCheckSummary summary;
+    QJsonParseError error;
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(text.toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) {
+        return summary;
+    }
+    const QJsonObject root = doc.object();
+    const QJsonValue summaryValue = root.value(QStringLiteral("summary"));
+    if (!summaryValue.isObject()) {
+        return summary;
+    }
+    const QJsonObject summaryObject = summaryValue.toObject();
+    summary.parsed = true;
+    summary.fail = summaryObject.value(QStringLiteral("fail")).toInt(0);
+    summary.checks = summaryObject.value(QStringLiteral("checks")).toInt(0);
+    summary.ok = root.value(QStringLiteral("ok")).toBool(false) &&
+                 summary.fail == 0;
+    const QJsonArray themes =
+        root.value(QStringLiteral("themes")).toArray();
+    const bool multiTheme = themes.size() > 1;
+    for (const QJsonValue &themeValue : themes) {
+        if (!themeValue.isObject()) {
+            continue;
+        }
+        const QJsonObject themeObject = themeValue.toObject();
+        const QString themeName =
+            themeObject.value(QStringLiteral("theme")).toString();
+        if (summary.theme.isEmpty()) {
+            summary.theme = themeName;
+        }
+        if (summary.checks == 0) {
+            summary.checks =
+                themeObject.value(QStringLiteral("checks")).toInt(0);
+        }
+        const QJsonArray items =
+            themeObject.value(QStringLiteral("items")).toArray();
+        for (const QJsonValue &itemValue : items) {
+            if (!itemValue.isObject()) {
+                continue;
+            }
+            const QJsonObject item = itemValue.toObject();
+            if (item.value(QStringLiteral("ok")).toBool(true)) {
+                continue;
+            }
+            const QString name =
+                item.value(QStringLiteral("name")).toString();
+            summary.failedItems << (multiTheme && !themeName.isEmpty()
+                                        ? themeName + QLatin1Char(':') + name
+                                        : name);
+        }
+    }
+    return summary;
+}
+
 class SkinPage : public QWidget {
 public:
     explicit SkinPage(const QString &classicUiPath, bool liveTools,
@@ -2347,6 +2417,45 @@ public:
         refreshCurrent();
         setStatus(QStringLiteral("已导入主题包: ") + file, false);
         return true;
+    }
+
+    bool checkCurrentTheme() {
+        if (!liveTools_) {
+            setStatus(QStringLiteral("自检模式不体检主题"), true);
+            return false;
+        }
+        const QString theme = currentTheme_.isEmpty()
+                                  ? QStringLiteral("huixin")
+                                  : currentTheme_;
+        int exitCode = -1;
+        QString output;
+        runThemeTool({QStringLiteral("--json"), QStringLiteral("check"),
+                      theme},
+                     &exitCode, &output);
+        const ThemeCheckSummary summary = parseThemeCheckOutput(output);
+        // 体检失败也是正常退出码 1，stdout 仍带完整 JSON。
+        if ((exitCode != 0 && exitCode != 1) || !summary.parsed) {
+            setStatus(QStringLiteral("体检失败: ") + theme, true);
+            return false;
+        }
+        if (summary.ok && exitCode == 0 &&
+            summary.failedItems.isEmpty()) {
+            setStatus(QStringLiteral("体检通过: %1（%2 项）")
+                          .arg(theme)
+                          .arg(summary.checks),
+                      false);
+            return true;
+        }
+        if (!summary.failedItems.isEmpty()) {
+            setStatus(QStringLiteral("体检未通过: %1 失败项 %2")
+                          .arg(theme)
+                          .arg(summary.failedItems.join(
+                              QStringLiteral(","))),
+                      true);
+        } else {
+            setStatus(QStringLiteral("体检未通过: ") + theme, true);
+        }
+        return false;
     }
 
     void setCustomDataRoot(const QString &root) { customDataRoot_ = root; }
@@ -2535,6 +2644,12 @@ private:
             }
         });
         actions->addWidget(importButton);
+        auto *checkButton =
+            new QPushButton(QStringLiteral("体检当前主题"), this);
+        checkButton->setObjectName(QStringLiteral("skinCheck"));
+        connect(checkButton, &QPushButton::clicked, this,
+                [this] { checkCurrentTheme(); });
+        actions->addWidget(checkButton);
         actions->addStretch();
         layout->addLayout(actions);
 
@@ -2576,9 +2691,13 @@ private:
         }
     }
 
-    bool runThemeTool(const QStringList &args, int *exitCode = nullptr) {
+    bool runThemeTool(const QStringList &args, int *exitCode = nullptr,
+                      QString *standardOutput = nullptr) {
         if (exitCode) {
             *exitCode = -1;
+        }
+        if (standardOutput) {
+            standardOutput->clear();
         }
         const QString exe = toolExecutable(QStringLiteral("huixin-theme"));
         if (exe.isEmpty()) {
@@ -2593,6 +2712,10 @@ private:
             process.kill();
             process.waitForFinished(500);
             return false;
+        }
+        if (standardOutput) {
+            *standardOutput =
+                QString::fromUtf8(process.readAllStandardOutput());
         }
         const bool normalExit = process.exitStatus() == QProcess::NormalExit;
         const int code = normalExit ? process.exitCode() : -1;
@@ -5413,6 +5536,66 @@ int runSelftest() {
                          : QStringLiteral("none"))
                 .arg(hasCjkFont ? QStringLiteral("cjk")
                                 : QStringLiteral("no-cjk")));
+
+        const bool checkButton =
+            skin->findChild<QPushButton *>(QStringLiteral("skinCheck")) !=
+            nullptr;
+        const bool checkSelfMode = !skin->checkCurrentTheme();
+        QLabel *checkHint =
+            skin->findChild<QLabel *>(QStringLiteral("skinHint"));
+        const bool checkHintOk =
+            checkHint != nullptr &&
+            checkHint->text().contains(QStringLiteral("自检"));
+        const ThemeCheckSummary goodCheck = parseThemeCheckOutput(
+            QStringLiteral(
+                "{\"ok\":true,\"themes\":[{\"theme\":\"huixin\","
+                "\"dir\":\"/tmp/themes/huixin\",\"checks\":4,\"fail\":0,"
+                "\"items\":[{\"name\":\"theme.conf\",\"ok\":true},"
+                "{\"name\":\"panel.png\",\"ok\":true},"
+                "{\"name\":\"highlight.png\",\"ok\":true},"
+                "{\"name\":\"svg\",\"ok\":true}]}],"
+                "\"summary\":{\"themes\":1,\"checks\":5,\"fail\":0}}"));
+        const bool goodCheckOk =
+            goodCheck.parsed && goodCheck.ok &&
+            goodCheck.failedItems.isEmpty();
+        const ThemeCheckSummary badCheck = parseThemeCheckOutput(
+            QStringLiteral(
+                "{\"ok\":false,\"themes\":[{\"theme\":\"huixin\","
+                "\"dir\":\"/tmp/themes/huixin\",\"checks\":4,\"fail\":1,"
+                "\"items\":[{\"name\":\"theme.conf\",\"ok\":true},"
+                "{\"name\":\"panel.png\",\"ok\":false},"
+                "{\"name\":\"highlight.png\",\"ok\":true},"
+                "{\"name\":\"svg\",\"ok\":true}]}],"
+                "\"summary\":{\"themes\":1,\"checks\":5,\"fail\":1}}"));
+        const bool badCheckOk =
+            badCheck.parsed && !badCheck.ok &&
+            badCheck.failedItems.contains(QStringLiteral("panel.png"));
+        const ThemeCheckSummary emptyCheck =
+            parseThemeCheckOutput(QString());
+        const ThemeCheckSummary junkCheck =
+            parseThemeCheckOutput(QStringLiteral("not json {{{"));
+        const bool badTextOk =
+            !emptyCheck.ok && !emptyCheck.parsed &&
+            !junkCheck.ok && !junkCheck.parsed;
+        const bool checkOk =
+            checkButton && checkSelfMode && checkHintOk && goodCheckOk &&
+            badCheckOk && badTextOk;
+        harness.check(
+            "skin-check", checkOk,
+            QStringLiteral("button=%1 self=%2 hint=%3 good=%4 bad=%5 text=%6")
+                .arg(checkButton ? QStringLiteral("ok")
+                                 : QStringLiteral("bad"))
+                .arg(checkSelfMode ? QStringLiteral("ok")
+                                   : QStringLiteral("bad"))
+                .arg(checkHintOk ? QStringLiteral("ok")
+                                 : QStringLiteral("bad"))
+                .arg(goodCheckOk ? QStringLiteral("ok")
+                                 : QStringLiteral("bad"))
+                .arg(badCheckOk
+                         ? badCheck.failedItems.join(QLatin1Char(','))
+                         : QStringLiteral("bad"))
+                .arg(badTextOk ? QStringLiteral("ok")
+                               : QStringLiteral("bad")));
 
         const QString customRoot = dir.filePath(QStringLiteral("custom-data"));
         const QString customDir =
