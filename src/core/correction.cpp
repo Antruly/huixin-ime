@@ -592,6 +592,7 @@ int alignCost(std::string_view syllable, std::string_view text,
     if (n > m + kMaxSyllableCost || m > n + kMaxSyllableCost) {
         return -1;
     }
+    std::vector<int> prevprev(m + 1, 0);
     std::vector<int> prev(m + 1);
     std::vector<int> cur(m + 1);
     for (std::size_t j = 0; j <= m; ++j) {
@@ -607,9 +608,16 @@ int alignCost(std::string_view syllable, std::string_view text,
                 (a == b ? 0 : (near(a, b) || near(b, a) ? 1 : 3));
             const int drop = prev[j] + 1;
             const int add = cur[j - 1] + 1;
-            cur[j] = std::min({substitute, drop, add});
+            int best = std::min({substitute, drop, add});
+            // 相邻换位算一次手滑：jaing 对齐 jiang 只花 1，不比漏键贵。
+            if (i > 1 && j > 1 && syllable[i - 1] == text[j - 2] &&
+                syllable[i - 2] == text[j - 1]) {
+                best = std::min(best, prevprev[j - 2] + 1);
+            }
+            cur[j] = best;
         }
-        std::swap(prev, cur);
+        prevprev.swap(prev);
+        prev.swap(cur);
     }
     const int cost = prev[m];
     return cost <= kMaxSyllableCost ? cost : -1;
@@ -834,7 +842,148 @@ bool keysFitPattern(std::string_view pattern, std::string_view keys) {
     return i == keys.size();
 }
 
+/// 最像手滑的相邻位：双字母韵母（两个元音挨着）或 zh / ch / sh 声母内。
+bool isLikelyTransposePair(char a, char b) {
+    const auto vowel = [](char c) {
+        return c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' ||
+               c == 'v';
+    };
+    if (vowel(a) && vowel(b)) {
+        return true;
+    }
+    if ((a == 'z' || a == 'c' || a == 's') && b == 'h') {
+        return true;
+    }
+    if (a == 'h' && (b == 'z' || b == 'c' || b == 's')) {
+        return true;
+    }
+    // 鼻韵母里元音与 n / g 挨着：en/ne、in/ni、an/na、eng/neg 这类；
+    // ng 两位也对调（dogn 的 g、n）。
+    if ((vowel(a) && (b == 'n' || b == 'g' || b == 'h')) ||
+        ((a == 'n' || a == 'g' || a == 'h') && vowel(b))) {
+        return true;
+    }
+    if ((a == 'n' && b == 'g') || (a == 'g' && b == 'n')) {
+        return true;
+    }
+    return false;
+}
+
+/// 换位后的候选里，被对调的那两位是否落在同一个音节里。
+/// jaing→jiang 是（同属 jiang）；jaing→ajing 不是（a|jing 跨音节）。
+/// 只在候选本身是合法拼音时调用。
+bool swapInsideOneSyllable(std::string_view keys, std::size_t pos) {
+    const auto &views = syllableViews();
+    const std::size_t n = keys.size();
+    std::vector<char> prefix(n + 1, 0);
+    std::vector<char> suffix(n + 1, 0);
+    prefix[0] = 1;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!prefix[i]) {
+            continue;
+        }
+        const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+        for (std::size_t len = 1; len <= maxLen; ++len) {
+            if (views.contains(keys.substr(i, len))) {
+                prefix[i + len] = 1;
+            }
+        }
+    }
+    if (!prefix[n]) {
+        return false;
+    }
+    suffix[n] = 1;
+    for (std::size_t i = n; i-- > 0;) {
+        const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+        for (std::size_t len = 1; len <= maxLen; ++len) {
+            if (views.contains(keys.substr(i, len)) && suffix[i + len]) {
+                suffix[i] = 1;
+                break;
+            }
+        }
+    }
+    for (std::size_t start = 0; start <= pos; ++start) {
+        if (!prefix[start]) {
+            continue;
+        }
+        const std::size_t low = pos + 2 - start;
+        const std::size_t high = std::min<std::size_t>(6, n - start);
+        for (std::size_t len = low; len <= high; ++len) {
+            if (suffix[start + len] &&
+                views.contains(keys.substr(start, len))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
+
+std::vector<std::string> Corrector::transpositions(std::string_view keys,
+                                                   std::size_t limit) {
+    std::vector<std::string> out;
+    if (!isLetters(keys) || keys.size() < 2 || limit == 0) {
+        return out;
+    }
+    if (limit > kTransposeMaxAttempts) {
+        limit = kTransposeMaxAttempts;
+    }
+    const std::size_t n = keys.size();
+    std::string candidate(keys);
+    std::size_t tried = 0;
+    std::vector<std::string> sameSyllable;
+    std::vector<std::string> crossSyllable;
+    std::vector<std::string> unparsed;
+    const auto pushUnique = [](std::vector<std::string> &list,
+                               const std::string &value) {
+        if (std::find(list.begin(), list.end(), value) == list.end()) {
+            list.push_back(value);
+        }
+    };
+    for (int pass = 0; pass < 2 && tried < limit; ++pass) {
+        for (std::size_t i = 0; i + 1 < n && tried < limit; ++i) {
+            const char a = keys[i];
+            const char b = keys[i + 1];
+            if (a == b) {
+                continue;
+            }
+            if ((pass == 0) != isLikelyTransposePair(a, b)) {
+                continue;
+            }
+            ++tried;
+            candidate[i] = b;
+            candidate[i + 1] = a;
+            if (isValidPinyin(candidate)) {
+                // 同音节内的换位更像手滑，排前面；跨音节的合法串
+                // （jaing 换出的 ajing）排后面一起保留——丢掉会改变
+                // 既有候选集合（hauzhi 的画质会掉到第 1 名）。
+                if (swapInsideOneSyllable(candidate, i)) {
+                    pushUnique(sameSyllable, candidate);
+                } else {
+                    pushUnique(crossSyllable, candidate);
+                }
+            } else {
+                // 留给末尾半音节补全（tongc）等调用方自己再筛。
+                pushUnique(unparsed, candidate);
+            }
+            candidate[i] = a;
+            candidate[i + 1] = b;
+        }
+    }
+    out.reserve(sameSyllable.size() + crossSyllable.size() +
+                unparsed.size());
+    for (auto &value : sameSyllable) {
+        out.push_back(std::move(value));
+    }
+    for (auto &value : crossSyllable) {
+        out.push_back(std::move(value));
+    }
+    for (auto &value : unparsed) {
+        out.push_back(std::move(value));
+    }
+    return out;
+}
 
 std::vector<std::string>
 Corrector::learnedTargetsNear(std::string_view keys, std::size_t limit) const {
@@ -1162,13 +1311,12 @@ std::vector<CorrectionVariant> Corrector::variants(std::string_view keys) const 
         return true;
     };
 
-    // 2. 相邻两位互换。
-    for (std::size_t i = 0; i + 1 < input.size(); ++i) {
+    // 2. 相邻两位换位（transposition）：jaing → jiang、zhnog → zhong。
+    for (auto &candidate :
+         Corrector::transpositions(input, kTransposeMaxAttempts)) {
         if (out.size() >= kMaxVariants) {
             return out;
         }
-        std::string candidate = input;
-        std::swap(candidate[i], candidate[i + 1]);
         push(std::move(candidate), CorrectionRule::Swap);
     }
 
@@ -1390,16 +1538,6 @@ std::vector<CorrectionVariant> Corrector::segments(std::string_view keys,
 }
 
 std::string defaultSystemTyposPath() {
-#ifdef HUIXIN_TYPO_DIR
-    {
-        const std::filesystem::path installed =
-            std::filesystem::path(HUIXIN_TYPO_DIR) / "typos.tsv";
-        std::error_code ec;
-        if (std::filesystem::is_regular_file(installed, ec)) {
-            return installed.string();
-        }
-    }
-#endif
     {
         const std::filesystem::path local = "data/typos.tsv";
         std::error_code ec;
@@ -1414,6 +1552,16 @@ std::string defaultSystemTyposPath() {
         std::error_code ec;
         if (std::filesystem::is_regular_file(source, ec)) {
             return source.string();
+        }
+    }
+#endif
+#ifdef HUIXIN_TYPO_DIR
+    {
+        const std::filesystem::path installed =
+            std::filesystem::path(HUIXIN_TYPO_DIR) / "typos.tsv";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(installed, ec)) {
+            return installed.string();
         }
     }
 #endif
