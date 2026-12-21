@@ -1265,7 +1265,7 @@ public:
         rebuildKeys();
     }
 
-    void setKeyHandler(std::function<void(const QString &)> handler) {
+    void setKeyHandler(std::function<void(const QString &, bool)> handler) {
         keyHandler_ = std::move(handler);
     }
     void setCommitHandler(std::function<void(const QString &)> handler) {
@@ -1442,7 +1442,7 @@ protected:
                     commitHandler_(key.id);
                 }
             } else if (keyHandler_) {
-                keyHandler_(key.id);
+                keyHandler_(key.id, false);
             }
             break;
         case KeyKind::Digit:
@@ -1451,12 +1451,12 @@ protected:
                     commitHandler_(key.commitText);
                 }
             } else if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, false);
             }
             break;
         case KeyKind::Symbol:
             if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, false);
             }
             break;
         case KeyKind::Punct:
@@ -1465,7 +1465,7 @@ protected:
                     commitHandler_(key.commitText);
                 }
             } else if (!key.sym.isEmpty() && keyHandler_) {
-                keyHandler_(key.sym);
+                keyHandler_(key.sym, true);
             }
             break;
         case KeyKind::SymbolItem:
@@ -1498,17 +1498,17 @@ protected:
             break;
         case KeyKind::Space:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("space"));
+                keyHandler_(QStringLiteral("space"), false);
             }
             break;
         case KeyKind::BackSpace:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("BackSpace"));
+                keyHandler_(QStringLiteral("BackSpace"), false);
             }
             break;
         case KeyKind::Return:
             if (keyHandler_) {
-                keyHandler_(QStringLiteral("Return"));
+                keyHandler_(QStringLiteral("Return"), false);
             }
             break;
         case KeyKind::Close:
@@ -1834,7 +1834,7 @@ private:
     int symbolPage_ = 0;
     bool hasSkin_ = false;
     SkinPalette skin_;
-    std::function<void(const QString &)> keyHandler_;
+    std::function<void(const QString &, bool)> keyHandler_;
     std::function<void(const QString &)> commitHandler_;
     std::function<void()> closeHandler_;
 };
@@ -2002,10 +2002,8 @@ QByteArray keyProtocolLine(const QString &sym) {
 
 bool isChinesePunctKeySym(const QString &sym) {
     static const char *const kSyms[] = {
-        "comma",  "period",     "question", "exclam",    "semicolon",
-        "colon",  "enumeration", "at",      "numbersign", "yen",
-        "percent", "ampersand", "asterisk",  "parenleft", "parenright",
-        "minus",  "plus",       "equal",
+        "comma", "period", "question", "exclam",
+        "semicolon", "colon", "enumeration",
     };
     for (const char *name : kSyms) {
         if (sym == QLatin1String(name)) {
@@ -2016,12 +2014,13 @@ bool isChinesePunctKeySym(const QString &sym) {
 }
 
 /// 软键盘上需要会心处理（组句/中文标点）的键才切回会心；
-/// 英文态下的字母、数字、表情与空退回车不强制切换。
-bool keyboardKeyNeedsChinese(const QString &sym, bool englishMode) {
-    if (isChinesePunctKeySym(sym)) {
-        return true;
+/// 英文态下只有中文标点行的键切回，字母/数字/符号/空格/退格/回车不强制切换。
+bool keyboardKeyNeedsChinese(const QString &sym, bool chinesePunctKey,
+                             bool englishMode) {
+    if (englishMode) {
+        return chinesePunctKey && isChinesePunctKeySym(sym);
     }
-    return !englishMode;
+    return true;
 }
 
 } // namespace
@@ -2300,11 +2299,12 @@ void Panel::toggleVirtualKeyboard() {
     if (!keyboardOverlay_) {
         keyboardOverlay_ = std::make_unique<VirtualKeyboardOverlay>();
         keyboardOverlay_->setSkin(palette_);
-        keyboardOverlay_->setKeyHandler([this](const QString &sym) {
+        keyboardOverlay_->setKeyHandler([this](const QString &sym,
+                                               bool chinesePunctKey) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
             const bool english =
                 keyboardOverlay_ && keyboardOverlay_->englishMode();
-            if (keyboardKeyNeedsChinese(sym, english)) {
+            if (keyboardKeyNeedsChinese(sym, chinesePunctKey, english)) {
                 switchToHuixinIfNeeded();
             }
             sendPanelKey(sym);
@@ -2644,6 +2644,10 @@ void Panel::autoHideIfNeeded() {
         return;
     }
     const QString im = currentInputMethod();
+    if (im.isEmpty()) {
+        // fcitx5 不可达/查询超时，保持现状。
+        return;
+    }
     // 切到英文键盘/拼音英文态时保持显示；其它输入法才收起。
     if (shouldShowForIm(im, hideOnEnglish())) {
         return;
@@ -3637,7 +3641,7 @@ bool vkeyboardChecks() {
     QString keySym;
     QString committed;
     keyboard.setKeyHandler(
-        [&keySym](const QString &sym) { keySym = sym; });
+        [&keySym](const QString &sym, bool) { keySym = sym; });
     keyboard.setCommitHandler(
         [&committed](const QString &text) { committed = text; });
 
@@ -3835,7 +3839,14 @@ bool selftestShowOnEnglish() {
         !shouldShowForIm(QStringLiteral("rime"), false) &&
         shouldHideForIm(QStringLiteral("rime"), true, 99999, 0, false,
                         false);
-    return englishShown && fallbackOff && otherHidden;
+    // 英文态只有中文标点行切回会心；符号行、上档符号与松手键不切换。
+    const bool keySwitchOk =
+        keyboardKeyNeedsChinese(QStringLiteral("comma"), true, true) &&
+        keyboardKeyNeedsChinese(QStringLiteral("q"), false, false) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("equal"), false, true) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("exclam"), false, true) &&
+        !keyboardKeyNeedsChinese(QStringLiteral("space"), false, true);
+    return englishShown && fallbackOff && otherHidden && keySwitchOk;
 }
 
 } // namespace
