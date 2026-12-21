@@ -129,9 +129,13 @@ std::chrono::system_clock::time_point systemNow() {
 std::string formatLocalIso(std::chrono::system_clock::time_point time) {
     const std::time_t secs = std::chrono::system_clock::to_time_t(time);
     std::tm tm{};
-    localtime_r(&secs, &tm);
-    char stamp[32];
-    std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm);
+    if (localtime_r(&secs, &tm) == nullptr) {
+        return {};
+    }
+    char stamp[32] = {};
+    if (std::strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%S", &tm) == 0) {
+        return {};
+    }
     return stamp;
 }
 

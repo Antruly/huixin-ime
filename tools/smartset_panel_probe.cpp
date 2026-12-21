@@ -525,6 +525,77 @@ int main() {
                (badOk ? "1" : "0"),
            badOk);
 
+    // B315 v/ 快捷菜单：空短语表（phrases.txt 不存在）与常用日期全路径不崩。
+    resetSession();
+    state->vmenu.reset();
+    typeWord(engine, entry, inputContext, "v");
+    press(engine, entry, inputContext, FcitxKey_slash);
+    const auto categoryList = inputContext.inputPanel().candidateList();
+    const bool vmenuCategoriesOk =
+        state->vmenu.active && !state->vmenu.entries &&
+        inputContext.inputPanel().preedit().toString() == "v/" &&
+        categoryList && categoryList->size() == 5;
+    press(engine, entry, inputContext,
+          static_cast<FcitxKeySym>('4'));
+    const auto phraseList = inputContext.inputPanel().candidateList();
+    const bool phraseLayerOk =
+        state->vmenu.active && state->vmenu.entries &&
+        state->vmenu.category == 3 &&
+        inputContext.inputPanel().preedit().toString() == "v/" &&
+        (!phraseList || phraseList->size() == 0);
+    press(engine, entry, inputContext, FcitxKey_equal);
+    press(engine, entry, inputContext, FcitxKey_minus);
+    press(engine, entry, inputContext,
+          static_cast<FcitxKeySym>('1'));
+    const bool phraseNoCommit = inputContext.takeCommitted().empty();
+    press(engine, entry, inputContext, FcitxKey_Escape);
+    const auto backList = inputContext.inputPanel().candidateList();
+    const bool phraseBackOk =
+        state->vmenu.active && !state->vmenu.entries && backList &&
+        backList->size() == 5;
+    press(engine, entry, inputContext, FcitxKey_Escape);
+    const bool phraseExitOk = !state->vmenu.active;
+    const bool phrasesOk = vmenuCategoriesOk && phraseLayerOk &&
+                           phraseNoCommit && phraseBackOk && phraseExitOk;
+    report("vmenu: phrases empty layer categories=" +
+               std::to_string(vmenuCategoriesOk ? 1 : 0) +
+               " layer=" + std::to_string(phraseLayerOk ? 1 : 0) +
+               " no_commit=" + std::to_string(phraseNoCommit ? 1 : 0) +
+               " back=" + std::to_string(phraseBackOk ? 1 : 0) +
+               " exit=" + std::to_string(phraseExitOk ? 1 : 0) +
+               " ok=" + std::to_string(phrasesOk ? 1 : 0),
+           phrasesOk);
+
+    resetSession();
+    state->vmenu.reset();
+    typeWord(engine, entry, inputContext, "v");
+    press(engine, entry, inputContext, FcitxKey_slash);
+    press(engine, entry, inputContext,
+          static_cast<FcitxKeySym>('5'));
+    const auto dateList = inputContext.inputPanel().candidateList();
+    const std::string firstDate =
+        dateList && dateList->size() > 0
+            ? dateList->candidate(0).text().toString()
+            : std::string();
+    const bool dateLayerOk =
+        state->vmenu.active && state->vmenu.entries &&
+        state->vmenu.category == 4 &&
+        inputContext.inputPanel().preedit().toString() == "v/" &&
+        dateList && dateList->size() == 4 && !firstDate.empty();
+    press(engine, entry, inputContext, FcitxKey_equal);
+    press(engine, entry, inputContext, FcitxKey_minus);
+    press(engine, entry, inputContext,
+          static_cast<FcitxKeySym>('1'));
+    const std::string dateCommitted = inputContext.takeCommitted();
+    const bool datesOk = dateLayerOk && dateCommitted == firstDate &&
+                         !state->vmenu.active &&
+                         state->contextTail == firstDate;
+    report("vmenu: dates layer size=" +
+               std::to_string(dateList ? dateList->size() : -1) +
+               " first=" + firstDate + " committed=" + dateCommitted +
+               " ok=" + std::to_string(datesOk ? 1 : 0),
+           datesOk);
+
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;
     std::printf("total=%d pass=%d fail=%d\n", gTotal, passed, gFailures);
