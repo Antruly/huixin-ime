@@ -2312,6 +2312,19 @@ ThemeCheckSummary parseThemeCheckOutput(const QString &text) {
     return summary;
 }
 
+// 取 `huixin-theme --json on/off` 输出里的 reload 状态；解析不了给空。
+QString parseThemeReloadStatus(const QString &text) {
+    QJsonParseError error;
+    const QJsonDocument doc =
+        QJsonDocument::fromJson(text.trimmed().toUtf8(), &error);
+    if (error.error != QJsonParseError::NoError || !doc.isObject()) {
+        return {};
+    }
+    const QJsonValue value =
+        doc.object().value(QStringLiteral("reload"));
+    return value.isString() ? value.toString() : QString();
+}
+
 class SkinPage : public QWidget {
 public:
     explicit SkinPage(const QString &classicUiPath, bool liveTools,
@@ -2343,11 +2356,21 @@ public:
             setStatus(QStringLiteral("自检模式不切换皮肤"), false);
             return false;
         }
-        if (!runThemeTool({QStringLiteral("on"), theme})) {
+        QString output;
+        if (!runThemeTool({QStringLiteral("--json"), QStringLiteral("on"),
+                           theme},
+                          nullptr, &output)) {
             setStatus(QStringLiteral("切换失败: ") + theme, true);
             return false;
         }
+        const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        if (reload != QLatin1String("ok")) {
+            setStatus(QStringLiteral("已切换皮肤: %1；重载失败（请重启输入法）")
+                          .arg(theme),
+                      true);
+            return false;
+        }
         setStatus(QStringLiteral("已切换皮肤: ") + theme, false);
         return true;
     }
@@ -2357,11 +2380,19 @@ public:
             setStatus(QStringLiteral("自检模式不还原主题"), false);
             return false;
         }
-        if (!runThemeTool({QStringLiteral("off")})) {
+        QString output;
+        if (!runThemeTool({QStringLiteral("--json"), QStringLiteral("off")},
+                          nullptr, &output)) {
             setStatus(QStringLiteral("没有可还原的原主题"), true);
             return false;
         }
+        const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        if (reload != QLatin1String("ok")) {
+            setStatus(
+                QStringLiteral("已还原原主题；重载失败（请重启输入法）"), true);
+            return false;
+        }
         setStatus(QStringLiteral("已还原原主题"), false);
         return true;
     }
@@ -2475,12 +2506,22 @@ public:
             setStatus(QStringLiteral("已生成自定义皮肤: huixin-custom"), false);
             return true;
         }
-        if (!runThemeTool(
-                {QStringLiteral("on"), QStringLiteral("huixin-custom")})) {
+        QString output;
+        if (!runThemeTool({QStringLiteral("--json"), QStringLiteral("on"),
+                           QStringLiteral("huixin-custom")},
+                          nullptr, &output)) {
             setStatus(QStringLiteral("应用自定义皮肤失败: huixin-custom"), true);
             return false;
         }
+        const QString reload = parseThemeReloadStatus(output);
         refreshCurrent();
+        if (reload != QLatin1String("ok")) {
+            setStatus(
+                QStringLiteral(
+                    "已应用自定义皮肤: huixin-custom；重载失败（请重启输入法）"),
+                true);
+            return false;
+        }
         setStatus(QStringLiteral("已应用自定义皮肤: huixin-custom"), false);
         return true;
     }
@@ -2654,7 +2695,8 @@ private:
         layout->addLayout(actions);
 
         hint_ = new QLabel(
-            QStringLiteral("切换后需重启输入法生效；悬浮条每秒读取主题并跟随换肤。"),
+            QStringLiteral("切换后自动热重载候选窗；失败时提示手动重启。"
+                           "悬浮条每秒读取主题并跟随换肤。"),
             this);
         hint_->setObjectName(QStringLiteral("skinHint"));
         hint_->setStyleSheet(QStringLiteral("color: #6B6358;"));
@@ -5780,6 +5822,140 @@ int runSelftest() {
                                 : QStringLiteral("bad"))
                 .arg(liveForce ? QStringLiteral("ok") : QStringLiteral("bad"))
                 .arg(QFileInfo(livePkg).size()));
+
+        // 真实调用 huixin-theme：临时配置/数据根里选皮肤，
+        // 断言 classicui.conf 的 Theme 变、重载调用发给 fcitx5 的 classicui 附加组件。
+        const QString switchRoot =
+            dir.filePath(QStringLiteral("skin-switch"));
+        const QString switchConfig =
+            switchRoot + QStringLiteral("/config");
+        const QString switchData =
+            switchRoot + QStringLiteral("/data");
+        const QString switchBin =
+            switchRoot + QStringLiteral("/bin");
+        const QString switchConfPath =
+            switchConfig + QStringLiteral("/fcitx5/conf/classicui.conf");
+        const QString switchLog =
+            switchRoot + QStringLiteral("/busctl.log");
+        QDir().mkpath(switchConfig + QStringLiteral("/fcitx5/conf"));
+        QDir().mkpath(switchData);
+        QDir().mkpath(switchBin);
+        writeFileUtf8(switchConfPath, "Theme=huixin\nFont=Sans 10\n");
+        const QString fakeBusctl = switchBin + QStringLiteral("/busctl");
+        const auto writeFakeBusctl = [&](int exitCode) {
+            writeFileUtf8(
+                fakeBusctl,
+                "#!/bin/sh\n"
+                "printf '%s\\n' \"$*\" >> '" +
+                    switchLog.toStdString() + "'\n"
+                "exit " +
+                    std::to_string(exitCode) + "\n");
+            QFile::setPermissions(
+                fakeBusctl,
+                QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner |
+                    QFile::ReadGroup | QFile::ExeGroup |
+                    QFile::ReadOther | QFile::ExeOther);
+        };
+        writeFakeBusctl(0);
+
+        const QByteArray oldThemeRootSwitch =
+            qgetenv("HUIXIN_THEME_ROOT");
+        const QByteArray oldConfigHome = qgetenv("XDG_CONFIG_HOME");
+        const QByteArray oldDataHomeSwitch = qgetenv("XDG_DATA_HOME");
+        const QByteArray oldPath = qgetenv("PATH");
+        const QString themeRootDir =
+            QFileInfo(sourceTheme).absolutePath();
+        qputenv("HUIXIN_THEME_ROOT", themeRootDir.toLocal8Bit());
+        qputenv("XDG_CONFIG_HOME", switchConfig.toLocal8Bit());
+        qputenv("XDG_DATA_HOME", switchData.toLocal8Bit());
+        qputenv("PATH",
+                (switchBin + QLatin1Char(':') +
+                 QString::fromLocal8Bit(oldPath))
+                    .toLocal8Bit());
+
+        SkinPage switchSkin(switchConfPath, true);
+        switchSkin.setCustomDataRoot(switchData);
+        QLabel *switchHint =
+            switchSkin.findChild<QLabel *>(QStringLiteral("skinHint"));
+        const bool switchedFresh =
+            switchSkin.applyTheme(QStringLiteral("huixin-fresh"));
+        const bool freshConf =
+            readTopLevelTheme(switchConfPath) ==
+            QLatin1String("huixin-fresh");
+        std::string switchLogText;
+        readFileUtf8(switchLog, switchLogText);
+        const bool reloadSent =
+            QString::fromStdString(switchLogText)
+                .contains(QStringLiteral(
+                    "--user call org.fcitx.Fcitx5 /controller "
+                    "org.fcitx.Fcitx.Controller1 "
+                    "ReloadAddonConfig s classicui"));
+        const bool switchStatus =
+            switchHint != nullptr &&
+            switchHint->text().contains(
+                QStringLiteral("已切换皮肤: huixin-fresh"));
+
+        writeFakeBusctl(1);
+        const bool failedReload =
+            !switchSkin.applyTheme(QStringLiteral("huixin-neon"));
+        const bool neonConf =
+            readTopLevelTheme(switchConfPath) ==
+            QLatin1String("huixin-neon");
+        const bool failHint =
+            switchHint != nullptr &&
+            switchHint->text().contains(QStringLiteral("重载失败"));
+
+        writeFakeBusctl(0);
+        writeFileUtf8(switchLog, "");
+        const bool customApplied = switchSkin.applyCustomTheme();
+        const bool customConfWritten =
+            QFileInfo::exists(
+                switchData +
+                QStringLiteral("/fcitx5/themes/huixin-custom/theme.conf")) &&
+            readTopLevelTheme(switchConfPath) ==
+                QLatin1String("huixin-custom");
+        std::string customLogText;
+        readFileUtf8(switchLog, customLogText);
+        const bool customReloadSent =
+            QString::fromStdString(customLogText)
+                .contains(QStringLiteral("ReloadAddonConfig s classicui"));
+        const bool customStatus =
+            switchHint != nullptr &&
+            switchHint->text().contains(
+                QStringLiteral("已应用自定义皮肤: huixin-custom"));
+
+        const auto restoreEnv = [](const char *name,
+                                   const QByteArray &old) {
+            if (old.isEmpty()) {
+                qunsetenv(name);
+            } else {
+                qputenv(name, old);
+            }
+        };
+        restoreEnv("HUIXIN_THEME_ROOT", oldThemeRootSwitch);
+        restoreEnv("XDG_CONFIG_HOME", oldConfigHome);
+        restoreEnv("XDG_DATA_HOME", oldDataHomeSwitch);
+        restoreEnv("PATH", oldPath);
+        const bool switchReloadOk =
+            switchedFresh && freshConf && reloadSent && switchStatus &&
+            failedReload && neonConf && failHint && customApplied &&
+            customConfWritten && customReloadSent && customStatus;
+        harness.check(
+            "skin-switch-reload", switchReloadOk,
+            QStringLiteral("fresh=%1 conf=%2 reload=%3 fail=%4 custom=%5")
+                .arg(switchedFresh && freshConf ? QStringLiteral("ok")
+                                                : QStringLiteral("bad"))
+                .arg(freshConf ? QStringLiteral("huixin-fresh")
+                               : QStringLiteral("bad"))
+                .arg(reloadSent ? QStringLiteral("ok")
+                                : QStringLiteral("bad"))
+                .arg(failedReload && neonConf && failHint
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad"))
+                .arg(customApplied && customConfWritten && customReloadSent &&
+                             customStatus
+                         ? QStringLiteral("ok")
+                         : QStringLiteral("bad")));
 
         const QString importFile = dir.filePath(QStringLiteral("words.txt"));
         writeFileUtf8(importFile,
