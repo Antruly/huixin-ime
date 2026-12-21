@@ -24,6 +24,9 @@ enum class CorrectionRule {
 
 const char *ruleName(CorrectionRule rule);
 
+/// 单个键串一次最多尝试几次相邻换位。按 keyEvent 性能上限固定为 8。
+constexpr std::size_t kTransposeMaxAttempts = 8;
+
 struct CorrectionVariant {
     std::string keys;
     CorrectionRule rule = CorrectionRule::None;
@@ -47,6 +50,13 @@ public:
     /// 最多 3 个修正串，按 typo → swap → delete → insert → neighbor 排。
     /// 原串是合法拼音且未命中敲错表时返回空。
     std::vector<CorrectionVariant> variants(std::string_view keys) const;
+
+    /// 相邻换位（transposition）候选：按键串里相邻两位对调后的写法。
+    /// 每串最多试 kTransposeMaxAttempts 次，不判合法性（调用方按
+    /// isValidPinyin / completesTruncatedSyllable 再筛），去重保序。
+    /// 先试双字母韵母 / zh、ch、sh 内这类最像手滑的位置，再试其余相邻位。
+    static std::vector<std::string>
+    transpositions(std::string_view keys, std::size_t limit);
 
     /// 学习召回：与 keys 编辑距离不超过 1 的学习 pattern 学到的目标，
     /// 按学习权重降序、按目标去重，最多 limit 条。
@@ -116,7 +126,9 @@ private:
         learnedPatternsByTarget_;
 };
 
-/// 安装路径优先，开发树兜底；都没有返回空串。
+/// 开发树（当前目录 / 源码目录）优先，系统安装路径兜底；都没有返回空串。
+/// 先看开发树是为了让构建树里的探针读到 `data/typos.tsv` 的最新改动，
+/// 不被机器上旧的 `/usr/share/huixin/typos.tsv` 盖住。
 std::string defaultSystemTyposPath();
 /// ~/.local/share/huixin/learning/typos.tsv。
 std::string defaultUserTyposPath();

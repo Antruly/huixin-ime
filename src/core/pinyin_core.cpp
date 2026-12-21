@@ -2700,6 +2700,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 但 `hasGlobalLookup()` 仍为真），所以这段不能按钩子开关。
         // 末尾补全的读法另起一段，见下。
         std::vector<std::string> swapReadings;
+        std::vector<std::string> swapKeys;
         if (!results.empty() &&
             decodeKeys.size() >= kMinSegmentKeys &&
             decodeKeys.size() <= kMaxRepairableKeys &&
@@ -2719,19 +2720,19 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
             if (swapWorth) {
-                for (std::size_t i = 0;
-                     i + 1 < decodeKeys.size() &&
-                     swapReadings.size() < kSwapMaxReadings;
-                     ++i) {
-                    std::string swapped = decodeKeys;
-                    std::swap(swapped[i], swapped[i + 1]);
-                    if (swapped == decodeKeys ||
-                        !Corrector::isValidPinyin(swapped)) {
+                // 相邻换位：每串最多试 8 次，优先双字母韵母与 zh/ch/sh。
+                swapKeys = Corrector::transpositions(
+                    decodeKeys, kTransposeMaxAttempts);
+                for (const auto &swapped : swapKeys) {
+                    if (swapReadings.size() >= kSwapMaxReadings) {
+                        break;
+                    }
+                    if (!Corrector::isValidPinyin(swapped)) {
                         continue;
                     }
                     if (std::find(swapReadings.begin(), swapReadings.end(),
                                   swapped) == swapReadings.end()) {
-                        swapReadings.push_back(std::move(swapped));
+                        swapReadings.push_back(swapped);
                     }
                 }
             }
@@ -2748,14 +2749,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             !hasSystemAbbrev(abbrevIndex_, keys_) &&
             !Corrector::isValidPinyin(decodeKeys) &&
             topSpellExcess(results[0], decodeKeys) >= kSwapMinExcess) {
-            for (std::size_t i = 0;
-                 i + 1 < decodeKeys.size() &&
-                 swapReadings.size() < kSwapMaxReadings;
-                 ++i) {
-                std::string swapped = decodeKeys;
-                std::swap(swapped[i], swapped[i + 1]);
-                if (swapped == decodeKeys) {
-                    continue;
+            if (swapKeys.empty()) {
+                swapKeys = Corrector::transpositions(
+                    decodeKeys, kTransposeMaxAttempts);
+            }
+            for (const auto &swapped : swapKeys) {
+                if (swapReadings.size() >= kSwapMaxReadings) {
+                    break;
                 }
                 // 换位后整串严格切得开：插件口径下原落位不跑，这一条
                 // 是唯一入口。换位读法要自己拿整句分说话——解出的首条
@@ -2772,7 +2772,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                     }
                     if (std::find(swapReadings.begin(), swapReadings.end(),
                                   swapped) == swapReadings.end()) {
-                        swapReadings.push_back(std::move(swapped));
+                        swapReadings.push_back(swapped);
                     }
                     continue;
                 }
@@ -2790,7 +2790,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
                 if (std::find(swapReadings.begin(), swapReadings.end(),
                               swapped) == swapReadings.end()) {
-                    swapReadings.push_back(std::move(swapped));
+                    swapReadings.push_back(swapped);
                 }
             }
         }

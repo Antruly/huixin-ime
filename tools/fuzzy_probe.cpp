@@ -12,7 +12,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -188,6 +190,175 @@ void runPerf() {
     report(line.c_str(), ok);
 }
 
+
+/// 相邻换位（transposition）回归：jaing → jiang、zhnogguo → zhongguo，
+/// 正常串不受影响；并跑 112 条 keys 的延迟分位数。
+void runTransposeChecks(huixin::PinyinCore &core) {
+    huixin::PinyinSession session(core.ime(), &core.corrector());
+    huixin::PinyinSession plain(core.ime(), nullptr);
+
+    const auto typeInto = [](huixin::PinyinSession &target,
+                             const std::string &keys) {
+        target.clear();
+        return target.type(keys);
+    };
+
+    // 1. jaing：首条是 jiang 的常见词，带纠错标记，source 是换位后的 jiang。
+    const bool jiangSwaps =
+        huixin::Corrector::transpositions("jaing", 8).size() >= 1 &&
+        huixin::Corrector::transpositions("jaing", 8).front() == "jiang";
+    report(("transpose: keys=jaing swaps_to_jiang=" +
+            std::to_string(jiangSwaps ? 1 : 0))
+               .c_str(),
+           jiangSwaps);
+
+    const std::vector<std::string> jiangWords = {
+        "将", "江", "奖", "讲", "降", "强", "蒋", "酱", "匠", "僵", "姜"};
+    bool jaingOk = typeInto(session, "jaing");
+    const auto &jaingList = session.candidates();
+    const bool jaingHasTop =
+        !jaingList.empty() && jaingList.front().correction &&
+        jaingList.front().source.rfind("jiang", 0) == 0 &&
+        contains(jiangWords, jaingList.front().text);
+    std::size_t jiangCount = 0;
+    for (const auto &candidate : jaingList) {
+        if (candidate.correction &&
+            candidate.source.rfind("jiang", 0) == 0 &&
+            contains(jiangWords, candidate.text)) {
+            ++jiangCount;
+        }
+    }
+    jaingOk = jaingOk && jaingHasTop && jiangCount >= 2;
+    const std::string jaingFirst =
+        jaingList.empty() ? "-" : jaingList.front().text;
+    const std::string jaingRule =
+        jaingList.empty() || jaingList.front().rule.empty()
+            ? "-"
+            : jaingList.front().rule;
+    report(("transpose: keys=jaing first=" + jaingFirst +
+            " rule=" + jaingRule + " jiang_words=" +
+            std::to_string(jiangCount))
+               .c_str(),
+           jaingOk);
+
+    // 2. zhnogguo：首条 中国，带纠错标记。
+    bool zhnogOk = typeInto(session, "zhnogguo");
+    const auto &zhnogList = session.candidates();
+    const bool zhnogTop =
+        !zhnogList.empty() && zhnogList.front().text == "中国" &&
+        zhnogList.front().correction &&
+        zhnogList.front().source.rfind("zhongguo", 0) == 0;
+    zhnogOk = zhnogOk && zhnogTop;
+    report(("transpose: keys=zhnogguo first=" +
+            (zhnogList.empty() ? std::string("-") : zhnogList.front().text) +
+            " correction=" +
+            std::to_string(!zhnogList.empty() &&
+                                   zhnogList.front().correction
+                               ? 1
+                               : 0))
+               .c_str(),
+           zhnogOk);
+
+    // 3. 正常输入原样：开纠错与关纠错候选逐条一致。
+    const auto sameList = [&](const std::string &keys) {
+        if (!typeInto(session, keys)) {
+            return false;
+        }
+        const auto &withCorrection = session.candidates();
+        std::vector<huixin::Candidate> left = withCorrection;
+        if (!typeInto(plain, keys)) {
+            return false;
+        }
+        const auto &without = plain.candidates();
+        if (left.size() != without.size()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < left.size(); ++i) {
+            if (left[i].text != without[i].text ||
+                left[i].correction != without[i].correction ||
+                left[i].rule != without[i].rule) {
+                return false;
+            }
+        }
+        return true;
+    };
+    const bool jianSame = sameList("jian");
+    const bool separatorsSame =
+        sameList("shi'jian") && sameList("xi'an");
+    const std::string jianFirst = [&] {
+        typeInto(session, "jian");
+        const auto &list = session.candidates();
+        return list.empty() ? std::string("-") : list.front().text;
+    }();
+    report(("transpose: keys=jian first=" + jianFirst +
+            " unaffected=" + std::to_string(jianSame ? 1 : 0))
+               .c_str(),
+           jianSame);
+    report(("transpose: keys=shi'jian,xi'an unaffected=" +
+            std::to_string(separatorsSame ? 1 : 0))
+               .c_str(),
+           separatorsSame);
+
+    // 4. 112 条 keys 循环的延迟分位数（只看顺序与量级，不拿忙机单次读数卡死）。
+    std::vector<std::string> perfKeys;
+#ifdef HUIXIN_SOURCE_DIR
+    std::ifstream input(std::string(HUIXIN_SOURCE_DIR) +
+                        "/tests/jianpin/keys.txt");
+#else
+    std::ifstream input("tests/jianpin/keys.txt");
+#endif
+    std::string line;
+    while (std::getline(input, line) && perfKeys.size() < 112) {
+        while (!line.empty() &&
+               (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (!line.empty()) {
+            perfKeys.push_back(line);
+        }
+    }
+    using Clock = std::chrono::steady_clock;
+    std::vector<double> samples;
+    constexpr int kRounds = 10;
+    if (perfKeys.size() == 112) {
+        for (int round = 0; round < kRounds; ++round) {
+            for (const auto &key : perfKeys) {
+                const auto start = Clock::now();
+                session.clear();
+                session.type(key);
+                (void)session.candidates();
+                samples.push_back(
+                    std::chrono::duration<double, std::micro>(Clock::now() -
+                                                              start)
+                        .count());
+            }
+        }
+        std::sort(samples.begin(), samples.end());
+        const auto percentile = [&samples](int p) {
+            const double raw = std::ceil(static_cast<double>(p) / 100.0 *
+                                         static_cast<double>(samples.size()));
+            std::size_t index =
+                raw <= 0 ? 0 : static_cast<std::size_t>(raw) - 1;
+            if (index >= samples.size()) {
+                index = samples.size() - 1;
+            }
+            return samples[index];
+        };
+        const double p50 = percentile(50);
+        const double p95 = percentile(95);
+        const double p99 = percentile(99);
+        const bool perfOk = p95 <= 50000.0 && p99 <= 200000.0;
+        char buffer[256];
+        std::snprintf(buffer, sizeof(buffer),
+                      "transpose: perf keys=%zu samples=%zu p50_us=%.1f "
+                      "p95_us=%.1f p99_us=%.1f",
+                      perfKeys.size(), samples.size(), p50, p95, p99);
+        report(buffer, perfOk);
+    } else {
+        report("transpose: perf keys=112 load_failed", false);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -196,6 +367,7 @@ int main() {
         std::printf("fuzzy: core unavailable\n");
         return 3;
     }
+    core.setupCorrection();
 
     // 1. 单条规则：关时只剩原串，开时首条仍是原串且含目标写法。
     const std::vector<RuleCase> rules = {
@@ -269,6 +441,7 @@ int main() {
            wide.size() <= 8 && !wide.empty() && wide.front() == "zhangshangnen");
 
     runPerf();
+    runTransposeChecks(core);
 
     std::printf("total=%d pass=%d fail=%d\n", gTotal, gTotal - gFailures,
                 gFailures);
