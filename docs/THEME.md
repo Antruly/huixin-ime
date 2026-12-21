@@ -258,6 +258,49 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
 做完想发出来，把整个文件夹打包即可——里面只有 `theme.conf` 和几张图，
 别人解压到自己的 `~/.local/share/fcitx5/themes/` 就能用。
 
+### 验一下
+
+改完或装完后先体检一遍，不改任何文件，只读检查：
+
+```bash
+huixin-theme check my-theme
+```
+
+`my-theme` 换成主题目录名（`~/.local/share/fcitx5/themes/my-theme`）；
+也可以直接传目录路径，或省略名字一次查六套自带主题并顺带检查当前
+`classicui.conf` 引用的主题。别名 `ink` / `ivory` / `contrast` / `fresh` /
+`neon` 同样可用。
+
+每套主题检查四项：
+
+1. `theme.conf` 可读，且 `[InputPanel]` 的 `NormalColor` /
+   `HighlightColor` / `HighlightCandidateColor` /
+   `HighlightBackgroundColor` / `CandidateLabelColor`、
+   `[InputPanel/Background]` 的 `Color` / `BorderColor`、
+   `[InputPanel/Highlight]` 的 `Color` 都在对应段里且是 `#RRGGBB`；
+2. `[InputPanel/Background]` 的 `Image=`（缺省 `panel.png`）存在可读，
+   文件头是 PNG 且尺寸 48×48；
+3. `[InputPanel/Highlight]` 的 `Image=`（缺省 `highlight.png`）同样校验；
+4. `prev.svg` / `next.svg` / `radio.svg` / `arrow.svg` 存在且非空。
+
+最后还会查当前 `classicui.conf` 顶层 `Theme=`：空或 `default` 算通过，
+否则对应主题目录必须在系统或用户主题目录里。每项一行
+`item=<名字> ok=1|0`，失败带 `hint=` 说明原因；`UseDarkTheme=True` 时多打一行
+`warn=UseDarkTheme=True 实际会用 DarkTheme`（不影响退出码）。
+
+退出码：`0` 全过；`1` 有失败项；`2` 名字不认识或用法错误；
+`3` 单查的主题目录不存在。
+
+只看一行汇总用 `--quiet`，给脚本用 `--json`：
+
+```bash
+huixin-theme --quiet check my-theme
+# themes=1 checks=5 fail=0
+
+huixin-theme --json check my-theme
+# {"ok":true,"themes":[{"theme":"my-theme","dir":"...","checks":4,"fail":0,"items":[{"name":"theme.conf","ok":true},…]}],"summary":{"themes":1,"checks":5,"fail":0}}
+```
+
 ## 5. 出问题怎么退回去
 
 - 找不到主题、候选窗变回默认：多半是 `theme.conf` 里写错了键值，
