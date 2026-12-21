@@ -559,6 +559,12 @@ foreach(size 16 22 24 48 128 256)
           RENAME huixin.png)
 endforeach()
 
+# 深色主题用的亮色 logo；保留文件名，避免和 huixin.png 冲突。
+foreach(size 16 22 24)
+  install(FILES assets/icons/png/huixin-bright-${size}.png
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/${size}x${size}/apps)
+endforeach()
+
 # Debian 要求版权文件在 /usr/share/doc/<包>/copyright。
 # CPACK_RESOURCE_FILE_LICENSE 只给安装器用，不会进 deb，所以这里单独装一份。
 install(FILES LICENSE
