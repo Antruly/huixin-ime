@@ -15,8 +15,9 @@
 # 其它名字原样当目录名。不带名字时 on / install 用 huixin。
 #
 # 只改 classicui.conf 里的顶层 Theme= 与 Font= 两行，不碰其它键。
-# 本脚本不重启输入法，不调用 fcitx5 / dpkg / apt / systemctl；
-# 改完按提示自己执行 fcitx5 -rd。
+# 写完后调 fcitx5 的 Controller1.ReloadConfig 热重载配置，不重启输入法，
+# 不调用 fcitx5 / fcitx5-remote / dpkg / apt / systemctl；
+# 总线不可用时只在提示里让用户自己执行 fcitx5 -rd。
 #
 # 测试用环境变量（正常使用不需要）：
 #   HUIXIN_THEME_ROOT 主题根目录，默认 /usr/share/fcitx5/themes
@@ -340,6 +341,48 @@ effective_theme() {
     printf '%s\n' "$name"
 }
 
+# 通过 D-Bus 让运行中的 fcitx5 重载配置。
+# 输出 ok（调用成功）/ fail（命令在但调用失败）/ skip（busctl 与 gdbus 都没有）。
+# 只调 Controller1.ReloadConfig，不重启也不杀进程。
+reload_fcitx_config() {
+    local rc
+    if command -v busctl >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 2 busctl --user call org.fcitx.Fcitx /controller \
+                org.fcitx.Fcitx.Controller1 ReloadConfig >/dev/null 2>&1
+        else
+            busctl --user call org.fcitx.Fcitx /controller \
+                org.fcitx.Fcitx.Controller1 ReloadConfig >/dev/null 2>&1
+        fi
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            printf 'ok\n'
+        else
+            printf 'fail\n'
+        fi
+        return 0
+    fi
+    if command -v gdbus >/dev/null 2>&1; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 2 gdbus call --session --dest org.fcitx.Fcitx \
+                --object-path /controller \
+                --method org.fcitx.Fcitx.Controller1.ReloadConfig >/dev/null 2>&1
+        else
+            gdbus call --session --dest org.fcitx.Fcitx \
+                --object-path /controller \
+                --method org.fcitx.Fcitx.Controller1.ReloadConfig >/dev/null 2>&1
+        fi
+        rc=$?
+        if [ "$rc" -eq 0 ]; then
+            printf 'ok\n'
+        else
+            printf 'fail\n'
+        fi
+        return 0
+    fi
+    printf 'skip\n'
+}
+
 # 输出一个 JSON 字符串值（含两侧引号）。
 json_str() {
     local s=$1 out="" c i
@@ -566,7 +609,7 @@ cmd_setup() {
 
 cmd_on() {
     local wanted=${1:-$theme_name} name found dir
-    local cur_theme cur_font bfile bprev bprev_font
+    local cur_theme cur_font bfile bprev bprev_font reload_status
     name=$(resolve_theme "$wanted")
     if ! found=$(theme_file "$name"); then
         if dir=$(theme_dir "$name"); then
@@ -582,6 +625,7 @@ cmd_on() {
     # 写入前备份原值；只在第一次切换时记，连续 on 不覆盖。
     ensure_backup || return 1
     write_theme_font "$name" "$theme_font" || return 1
+    reload_status=$(reload_fcitx_config)
     cur_theme=$(conf_value "$conf" Theme default)
     cur_font=$(file_key_raw "$conf" Font)
     bfile=$(backup_path)
@@ -605,6 +649,7 @@ cmd_on() {
         if dark_enabled; then
             jout+=",\"warning\":$(json_str 'UseDarkTheme=True，深色模式下实际用的是 DarkTheme')"
         fi
+        jout+=",\"reload\":$(json_str "$reload_status")"
         jout+="}"
         printf '%s\n' "$jout"
         return 0
@@ -629,11 +674,16 @@ cmd_on() {
     if dark_enabled; then
         printf 'warning=UseDarkTheme=True，深色模式下实际用的是 DarkTheme\n'
     fi
-    printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+    printf 'reload=%s\n' "$reload_status"
+    if [ "$reload_status" = ok ]; then
+        printf 'hint=候选窗已热重载\n'
+    else
+        printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+    fi
 }
 
 cmd_off() {
-    local bfile prev prev_font cur_theme cur_font restore_font=1
+    local bfile prev prev_font cur_theme cur_font restore_font=1 reload_status
     bfile=$(backup_path)
     if [ -z "$bfile" ]; then
         printf 'error=没有备份 %s\n' "$backup" >&2
@@ -655,17 +705,20 @@ cmd_off() {
         write_theme_font "$prev" "$cur_font" || return 1
         restore_font=0
     fi
+    reload_status=$(reload_fcitx_config)
     cur_theme=$(conf_value "$conf" Theme default)
     cur_font=$(file_key_raw "$conf" Font)
     if [ "$json_mode" -eq 1 ]; then
         if [ "$restore_font" -eq 1 ]; then
-            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s,"restored_font":%s}\n' \
+            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s,"restored_font":%s,"reload":%s}\n' \
                 "$(json_str "$cur_theme")" "$(json_str "$conf")" \
-                "$(json_str "$prev")" "$(json_str "$cur_font")" "$(json_str "$prev_font")"
+                "$(json_str "$prev")" "$(json_str "$cur_font")" "$(json_str "$prev_font")" \
+                "$(json_str "$reload_status")"
         else
-            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s}\n' \
+            printf '{"theme":%s,"config":%s,"restored":%s,"font":%s,"reload":%s}\n' \
                 "$(json_str "$cur_theme")" "$(json_str "$conf")" \
-                "$(json_str "$prev")" "$(json_str "$cur_font")"
+                "$(json_str "$prev")" "$(json_str "$cur_font")" \
+                "$(json_str "$reload_status")"
         fi
         return 0
     fi
@@ -680,7 +733,12 @@ cmd_off() {
     if [ "$restore_font" -eq 1 ]; then
         printf 'restored-font=%s\n' "$prev_font"
     fi
-    printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+    printf 'reload=%s\n' "$reload_status"
+    if [ "$reload_status" = ok ]; then
+        printf 'hint=候选窗已热重载\n'
+    else
+        printf 'hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）\n'
+    fi
 }
 
 selftest() {
@@ -702,6 +760,16 @@ selftest() {
 
     selftest_tmp=$(mktemp -d "${TMPDIR:-/tmp}/huixin-theme-selftest-XXXXXX") || return 1
     trap 'rm -rf "$selftest_tmp"' EXIT
+
+    # 自检全程用沙箱 PATH：只放脚本用到的系统工具，不含真实 busctl/gdbus。
+    local old_path=$PATH sandbox_bin tool src
+    sandbox_bin="${selftest_tmp}/bin"
+    mkdir -p "$sandbox_bin"
+    for tool in awk bash basename cat chmod cmp cp dirname env find grep mkdir mktemp mv rm sed tail timeout; do
+        src=$(command -v "$tool" 2>/dev/null) || continue
+        ln -s "$src" "${sandbox_bin}/${tool}"
+    done
+    PATH="$sandbox_bin"
 
     # 全程只在临时目录里读写，不碰真实 ~/.config 与 ~/.local。
     export XDG_CONFIG_HOME="${selftest_tmp}/c"
@@ -907,6 +975,7 @@ config=${conf}
 theme-file=${theme_root}/huixin-ink/theme.conf
 prev=default
 prev-font=Sans 10
+reload=skip
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_on ink
     st_check "on 文本（首次记录 prev）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
@@ -920,33 +989,34 @@ config=${conf}
 theme-file=${theme_root}/huixin-ink/theme.conf
 prev=default
 prev-font=Sans 10
+reload=skip
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_on ink
     st_check "连续 on 不覆盖备份" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ "$(cat "$backup")" = $'Theme=default\nFont=Sans 10' ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on ink
-    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
+    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"reload\":\"skip\"}"
     st_check "on JSON" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on fresh
-    exp="{\"theme\":\"huixin-fresh\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-fresh/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
+    exp="{\"theme\":\"huixin-fresh\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-fresh/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"reload\":\"skip\"}"
     st_check "on 别名 fresh 展开为 huixin-fresh" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on neon
-    exp="{\"theme\":\"huixin-neon\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-neon/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
+    exp="{\"theme\":\"huixin-neon\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-neon/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"reload\":\"skip\"}"
     st_check "on 别名 neon 展开为 huixin-neon" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
     st_run 1 cmd_on
-    exp="{\"theme\":\"huixin\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\"}"
+    exp="{\"theme\":\"huixin\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"reload\":\"skip\"}"
     st_check "on 不带名字仍默认 huixin" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf dark
     st_run 1 cmd_on ink
-    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"warning\":\"UseDarkTheme=True，深色模式下实际用的是 DarkTheme\"}"
+    exp="{\"theme\":\"huixin-ink\",\"config\":\"${conf}\",\"theme_file\":\"${theme_root}/huixin-ink/theme.conf\",\"font\":\"Sans Bold 10\",\"prev\":\"default\",\"prev_font\":\"Sans 10\",\"warning\":\"UseDarkTheme=True，深色模式下实际用的是 DarkTheme\",\"reload\":\"skip\"}"
     st_check "on JSON 深色带 warning" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && printf 1 || printf 0)"
 
     fixture_conf plain
@@ -968,6 +1038,7 @@ font=Sans 10
 config=${conf}
 restored=default
 restored-font=Sans 10
+reload=skip
 hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     st_run 0 cmd_off
     st_check "off 恢复 Theme 与 Font" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
@@ -975,7 +1046,7 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     fixture_conf plain
     st_run 0 cmd_on ink
     st_run 1 cmd_off
-    exp="{\"theme\":\"default\",\"config\":\"${conf}\",\"restored\":\"default\",\"font\":\"Sans 10\",\"restored_font\":\"Sans 10\"}"
+    exp="{\"theme\":\"default\",\"config\":\"${conf}\",\"restored\":\"default\",\"font\":\"Sans 10\",\"restored_font\":\"Sans 10\",\"reload\":\"skip\"}"
     st_check "off JSON（恢复 Theme 与 Font）" "$([ "$st_rc" -eq 0 ] && [ "$st_out" = "$exp" ] && [ -z "$st_err" ] && [ "$(cat "$conf")" = "$plain_conf" ] && printf 1 || printf 0)"
 
     fixture_conf plain
@@ -989,6 +1060,60 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     : >"$backup"
     st_run 1 cmd_off
     st_check "off 空备份 JSON 退 4" "$([ "$st_rc" -eq 4 ] && [ -z "$st_out" ] && [ "$st_err" = "error=备份文件为空 ${backup}" ] && printf 1 || printf 0)"
+
+    # reload 三路径：假 busctl 成功 / 假 busctl 失败 / 沙箱 PATH 无 busctl 与 gdbus。
+    local fake_bin busctl_log last_line gdbus_bin gdbus_log
+    fake_bin="${selftest_tmp}/fake-bin"
+    busctl_log="${selftest_tmp}/busctl.log"
+    mkdir -p "$fake_bin"
+    cat >"${fake_bin}/busctl" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"${busctl_log}"
+exit 0
+EOF
+    chmod +x "${fake_bin}/busctl"
+    fixture_conf plain
+    PATH="${fake_bin}:${sandbox_bin}"
+    st_run 0 cmd_on ink
+    last_line=${st_out##*$'\n'}
+    st_check "on reload ok 调 busctl 记录参数" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=ok')" -eq 1 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fqx -- '--user call org.fcitx.Fcitx /controller org.fcitx.Fcitx.Controller1 ReloadConfig' "$busctl_log" && printf 1 || printf 0)"
+    st_run 0 cmd_off
+    last_line=${st_out##*$'\n'}
+    st_check "off reload ok 提示热重载" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=ok')" -eq 1 ] && [ "$last_line" = "hint=候选窗已热重载" ] && printf 1 || printf 0)"
+
+    cat >"${fake_bin}/busctl" <<'EOF'
+#!/bin/bash
+exit 1
+EOF
+    chmod +x "${fake_bin}/busctl"
+    fixture_conf plain
+    PATH="${fake_bin}:${sandbox_bin}"
+    st_run 0 cmd_on ink
+    last_line=${st_out##*$'\n'}
+    st_check "on reload fail 退出码 0 保留手动提示" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=fail')" -eq 1 ] && [ "$last_line" = "hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）" ] && printf 1 || printf 0)"
+
+    fixture_conf plain
+    PATH="${sandbox_bin}"
+    st_run 0 cmd_on ink
+    last_line=${st_out##*$'\n'}
+    st_check "on reload skip（PATH 无 busctl/gdbus）" "$([ "$st_rc" -eq 0 ] && [ "$(printf '%s\n' "$st_out" | grep -Fxc 'reload=skip')" -eq 1 ] && [ "$last_line" = "hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）" ] && printf 1 || printf 0)"
+
+    gdbus_bin="${selftest_tmp}/fake-gdbus-bin"
+    gdbus_log="${selftest_tmp}/gdbus.log"
+    mkdir -p "$gdbus_bin"
+    cat >"${gdbus_bin}/gdbus" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"${gdbus_log}"
+exit 0
+EOF
+    chmod +x "${gdbus_bin}/gdbus"
+    fixture_conf plain
+    PATH="${gdbus_bin}:${sandbox_bin}"
+    st_run 0 cmd_on ink
+    last_line=${st_out##*$'\n'}
+    st_check "on 无 busctl 回退 gdbus" "$([ "$st_rc" -eq 0 ] && [ "$last_line" = "hint=候选窗已热重载" ] && grep -Fq 'org.fcitx.Fcitx.Controller1.ReloadConfig' "$gdbus_log" && printf 1 || printf 0)"
+
+    PATH="$sandbox_bin"
 
     # --version：只在空临时目录里跑，不建配置、不写盘。
     local ver_tmp ver_script ver_out ver_err ver_rc ver_expected
@@ -1103,6 +1228,7 @@ hint=运行 fcitx5 -rd 生效（本脚本不重启输入法）"
     q_same
     st_check "quiet 重复与位置无关" "$([ "$qjson_same" -eq 1 ] && [ "$qref_rc" -eq 0 ] && [ "$qref" = "count=6" ] && printf 1 || printf 0)"
 
+    PATH="$old_path"
     printf 'total=%s pass=%s fail=%s\n' "$st_total" "$st_pass" "$st_fail"
     [ "$st_fail" -eq 0 ]
 }

@@ -35,14 +35,16 @@ huixin-theme        # 看当前用的是哪个主题
 huixin-theme --version  # 打版本号
 ```
 
-改完执行一次：
+`huixin-theme` 只写你配置里的顶层 `Theme=` 与 `Font=`（`on` 同时写
+`Font=Sans Bold 10`），不会重启输入法，也不会碰输入法列表、快捷键这些设置。
+写完后它会通过 D-Bus 调 fcitx5 的 `Controller1.ReloadConfig` 热重载配置，
+候选窗当场换色；输出里的 `reload=ok` 表示已热重载，并提示 `hint=候选窗已热重载`。
+如果总线不可用（`reload=fail` 或 `reload=skip`），才按提示手动执行：
 
 ```bash
 fcitx5 -rd
 ```
 
-`huixin-theme` 只写你配置里的顶层 `Theme=` 与 `Font=`（`on` 同时写
-`Font=Sans Bold 10`），不会重启输入法，也不会碰输入法列表、快捷键这些设置。
 第一次 `on` 时它会把原来的主题名与字体记到
 `~/.local/share/huixin/theme.prev`，`off` 就是按那份记录把两行都恢复。
 （旧位置 `~/.config/huixin/theme.prev` 里的单行主题名仍能读，也会自动迁移。）
@@ -119,8 +121,8 @@ Font=Sans 10
 huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 ```
 
-或者在悬浮工具条的「肤」菜单里点「还原原主题」。`off` 之后要
-`fcitx5 -r -d` 才会让候选窗换回来；被备份成空值的键会从配置里删掉。
+或者在悬浮工具条的「肤」菜单里点「还原原主题」。`off` 写完配置后同样会热重载
+候选窗；总线不可用时才按提示手动 `fcitx5 -r -d`；被备份成空值的键会从配置里删掉。
 如果只想临时手动改回去：把 `theme.prev` 里的两行抄回
 `~/.config/fcitx5/conf/classicui.conf`，再执行 `fcitx5 -r -d`。
 
@@ -148,8 +150,10 @@ huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 - 「重启输入法」才执行 `fcitx5 -r -d`，切主题不会自动重启输入法；
 - 菜单打开期间不会因输入法切换把工具条藏掉。
 
-菜单里的操作只改 `classicui.conf`，面板自己会跟着重绘；候选窗本身仍要
-`fcitx5 -r -d`（或点「重启输入法」）后才换色。
+菜单里的操作只改 `classicui.conf`，面板自己会跟着重绘；`huixin-theme`
+写完配置后会自动调 `Controller1.ReloadConfig` 热重载 classicui，候选窗即时换色。
+总线不可用时脚本输出 `reload=fail` 或 `reload=skip` 并提示手动 `fcitx5 -r -d`
+（也可以点菜单里的「重启输入法」），设置中心沿用同一套输出与提示口径。
 
 ### JSON 输出
 
@@ -162,8 +166,8 @@ huixin-theme off        # 按 theme.prev 把 Theme= 与 Font= 一起恢复
 | `huixin-theme list --json` | `{"count":6,"themes":[{"theme":"huixin","name":"Huixin","path":"/usr/share/fcitx5/themes/huixin/theme.conf","current":true},…]}` |
 | `huixin-theme install ink --json` | `{"ok":true,"themes":[{"theme":"huixin-ink","theme_dir":"/usr/share/fcitx5/themes/huixin-ink","theme_conf":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","conf_ok":true,"files":[{"name":"arrow.svg","ok":true},…]}]}` |
 | `huixin-theme setup --json` | `{"theme":"huixin","font":"Sans Bold 10","config":"~/.config/fcitx5/conf/classicui.conf","backup":"~/.local/share/huixin/theme.prev","changed":true,"skipped":false}` |
-| `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","font":"Sans Bold 10","prev":"default","prev_font":"Sans 10"}` |
-| `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default","font":"Sans 10","restored_font":"Sans 10"}` |
+| `huixin-theme on ink --json` | `{"theme":"huixin-ink","config":"~/.config/fcitx5/conf/classicui.conf","theme_file":"/usr/share/fcitx5/themes/huixin-ink/theme.conf","font":"Sans Bold 10","prev":"default","prev_font":"Sans 10","reload":"ok"}` |
+| `huixin-theme off --json` | `{"theme":"default","config":"~/.config/fcitx5/conf/classicui.conf","restored":"default","font":"Sans 10","restored_font":"Sans 10","reload":"ok"}` |
 | `huixin-theme --version` | `huixin-theme 0.4.22` |
 
 ## 3. 改颜色
@@ -231,7 +235,8 @@ cp -r /usr/share/fcitx5/themes/huixin ~/.local/share/fcitx5/themes/mytheme
 - 想彻底不管：删掉 `~/.local/share/fcitx5/themes/mytheme`，
   再把 `Theme=` 改回 `default`。
 - 脚本改了 `Theme=` 却像没生效：确认改的是当前用户的
-  `~/.config/fcitx5/conf/classicui.conf`，并且执行过 `fcitx5 -rd`。
+  `~/.config/fcitx5/conf/classicui.conf`，看输出里的 `reload=`；
+  `reload=fail` 或 `reload=skip` 说明总线不可用，手动 `fcitx5 -rd` 一次。
 - 想退回安装前的主题与字体：`huixin-theme off`；备份文件在
   `~/.local/share/huixin/theme.prev`，格式是 `Theme=…`、`Font=…` 两行。
 
