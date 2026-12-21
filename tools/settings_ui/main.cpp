@@ -3,6 +3,7 @@
 // 配置直接读写 huixin.conf；皮肤调用 huixin-theme；不启动 fcitx5-configtool。
 
 #include "config_keys.h"
+#include "single_instance.h"
 #include "core/platform.h"
 #include "core/session_rank.h"
 #include "core/user_dict.h"
@@ -17,6 +18,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -5169,9 +5171,17 @@ public:
         buildUi(opts);
     }
 
+    /// 已有实例收到 raise 请求时调用；也供自检断言 raiseRequested。
+    void raiseToFront() {
+        raiseRequested = true;
+        huixin::bringWindowToFront(this);
+    }
+
     int pageCount() const { return stack_->count(); }
 
     QWidget *pageAt(int index) const { return stack_->widget(index); }
+
+    bool raiseRequested = false;
 
     QListWidget *tabs() const { return tabs_; }
 
@@ -6171,6 +6181,76 @@ int runSelftest() {
                       abbrevCleared && learn->abbrevCount() == 0,
                       QStringLiteral("count=%1").arg(learn->abbrevCount()));
 
+        // 单实例：第二实例只发 raise 请求，不建第二个窗口。
+        {
+            const QString socketPath =
+                dir.filePath(QStringLiteral("settings-instance.sock"));
+            const QString lockPath =
+                dir.filePath(QStringLiteral("settings-instance.lock"));
+            bool secondWindowCreated = false;
+            int raiseCalls = 0;
+            {
+                huixin::SingleInstanceGuard primary(socketPath, lockPath);
+                QString instanceError;
+                const auto firstResult = primary.acquire(&instanceError);
+                primary.setRaiseHandler([&window, &raiseCalls] {
+                    ++raiseCalls;
+                    window.raiseToFront();
+                });
+                huixin::SingleInstanceGuard second(socketPath, lockPath);
+                const auto secondResult = second.acquire(&instanceError);
+                if (secondResult ==
+                    huixin::SingleInstanceGuard::AcquireResult::Primary) {
+                    // 只有主实例路径才会建窗；这里记下来供断言。
+                    secondWindowCreated = true;
+                }
+                const bool notified =
+                    secondResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Existing &&
+                    second.notifyExisting(&instanceError);
+                QElapsedTimer timer;
+                timer.start();
+                while (raiseCalls == 0 && timer.elapsed() < 2000) {
+                    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                    QThread::msleep(5);
+                }
+                const bool secondExits =
+                    firstResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Primary &&
+                    secondResult ==
+                        huixin::SingleInstanceGuard::AcquireResult::Existing &&
+                    !secondWindowCreated && !second.isPrimary();
+                harness.check(
+                    "single-instance-second-exits", secondExits,
+                    QStringLiteral("first=%1 second=%2 created=%3")
+                        .arg(static_cast<int>(firstResult))
+                        .arg(static_cast<int>(secondResult))
+                        .arg(secondWindowCreated ? 1 : 0));
+                const bool raised =
+                    notified && raiseCalls >= 1 && window.raiseRequested;
+                harness.check(
+                    "single-instance-raise-requested", raised,
+                    QStringLiteral("notified=%1 raiseRequested=%2 calls=%3")
+                        .arg(notified ? 1 : 0)
+                        .arg(window.raiseRequested ? 1 : 0)
+                        .arg(raiseCalls));
+            }
+            const bool socketGone = !QFileInfo::exists(socketPath);
+            const bool lockGone = !QFileInfo::exists(lockPath);
+            huixin::SingleInstanceGuard again(socketPath, lockPath);
+            QString instanceError;
+            const bool reacquired =
+                again.acquire(&instanceError) ==
+                huixin::SingleInstanceGuard::AcquireResult::Primary;
+            harness.check(
+                "single-instance-cleanup",
+                socketGone && lockGone && reacquired,
+                QStringLiteral("socket_gone=%1 lock_gone=%2 reacquire=%3")
+                    .arg(socketGone ? 1 : 0)
+                    .arg(lockGone ? 1 : 0)
+                    .arg(reacquired ? 1 : 0));
+        }
+
         harness.check("offscreen",
                       QGuiApplication::platformName() ==
                           QLatin1String("offscreen"),
@@ -6235,7 +6315,25 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("huixin-settings-ui"));
     app.setApplicationDisplayName(QStringLiteral("会心设置中心"));
+    huixin::SingleInstanceGuard instance(
+        QStringLiteral("huixin-settings-ui"));
+    QString instanceError;
+    const auto acquired = instance.acquire(&instanceError);
+    if (acquired == huixin::SingleInstanceGuard::AcquireResult::Existing) {
+        if (!instance.notifyExisting(&instanceError) &&
+            !instanceError.isEmpty()) {
+            std::cerr << "huixin-settings-ui: "
+                      << instanceError.toStdString() << '\n';
+        }
+        return kExitOk;
+    }
+    if (acquired == huixin::SingleInstanceGuard::AcquireResult::Error) {
+        std::cerr << "huixin-settings-ui: 无法建立单实例通道: "
+                  << instanceError.toStdString() << '\n';
+        return kExitFail;
+    }
     SettingsWindow window(WindowOptions{});
+    instance.setRaiseHandler([&window] { window.raiseToFront(); });
     window.setMinimumSize(760, 520);
     window.resize(900, 640);
     window.show();

@@ -33,7 +33,7 @@ if(NOT HUIXIN_CORE_ONLY)
   find_package(Fcitx5Core REQUIRED)
   find_package(Fcitx5Config REQUIRED)
   # 悬浮工具条用系统自带的 Qt5；缺了在 configure 阶段就报错，不静默跳过。
-  find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets DBus)
+  find_package(Qt5 5.15 REQUIRED COMPONENTS Widgets DBus Network)
 endif()
 
 # 本地前缀里没有 fcitx5 开发包时，libime 的头文件在
@@ -493,7 +493,9 @@ install(TARGETS huixin-panel RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 短语编辑器：独立 Qt5 Widgets 进程，只读写短语文件，不碰输入法进程。
 add_executable(huixin-phrases-gui tools/phrases_gui/main.cpp)
-target_link_libraries(huixin-phrases-gui PRIVATE Qt5::Widgets)
+target_include_directories(huixin-phrases-gui PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(huixin-phrases-gui PRIVATE Qt5::Widgets Qt5::Network)
 target_compile_options(huixin-phrases-gui PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-phrases-gui PRIVATE
   HUIXIN_VERSION="${PROJECT_VERSION}")
@@ -508,7 +510,7 @@ add_executable(huixin-settings-ui tools/settings_ui/main.cpp
 target_include_directories(huixin-settings-ui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tools
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(huixin-settings-ui PRIVATE huixin_host Qt5::Widgets)
+target_link_libraries(huixin-settings-ui PRIVATE huixin_host Qt5::Widgets Qt5::Network)
 target_compile_options(huixin-settings-ui PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-settings-ui PRIVATE
   HUIXIN_VERSION="${PROJECT_VERSION}")
