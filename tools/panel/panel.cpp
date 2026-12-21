@@ -436,6 +436,7 @@ const std::vector<SkinMenuEntry> &skinMenuEntries() {
         {"huixin-ink", "会心·墨"},
         {"huixin-ivory", "会心·象牙"},
         {"huixin-contrast", "会心·高对比"},
+        {"huixin-fresh", "会心·清新"},
     };
     return entries;
 }
@@ -1447,6 +1448,12 @@ SkinPalette skinPaletteForTheme(const QString &theme) {
                             QColor(QStringLiteral("#D9D2C4")),
                             QColor(QStringLiteral("#2B3442")),
                             QColor(QStringLiteral("#C9492F")));
+    }
+    if (theme == QLatin1String("huixin-fresh")) {
+        return lightPalette(QColor(QStringLiteral("#F7FBFF")),
+                            QColor(QStringLiteral("#D3E2F0")),
+                            QColor(QStringLiteral("#1B3A5C")),
+                            QColor(QStringLiteral("#1F6FD0")));
     }
     if (theme == QLatin1String("huixin-contrast")) {
         const QString path = themeConfPath(theme);
@@ -2518,7 +2525,7 @@ bool selftestPhrasesGui() {
 
 bool selftestThemeMenu() {
     const auto &entries = skinMenuEntries();
-    if (entries.size() != 4) {
+    if (entries.size() != 5) {
         return false;
     }
     const QSet<QString> expectedThemes = {
@@ -2526,6 +2533,7 @@ bool selftestThemeMenu() {
         QStringLiteral("huixin-ink"),
         QStringLiteral("huixin-ivory"),
         QStringLiteral("huixin-contrast"),
+        QStringLiteral("huixin-fresh"),
     };
     QSet<QString> themes;
     QSet<QString> labels;
@@ -2538,19 +2546,21 @@ bool selftestThemeMenu() {
         themes.insert(theme);
         labels.insert(label);
     }
-    return themes == expectedThemes && labels.size() == 4;
+    return themes == expectedThemes && labels.size() == 5;
 }
 
 bool selftestSkinFollow() {
-    // 四套主题名都能映射到一份配色。
+    // 五套主题名都能映射到一份配色。
     const SkinPalette huixin = skinPaletteForTheme(QStringLiteral("huixin"));
     const SkinPalette ink = skinPaletteForTheme(QStringLiteral("huixin-ink"));
     const SkinPalette ivory =
         skinPaletteForTheme(QStringLiteral("huixin-ivory"));
     const SkinPalette contrast =
         skinPaletteForTheme(QStringLiteral("huixin-contrast"));
+    const SkinPalette fresh =
+        skinPaletteForTheme(QStringLiteral("huixin-fresh"));
     if (huixin.isFallback || ink.isFallback || ivory.isFallback ||
-        contrast.isFallback) {
+        contrast.isFallback || fresh.isFallback) {
         return false;
     }
     if (huixin.background != QColor(QStringLiteral("#F4EEE2")) ||
@@ -2566,6 +2576,12 @@ bool selftestSkinFollow() {
     if (ivory.background != QColor(QStringLiteral("#FAF7F0")) ||
         ivory.text != QColor(QStringLiteral("#2B3442")) ||
         !ivory.lightBackground) {
+        return false;
+    }
+    if (fresh.background != QColor(QStringLiteral("#F7FBFF")) ||
+        fresh.text != QColor(QStringLiteral("#1B3A5C")) ||
+        fresh.accent != QColor(QStringLiteral("#1F6FD0")) ||
+        !fresh.lightBackground) {
         return false;
     }
     // 高对比主题从 theme.conf 读背景与文字色，不是写死的。
