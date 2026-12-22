@@ -38,3 +38,13 @@
 
 - 不许碰用户桌面；不许 git commit / push / 开 PR / 合 PR；提交只加本单文件
 - 文档不出现工具名与家目录绝对路径
+
+## 第 2 轮（PR #1364 打回，2026-12-22）
+
+上一轮 `a2c19a6` 本地功能面全过（build.sh rc=0；unlearn 20/20、retop 7/7、session 38/38、assemble 6/6、jianpin 11/11、xrep 7/7、deleted-memory 14/14；deb 与 check-deb 62/62、check-cli-selftest 69/69）。打回原因三条，本轮必须都改掉：
+
+1. **冲突**：分支切自 `424e7ba`，main 之后合入 `0dc9822 feat(b323): 分段单打学整串≤10字+简拼同传 (#1363)`，与 `src/core/global_learner.h`、`src/core/global_learner.cpp`、`src/core/pinyin_core.cpp` 内容冲突。先 `git fetch && git merge --ff-only origin/main` 或在最新 `origin/main` 上重做分支并解冲突；b323 的 `noteAssembly(..., jianpin)` 与简拼同传不能丢，解完跑 `huixin-assemble-probe`（6/6）与 `huixin-jianpin-probe`（11/11）确认。
+2. **`core-only` CI 红（ubuntu-24.04）**：job 日志 `b324: main sequence_failed=1 ok=0`、`b324: veto sequence_failed=1 ok=0`、`b324: fallback sequence_failed=1 ok=0`、`total=19 pass=16 fail=3`。本机 26.10（libime 1.1.15）`./scripts/check-core-only.sh` 是 20/20，说明 `tools/unlearn_probe.cpp` 的 B324 场景写死了词库排序：`commitFirst(..., "dazi", "打字")`、`"dou"→"都"`、`"dabumb"→"大不明白"` 与按文本选 `打明白`。改成从运行时 `inputContext.panel.textAt(0)` / 候选表推导目标（同文件 `runEngine()` 已有这条注释），或用跨 libime 版本稳定的串；断言语义不许改弱，改完把 24.04 `core-only` 实际输出贴进 `docs/verification/b324.md`。
+3. **VERSION 撞号**：分支 `0.4.54` 与当前 main `0.4.54` 同号（#1363 刚抬过），合进去等于没递增。开工时 `cat VERSION` 现读，第三位 +1（预期 `0.4.55`）。
+
+另：CI 的 `build (ubuntu-22.04)` 在上一轮审查时还停在「编译」步（in_progress），本轮合并前要求 CI 全绿。
