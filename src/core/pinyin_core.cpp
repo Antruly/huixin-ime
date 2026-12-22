@@ -1,5 +1,6 @@
 #include "pinyin_core.h"
 
+#include "global_learner.h"
 #include "platform.h"
 #include "system_data.h"
 
@@ -5126,6 +5127,95 @@ std::string PinyinSession::assemblyJianpin(std::string_view keys,
         }
     }
     return {};
+}
+
+std::string PinyinSession::jianpinFor(std::string_view keys,
+                                       std::string_view text) const {
+    return jianpinOfDeleted(keys, text);
+}
+
+bool PinyinSession::finishBacktrackCommit(
+    BacktrackState &state, GlobalLearner *learner, const std::string &app,
+    const std::string &keys, const std::string &text,
+    std::chrono::steady_clock::time_point now, bool canLearn) {
+    if (!canLearn || !learning_ || text.empty() || keys.empty()) {
+        return false;
+    }
+    const std::string jianpin = jianpinFor(keys, text);
+    const bool alive = state.pendingAlive(now);
+    bool applied = false;
+    if (alive && !state.oldText.empty() && state.oldText != text) {
+        const std::string oldKeys =
+            state.oldKeys.empty() ? state.recentKeys : state.oldKeys;
+        std::string oldJianpin =
+            state.oldJianpin.empty()
+                ? jianpinFor(oldKeys, state.oldText)
+                : state.oldJianpin;
+        if (oldJianpin == oldKeys) {
+            oldJianpin.clear();
+        }
+        BacktrackCorrection record;
+        record.oldText = state.oldText;
+        record.newText = text;
+        record.keys = keys;
+        record.jianpin = jianpin;
+        record.app = app;
+        record.at = now;
+        // 会话 / 上下文层：旧词证据清掉，新词强信号 + 置顶（含简拼）。
+        ranker_.noteBacktrack(oldKeys, oldJianpin, record.oldText, keys,
+                              jianpin, text);
+        // 应用 / 全局层：旧词按 Delete 降权，新词按强信号写入并带简拼。
+        if (learner != nullptr && learner->enabled()) {
+            if (!oldKeys.empty()) {
+                learner->unlearn(oldKeys, record.oldText, app);
+            }
+            if (!oldJianpin.empty() && oldJianpin != oldKeys) {
+                learner->unlearn(oldJianpin, record.oldText, app);
+            }
+            learner->noteCorrection(keys, text, record.oldText, app, jianpin);
+        }
+        state.lastCorrection = record;
+        state.hasLastCorrection = true;
+        state.correction = record;
+        state.correctionActive = true;
+        state.correctionAt = now;
+        state.pending = false;
+        state.cursorMoved = false;
+        state.deletedChars = 0;
+        applied = true;
+    } else {
+        // 这一笔不是回溯纠正：上一次纠正过了这一笔就定案，不再可撤。
+        state.correctionActive = false;
+        if (alive) {
+            state.pending = false;
+            state.cursorMoved = false;
+            state.deletedChars = 0;
+        }
+    }
+    state.noteRecentCommit(text, keys, jianpin, app, now);
+    cacheValid_ = false;
+    return applied;
+}
+
+bool PinyinSession::cancelBacktrackCorrection(
+    BacktrackState &state, GlobalLearner *learner,
+    std::chrono::steady_clock::time_point now) {
+    if (!state.correctionActive) {
+        return false;
+    }
+    if (now - state.correctionAt > kBacktrackWindow ||
+        !state.hasRecentCommit ||
+        state.recentText != state.correction.newText) {
+        state.correctionActive = false;
+        return false;
+    }
+    bool changed = ranker_.cancelBacktrack();
+    if (learner != nullptr && learner->enabled()) {
+        changed = learner->cancelLastCorrection() || changed;
+    }
+    state.correctionActive = false;
+    cacheValid_ = false;
+    return changed;
 }
 
 void PinyinSession::expireSession() {

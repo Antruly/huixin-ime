@@ -197,6 +197,7 @@ std::size_t GlobalLearner::clear() {
         syncedAppDisk_.clear();
         // 历史也跟着清：表都空了，再回滚只会把删掉的旧条目放回来。
         history_.clear();
+        lastCorrection_ = CorrectionBackup{};
         commits_ = 0;
         dirty_ = false;
         // 文件随后整个删掉；同步基线跟着清零，下次写按空盘合并。
@@ -887,41 +888,12 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
     requestWriteLocked();
 }
 
-void GlobalLearner::noteCorrection(const std::string &pattern,
-                                   const std::string &target,
-                                   const std::string &rejected,
-                                   const std::string &app) {
-    if (!enabled_ || pattern.empty() || target.empty()) {
-        return;
-    }
-    const auto now = currentTime();
-    std::lock_guard<std::mutex> lock(mutex_);
+void GlobalLearner::applyCorrectionLocked(const std::string &pattern,
+                                          const std::string &target,
+                                          const std::string &rejected,
+                                          const std::string &app,
+                                          std::chrono::system_clock::time_point now) {
     const std::string key = entryKey(pattern, target);
-    // 记下改前状态：退格作废时恢复到这一刻。
-    CorrectionBackup backup;
-    backup.valid = true;
-    backup.key = key;
-    backup.at = now;
-    if (const auto previous = entries_.find(key);
-        previous != entries_.end()) {
-        backup.hadEntry = true;
-        backup.entry = previous->second;
-    }
-    if (const auto previous = suppress_.find(key);
-        previous != suppress_.end()) {
-        backup.hadSuppress = true;
-        backup.suppress = previous->second;
-    }
-    if (!app.empty()) {
-        backup.app = app;
-        backup.appKey = app + "\t" + key;
-        if (const auto previous = appEntries_.find(backup.appKey);
-            previous != appEntries_.end()) {
-            backup.hadApp = true;
-            backup.appEntry = previous->second;
-        }
-    }
-    lastCorrection_ = std::move(backup);
     pushSnapshotLocked(key, pattern, target);
     // 纠正后重新选回这个词：该键下对它的抑制到此为止。
     suppress_.erase(key);
@@ -1011,38 +983,134 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
     requestWriteLocked();
 }
 
-void GlobalLearner::cancelLastCorrection() {
+void GlobalLearner::noteCorrection(const std::string &pattern,
+                                   const std::string &target,
+                                   const std::string &rejected,
+                                   const std::string &app,
+                                   const std::string &jianpin) {
+    if (!enabled_ || pattern.empty() || target.empty()) {
+        return;
+    }
+    const auto now = currentTime();
+    std::vector<std::string> patterns;
+    const auto addPattern = [&patterns](const std::string &raw) {
+        const std::string clean = stripKeySeparators(raw);
+        if (clean.empty()) {
+            return;
+        }
+        if (std::find(patterns.begin(), patterns.end(), clean) ==
+            patterns.end()) {
+            patterns.push_back(clean);
+        }
+    };
+    addPattern(pattern);
+    addPattern(jianpin);
+    // 改表前把新词侧旧状态存下来：1 秒内退格新词可整段恢复。
+    CorrectionBackup backup;
+    backup.valid = true;
+    backup.app = app;
+    backup.at = now;
+    backup.historyBefore = history_.size();
+    std::unordered_set<std::string> savedKeys;
+    const auto saveSlot = [&](const std::string &key) {
+        if (!savedKeys.insert(key).second) {
+            return;
+        }
+        CorrectionBackup::Slot slot;
+        slot.key = key;
+        if (const auto iter = entries_.find(key); iter != entries_.end()) {
+            slot.hadEntry = true;
+            slot.entry = iter->second;
+        }
+        if (const auto iter = suppress_.find(key); iter != suppress_.end()) {
+            slot.hadSuppress = true;
+            slot.suppress = iter->second;
+        }
+        if (!app.empty()) {
+            const std::string appKey = app + "\t" + key;
+            if (const auto iter = appEntries_.find(appKey);
+                iter != appEntries_.end()) {
+                slot.hadApp = true;
+                slot.appEntry = iter->second;
+            }
+            if (const auto iter = appDeleteStreak_.find(appKey);
+                iter != appDeleteStreak_.end()) {
+                slot.hadAppStreak = true;
+                slot.appStreak = iter->second;
+            }
+        }
+        backup.slots.push_back(std::move(slot));
+    };
+    for (const auto &one : patterns) {
+        const std::string key = entryKey(one, target);
+        saveSlot(key);
+        CorrectionBackup::CorrectedFlag flag;
+        flag.key = key;
+        flag.had = corrected_.contains(key);
+        backup.corrected.push_back(std::move(flag));
+        if (!rejected.empty() && rejected != target) {
+            saveSlot(entryKey(one, rejected));
+        }
+    }
+    for (const auto &one : patterns) {
+        applyCorrectionLocked(one, target, rejected, app, now);
+    }
+    backup.historyAfter = history_.size();
+    lastCorrection_ = std::move(backup);
+}
+
+bool GlobalLearner::cancelLastCorrection() {
+    if (!enabled_) {
+        return false;
+    }
+    const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     CorrectionBackup backup = std::move(lastCorrection_);
     lastCorrection_ = CorrectionBackup{};
     if (!backup.valid) {
-        return;
+        return false;
     }
-    const auto now = currentTime();
+    // 超过 1 秒或之后又写了别的学习：不回滚，免得盖掉更新的记录。
     if (now - backup.at > std::chrono::seconds(1)) {
-        return;
+        return false;
     }
-    // 之后又发生了别的写入就不回滚，免得盖掉更新的学习。
-    if (history_.empty() || history_.back().key != backup.key) {
-        return;
+    if (history_.size() != backup.historyAfter) {
+        return false;
     }
-    history_.pop_back();
-    if (backup.hadEntry) {
-        entries_[backup.key] = std::move(backup.entry);
-    } else {
-        entries_.erase(backup.key);
-    }
-    if (backup.hadSuppress) {
-        suppress_[backup.key] = std::move(backup.suppress);
-    } else {
-        suppress_.erase(backup.key);
-    }
-    if (!backup.app.empty()) {
-        if (backup.hadApp) {
-            appEntries_[backup.appKey] = std::move(backup.appEntry);
+    for (const auto &slot : backup.slots) {
+        if (slot.hadEntry) {
+            entries_[slot.key] = slot.entry;
         } else {
-            appEntries_.erase(backup.appKey);
+            entries_.erase(slot.key);
         }
+        if (slot.hadSuppress) {
+            suppress_[slot.key] = slot.suppress;
+        } else {
+            suppress_.erase(slot.key);
+        }
+        if (!backup.app.empty()) {
+            const std::string appKey = backup.app + "\t" + slot.key;
+            if (slot.hadApp) {
+                appEntries_[appKey] = slot.appEntry;
+            } else {
+                appEntries_.erase(appKey);
+            }
+            if (slot.hadAppStreak) {
+                appDeleteStreak_[appKey] = slot.appStreak;
+            } else {
+                appDeleteStreak_.erase(appKey);
+            }
+        }
+    }
+    for (const auto &flag : backup.corrected) {
+        if (flag.had) {
+            corrected_.insert(flag.key);
+        } else {
+            corrected_.erase(flag.key);
+        }
+    }
+    if (history_.size() >= backup.historyBefore) {
+        history_.resize(backup.historyBefore);
     }
     applyPatternCapLocked();
     applyCapLocked();
@@ -1050,6 +1118,7 @@ void GlobalLearner::cancelLastCorrection() {
     rebuildIndexLocked();
     rebuildAppIndexLocked();
     requestWriteLocked();
+    return true;
 }
 
 void GlobalLearner::endSession(const std::vector<LearnedEdge> &edges) {
@@ -1942,6 +2011,7 @@ bool GlobalLearner::reload() {
         fallbackDisk_ = std::move(fallbackDisk);
         commits_ = 0;
         corrected_.clear();
+        lastCorrection_ = CorrectionBackup{};
         rebuildIndexLocked();
         rebuildAppIndexLocked();
         // 读盘成功：以这次读到的规范正文为同步基线。读不出的坏行也记下，

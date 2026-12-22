@@ -459,6 +459,185 @@ std::string listLabel(probe::ProbeInputContext &inputContext, int index) {
     return inputContext.panel.labelAt(index);
 }
 
+/// 删掉客户端 surroundingText 里光标前的一个 UTF-8 字符，模拟应用收到退格。
+void erasePrevChar(probe::ProbeInputContext &inputContext) {
+    if (!inputContext.surroundingText) {
+        return;
+    }
+    std::string &text = inputContext.surrounding;
+    std::size_t cursor = std::min(inputContext.surroundingCursor, text.size());
+    if (cursor == 0) {
+        return;
+    }
+    std::size_t start = cursor - 1;
+    while (start > 0 &&
+           (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    text.erase(start, cursor - start);
+    inputContext.surroundingCursor = start;
+}
+
+void eraseLastChar(probe::ProbeInputContext &inputContext) {
+    if (!inputContext.surroundingText || inputContext.surrounding.empty()) {
+        return;
+    }
+    inputContext.surroundingCursor = inputContext.surrounding.size();
+    erasePrevChar(inputContext);
+}
+
+/// UTF-8 字符数。
+std::size_t utf8CharCount(std::string_view text) {
+    std::size_t count = 0;
+    for (const char ch : text) {
+        if ((static_cast<unsigned char>(ch) & 0xC0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+/// 第一个 UTF-8 字符占的字节数。
+std::size_t firstCharBytes(std::string_view text) {
+    if (text.empty()) {
+        return 0;
+    }
+    std::size_t bytes = 1;
+    while (bytes < text.size() &&
+           (static_cast<unsigned char>(text[bytes]) & 0xC0) == 0x80) {
+        ++bytes;
+    }
+    return bytes;
+}
+
+/// 回溯纠正用例的输入键与旧词 / 新词。词库排序随 libime 数据版本变，
+/// 不能写死；旧词取运行时首条候选，新词在重打后从候选表里现挑。
+struct BacktrackFixture {
+    std::string keys;
+    std::string oldText;
+    std::string newText;
+};
+
+/// 选一个能出至少两个多字候选的键串，旧词固定取首条。
+bool chooseBacktrackFixture(probe::ProbeEngine &engine,
+                            probe::ProbeInputContext &inputContext,
+                            BacktrackFixture &fixture) {
+    static const char *const kKeyChoices[] = {
+        "dabumb", "shiyan",   "gushi",  "zhidao", "dazi",
+        "zhongguo", "shijian", "xuexi", "pengyou", "kaifa",
+    };
+    for (const char *keys : kKeyChoices) {
+        typeWord(engine, inputContext, keys);
+        bool ok = false;
+        if (!inputContext.panel.empty()) {
+            const std::string oldText = inputContext.panel.textAt(0);
+            if (utf8CharCount(oldText) >= 2) {
+                for (int i = 1; i < inputContext.panel.size(); ++i) {
+                    const std::string other = inputContext.panel.textAt(i);
+                    if (other != oldText && utf8CharCount(other) >= 2) {
+                        ok = true;
+                        fixture.keys = keys;
+                        fixture.oldText = oldText;
+                        fixture.newText.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        press(engine, inputContext, probe::kKeyEscape);
+        if (ok) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 从当前候选面板里挑一个不同于旧词的多字候选并上屏。
+/// preferred 非空且在当前页时优先选它，否则选第一个可用的其它候选。
+bool selectOtherCandidate(probe::ProbeEngine &engine,
+                          probe::ProbeInputContext &inputContext,
+                          const std::string &oldText,
+                          const std::string &preferred,
+                          std::string &chosen) {
+    int pick = -1;
+    for (int i = 0; i < inputContext.panel.size() && i < 9; ++i) {
+        const std::string text = inputContext.panel.textAt(i);
+        if (text == oldText || utf8CharCount(text) < 2) {
+            continue;
+        }
+        if (!preferred.empty() && text == preferred) {
+            pick = i;
+            break;
+        }
+        if (pick < 0) {
+            pick = i;
+        }
+    }
+    if (pick < 0) {
+        return false;
+    }
+    chosen = inputContext.panel.textAt(pick);
+    return press(engine, inputContext,
+                 static_cast<huixin::KeySym>('1' + pick));
+}
+
+/// 重打整串后让候选面板与实际选择时的缓存口径对齐：回退一个字母再补回，
+/// 触发一次候选表重建，避免面板停留在上一轮的删除短时记忆排序上。
+void typeForRetype(probe::ProbeEngine &engine,
+                   probe::ProbeInputContext &inputContext,
+                   const std::string &keys) {
+    typeWord(engine, inputContext, keys);
+    if (!keys.empty()) {
+        press(engine, inputContext, probe::kKeyBackSpace);
+        typeWord(engine, inputContext,
+                 keys.substr(keys.size() - 1));
+    }
+}
+
+/// 光标回移删掉旧词，再打同一个键串改选另一个候选。
+/// 旧词与新词都从运行时候选表推导，不依赖具体词库排序。
+bool runBacktrackSequence(probe::ProbeEngine &engine,
+                          probe::ProbeInputContext &inputContext,
+                          BacktrackFixture &fixture) {
+    inputContext.setSurroundingText("");
+    if (engine.learner() == nullptr || fixture.oldText.empty()) {
+        return false;
+    }
+    typeWord(engine, inputContext, fixture.keys);
+    if (inputContext.panel.empty() ||
+        inputContext.panel.textAt(0) != fixture.oldText) {
+        return false;
+    }
+    press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+    if (inputContext.surrounding != fixture.oldText) {
+        return false;
+    }
+    // 鼠标 / 左右键移到旧词首字之后（词内部）。
+    inputContext.surroundingCursor = firstCharBytes(fixture.oldText);
+    // 退格删首字：光标在刚上屏的词内部，命中 surrounding+光标路径。
+    press(engine, inputContext, probe::kKeyBackSpace);
+    erasePrevChar(inputContext);
+    // 光标挪到词尾，继续退格删完旧词剩下的字。
+    inputContext.surroundingCursor = inputContext.surrounding.size();
+    const std::size_t remaining = utf8CharCount(fixture.oldText) - 1;
+    for (std::size_t i = 0; i < remaining; ++i) {
+        press(engine, inputContext, probe::kKeyBackSpace);
+        eraseLastChar(inputContext);
+    }
+    if (!inputContext.surrounding.empty()) {
+        return false;
+    }
+    // 1 秒连续操作期内重打，改选另一个候选上屏。
+    // 用户举例场景在词库里有「打不明白」时优先选它；没有就退到运行时别的候选。
+    const std::string preferred =
+        fixture.keys == "dabumb" && fixture.oldText == "大不明白"
+            ? "打不明白"
+            : std::string();
+    typeForRetype(engine, inputContext, fixture.keys);
+    return selectOtherCandidate(engine, inputContext, fixture.oldText,
+                                preferred, fixture.newText);
+}
+
 /// 场景四：探针引擎的一条按键链。
 void runEngine(probe::ProbeEngine &engine,
                probe::ProbeInputContext &inputContext) {
@@ -501,6 +680,206 @@ void runEngine(probe::ProbeEngine &engine,
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
            before == 0 && retyped == 0 && retypedLabel == "1●");
+}
+
+void runBacktrackMain(probe::ProbeEngine &engine,
+                      probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: main old_weight_delta=0 new_ctx=0 new_app=0 "
+               "new_global=0 jianpin_added=0 ok=0",
+               false);
+        return;
+    }
+    BacktrackFixture fixture;
+    if (!chooseBacktrackFixture(engine, inputContext, fixture)) {
+        report("b324: main fixture_failed=1 ok=0", false);
+        return;
+    }
+    // 先给旧词种一份正向权重：退格后应看到它被 Delete 降权。
+    learner->noteCorrection(fixture.keys, fixture.oldText, "", "probe");
+    const auto beforeOld = learner->find(fixture.keys, fixture.oldText);
+    const auto beforeOldApp =
+        learner->findApp("probe", fixture.keys, fixture.oldText);
+    const double oldGlobalBefore = beforeOld ? beforeOld->w : 0.0;
+    const double oldAppBefore = beforeOldApp ? beforeOldApp->w : 0.0;
+    if (!runBacktrackSequence(engine, inputContext, fixture)) {
+        report("b324: main sequence_failed=1 ok=0", false);
+        return;
+    }
+    const auto record = inputContext.state.backtrack.lastCorrection;
+    const std::string jianpin = record.jianpin;
+    const bool hasRecord = inputContext.state.backtrack.hasLastCorrection &&
+                           record.oldText == fixture.oldText &&
+                           record.newText == fixture.newText &&
+                           record.keys == fixture.keys &&
+                           !record.jianpin.empty() &&
+                           record.app == "probe";
+    const auto afterOld = learner->find(fixture.keys, fixture.oldText);
+    const auto afterOldApp =
+        learner->findApp("probe", fixture.keys, fixture.oldText);
+    const double oldGlobalAfter = afterOld ? afterOld->w : 0.0;
+    const double oldAppAfter = afterOldApp ? afterOldApp->w : 0.0;
+    const double oldGlobalDelta = oldGlobalAfter - oldGlobalBefore;
+    const double oldAppDelta = oldAppAfter - oldAppBefore;
+    auto *session = inputContext.state.session();
+    const std::string contextRetop =
+        session->ranker().retopTarget(fixture.keys);
+    const std::string jianpinRetop =
+        jianpin.empty() ? std::string()
+                        : session->ranker().retopTarget(jianpin);
+    const std::size_t newContext = session->ranker().evidenceCount();
+    const auto newGlobal = learner->find(fixture.keys, fixture.newText);
+    const auto newApp =
+        learner->findApp("probe", fixture.keys, fixture.newText);
+    const auto newJianpin =
+        jianpin.empty() ? std::nullopt
+                        : learner->find(jianpin, fixture.newText);
+    const double newGlobalWeight = newGlobal ? newGlobal->w : 0.0;
+    const double newAppWeight = newApp ? newApp->w : 0.0;
+    const int jianpinAdded = newJianpin ? 1 : 0;
+
+    const bool mainOk =
+        hasRecord && oldGlobalDelta <= 0.0 && oldAppDelta <= 0.0 &&
+        newContext > 0 && contextRetop == fixture.newText &&
+        jianpinRetop == fixture.newText && newAppWeight > 0.0 &&
+        newGlobalWeight > 0.0 && jianpinAdded == 1 &&
+        newGlobal && newGlobal->source == "retype";
+    report("b324: main old_text=" + record.oldText + " new_text=" +
+               record.newText + " keys=" + record.keys + " jianpin=" +
+               record.jianpin + " old_weight_delta=" +
+               std::to_string(oldGlobalDelta) + " old_app_delta=" +
+               std::to_string(oldAppDelta) + " new_ctx=" +
+               std::to_string(newContext) + " new_app=" +
+               std::to_string(newAppWeight) + " new_global=" +
+               std::to_string(newGlobalWeight) + " jianpin_added=" +
+               std::to_string(jianpinAdded),
+           mainOk);
+
+    // 下次再打同一个串：第一条必须是新词，带 1●。
+    typeWord(engine, inputContext, fixture.keys);
+    const std::string firstText = inputContext.panel.textAt(0);
+    const std::string firstLabel = inputContext.panel.labelAt(0);
+    report("b324: next_first keys=" + fixture.keys + " first=" +
+               firstText + " label=" + firstLabel,
+           firstText == fixture.newText && firstLabel == "1●");
+    press(engine, inputContext, probe::kKeyEscape);
+}
+
+void runBacktrackVeto(probe::ProbeEngine &engine,
+                      probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: veto new_ctx_before=0 new_ctx_after=0 ok=0", false);
+        return;
+    }
+    BacktrackFixture fixture;
+    if (!chooseBacktrackFixture(engine, inputContext, fixture)) {
+        report("b324: veto fixture_failed=1 ok=0", false);
+        return;
+    }
+    // 全新输入框的上下文证据起点为 0。
+    const std::size_t originalContext = 0;
+    if (!runBacktrackSequence(engine, inputContext, fixture)) {
+        report("b324: veto sequence_failed=1 ok=0", false);
+        return;
+    }
+    const std::string jianpin =
+        inputContext.state.backtrack.lastCorrection.jianpin;
+    auto *session = inputContext.state.session();
+    const std::size_t contextBefore = session->ranker().evidenceCount();
+    const bool hadGlobal =
+        learner->find(fixture.keys, fixture.newText).has_value();
+    const bool hadApp =
+        learner->findApp("probe", fixture.keys, fixture.newText).has_value();
+    const bool hadJianpin =
+        !jianpin.empty() &&
+        learner->find(jianpin, fixture.newText).has_value();
+    // 立刻再退格新词：1 秒一票否决，纠正学习整段作废。
+    press(engine, inputContext, probe::kKeyBackSpace);
+    eraseLastChar(inputContext);
+    const std::size_t contextAfter = session->ranker().evidenceCount();
+    const bool retopGone =
+        session->ranker().retopTarget(fixture.keys).empty() &&
+        (jianpin.empty() ||
+         session->ranker().retopTarget(jianpin).empty());
+    const bool globalGone =
+        !learner->find(fixture.keys, fixture.newText).has_value() &&
+        !learner->findApp("probe", fixture.keys, fixture.newText)
+             .has_value() &&
+        (jianpin.empty() ||
+         !learner->find(jianpin, fixture.newText).has_value());
+    const bool ok = originalContext == 0 && contextBefore > 0 &&
+                    contextAfter == originalContext && retopGone &&
+                    hadGlobal && hadApp && hadJianpin && globalGone;
+    report("b324: veto new_ctx_before=" +
+               std::to_string(contextBefore) + " new_ctx_after=" +
+               std::to_string(contextAfter) + " original_ctx=" +
+               std::to_string(originalContext) + " retop_gone=" +
+               std::to_string(retopGone ? 1 : 0) + " global_gone=" +
+               std::to_string(globalGone ? 1 : 0),
+           ok);
+}
+
+void runBacktrackFallback(probe::ProbeEngine &engine,
+                          probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: fallback old_text=- new_text=- new_global=0 ok=0",
+               false);
+        return;
+    }
+    BacktrackFixture fixture;
+    if (!chooseBacktrackFixture(engine, inputContext, fixture)) {
+        report("b324: fallback fixture_failed=1 ok=0", false);
+        return;
+    }
+    // 客户端不给 surroundingText：退格删已上屏字符直接走通用回退路径。
+    inputContext.surroundingText = false;
+    inputContext.surrounding.clear();
+    inputContext.surroundingCursor = 0;
+    typeWord(engine, inputContext, fixture.keys);
+    if (inputContext.panel.empty() ||
+        inputContext.panel.textAt(0) != fixture.oldText) {
+        report("b324: fallback sequence_failed=1 ok=0", false);
+        return;
+    }
+    press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+    press(engine, inputContext, probe::kKeyBackSpace);
+    const std::string preferred =
+        fixture.keys == "dabumb" && fixture.oldText == "大不明白"
+            ? "打不明白"
+            : std::string();
+    typeForRetype(engine, inputContext, fixture.keys);
+    if (!selectOtherCandidate(engine, inputContext, fixture.oldText,
+                              preferred, fixture.newText)) {
+        report("b324: fallback select_failed=1 ok=0", false);
+        return;
+    }
+    const auto record = inputContext.state.backtrack.lastCorrection;
+    const std::string jianpin = record.jianpin;
+    const bool hasRecord = inputContext.state.backtrack.hasLastCorrection &&
+                           record.oldText == fixture.oldText &&
+                           record.newText == fixture.newText &&
+                           record.keys == fixture.keys &&
+                           !record.jianpin.empty();
+    const auto newGlobal = learner->find(fixture.keys, fixture.newText);
+    const auto newApp =
+        learner->findApp("probe", fixture.keys, fixture.newText);
+    const auto newJianpin =
+        jianpin.empty() ? std::nullopt
+                        : learner->find(jianpin, fixture.newText);
+    const double newGlobalWeight = newGlobal ? newGlobal->w : 0.0;
+    const std::size_t newContext =
+        inputContext.state.session()->ranker().evidenceCount();
+    const bool ok = hasRecord && newGlobalWeight > 0.0 && newApp &&
+                    newJianpin && newContext > 0;
+    report("b324: fallback old_text=" + record.oldText + " new_text=" +
+               record.newText + " keys=" + record.keys + " new_ctx=" +
+               std::to_string(newContext) + " new_global=" +
+               std::to_string(newGlobalWeight) + " jianpin_added=" +
+               std::to_string(newJianpin ? 1 : 0),
+           ok);
 }
 
 } // namespace
@@ -556,6 +935,36 @@ int main() {
         probe::ProbeInputContext inputContext;
         runEngine(engine, inputContext);
     }
+
+    // B324 光标回溯纠正：主流程与一票否决各用一份独立数据目录。
+    const std::filesystem::path backtrackWork =
+        std::filesystem::temp_directory_path() / "huixin-backtrack-probe";
+    std::filesystem::remove_all(backtrackWork);
+    for (const char *name : {"main", "veto", "fallback"}) {
+        const std::filesystem::path base = backtrackWork / name;
+        const std::filesystem::path configDir = base / "config";
+        const std::filesystem::path dataDir = base / "data";
+        const std::filesystem::path cacheDir = base / "cache";
+        std::filesystem::create_directories(configDir);
+        std::filesystem::create_directories(dataDir);
+        std::filesystem::create_directories(cacheDir);
+        ::setenv("XDG_CONFIG_HOME", configDir.c_str(), 1);
+        ::setenv("XDG_DATA_HOME", dataDir.c_str(), 1);
+        ::setenv("XDG_CACHE_HOME", cacheDir.c_str(), 1);
+        probe::ProbeEngine engine;
+        probe::RawConfig raw;
+        raw["PageSize"] = "9";
+        engine.setConfig(raw);
+        probe::ProbeInputContext inputContext;
+        if (std::string_view(name) == "main") {
+            runBacktrackMain(engine, inputContext);
+        } else if (std::string_view(name) == "veto") {
+            runBacktrackVeto(engine, inputContext);
+        } else {
+            runBacktrackFallback(engine, inputContext);
+        }
+    }
+    std::filesystem::remove_all(backtrackWork);
 
     std::filesystem::remove_all(work);
     std::filesystem::remove_all(root, ec);
