@@ -14,6 +14,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	FuzzyDelay=true
+expect	TypoFix=true
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
@@ -36,6 +37,7 @@ expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
 expect	FuzzyDelay=true
+expect	TypoFix=true
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
@@ -226,6 +228,15 @@ set	SmartSetSeconds=5
 expect	SmartSetSeconds=5
 set	SmartSet=false
 expect	SmartSet=false
+
+case	打快错纠正开关
+expect	TypoFix=true
+set	TypoFix=no
+expect	TypoFix=false
+reload
+expect	TypoFix=false
+set	TypoFix=maybe
+expect	TypoFix=true
 
 case	金额大写开关
 expect	Money=false

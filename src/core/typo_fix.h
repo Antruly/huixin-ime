@@ -3,6 +3,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -47,7 +48,15 @@ public:
     TypoFixStore(const TypoFixStore &) = delete;
     TypoFixStore &operator=(const TypoFixStore &) = delete;
 
+    /// 纠正对校验回调：参数是错串与正确词，返回是否允许写入。
+    /// 内置与学到的纠正对共用「简拼必须一致」这一道硬约束。
+    using Validator = std::function<bool(std::string_view, std::string_view)>;
+    void setValidator(Validator validator) {
+        validator_ = std::move(validator);
+    }
+
     /// 从盘上读回并替换内存表；文件不存在返回 false 且表不变。
+    /// 挂了校验回调时，不过校验的行跳过并计入坏行。
     bool load();
     /// 累加一次纠正对计数。字段为空、含制表符/换行或错对相同则忽略。
     void record(std::string_view wrongKeys, std::string_view rightKeys,
@@ -83,6 +92,7 @@ private:
     std::string path_;
     mutable std::mutex mutex_;
     std::condition_variable cv_;
+    Validator validator_;
     std::unordered_map<std::string, TypoFixEntry> entries_;
     std::thread writer_;
     bool dirty_ = false;

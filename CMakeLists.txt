@@ -544,7 +544,7 @@ install(FILES "${CMAKE_CURRENT_BINARY_DIR}/huixin-addon.conf"
         RENAME huixin.conf)
 install(FILES data/huixin.conf
         DESTINATION ${CMAKE_INSTALL_DATADIR}/fcitx5/inputmethod)
-install(FILES data/typos.tsv
+install(FILES data/typos.tsv data/typo-common.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)
 install(FILES data/emoji.tsv data/symbols.tsv data/kaomoji.tsv
         DESTINATION ${CMAKE_INSTALL_DATADIR}/huixin)

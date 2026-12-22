@@ -1171,6 +1171,8 @@ bool applyConfigValue(huixin::HuixinConfig &config, const QString &key,
         config.FuzzyNasal.setValue(flag);
     } else if (canonical == "FuzzyDelay") {
         config.FuzzyDelay.setValue(flag);
+    } else if (canonical == "TypoFix") {
+        config.TypoFix.setValue(flag);
     } else if (canonical == "ProfCode") {
         config.ProfCode.setValue(flag);
     } else if (canonical == "ProfMed") {
@@ -1256,6 +1258,9 @@ const std::vector<KeyMeta> &keyMetas() {
         {"FuzzyDelay", "模糊音延迟优选",
          "犹豫 1 秒、翻页或重复尝试后才出现模糊候选并标正确拼音；关闭则按"
          "模糊音开关立即给出。",
+         KnobKind::Bool, 0, 0},
+        {"TypoFix", "高频打快错纠正",
+         "内置与学到的打快错纠正对作为附加候选，简拼必须一致，不抢原首条。",
          KnobKind::Bool, 0, 0},
         {"ProfCode", "专业词库（编程）", "整串拼音命中编程词条时给出候选。",
          KnobKind::Bool, 0, 0},

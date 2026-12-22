@@ -825,6 +825,272 @@ void runTypoFixChecks(huixin::PinyinCore &core,
            zcsOk && swapOk);
 }
 
+/// B327 高频打快错：内置表命中追加 correction=true、简拼一致性校验、
+/// 学到纠正对也走同一校验、开关关闭一律不出现。
+long findTypoCorrection(huixin::PinyinSession &session,
+                        std::string_view text, std::string_view rule) {
+    const auto &list = session.candidates();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text == text && list[i].correction &&
+            list[i].rule == rule) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+bool hasText(const huixin::PinyinSession &session, std::string_view text) {
+    const auto &list = session.candidates();
+    for (const auto &candidate : list) {
+        const std::string_view shown =
+            candidate.plainText.empty()
+                ? std::string_view(candidate.text)
+                : std::string_view(candidate.plainText);
+        if (candidate.text == text || shown == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void runTypoCommonChecks(huixin::PinyinCore &core,
+                         const std::filesystem::path &dataRoot) {
+    using namespace huixin;
+
+    // 简拼口径样例。
+    const bool jpOk =
+        typoJianpin("jisu") == "js" && typoJianpin("jius") == "js" &&
+        typoJianpin("jiush") == "js" && typoJianpin("pingyin") == "py" &&
+        typoJianpin("zhiti") == "zt" &&
+        typoJianpin("shurufa") == "srf" && typoJianpin("jaing") == "j" &&
+        pinyinJianpin("jiu'shi") == "js" &&
+        pinyinJianpin("pin'yin") == "py";
+    report(("typo_common: case=jianpin jisu=" + typoJianpin("jisu") +
+            " pingyin=" + typoJianpin("pingyin") + " jius=" +
+            typoJianpin("jius") + " jaing=" + typoJianpin("jaing"))
+               .c_str(),
+           jpOk);
+
+    // 1. jisu：原本合法候选 激素 仍在前，就是 作为 typo-common 追加在后。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("jisu");
+        const auto &list = session->candidates();
+        const std::string first = list.empty() ? "-" : list.front().text;
+        const long rank = findTypoCorrection(*session, "就是", "typo-common");
+        const bool ok = first == "激素" && rank > 0 &&
+                        list[static_cast<std::size_t>(rank)].correction;
+        report(("typo_common: case=jisu first=" + first + " rank=" +
+                std::to_string(rank) + " have=就是 rule=typo-common")
+                   .c_str(),
+               ok);
+    }
+
+    // 2. pingyin：原首条 平阴 不变，追加 拼音。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        const auto &list = session->candidates();
+        const std::string first = list.empty() ? "-" : list.front().text;
+        const long rank = findTypoCorrection(*session, "拼音", "typo-common");
+        report(("typo_common: case=pingyin first=" + first + " rank=" +
+                std::to_string(rank) + " have=拼音 rule=typo-common")
+                   .c_str(),
+               first == "平阴" && rank > 0);
+    }
+
+    // 3. jiushi 正常打不受影响：首条就是 就是，且不是纠错候选。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("jiushi");
+        const auto &list = session->candidates();
+        const bool ok = !list.empty() && list.front().text == "就是" &&
+                        !list.front().correction;
+        report(("typo_common: case=jiushi first=" +
+                (list.empty() ? std::string("-") : list.front().text) +
+                " correction=" +
+                std::to_string(!list.empty() && list.front().correction ? 1
+                                                                        : 0))
+                   .c_str(),
+               ok);
+    }
+
+    // 4. jius / jiush：本身解不出合法全拼，纠正候选自然在前。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("jius");
+        const auto &jiusList = session->candidates();
+        const bool jiusOk = !jiusList.empty() &&
+                            jiusList.front().text == "就是" &&
+                            jiusList.front().correction &&
+                            jiusList.front().rule == "typo-common";
+        session->clear();
+        session->type("jiush");
+        const auto &jiushList = session->candidates();
+        const bool jiushOk = !jiushList.empty() &&
+                             jiushList.front().text == "就是" &&
+                             jiushList.front().correction &&
+                             jiushList.front().rule == "typo-common";
+        report(("typo_common: case=jius_jiush jius_first=" +
+                (jiusList.empty() ? std::string("-")
+                                  : jiusList.front().text) +
+                " jiush_first=" +
+                (jiushList.empty() ? std::string("-")
+                                   : jiushList.front().text) +
+                " rule=typo-common")
+                   .c_str(),
+               jiusOk && jiushOk);
+    }
+
+    // 5. zhiti 也命中内置表，但不抢原首条。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("zhiti");
+        const auto &list = session->candidates();
+        const std::string first = list.empty() ? "-" : list.front().text;
+        const long rank = findTypoCorrection(*session, "字体", "typo-common");
+        report(("typo_common: case=zhiti first=" + first + " rank=" +
+                std::to_string(rank))
+                   .c_str(),
+               first == "肢体" && rank > 0);
+    }
+
+    // 6. 构造简拼不一致的条目 abc → 就是：校验拒绝、不出现、不写表。
+    {
+        const bool consistent =
+            core.typoJianpinConsistent("abc", "就是");
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("abc");
+        const bool absent = !hasText(*session, "就是");
+        const std::size_t before = core.typoFix().size();
+        core.typoFix().record("abc", "jiushi", "就是");
+        const std::size_t after = core.typoFix().size();
+        const std::size_t count =
+            core.typoFix().countOf("abc", "jiushi", "就是");
+        core.typoFix().flush();
+        std::string fileText;
+        {
+            std::ifstream input(dataRoot / "learning" / "typo-fix.tsv");
+            std::string line;
+            while (std::getline(input, line)) {
+                fileText += line;
+                fileText.push_back('\n');
+            }
+        }
+        const bool notWritten =
+            fileText.find("abc\tjiushi\t就是") == std::string::npos;
+        report(("typo_common: case=reject_jianpin wrong=abc right=就是 "
+                "consistent=" +
+                std::to_string(consistent ? 1 : 0) + " shown=" +
+                std::to_string(absent ? 0 : 1) + " written=" +
+                std::to_string(after - before) + " count=" +
+                std::to_string(count))
+                   .c_str(),
+               !consistent && absent && after == before && count == 0 &&
+                   notWritten);
+    }
+
+    // 7. B326 学习流程给出的纠正对若简拼不一致（jisu → 拼音），拒绝写入。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        const bool learned =
+            learnTypoPair(core, clock, "jisu", "pinyin", "拼音");
+        const std::size_t count =
+            core.typoFix().countOf("jisu", "pinyin", "拼音");
+        core.typoFix().flush();
+        std::string fileText;
+        {
+            std::ifstream input(dataRoot / "learning" / "typo-fix.tsv");
+            std::string line;
+            while (std::getline(input, line)) {
+                fileText += line;
+                fileText.push_back('\n');
+            }
+        }
+        const bool notWritten =
+            fileText.find("jisu\tpinyin\t拼音") == std::string::npos;
+        report(("typo_learned: case=reject_flow wrong=jisu right=拼音 "
+                "learned=" +
+                std::to_string(learned ? 1 : 0) + " count=" +
+                std::to_string(count) + " written=" +
+                std::to_string(notWritten ? 0 : 1))
+                   .c_str(),
+               learned && count == 0 && notWritten);
+    }
+
+    // 8. 学到的合法纠正对（zongguo → 中国）以 typo-learned 追加，不抢首条。
+    core.typoFix().record("zongguo", "zhongguo", "中国");
+    core.typoFix().record("zongguo", "zhongguo", "中国");
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("zongguo");
+        const auto &list = session->candidates();
+        const std::string first = list.empty() ? "-" : list.front().text;
+        const long rank =
+            findTypoCorrection(*session, "中国", "typo-learned");
+        report(("typo_learned: case=zongguo first=" + first + " rank=" +
+                std::to_string(rank) + " have=中国 rule=typo-learned")
+                   .c_str(),
+               first == "宗国" && rank > 0);
+    }
+
+    // 9. 开关关闭：内置、学到的一律不出现。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->setTypoFixEnabled(false);
+        session->type("jisu");
+        const bool jisuGone = !hasText(*session, "就是");
+        session->clear();
+        session->type("pingyin");
+        const bool pingyinGone = !hasText(*session, "拼音");
+        session->clear();
+        session->type("zongguo");
+        const bool learnedGone = !hasText(*session, "中国");
+        report(("typo_common: case=switch_off jisu=" +
+                std::to_string(jisuGone ? 0 : 1) + " pingyin=" +
+                std::to_string(pingyinGone ? 0 : 1) + " learned=" +
+                std::to_string(learnedGone ? 0 : 1))
+                   .c_str(),
+               jisuGone && pingyinGone && learnedGone);
+    }
+
+    // 10. 文件加载 + 逐条校验：2 条里只留简拼一致的那条。
+    {
+        const std::filesystem::path testFile =
+            dataRoot / "typo-common-test.tsv";
+        {
+            std::ofstream out(testFile);
+            out << "jisu\t就是\n";
+            out << "abc\t就是\n";
+        }
+        const auto entries = loadTypoCommonFile(testFile.string());
+        std::size_t accepted = 0;
+        std::size_t rejected = 0;
+        for (const auto &entry : entries) {
+            if (core.typoJianpinConsistent(entry.wrongKeys,
+                                           entry.rightText)) {
+                ++accepted;
+            } else {
+                ++rejected;
+            }
+        }
+        report(("typo_common: case=filter entries=" +
+                std::to_string(entries.size()) + " accepted=" +
+                std::to_string(accepted) + " rejected=" +
+                std::to_string(rejected))
+                   .c_str(),
+               entries.size() == 2 && accepted == 1 && rejected == 1);
+    }
+}
+
 void runPerf() {
     using Clock = std::chrono::steady_clock;
     huixin::FuzzyOptions options;
@@ -1148,6 +1414,19 @@ int main() {
                 } else {
                     typoCore.setupCorrection();
                     runTypoFixChecks(typoCore, root / "typo-data");
+                }
+            }
+            {
+                huixin::PinyinCore commonCore(
+                    (root / "typo-common-data").string());
+                if (!commonCore.available()) {
+                    report("typo_common: case=core_available", false);
+                } else {
+                    commonCore.setupCorrection();
+                    std::filesystem::create_directories(
+                        root / "typo-common-data");
+                    runTypoCommonChecks(commonCore,
+                                        root / "typo-common-data");
                 }
             }
             // 引擎级翻页：真实 keyEvent 按 `=` 触发并展示带标注模糊候选。

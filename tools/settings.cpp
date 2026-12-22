@@ -201,6 +201,8 @@ bool applyBool(huixin::HuixinConfig &config, const std::string &key,
         config.FuzzyNasal.setValue(value);
     } else if (key == "FuzzyDelay") {
         config.FuzzyDelay.setValue(value);
+    } else if (key == "TypoFix") {
+        config.TypoFix.setValue(value);
     } else if (key == "ProfCode") {
         config.ProfCode.setValue(value);
     } else if (key == "ProfMed") {

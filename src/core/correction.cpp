@@ -100,6 +100,45 @@ bool isLetters(std::string_view text) {
     return true;
 }
 
+/// 完整切成合法音节后取每个音节首字母；切不开返回 false。
+/// 切法与 parseSyllables 一致：从头找最长音节，先到先得。
+bool fullJianpin(std::string_view keys, std::string &out) {
+    out.clear();
+    if (!isLetters(keys) || keys.size() > 64) {
+        return false;
+    }
+    const auto &dict = syllables();
+    const std::size_t n = keys.size();
+    std::vector<bool> reachable(n + 1, false);
+    std::vector<std::pair<std::size_t, std::size_t>> from(n + 1);
+    reachable[0] = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (!reachable[i]) {
+            continue;
+        }
+        const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+        for (std::size_t len = maxLen; len >= 1; --len) {
+            if (dict.contains(std::string(keys.substr(i, len))) &&
+                !reachable[i + len]) {
+                reachable[i + len] = true;
+                from[i + len] = {i, len};
+            }
+        }
+    }
+    if (!reachable[n]) {
+        return false;
+    }
+    std::string reversed;
+    std::size_t pos = n;
+    while (pos > 0) {
+        const auto [prev, len] = from[pos];
+        reversed.push_back(keys[prev]);
+        pos = prev;
+    }
+    out.assign(reversed.rbegin(), reversed.rend());
+    return !out.empty();
+}
+
 /// 把一行拆成两列。注释行、空行、列数不对都返回 false。
 bool parseTypoLine(std::string_view line, std::string &from,
                    std::string &to) {
@@ -921,6 +960,95 @@ bool swapInsideOneSyllable(std::string_view keys, std::size_t pos) {
 
 } // namespace
 
+std::string typoJianpin(std::string_view keys) {
+    if (!isLetters(keys) || keys.size() < 2) {
+        return {};
+    }
+    std::string out;
+    if (fullJianpin(keys, out)) {
+        return out;
+    }
+    // 末尾一截半音节：前面能完整切开，剩下 1–5 个字母是某个音节的前缀。
+    // jius = jiu + s、jiush = jiu + sh，都取末尾声母首字母。
+    const auto &prefixes = syllablePrefixes();
+    for (std::size_t cut = keys.size() - 1; cut >= 1; --cut) {
+        const std::string_view rem = keys.substr(cut);
+        if (rem.empty() || rem.size() > 5 || !prefixes.contains(rem)) {
+            continue;
+        }
+        std::string head;
+        if (fullJianpin(keys.substr(0, cut), head)) {
+            out = std::move(head);
+            out.push_back(rem.front());
+            return out;
+        }
+    }
+    // 一次相邻换位后整串能切开：jaing → jiang → j。
+    for (const auto &candidate :
+         Corrector::transpositions(keys, kTransposeMaxAttempts)) {
+        if (fullJianpin(candidate, out)) {
+            return out;
+        }
+    }
+    return {};
+}
+
+std::string pinyinJianpin(std::string_view pinyin) {
+    if (pinyin.empty()) {
+        return {};
+    }
+    std::string out;
+    std::size_t start = 0;
+    while (start <= pinyin.size()) {
+        const auto quote = pinyin.find('\'', start);
+        const auto end = quote == std::string_view::npos ? pinyin.size()
+                                                         : quote;
+        const std::string_view syllable = pinyin.substr(start, end - start);
+        if (syllable.empty() || !isLetters(syllable)) {
+            return {};
+        }
+        out.push_back(syllable.front());
+        if (quote == std::string_view::npos) {
+            break;
+        }
+        start = quote + 1;
+    }
+    return out;
+}
+
+std::vector<TypoCommonEntry>
+loadTypoCommonFile(const std::string &path) {
+    std::vector<TypoCommonEntry> entries;
+    if (path.empty()) {
+        return entries;
+    }
+    std::ifstream input(path);
+    if (!input) {
+        return entries;
+    }
+    std::string line;
+    while (std::getline(input, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+            line.pop_back();
+        }
+        if (line.empty() || line.front() == '#') {
+            continue;
+        }
+        const auto tab = line.find('\t');
+        if (tab == std::string::npos || tab == 0) {
+            continue;
+        }
+        const std::string wrong = line.substr(0, tab);
+        const std::string right = line.substr(tab + 1);
+        if (!isLetters(wrong) || right.empty() ||
+            right.find('\t') != std::string::npos) {
+            continue;
+        }
+        entries.push_back(TypoCommonEntry{wrong, right});
+    }
+    return entries;
+}
+
 std::vector<std::string> Corrector::transpositions(std::string_view keys,
                                                    std::size_t limit) {
     std::vector<std::string> out;
@@ -984,6 +1112,30 @@ std::vector<std::string> Corrector::transpositions(std::string_view keys,
         out.push_back(std::move(value));
     }
     return out;
+}
+
+void Corrector::setCommonTypos(std::vector<TypoCommonEntry> entries) {
+    commonTypos_.clear();
+    for (auto &entry : entries) {
+        if (!isLetters(entry.wrongKeys) || entry.rightText.empty()) {
+            continue;
+        }
+        auto &rights = commonTypos_[entry.wrongKeys];
+        if (std::find(rights.begin(), rights.end(), entry.rightText) ==
+            rights.end()) {
+            rights.push_back(std::move(entry.rightText));
+        }
+    }
+}
+
+std::vector<std::string>
+Corrector::commonTypoRightTexts(std::string_view keys) const {
+    std::vector<std::string> out;
+    const auto iter = commonTypos_.find(std::string(keys));
+    if (iter == commonTypos_.end()) {
+        return out;
+    }
+    return iter->second;
 }
 
 std::vector<std::string>
@@ -1575,6 +1727,37 @@ std::string defaultUserTyposPath() {
         return {};
     }
     return base + "/learning/typos.tsv";
+}
+
+std::string defaultSystemTypoCommonPath() {
+    {
+        const std::filesystem::path local = "data/typo-common.tsv";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(local, ec)) {
+            return local.string();
+        }
+    }
+#ifdef HUIXIN_SOURCE_DIR
+    {
+        const std::filesystem::path source =
+            std::filesystem::path(HUIXIN_SOURCE_DIR) / "data/typo-common.tsv";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(source, ec)) {
+            return source.string();
+        }
+    }
+#endif
+#ifdef HUIXIN_TYPO_DIR
+    {
+        const std::filesystem::path installed =
+            std::filesystem::path(HUIXIN_TYPO_DIR) / "typo-common.tsv";
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(installed, ec)) {
+            return installed.string();
+        }
+    }
+#endif
+    return {};
 }
 
 } // namespace huixin
