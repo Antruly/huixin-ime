@@ -74,7 +74,8 @@ std::string readWholeFile(const std::filesystem::path &path, bool &ok) {
 /// 强信号给 0.30 档，弱信号给 0.08 档。选择与重打（按会话结算的老路径）
 /// 归弱档；重打另有 noteCorrection 的当场入表路径，settle 时跳过。
 bool isWeakSource(std::string_view source) {
-    return source == "retype" || source == "select" || source == "fuzzy";
+    return source == "retype" || source == "select" ||
+           source == "fuzzy" || source == "typo";
 }
 
 /// 表键：pattern 先归一到无分隔符写法，`ji'an` 与 `jian` 落到同一条。
@@ -1513,7 +1514,8 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
     if (entry.source == "sibling") {
         return entry.sessions >= 2 ? 2 : 1;
     }
-    if (entry.source != kSelectSource && entry.source != "fuzzy") {
+    if (entry.source != kSelectSource && entry.source != "fuzzy" &&
+        entry.source != "typo") {
         return 0;
     }
     // 一次干净选择就进前 2，不用等跨会话攒够 3 次；
@@ -1682,7 +1684,8 @@ int GlobalLearner::promotionLevelApp(const std::string &app,
     if (entry.source == "sibling") {
         return entry.sessions >= 2 ? 2 : 1;
     }
-    if (entry.source != kSelectSource && entry.source != "fuzzy") {
+    if (entry.source != kSelectSource && entry.source != "fuzzy" &&
+        entry.source != "typo") {
         return 0;
     }
     // 应用层比全局更快：一次干净选择进前 2，跨 3 个会话置顶。

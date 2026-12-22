@@ -318,6 +318,7 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
                                                &core->corrector())) {
     session_->setDualTrack(dualTrack);
     session_->setPageSize(pageSize);
+    session_->setTypoFixStore(&core->typoFix());
     // 表情/符号表全进程一份，只在启动时读盘。
     session_->setEmoji(core->emoji());
     if (const BigramModel *bigram = core->bigram()) {
@@ -817,10 +818,12 @@ void Engine::settleLearning(State *state) {
     if (!learner_) {
         state->session()->tracker().settlePendingAssemblies(true);
         state->session()->tracker().takeAssemblies();
+        state->session()->tracker().settlePendingTypoFixes(true);
         return;
     }
     // 会话收尾：还在 1 秒窗口里的整串按干净处理，发布出来再入表。
     state->session()->tracker().settlePendingAssemblies(true);
+    state->session()->tracker().settlePendingTypoFixes(true);
     // 整串（含简拼同传）：正常路径在上屏时已经入表，这里兜底。
     for (const auto &assembly : state->session()->tracker().takeAssemblies()) {
         learner_->noteAssembly(assembly.pattern, assembly.target,
@@ -1780,23 +1783,24 @@ void Engine::syncFuzzyTimer(fcitx::InputContext *inputContext, State *state) {
     }
     auto *session = state->session();
     const bool pending =
-        !session->empty() && session->fuzzyDelayPending() &&
+        !session->empty() && session->delayPending() &&
         !state->vmenu.active && !state->calcActive &&
         !state->moneyJActive && !state->assocActive && !state->smart.active();
     if (!pending) {
         cancelFuzzyTimer(state);
         return;
     }
+    const auto waitMs = session->delayPendingWait().count();
     const std::uint64_t deadline =
         fcitx::now(CLOCK_MONOTONIC) +
-        static_cast<std::uint64_t>(kFuzzyDelayPause.count()) * 1000ULL;
+        static_cast<std::uint64_t>(waitMs > 0 ? waitMs : 1) * 1000ULL;
     if (state->fuzzyTimer) {
         state->fuzzyTimer->setTime(deadline);
         state->fuzzyTimer->setEnabled(true);
         return;
     }
-    // 1 s 内无按键才放模糊候选；按键会重置时间，清空 / 失焦直接取消。
-    // 回调只触发一次重建，不挂重复定时器，候选窗不会来回闪。
+    // 模糊 1 s、常错 0.5 s，共用这一只停顿定时器，按最早到期的排。
+    // 按键会重置时间，清空 / 失焦直接取消；到点只重建一次。
     auto ref = inputContext->watch();
     state->fuzzyTimer = instance_->eventLoop().addTimeEvent(
         CLOCK_MONOTONIC, deadline, 100000,
@@ -1810,8 +1814,10 @@ void Engine::syncFuzzyTimer(fcitx::InputContext *inputContext, State *state) {
             if (st != state) {
                 return true;
             }
-            if (st->session()->revealFuzzyDelayed()) {
+            if (st->session()->revealDelayedDue()) {
                 updateUI(current);
+            } else {
+                syncFuzzyTimer(current, st);
             }
             return true;
         });

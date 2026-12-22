@@ -23,7 +23,11 @@ struct Candidate {
     bool phrase = false;
     bool fuzzy = false;
     bool emoji = false;
-    std::string plainText;
+    std::string plainText{};
+    /// 常错表（B326）学到的纠正候选：学到的正确串与带标注展示文本。
+    bool typoFix = false;
+    std::string typoWrongKeys{};
+    std::string typoRightKeys{};
 };
 
 } // namespace huixin

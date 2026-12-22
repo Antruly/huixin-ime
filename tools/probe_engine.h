@@ -889,6 +889,7 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
                   keys, pinyin, top, corrected, sentence, origin);
     }
     if (learner_ && loggable(context)) {
+        state.session()->tracker().settlePendingTypoFixes(true);
         for (const auto &assembly :
              state.session()->tracker().takeAssemblies()) {
             learner_->noteAssembly(assembly.pattern, assembly.target,
@@ -940,6 +941,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         session->setAbbrevIndex(&core_.abbrevIndex());
         session->setUserDict(&core_.userDict());
         session->setProfDict(&core_.profDict(), huixin::ProfMask{});
+        session->setTypoFixStore(&core_.typoFix());
         state.pinyin = std::move(session);
     }
     auto *session = state.session();

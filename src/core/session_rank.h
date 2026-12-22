@@ -591,6 +591,24 @@ public:
     /// 退格 / 删除的统一作废入口：待定选择、待定整串、草稿、
     /// 最近的会话置顶/证据与删除短时记忆一起清掉。
     void invalidatePendingLearning();
+    /// 常错纠正对（B326）的干净窗口结算钩子；参数为
+    /// wrongKeys、rightKeys、rightText。空钩子时不回传。
+    void setTypoFixHook(
+        std::function<void(std::string_view, std::string_view,
+                           std::string_view)> hook) {
+        typoFixHook_ = std::move(hook);
+    }
+    /// 常错表总开关（复用 FuzzyDelay）；关掉时不再记录新的纠正对。
+    void setTypoFixEnabled(bool enabled);
+    /// 选中常错候选后记一次纠正对，走同样的 1 秒干净窗口。
+    void noteTypoFix(std::string_view wrongKeys, std::string_view rightKeys,
+                     std::string_view rightText);
+    /// 结算已过 1 秒干净窗口的纠正对；force 为 true 时立即结算。
+    void settlePendingTypoFixes(bool force = true);
+    /// 待结算的纠正对条数，probe 断言用。
+    std::size_t pendingTypoFixCount() const {
+        return pendingTypoFixes_.size();
+    }
     /// 分段组装的简拼生成回调（键串 → 文本 → 简拼键串）。
     void setJianpinBuilder(
         std::function<std::string(std::string_view, std::string_view)>
@@ -694,6 +712,14 @@ private:
         std::chrono::steady_clock::time_point at{};
     };
 
+    /// 已提交、仍在 1 秒干净窗口里的常错纠正对。
+    struct PendingTypoFix {
+        std::string wrongKeys;
+        std::string rightKeys;
+        std::string rightText;
+        std::chrono::steady_clock::time_point at{};
+    };
+
     std::chrono::steady_clock::time_point now() const;
     bool emitSplit();
     /// 推进 1 秒窗口：段转正、到期的待定选择 / 整串转正、
@@ -708,6 +734,12 @@ private:
     void publishAssembly(const AssemblySignal &signal);
     void settlePendingAssembliesAt(std::chrono::steady_clock::time_point current,
                                    bool force);
+    /// 攒一条常错纠正对；同一对已在待定队列里就不重复压栈。
+    void queueTypoFix(std::string_view wrongKeys, std::string_view rightKeys,
+                      std::string_view rightText,
+                      std::chrono::steady_clock::time_point current);
+    void settlePendingTypoFixesAt(std::chrono::steady_clock::time_point current,
+                                  bool force);
     void clearDraft();
     /// 攒一条待结算信号；没有 pattern 或 target 就不收。
     void queueStrong(SignalKind kind, std::string_view pattern,
@@ -735,6 +767,14 @@ private:
         jianpinBuilder_;
     /// 作废时通知宿主清理已经写出的当场纠正；空时不调。
     std::function<void()> invalidateHook_;
+    /// 常错纠正对结算回调；空时不回传。
+    std::function<void(std::string_view, std::string_view, std::string_view)>
+        typoFixHook_;
+    bool typoFixEnabled_ = false;
+    /// 首次退格前被放弃的原串：退格重打/改选后配成常错纠正对。
+    std::string typoWrongKeys_;
+    std::chrono::steady_clock::time_point typoWrongAt_{};
+    bool typoWrongValid_ = false;
     /// 本会话的序号，全局学习按它区分重复选择。
     std::uint64_t sessionId_ = 0;
     Run run_;
@@ -773,6 +813,8 @@ private:
     std::string draftText_;
     /// 已提交但还在 1 秒干净窗口里的整串信号。
     std::vector<PendingAssembly> pendingAssemblies_;
+    /// 已提交但还在 1 秒干净窗口里的常错纠正对。
+    std::vector<PendingTypoFix> pendingTypoFixes_;
     /// 待定选择：上屏后先挂着，没被退格打断才转正。
     std::vector<CleanSelection> pendingSelections_;
     std::chrono::steady_clock::time_point pendingSince_{};

@@ -95,7 +95,7 @@ public:
     bool smartConfigured = false;
     /// 10 s 超时的定时器，备用模式时挂着，退回时放开。
     std::unique_ptr<fcitx::EventSourceTime> smartTimer;
-    /// 模糊候选延迟优选：按键后 1 s 无动作就放出来，一次触发即作废。
+    /// 延迟候选共用定时器：模糊 1 s、常错提示 0.5 s，一次触发即作废。
     std::unique_ptr<fcitx::EventSourceTime> fuzzyTimer;
     /// 最近一次发给面板的 alt 消息是不是显示状态。
     bool altPanelShown = false;

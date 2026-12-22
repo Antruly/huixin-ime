@@ -698,7 +698,7 @@ int sourceRank(std::string_view source) {
     if (source == "sibling") {
         return 1;
     }
-    if (source == "select" || source == "fuzzy") {
+    if (source == "select" || source == "fuzzy" || source == "typo") {
         return 1;
     }
     return 0;
@@ -1370,7 +1370,8 @@ bool hasSystemAbbrev(const AbbrevIndex *index, std::string_view key) {
 PinyinCore::PinyinCore(const std::string &dataRoot)
     : dataRoot_(dataRoot),
       userdict_(dataRoot.empty() ? defaultUserDictPath()
-                                 : dataRoot + "/userdict.txt") {
+                                 : dataRoot + "/userdict.txt"),
+      typoFix_(defaultTypoFixPath(dataRoot)) {
     const auto dictPath = firstExisting(platform::systemDictionaryPaths());
     if (userdict_.size() > 0) {
         logLine(std::source_location::current(), platform::LogLevel::Info,
@@ -1617,6 +1618,13 @@ PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
     tracker_.setJianpinBuilder(
         [this](std::string_view keys, std::string_view target) {
             return assemblyJianpin(keys, target);
+        });
+    tracker_.setTypoFixHook(
+        [this](std::string_view wrongKeys, std::string_view rightKeys,
+               std::string_view rightText) {
+            if (typoFix_ && fuzzyDelay_ && learning_) {
+                typoFix_->record(wrongKeys, rightKeys, rightText);
+            }
         });
     if (!ime_) {
         return;
@@ -1889,6 +1897,7 @@ bool PinyinSession::backspace() {
     }
     cacheValid_ = false;
     syncFuzzyDelayKeys();
+    syncTypoFixKeys();
     return true;
 }
 
@@ -2014,7 +2023,128 @@ void PinyinSession::setFuzzyDelay(bool enabled) {
     fuzzyDelay_ = enabled;
     fuzzyRevealed_ = false;
     fuzzyPageTurns_ = 0;
+    tracker_.setTypoFixEnabled(enabled);
+    if (!enabled) {
+        typoFixRevealed_ = false;
+    }
     cacheValid_ = false;
+}
+
+void PinyinSession::setTypoFixStore(TypoFixStore *store) {
+    if (typoFix_ == store) {
+        return;
+    }
+    typoFix_ = store;
+    cacheValid_ = false;
+}
+
+void PinyinSession::setTypoFixThreshold(std::size_t threshold) {
+    if (typoFixThreshold_ == threshold) {
+        return;
+    }
+    typoFixThreshold_ = threshold;
+    cacheValid_ = false;
+}
+
+void PinyinSession::syncTypoFixKeys() const {
+    if (typoFixKeys_ == keys_) {
+        return;
+    }
+    typoFixKeys_ = keys_;
+    typoFixRevealed_ = false;
+    typoFixInputAt_ = now();
+}
+
+bool PinyinSession::typoFixDelayPending() const {
+    if (!fuzzyDelay_ || !typoFix_ || !learning_ || keys_.empty()) {
+        return false;
+    }
+    if (typoFixRevealed_ && typoFixKeys_ == keys_) {
+        return false;
+    }
+    return typoFix_->hasEntriesFor(keys_, typoFixThreshold_);
+}
+
+bool PinyinSession::typoFixDelayedRevealed() const {
+    return fuzzyDelay_ && typoFixRevealed_ && typoFixKeys_ == keys_;
+}
+
+bool PinyinSession::revealTypoFixDelayed() {
+    if (!typoFixDelayPending()) {
+        return false;
+    }
+    if (typoFixKeys_ != keys_) {
+        syncTypoFixKeys();
+    }
+    if (!typoFixDelayPending()) {
+        return false;
+    }
+    typoFixRevealed_ = true;
+    typoFixKeys_ = keys_;
+    cacheValid_ = false;
+    return true;
+}
+
+bool PinyinSession::maybeRevealTypoFixOnPause() const {
+    if (!typoFixDelayPending()) {
+        return false;
+    }
+    if (typoFixKeys_ != keys_) {
+        syncTypoFixKeys();
+    }
+    if (!typoFixDelayPending()) {
+        return false;
+    }
+    if (now() - typoFixInputAt_ < kTypoFixDelay) {
+        return false;
+    }
+    typoFixRevealed_ = true;
+    typoFixKeys_ = keys_;
+    cacheValid_ = false;
+    return true;
+}
+
+std::chrono::milliseconds PinyinSession::delayPendingWait() const {
+    if (!delayPending()) {
+        return std::chrono::milliseconds{0};
+    }
+    const auto current = now();
+    const auto remaining = [current](auto deadline,
+                                     std::chrono::steady_clock::time_point at) {
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                current - at);
+        const auto wait = deadline - elapsed;
+        return wait > std::chrono::milliseconds{0}
+                   ? wait
+                   : std::chrono::milliseconds{0};
+    };
+    std::chrono::milliseconds wait{0};
+    bool has = false;
+    if (typoFixDelayPending()) {
+        wait = remaining(kTypoFixDelay, typoFixInputAt_);
+        has = true;
+    }
+    if (fuzzyDelayPending()) {
+        const auto fuzzyWait =
+            remaining(kFuzzyDelayPause, fuzzyInputAt_);
+        if (!has || fuzzyWait < wait) {
+            wait = fuzzyWait;
+        }
+        has = true;
+    }
+    return has ? wait : std::chrono::milliseconds{0};
+}
+
+bool PinyinSession::revealDelayedDue() {
+    bool changed = false;
+    if (maybeRevealFuzzyOnPause()) {
+        changed = true;
+    }
+    if (maybeRevealTypoFixOnPause()) {
+        changed = true;
+    }
+    return changed;
 }
 
 void PinyinSession::syncFuzzyDelayKeys() {
@@ -2029,6 +2159,7 @@ void PinyinSession::syncFuzzyDelayKeys() {
 
 void PinyinSession::noteFuzzyTyped() {
     syncFuzzyDelayKeys();
+    syncTypoFixKeys();
     fuzzyBackspaceRun_ = false;
     if (keys_.empty() || !fuzzyDelay_ || !fuzzy_.any()) {
         return;
@@ -2129,6 +2260,9 @@ void PinyinSession::clear() {
     fuzzyPageTurns_ = 0;
     fuzzyInputAt_ = now();
     fuzzyBackspaceRun_ = false;
+    typoFixKeys_.clear();
+    typoFixRevealed_ = false;
+    typoFixInputAt_ = now();
     // 缓冲清空表示这一轮组合结束：Delete 记下的短时记忆开始可命中。
     ranker_.armDeletedMemory();
     if (!context_) {
@@ -2737,8 +2871,9 @@ void PinyinSession::decodeFuzzy(const std::string &variant,
 
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (context_) {
-        // 停顿满 1 秒：把当前串的模糊候选放出来，重建一次候选表。
+        // 停顿满 1 秒放模糊候选；常错提示 0.5 秒，各按各的阈值。
         maybeRevealFuzzyOnPause();
+        maybeRevealTypoFixOnPause();
     }
     if (!context_) {
         cache_.clear();
@@ -4104,8 +4239,71 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
+        injectTypoFix();
     }
     return cache_;
+}
+
+void PinyinSession::injectTypoFix() const {
+    if (!typoFixDelayedRevealed() || !typoFix_ || keys_.empty() ||
+        typoFixThreshold_ == 0) {
+        return;
+    }
+    const auto entries = typoFix_->entriesFor(keys_, typoFixThreshold_);
+    if (entries.empty()) {
+        return;
+    }
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    std::size_t inserted = 0;
+    for (const auto &entry : entries) {
+        if (inserted >= kMaxTypoFixCandidates) {
+            break;
+        }
+        if (entry.rightKeys.empty() || entry.rightText.empty()) {
+            continue;
+        }
+        Candidate candidate;
+        candidate.plainText = entry.rightText;
+        std::string shown =
+            annotateFuzzy(entry.rightText, keys_, entry.rightKeys);
+        if (shown == entry.rightText) {
+            shown = entry.rightText + "(" + entry.rightKeys + ")";
+        }
+        candidate.text = std::move(shown);
+        const bool duplicate =
+            std::any_of(cache_.begin(), cache_.end(),
+                        [&candidate](const Candidate &existing) {
+                            return existing.text == candidate.text;
+                        });
+        if (duplicate) {
+            continue;
+        }
+        candidate.source = keys_;
+        candidate.rule = "typo-fix";
+        candidate.badge = "常错";
+        candidate.typoFix = true;
+        candidate.typoWrongKeys = keys_;
+        candidate.typoRightKeys = entry.rightKeys;
+        std::size_t pos = entry.count >= kTypoFixStrongCount
+                              ? kTypoFixStrongLead
+                              : kTypoFixLead;
+        if (pos == 0 && !cache_.empty()) {
+            pos = 1;
+        }
+        pos = std::min(pos, cache_.size());
+        cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(pos),
+                      std::move(candidate));
+        originIndex_.insert(
+            originIndex_.begin() + static_cast<std::ptrdiff_t>(pos),
+            kCorrectionItem);
+        if (scoresAligned) {
+            RankedIndex score;
+            score.baseIndex = kCorrectionItem;
+            ranked_.insert(
+                ranked_.begin() + static_cast<std::ptrdiff_t>(pos), score);
+        }
+        ++inserted;
+    }
 }
 
 void PinyinSession::appendSegmentCandidates(const std::string &decodeKeys,
@@ -4828,6 +5026,9 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
         tracker_.noteOperation();
     }
     const std::size_t origin = originIndex_[idx];
+    const bool typoFix = cache_[idx].typoFix;
+    const std::string typoWrongKeys = cache_[idx].typoWrongKeys;
+    const std::string typoRightKeys = cache_[idx].typoRightKeys;
     // 学习要判断「候选数 ≥2 且不是第 1 条」，上屏前先取下来。
     SelectionInfo selectionInfo;
     selectionInfo.count = candidates().size();
@@ -4843,7 +5044,9 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (idx >= 1 && idx < cache_.size() && !leadingSource.empty()) {
         selectionInfo.leading = std::move(leadingSource);
     }
-    if (cache_[idx].fuzzy) {
+    if (typoFix) {
+        selectionInfo.source = "typo";
+    } else if (cache_[idx].fuzzy) {
         selectionInfo.source = "fuzzy";
     }
     // 上屏前把这条候选的信息取下来，select 之后缓存会失效。
@@ -4941,6 +5144,10 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     } else if (learning_ && done && !text.empty()) {
         // 短语、表情、符号：不进学习，只进上下文。
         tracker_.noteContext(text);
+    }
+    if (typoFix && learning_ && done && !text.empty()) {
+        // 选中常错提示：再记一次纠正对，同样走 1 秒干净窗口。
+        tracker_.noteTypoFix(typoWrongKeys, typoRightKeys, text);
     }
     return true;
 }
@@ -5234,6 +5441,9 @@ void PinyinSession::resetSession() {
     fuzzyPageTurns_ = 0;
     fuzzyInputAt_ = now();
     fuzzyBackspaceRun_ = false;
+    typoFixKeys_.clear();
+    typoFixRevealed_ = false;
+    typoFixInputAt_ = now();
     resetUnlearnGuard();
     cacheValid_ = false;
 }
