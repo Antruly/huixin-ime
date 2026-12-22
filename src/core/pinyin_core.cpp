@@ -697,7 +697,7 @@ int sourceRank(std::string_view source) {
     if (source == "sibling") {
         return 1;
     }
-    if (source == "select") {
+    if (source == "select" || source == "fuzzy") {
         return 1;
     }
     return 0;
@@ -1809,6 +1809,7 @@ bool PinyinSession::typeLower(std::string_view text) {
                 ranker_.armDeletedMemory();
             }
             cacheValid_ = false;
+            noteFuzzyTyped();
             return true;
         }
         // 退不回旧状态就没法继续拼，整段作废。
@@ -1840,6 +1841,7 @@ bool PinyinSession::typeLower(std::string_view text) {
         tracker_.noteActivity();
     }
     cacheValid_ = false;
+    noteFuzzyTyped();
     return true;
 }
 
@@ -1851,6 +1853,16 @@ bool PinyinSession::backspace() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     const std::string before = keys_;
+    // 同一串连续退格只记开头那一下：记的是被改掉的完整串，
+    // 后面重新敲回这一串才算「反复退格重打」。
+    if (!before.empty() && !fuzzyBackspaceRun_ && fuzzyDelay_ &&
+        fuzzy_.any()) {
+        if (fuzzyAbandonedKeys_.size() >= 64) {
+            fuzzyAbandonedKeys_.clear();
+        }
+        ++fuzzyAbandonedKeys_[before];
+        fuzzyBackspaceRun_ = true;
+    }
     if (shuangpin_ != Scheme::None && !keys_.empty()) {
         const std::string next = keys_.substr(0, keys_.size() - 1);
         if (!refillContext(next)) {
@@ -1875,6 +1887,7 @@ bool PinyinSession::backspace() {
         ranker_.armDeletedMemory();
     }
     cacheValid_ = false;
+    syncFuzzyDelayKeys();
     return true;
 }
 
@@ -1988,10 +2001,119 @@ void PinyinSession::setFuzzy(const FuzzyOptions &options) {
         return;
     }
     fuzzy_ = options;
+    fuzzyRevealed_ = false;
+    fuzzyPageTurns_ = 0;
     cacheValid_ = false;
 }
 
+void PinyinSession::setFuzzyDelay(bool enabled) {
+    if (fuzzyDelay_ == enabled) {
+        return;
+    }
+    fuzzyDelay_ = enabled;
+    fuzzyRevealed_ = false;
+    fuzzyPageTurns_ = 0;
+    cacheValid_ = false;
+}
+
+void PinyinSession::syncFuzzyDelayKeys() {
+    if (fuzzyDelayKeys_ == keys_) {
+        return;
+    }
+    fuzzyDelayKeys_ = keys_;
+    fuzzyRevealed_ = false;
+    fuzzyPageTurns_ = 0;
+    fuzzyInputAt_ = now();
+}
+
+void PinyinSession::noteFuzzyTyped() {
+    syncFuzzyDelayKeys();
+    fuzzyBackspaceRun_ = false;
+    if (keys_.empty() || !fuzzyDelay_ || !fuzzy_.any()) {
+        return;
+    }
+    // 这一串之前被放弃过：当前是第 2 次尝试，放出模糊候选。
+    const auto iter = fuzzyAbandonedKeys_.find(keys_);
+    if (iter != fuzzyAbandonedKeys_.end() &&
+        iter->second + 1 >= kFuzzyDelayRepeatAttempts) {
+        fuzzyRevealed_ = true;
+    }
+}
+
+bool PinyinSession::fuzzyActiveNow() const {
+    if (!fuzzy_.any()) {
+        return false;
+    }
+    if (!fuzzyDelay_) {
+        return true;
+    }
+    return fuzzyRevealed_ && fuzzyDelayKeys_ == keys_;
+}
+
+bool PinyinSession::fuzzyDelayPending() const {
+    return fuzzyDelay_ && fuzzy_.any() && !keys_.empty() &&
+           !(fuzzyRevealed_ && fuzzyDelayKeys_ == keys_);
+}
+
+bool PinyinSession::fuzzyDelayedRevealed() const {
+    return fuzzyDelay_ && fuzzyRevealed_ && fuzzyDelayKeys_ == keys_;
+}
+
+bool PinyinSession::revealFuzzyDelayed() {
+    if (!fuzzyDelayPending()) {
+        return false;
+    }
+    if (fuzzyDelayKeys_ != keys_) {
+        syncFuzzyDelayKeys();
+    }
+    if (!fuzzyDelayPending()) {
+        return false;
+    }
+    fuzzyRevealed_ = true;
+    fuzzyDelayKeys_ = keys_;
+    cacheValid_ = false;
+    return true;
+}
+
+bool PinyinSession::maybeRevealFuzzyOnPause() const {
+    if (!fuzzyDelayPending()) {
+        return false;
+    }
+    if (now() - fuzzyInputAt_ < kFuzzyDelayPause) {
+        return false;
+    }
+    fuzzyRevealed_ = true;
+    fuzzyDelayKeys_ = keys_;
+    cacheValid_ = false;
+    return true;
+}
+
+bool PinyinSession::noteFuzzyPageTurn() {
+    if (!fuzzyDelay_ || !fuzzy_.any() || keys_.empty()) {
+        return false;
+    }
+    syncFuzzyDelayKeys();
+    ++fuzzyPageTurns_;
+    if (fuzzyRevealed_ && fuzzyDelayKeys_ == keys_) {
+        return false;
+    }
+    if (fuzzyPageTurns_ >= kFuzzyDelayPageTurns) {
+        fuzzyRevealed_ = true;
+        fuzzyDelayKeys_ = keys_;
+        cacheValid_ = false;
+        return true;
+    }
+    return false;
+}
+
 void PinyinSession::clear() {
+    // 清空 / 上屏也算放弃了一次当前串，下次重打同串算多次尝试。
+    if (!keys_.empty() && fuzzyDelay_ && fuzzy_.any()) {
+        if (fuzzyAbandonedKeys_.size() >= 64) {
+            fuzzyAbandonedKeys_.clear();
+        }
+        ++fuzzyAbandonedKeys_[keys_];
+    }
     keys_.clear();
     rawKeys_.clear();
     variants_.clear();
@@ -2001,6 +2123,11 @@ void PinyinSession::clear() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     decodeCache_.clear();
+    fuzzyDelayKeys_.clear();
+    fuzzyRevealed_ = false;
+    fuzzyPageTurns_ = 0;
+    fuzzyInputAt_ = now();
+    fuzzyBackspaceRun_ = false;
     // 缓冲清空表示这一轮组合结束：Delete 记下的短时记忆开始可命中。
     ranker_.armDeletedMemory();
     if (!context_) {
@@ -2560,9 +2687,11 @@ PinyinSession::missingKeyTargets(const std::string &keys,
 }
 
 void PinyinSession::decodeFuzzy(const std::string &variant,
+                                const std::string &decodeKeys,
                                 std::unordered_set<std::string> &textSeen,
                                 std::unordered_set<std::string> &keySeen,
-                                std::vector<Candidate> &out) const {
+                                std::vector<Candidate> &out,
+                                bool annotate) const {
     if (!scratch_ || out.size() >= kMaxFuzzyCandidates ||
         !Corrector::isValidPinyin(variant)) {
         return;
@@ -2583,16 +2712,33 @@ void PinyinSession::decodeFuzzy(const std::string &variant,
         if (!keySeen.insert(key).second || !textSeen.insert(text).second) {
             continue;
         }
-        Candidate candidate{std::move(text), false, results[i].size() > 1,
-                            "fuzzy", "", "模糊"};
-        candidate.fuzzy = true;
-        // 学习按用户实际敲的串记，不按等价写法记。
+        Candidate candidate;
+        candidate.correction = false;
+        candidate.sentence = results[i].size() > 1;
+        candidate.rule = "fuzzy";
         candidate.source = keys_;
+        candidate.badge = "模糊";
+        candidate.fuzzy = true;
+        if (annotate) {
+            std::string shown = annotateFuzzy(text, decodeKeys, variant);
+            if (shown != text) {
+                candidate.plainText = text;
+                candidate.text = std::move(shown);
+            } else {
+                candidate.text = std::move(text);
+            }
+        } else {
+            candidate.text = std::move(text);
+        }
         out.push_back(std::move(candidate));
     }
 }
 
 const std::vector<Candidate> &PinyinSession::candidates() const {
+    if (context_) {
+        // 停顿满 1 秒：把当前串的模糊候选放出来，重建一次候选表。
+        maybeRevealFuzzyOnPause();
+    }
     if (!context_) {
         cache_.clear();
         base_.clear();
@@ -2980,13 +3126,17 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             positionSeen.insert(cache_[i].text + "\x1f" +
                                 std::to_string(position));
         }
-        if (fuzzy_.any()) {
+        const bool fuzzyNow = fuzzyActiveNow();
+        if (fuzzyNow) {
             const auto variants = expand(decodeKeys, fuzzy_);
             for (const auto &variant : variants) {
                 if (variant == decodeKeys) {
                     continue;
                 }
-                decodeFuzzy(variant, seen, positionSeen, cache_);
+                // 延迟模式触发的模糊候选带正确拼音标注；关掉延迟时保留
+                // 旧的立即追加写法（纯文本）。
+                decodeFuzzy(variant, decodeKeys, seen, positionSeen, cache_,
+                            fuzzyDelay_);
             }
             originIndex_.resize(cache_.size(), kCorrectionItem);
         }
@@ -3030,9 +3180,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 originIndex_.insert(originIndex_.begin(), kCorrectionItem);
             }
         }
-        // 修正候选加上原始串可能超过总上限，截断。模糊音开着时上限放宽 1.5 倍。
+        // 修正候选加上原始串可能超过总上限，截断。模糊候选真的进来时
+        // 上限放宽 1.5 倍。
         const std::size_t limit =
-            fuzzy_.any() ? kMaxFuzzyCandidates : kMaxTotalCandidates;
+            fuzzyNow ? kMaxFuzzyCandidates : kMaxTotalCandidates;
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);
@@ -3042,8 +3193,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         if (charPinyin_ != nullptr) {
             contextEligible_.assign(cache_.size(), false);
             for (std::size_t i = 0; i < cache_.size(); ++i) {
+                const Candidate &candidate = cache_[i];
+                const std::string_view shown =
+                    candidate.plainText.empty()
+                        ? std::string_view(candidate.text)
+                        : std::string_view(candidate.plainText);
                 contextEligible_[i] =
-                    consumesKeysImpl(cache_[i].text, decodeKeys, *charPinyin_);
+                    consumesKeysImpl(shown, decodeKeys, *charPinyin_);
             }
         }
         // 解析类召回落到最前：无效串按原样解得的多是逐字碎片，
@@ -4269,15 +4425,23 @@ void PinyinSession::rerank() const {
     std::vector<RankItem> items;
     items.reserve(base_.size());
     for (const auto &candidate : base_) {
+        const std::string_view text =
+            candidate.plainText.empty()
+                ? std::string_view(candidate.text)
+                : std::string_view(candidate.plainText);
         items.push_back(RankItem{
-            candidate.text,
-            classifySource(candidate.source, utf8CharCount(candidate.text),
+            text,
+            classifySource(candidate.source, utf8CharCount(text),
                            candidate.correction, candidate.sentence)});
     }
     ranked_ = ranker_.rank(items, keys_, tracker_.contextText(),
                             contextEligible_);
     if (ranked_.size() != base_.size()) {
         return;
+    }
+    std::vector<RankedIndex> scores(base_.size());
+    for (const auto &row : ranked_) {
+        scores[row.baseIndex] = row;
     }
     // 双轨只在同一 base 列表内调序：会话最优、通用最优、其余按基础顺序。
     // 两个最优相同或会话证据不够强时退回单轨。
@@ -4336,13 +4500,53 @@ void PinyinSession::rerank() const {
         }
     }
 
-    // 模糊组整体排在精确组之后。精确组内部的相对顺序原样保留；
-    // 全关时没有任何模糊候选，这一段不生效。
-    if (fuzzy_.any()) {
-        std::stable_partition(order.begin(), order.end(),
-                              [this](std::size_t index) {
-                                  return !base_[index].fuzzy;
-                              });
+    // 模糊组的位置。旧的立即追加模式整组排在精确组之后；延迟触发
+    // 模式默认落在前几条精确候选之后（第 3 位起），模糊候选权重更高时
+    // 可往前挪到第 2 位，但首条精确候选不动。
+    if (fuzzyActiveNow()) {
+        if (!fuzzyDelay_) {
+            std::stable_partition(order.begin(), order.end(),
+                                  [this](std::size_t index) {
+                                      return !base_[index].fuzzy;
+                                  });
+        } else {
+            std::vector<std::size_t> exactOrder;
+            std::vector<std::size_t> fuzzyOrder;
+            exactOrder.reserve(order.size());
+            fuzzyOrder.reserve(order.size());
+            for (const std::size_t index : order) {
+                if (base_[index].fuzzy) {
+                    fuzzyOrder.push_back(index);
+                } else {
+                    exactOrder.push_back(index);
+                }
+            }
+            if (exactOrder.empty()) {
+                order = std::move(fuzzyOrder);
+            } else {
+                const std::size_t lead = std::min<std::size_t>(
+                    exactOrder.size(), kFuzzyDelayExactLead);
+                std::size_t pos = lead;
+                if (!fuzzyOrder.empty()) {
+                    const double fuzzyTop = scores[fuzzyOrder.front()].score;
+                    while (pos > 1 &&
+                           fuzzyTop > scores[exactOrder[pos - 1]].score) {
+                        --pos;
+                    }
+                }
+                order.clear();
+                order.reserve(exactOrder.size() + fuzzyOrder.size());
+                order.insert(order.end(), exactOrder.begin(),
+                             exactOrder.begin() +
+                                 static_cast<std::ptrdiff_t>(pos));
+                order.insert(order.end(), fuzzyOrder.begin(),
+                             fuzzyOrder.end());
+                order.insert(order.end(),
+                             exactOrder.begin() +
+                                 static_cast<std::ptrdiff_t>(pos),
+                             exactOrder.end());
+            }
+        }
         // 置顶目标本身是模糊候选时，用户刚纠正的就是它，仍留在第一条。
         if (!ranked_.empty() &&
             (ranked_.front().retop || ranked_.front().deleted)) {
@@ -4393,10 +4597,6 @@ void PinyinSession::rerank() const {
     }
 
     // ranked_ 跟着 cache_ 一起重排，rankScores() 保持与列表同序。
-    std::vector<RankedIndex> scores(base_.size());
-    for (const auto &row : ranked_) {
-        scores[row.baseIndex] = row;
-    }
     std::vector<Candidate> reordered;
     std::vector<std::size_t> reorderedOrigin;
     std::vector<RankedIndex> reorderedScores;
@@ -4633,8 +4833,17 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     selectionInfo.index = idx;
     // 选的是后面的条目：原第 1 名要记下来，简拼键据此给它降权。
     // 选第 1 条时不记，免得把别的串的第一名带进抑制。
-    if (idx >= 1 && idx < cache_.size() && !cache_.front().text.empty()) {
-        selectionInfo.leading = cache_.front().text;
+    std::string leadingSource;
+    if (!cache_.empty()) {
+        leadingSource = cache_.front().plainText.empty()
+                            ? cache_.front().text
+                            : cache_.front().plainText;
+    }
+    if (idx >= 1 && idx < cache_.size() && !leadingSource.empty()) {
+        selectionInfo.leading = std::move(leadingSource);
+    }
+    if (cache_[idx].fuzzy) {
+        selectionInfo.source = "fuzzy";
     }
     // 上屏前把这条候选的信息取下来，select 之后缓存会失效。
     const std::string chosenKeys =
@@ -4695,7 +4904,9 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
         }
     } else {
         // 修正串的候选直接上屏，原始缓冲随后由调用方清掉。
-        text = cache_[idx].text;
+        // 模糊候选的展示文本带 (pinyin) 标注，上屏取纯文本。
+        text = cache_[idx].plainText.empty() ? cache_[idx].text
+                                             : cache_[idx].plainText;
     }
     if (complete) {
         *complete = done;
@@ -4927,6 +5138,12 @@ void PinyinSession::resetSession() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     assembledTargets_.clear();
+    fuzzyAbandonedKeys_.clear();
+    fuzzyDelayKeys_.clear();
+    fuzzyRevealed_ = false;
+    fuzzyPageTurns_ = 0;
+    fuzzyInputAt_ = now();
+    fuzzyBackspaceRun_ = false;
     resetUnlearnGuard();
     cacheValid_ = false;
 }

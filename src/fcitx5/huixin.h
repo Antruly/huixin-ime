@@ -95,6 +95,8 @@ public:
     bool smartConfigured = false;
     /// 10 s 超时的定时器，备用模式时挂着，退回时放开。
     std::unique_ptr<fcitx::EventSourceTime> smartTimer;
+    /// 模糊候选延迟优选：按键后 1 s 无动作就放出来，一次触发即作废。
+    std::unique_ptr<fcitx::EventSourceTime> fuzzyTimer;
     /// 最近一次发给面板的 alt 消息是不是显示状态。
     bool altPanelShown = false;
 
@@ -221,6 +223,10 @@ private:
 
     /// 备用模式挂 10 s 退出的定时器；已挂或不在备用模式时不动。
     void scheduleSmartTimer(State *state, fcitx::InputContext *inputContext);
+    /// 取消模糊延迟停顿定时器。
+    void cancelFuzzyTimer(State *state);
+    /// 按当前缓冲状态挂 / 重置 / 取消 1 s 模糊延迟定时器。
+    void syncFuzzyTimer(fcitx::InputContext *inputContext, State *state);
 
     /// 上屏完成后查联想，有候选就把它设成当前面板并返回 true。
     /// 配置关、密码框、表里没有候选都返回 false。

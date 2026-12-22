@@ -886,6 +886,7 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
             weak.leading = selection.leading;
             weak.sibling = selection.sibling;
             weak.primary = selection.primary;
+            weak.source = selection.source;
             weak.app = context.program;
             learner_->noteSelection(weak);
         }
@@ -928,6 +929,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     session->setRetopSeconds(config_.RetopSeconds.value());
     session->setContextWeight(config_.ContextWeight.value());
     session->setFuzzy(detail::fuzzyOptionsOf(config_));
+    session->setFuzzyDelay(config_.FuzzyDelay.value());
     session->setShuangpin(detail::schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());
     huixin::ProfMask profMask;
@@ -1311,6 +1313,12 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                                  sym == kKeyBracketRight ||
                                  sym == kKeyNext;
             if (prevKey || nextKey) {
+                if (session->noteFuzzyPageTurn()) {
+                    // 翻页信号刚触发模糊候选：重建后停在新首页。
+                    session->noteOperation();
+                    updateUI(context, state);
+                    return true;
+                }
                 if (prevKey && context.panel.hasPrev()) {
                     context.panel.prev();
                 } else if (nextKey && context.panel.hasNext()) {

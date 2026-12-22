@@ -1,6 +1,7 @@
 #include "fuzzy.h"
 
 #include "correction.h"
+#include "session_rank.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -208,7 +209,67 @@ int editDistance(std::string_view left, std::string_view right) {
     return previous[right.size()];
 }
 
+/// UTF-8 字符串按字符切开，保留原字节。
+std::vector<std::string> utf8Chars(std::string_view text) {
+    std::vector<std::string> out;
+    for (std::size_t i = 0; i < text.size();) {
+        const unsigned char lead = static_cast<unsigned char>(text[i]);
+        std::size_t len = 1;
+        if ((lead & 0xE0) == 0xC0) {
+            len = 2;
+        } else if ((lead & 0xF0) == 0xE0) {
+            len = 3;
+        } else if ((lead & 0xF8) == 0xF0) {
+            len = 4;
+        }
+        if (i + len > text.size()) {
+            len = 1;
+        }
+        out.emplace_back(text.substr(i, len));
+        i += len;
+    }
+    return out;
+}
+
+std::string stripSeparators(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        if (ch != '\'') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
 } // namespace
+
+std::string annotateFuzzy(std::string_view text, std::string_view typedKeys,
+                          std::string_view variant) {
+    const std::string variantClean = stripSeparators(variant);
+    const auto variantSyllables = parseSyllables(variantClean);
+    if (variantSyllables.empty()) {
+        return std::string(text);
+    }
+    const auto typedSyllables = parseSyllables(stripSeparators(typedKeys));
+    const auto chars = utf8Chars(text);
+    if (chars.size() != variantSyllables.size()) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size() + variantSyllables.size() * 4);
+    for (std::size_t i = 0; i < chars.size(); ++i) {
+        out += chars[i];
+        const bool changed = i >= typedSyllables.size() ||
+                             typedSyllables[i] != variantSyllables[i];
+        if (changed) {
+            out.push_back('(');
+            out += variantSyllables[i];
+            out.push_back(')');
+        }
+    }
+    return out;
+}
 
 std::vector<std::string> expand(std::string_view keys,
                                 const FuzzyOptions &opt) {

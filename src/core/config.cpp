@@ -90,7 +90,7 @@ const char *const kBoolKeys[] = {
     "DualTrack",   "Traditional", "Learning",   "Migration",
     "EventLog",    "ClearLearning", "ShowFullPinyin", "Punctuation",
     "SmartPunctuation", "Assoc", "Money", "SmartSet",
-    "FuzzyZhiChiShi", "FuzzyNL", "FuzzyNasal",
+    "FuzzyZhiChiShi", "FuzzyNL", "FuzzyNasal", "FuzzyDelay",
     "ProfCode",    "ProfMed",    "ProfLaw",
 };
 
@@ -200,6 +200,7 @@ const std::vector<std::string> &configKeyNames() {
         "Shuangpin",     "ShowFullPinyin",   "Traditional",
         "Punctuation",   "SmartPunctuation", "Assoc",
         "FuzzyZhiChiShi", "FuzzyNL",         "FuzzyNasal",
+        "FuzzyDelay",
         "Migration",     "SmartSet",         "SmartSetSeconds",
         "ProfCode",      "ProfMed",          "ProfLaw",
         "Money",         "ContextWeight",
@@ -331,6 +332,7 @@ std::vector<ConfigEntry> coreConfigEntries(const CoreConfig &config) {
              boolText(config.FuzzyZhiChiShi.value()));
     setValue(entries, "FuzzyNL", boolText(config.FuzzyNL.value()));
     setValue(entries, "FuzzyNasal", boolText(config.FuzzyNasal.value()));
+    setValue(entries, "FuzzyDelay", boolText(config.FuzzyDelay.value()));
     setValue(entries, "ProfCode", boolText(config.ProfCode.value()));
     setValue(entries, "ProfMed", boolText(config.ProfMed.value()));
     setValue(entries, "ProfLaw", boolText(config.ProfLaw.value()));
@@ -393,6 +395,8 @@ void applyConfigEntries(CoreConfig &config,
                 config.FuzzyNL.setValue(flag);
             } else if (entry.key == "FuzzyNasal") {
                 config.FuzzyNasal.setValue(flag);
+            } else if (entry.key == "FuzzyDelay") {
+                config.FuzzyDelay.setValue(flag);
             } else if (entry.key == "ProfCode") {
                 config.ProfCode.setValue(flag);
             } else if (entry.key == "ProfMed") {

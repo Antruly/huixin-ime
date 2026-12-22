@@ -61,6 +61,7 @@ struct CoreConfig {
     ConfigValue<bool> FuzzyZhiChiShi{false};
     ConfigValue<bool> FuzzyNL{false};
     ConfigValue<bool> FuzzyNasal{false};
+    ConfigValue<bool> FuzzyDelay{true};
     ConfigValue<bool> ProfCode{false};
     ConfigValue<bool> ProfMed{false};
     ConfigValue<bool> ProfLaw{false};
