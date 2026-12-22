@@ -1,5 +1,7 @@
 #include "emoji_table.h"
 
+#include "platform.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -53,14 +55,22 @@ std::string_view aliasOf(std::string_view text) {
     return text;
 }
 
-/// 装进表里；同一别名多行按文件顺序追加。
+/// 装进表里；同一别名多行按文件顺序追加，同别名同文本只留先出现的。
 template <typename Table>
 void appendTo(Table &table, std::string_view alias, std::string_view value,
               std::size_t &count) {
     if (alias.empty() || value.empty()) {
         return;
     }
-    table[std::string(alias)].emplace_back(value);
+    auto &values = table[std::string(alias)];
+    const bool seen = std::any_of(values.begin(), values.end(),
+                                  [value](const std::string &item) {
+                                      return item == value;
+                                  });
+    if (seen) {
+        return;
+    }
+    values.emplace_back(value);
     ++count;
 }
 
@@ -119,7 +129,27 @@ std::string defaultEmojiPath() { return findDataFile("emoji.tsv"); }
 
 std::string defaultSymbolsPath() { return findDataFile("symbols.tsv"); }
 
-bool EmojiTable::load(const std::string &path) {
+namespace {
+
+std::string userDataFile(std::string_view name) {
+    const std::string root = platform::configDir();
+    if (root.empty()) {
+        return {};
+    }
+    return (std::filesystem::path(root) / std::string(name)).string();
+}
+
+} // namespace
+
+std::string userEmojiPath() { return userDataFile("emoji-user.tsv"); }
+
+std::string userSymbolsPath() { return userDataFile("symbols-user.tsv"); }
+
+bool EmojiTable::load(const std::string &path) { return loadFile(path); }
+
+bool EmojiTable::loadUser(const std::string &path) { return loadFile(path); }
+
+bool EmojiTable::loadFile(const std::string &path) {
     if (path.empty()) {
         return false;
     }

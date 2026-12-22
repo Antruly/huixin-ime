@@ -19,6 +19,11 @@ public:
     /// path 的文件名含 `symbols` 时按符号表解析，否则按表情表解析。
     bool load(const std::string &path);
 
+    /// 用户表：格式与系统表一致，文件名含 `symbols` 走符号表。
+    /// 先于系统表 load 调用，用户条目排在系统条目前；同别名同文本去重保首条。
+    /// 文件不存在返回 false，表内容不变。
+    bool loadUser(const std::string &path);
+
     bool enabled() const { return enabled_; }
 
     /// keys 以 'v' 开头时按别名精确匹配；其余情况返回空。
@@ -63,6 +68,7 @@ private:
                                      TransparentHash, TransparentEqual>;
 
     bool loadContent(std::string_view content, bool symbolsOnly);
+    bool loadFile(const std::string &path);
 
     bool enabled_ = false;
     std::size_t count_ = 0;
@@ -78,5 +84,10 @@ private:
 std::string defaultDataFile(std::string_view name);
 std::string defaultEmojiPath();
 std::string defaultSymbolsPath();
+
+/// 用户表路径：`<configDir()>/emoji-user.tsv`、`<configDir()>/symbols-user.tsv`。
+/// 拿不到配置目录返回空串。
+std::string userEmojiPath();
+std::string userSymbolsPath();
 
 } // namespace huixin

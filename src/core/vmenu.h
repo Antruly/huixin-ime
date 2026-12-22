@@ -33,20 +33,32 @@ bool isValidVMenuCategory(int category);
 class KaomojiTable {
 public:
     bool load(const std::string &path);
+    /// 用户表：`分类<TAB>文本`。用户文本排在系统文本之前，同文本去重保首条。
+    /// 文件不存在返回 false，表内容不变。
+    bool loadUser(const std::string &path);
     bool enabled() const { return enabled_; }
-    /// 颜文字文本，按文件顺序去重保首条。
+    /// 颜文字文本，用户表在前，按文件顺序去重保首条。
     const std::vector<std::string> &texts() const { return texts_; }
     std::size_t size() const { return texts_.size(); }
     std::size_t badLines() const { return badLines_; }
 
 private:
+    void rebuild();
+
     bool enabled_ = false;
     std::vector<std::string> texts_;
+    std::vector<std::string> userTexts_;
+    std::vector<std::string> systemTexts_;
     std::size_t badLines_ = 0;
+    std::size_t userBadLines_ = 0;
+    std::size_t systemBadLines_ = 0;
 };
 
 /// 颜文字文件路径：安装目录优先，开发树兜底。
 std::string defaultKaomojiPath();
+
+/// 用户颜文字路径：`<configDir()>/kaomoji-user.tsv`，拿不到配置目录返回空串。
+std::string userKaomojiPath();
 
 /// 快捷菜单状态：当前在哪一层、哪一类，以及条目层的候选文本。
 /// 独立于拼音缓冲，不参与候选打分与学习。

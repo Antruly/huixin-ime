@@ -168,7 +168,7 @@ for tool in "${tools[@]}"; do
             fi
         fi
         if [ "$tool" = "huixin-panel" ]; then
-            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] show_on_english=ok no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_tint=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok fullwidth_icon=ok pinyin_toggle=ok context_menu=ok logo_menu=ok toggle_zh_en=ok toggle_punct=ok skin_popup=ok panel_conf_roundtrip=ok$' "$out_file"; then
+            if grep -Eq '^selftest: config=ok lock=ok dbus=(ok|na) map=ok click_hides=[01] show_on_english=ok no_accept_focus=1 logo=ok emoji_grid=ok kaomoji=ok vkeyboard=ok theme_menu=ok skin_follow=ok logo_tint=ok logo_style=auto logo_px=24 alt_overlay=ok phrases_gui=ok icons=ok fullwidth_toggle=ok fullwidth_icon=ok pinyin_toggle=ok context_menu=ok logo_menu=ok toggle_zh_en=ok toggle_punct=ok skin_popup=ok panel_conf_roundtrip=ok user_emoji=ok$' "$out_file"; then
                 record_pass "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_tint/logo_px/phrases_gui/icons/fullwidth_toggle/fullwidth_icon/context_menu）"
             else
                 record_fail "huixin-panel 新字段（emoji_grid/kaomoji/vkeyboard/theme_menu/skin_follow/logo_tint/logo_px/phrases_gui/icons/fullwidth_toggle/fullwidth_icon/context_menu）" "字段缺失或旧字段变化"
