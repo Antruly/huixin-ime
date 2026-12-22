@@ -3,7 +3,9 @@
 #include "../theme_palette.h"
 
 #include <QAction>
+#include <QAbstractButton>
 #include <QApplication>
+#include <QCheckBox>
 #include <QContextMenuEvent>
 #include <QCoreApplication>
 #include <QCursor>
@@ -17,6 +19,7 @@
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QGuiApplication>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QFontMetrics>
 #include <QIcon>
@@ -33,6 +36,7 @@
 #include <QPen>
 #include <QPixmap>
 #include <QProcess>
+#include <QPushButton>
 #include <QScreen>
 #include <QSaveFile>
 #include <QSet>
@@ -433,6 +437,206 @@ QString toggledShuangpinScheme(const QString &current, const QString &last) {
     return QStringLiteral("flypy");
 }
 
+// ---- 工具栏 Show.* 配置 ----
+
+struct ShowConfigField {
+    const char *key;
+    bool ToolbarShowConfig::*member;
+};
+
+const std::vector<ShowConfigField> &showConfigFields() {
+    static const std::vector<ShowConfigField> fields = {
+        {"zh_en", &ToolbarShowConfig::zhEn},
+        {"punct", &ToolbarShowConfig::punct},
+        {"emoji", &ToolbarShowConfig::emoji},
+        {"symbols", &ToolbarShowConfig::symbols},
+        {"fullwidth", &ToolbarShowConfig::fullwidth},
+        {"keyboard", &ToolbarShowConfig::keyboard},
+        {"skin", &ToolbarShowConfig::skin},
+        {"settings", &ToolbarShowConfig::settings},
+        {"hide", &ToolbarShowConfig::hide},
+        {"logo", &ToolbarShowConfig::logo},
+    };
+    return fields;
+}
+
+bool parseConfigBool(const QString &text, bool fallback) {
+    const QString value = text.trimmed().toLower();
+    if (value == QLatin1String("true") || value == QLatin1String("1") ||
+        value == QLatin1String("yes") || value == QLatin1String("on")) {
+        return true;
+    }
+    if (value == QLatin1String("false") || value == QLatin1String("0") ||
+        value == QLatin1String("no") || value == QLatin1String("off")) {
+        return false;
+    }
+    return fallback;
+}
+
+QString showConfigFileKey(const char *key) {
+    return QStringLiteral("Show.") + QLatin1String(key);
+}
+
+void storeShowConfig(QSettings &settings, const ToolbarShowConfig &config) {
+    for (const ShowConfigField &field : showConfigFields()) {
+        settings.setValue(showConfigFileKey(field.key),
+                          config.*(field.member));
+    }
+}
+
+ToolbarShowConfig loadShowConfigFromSettings(QSettings &settings) {
+    ToolbarShowConfig config;
+    for (const ShowConfigField &field : showConfigFields()) {
+        const QString key = showConfigFileKey(field.key);
+        if (settings.contains(key)) {
+            config.*(field.member) =
+                parseConfigBool(settings.value(key).toString(), true);
+        }
+    }
+    return config;
+}
+
+// ---- 中英切换 ----
+
+bool isChineseInputMethod(const QString &im) {
+    return im == QLatin1String("huixin");
+}
+
+QString zhEnLabel(bool chinese) {
+    return chinese ? QStringLiteral("中") : QStringLiteral("英");
+}
+
+QString zhEnLabelForIm(const QString &im) {
+    return zhEnLabel(im.isEmpty() || isChineseInputMethod(im));
+}
+
+QString zhEnToggleTarget(bool chinese) {
+    return chinese ? QStringLiteral("keyboard-us") : QStringLiteral("huixin");
+}
+
+QString zhEnToggleTarget(const QString &im) {
+    return zhEnToggleTarget(isChineseInputMethod(im));
+}
+
+QString zhEnTooltip(bool chinese) {
+    return chinese ? QStringLiteral("中英切换（当前：中文，点击切英文）")
+                   : QStringLiteral("中英切换（当前：英文，点击切中文）");
+}
+
+// ---- 中英标点切换 ----
+
+QString punctuationLabel(bool chinese) {
+    return chinese ? QStringLiteral("；。") : QStringLiteral(";.");
+}
+
+QString punctuationTooltip(bool chinese) {
+    return chinese ? QStringLiteral("中英标点切换（当前：中文；。，点击切半角）")
+                   : QStringLiteral("中英标点切换（当前：半角 ;.，点击切中文）");
+}
+
+bool readPunctuationEnabled(const QString &configPath) {
+    QFile file(configPath);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return true;
+    }
+    bool found = false;
+    bool value = true;
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (line.startsWith(QLatin1String("#")) ||
+            !line.startsWith(QLatin1String("Punctuation="))) {
+            continue;
+        }
+        const QString raw = line.mid(12).trimmed();
+        value = parseConfigBool(raw, true);
+        found = true;
+    }
+    return found ? value : true;
+}
+
+bool writePunctuationEnabled(const QString &configPath, bool enabled) {
+    QFile in(configPath);
+    QStringList lines;
+    if (in.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        while (!in.atEnd()) {
+            lines << QString::fromUtf8(in.readLine());
+        }
+        in.close();
+    }
+    const QString lineText = QStringLiteral("Punctuation=") +
+                             (enabled ? QStringLiteral("true")
+                                      : QStringLiteral("false"));
+    bool replaced = false;
+    for (QString &line : lines) {
+        const QString trimmed = line.trimmed();
+        if (trimmed.startsWith(QLatin1String("Punctuation="))) {
+            line = lineText + QLatin1Char('\n');
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        if (!lines.isEmpty() && !lines.last().endsWith(QLatin1Char('\n'))) {
+            lines.last() += QLatin1Char('\n');
+        }
+        lines << lineText + QLatin1Char('\n');
+    }
+    QDir().mkpath(QFileInfo(configPath).absolutePath());
+    QSaveFile out(configPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    for (const QString &line : lines) {
+        out.write(line.toUtf8());
+    }
+    return out.commit();
+}
+
+QString checkBoxStyle(const SkinPalette &palette) {
+    return QStringLiteral(
+               "QCheckBox {"
+               "  color: %1;"
+               "  font-size: 13px;"
+               "  spacing: 6px;"
+               "  padding: 3px 4px;"
+               "  border-radius: 5px;"
+               "}"
+               "QCheckBox:hover { background: %2; }"
+               "QCheckBox::indicator {"
+               "  width: 14px;"
+               "  height: 14px;"
+               "  border: 1px solid %3;"
+               "  border-radius: 3px;"
+               "  background: %4;"
+               "}"
+               "QCheckBox::indicator:checked {"
+               "  background: %5;"
+               "  border: 1px solid %5;"
+               "}")
+        .arg(colorCss(palette.text))
+        .arg(colorCss(palette.buttonHover))
+        .arg(colorCss(palette.border))
+        .arg(colorCss(palette.buttonBackground))
+        .arg(colorCss(palette.accent));
+}
+
+QString popupButtonStyle(const SkinPalette &palette) {
+    return QStringLiteral(
+               "QPushButton {"
+               "  color: %1;"
+               "  background: %2;"
+               "  border: 1px solid %3;"
+               "  border-radius: 6px;"
+               "  padding: 5px 10px;"
+               "  font-size: 12px;"
+               "}"
+               "QPushButton:hover { background: %4; }")
+        .arg(colorCss(palette.text))
+        .arg(colorCss(palette.buttonBackground))
+        .arg(colorCss(palette.border))
+        .arg(colorCss(palette.buttonHover));
+}
+
 QString buttonTooltip(const QString &action) {
     if (action == QLatin1String("huixin-settings")) {
         return QStringLiteral("设置");
@@ -445,6 +649,15 @@ QString buttonTooltip(const QString &action) {
     }
     if (action == QLatin1String("huixin-fullwidth")) {
         return fullwidthTooltip(false);
+    }
+    if (action == QLatin1String("huixin-zh-en")) {
+        return zhEnTooltip(true);
+    }
+    if (action == QLatin1String("huixin-punct")) {
+        return punctuationTooltip(true);
+    }
+    if (action == QLatin1String("huixin-skin")) {
+        return QStringLiteral("皮肤");
     }
     if (action == QLatin1String("huixin-vkeyboard")) {
         return QStringLiteral("键盘");
@@ -521,7 +734,9 @@ QMenu *buildPanelContextMenu(
     const std::function<void()> &hide,
     const std::function<void()> &close,
     const std::function<void()> &settings,
-    const std::function<void()> &about) {
+    const std::function<void()> &about,
+    const std::function<void()> &github,
+    const std::function<void()> &toolbar) {
     auto *menu = new QMenu(parent);
     menu->setAttribute(Qt::WA_ShowWithoutActivating, true);
     menu->setAttribute(Qt::WA_X11DoNotAcceptFocus, true);
@@ -543,11 +758,25 @@ QMenu *buildPanelContextMenu(
                          }
                      });
     menu->addSeparator();
+    QAction *toolbarAction = menu->addAction(QStringLiteral("工具栏按钮…"));
+    QObject::connect(toolbarAction, &QAction::triggered, menu,
+                     [toolbar] {
+                         if (toolbar) {
+                             toolbar();
+                         }
+                     });
     QAction *settingsAction = menu->addAction(QStringLiteral("设置…"));
     QObject::connect(settingsAction, &QAction::triggered, menu,
                      [settings] {
                          if (settings) {
                              settings();
+                         }
+                     });
+    QAction *githubAction = menu->addAction(QStringLiteral("打开 GitHub"));
+    QObject::connect(githubAction, &QAction::triggered, menu,
+                     [github] {
+                         if (github) {
+                             github();
                          }
                      });
     QAction *aboutAction = menu->addAction(QStringLiteral("关于"));
@@ -1839,6 +2068,326 @@ private:
     std::function<void()> closeHandler_;
 };
 
+/// 工具栏按钮开关小窗：三列网格复选框 + 底部设置/GitHub 入口。
+class ShowMenuOverlay : public OverlayWindow {
+public:
+    struct Item {
+        const char *key;
+        const char *label;
+    };
+
+    static const std::vector<Item> &items() {
+        static const std::vector<Item> list = {
+            {"zh_en", "中/英"},   {"punct", "标点"},
+            {"emoji", "表情"},    {"symbols", "符号"},
+            {"fullwidth", "全半"}, {"keyboard", "键盘"},
+            {"skin", "皮肤"},     {"settings", "设置"},
+            {"hide", "隐藏(×)"},  {"logo", "logo"},
+        };
+        return list;
+    }
+
+    explicit ShowMenuOverlay(QWidget *parent = nullptr)
+        : OverlayWindow(parent) {
+        setWindowTitle(QStringLiteral("工具栏按钮"));
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(12, 10, 12, 10);
+        layout->setSpacing(8);
+        auto *grid = new QGridLayout;
+        grid->setHorizontalSpacing(8);
+        grid->setVerticalSpacing(6);
+        const auto &list = items();
+        for (int i = 0; i < static_cast<int>(list.size()); ++i) {
+            auto *box = new QCheckBox(QString::fromUtf8(list[i].label), this);
+            box->setObjectName(QStringLiteral("showToggle_") +
+                              QLatin1String(list[i].key));
+            box->setCursor(Qt::PointingHandCursor);
+            box->setFocusPolicy(Qt::NoFocus);
+            box->setChecked(true);
+            connect(box, &QCheckBox::toggled, this, [this, i](bool on) {
+                if (toggleHandler_) {
+                    toggleHandler_(QString::fromLatin1(items()[i].key), on);
+                }
+            });
+            grid->addWidget(box, i / 3, i % 3);
+            boxes_.push_back(box);
+        }
+        layout->addLayout(grid);
+
+        auto *footer = new QHBoxLayout;
+        footer->setSpacing(8);
+        settingsButton_ = new QPushButton(QStringLiteral("打开设置中心…"), this);
+        settingsButton_->setObjectName(QStringLiteral("showMenuSettings"));
+        githubButton_ = new QPushButton(QStringLiteral("打开 GitHub"), this);
+        githubButton_->setObjectName(QStringLiteral("showMenuGithub"));
+        for (QPushButton *button : {settingsButton_, githubButton_}) {
+            button->setCursor(Qt::PointingHandCursor);
+            button->setFocusPolicy(Qt::NoFocus);
+            footer->addWidget(button);
+        }
+        connect(settingsButton_, &QPushButton::clicked, this, [this] {
+            if (openSettingsHandler_) {
+                openSettingsHandler_();
+            }
+        });
+        connect(githubButton_, &QPushButton::clicked, this, [this] {
+            if (openGithubHandler_) {
+                openGithubHandler_();
+            }
+        });
+        layout->addLayout(footer);
+
+        setSkin(defaultOverlaySkin());
+        adjustSize();
+    }
+
+    int itemCount() const { return static_cast<int>(boxes_.size()); }
+
+    QString keyAt(int index) const {
+        if (index < 0 || index >= itemCount()) {
+            return {};
+        }
+        return QString::fromLatin1(items()[static_cast<std::size_t>(index)].key);
+    }
+
+    QCheckBox *checkBoxAt(int index) const {
+        if (index < 0 || index >= itemCount()) {
+            return nullptr;
+        }
+        return boxes_[static_cast<std::size_t>(index)];
+    }
+
+    QPushButton *settingsButton() const { return settingsButton_; }
+    QPushButton *githubButton() const { return githubButton_; }
+
+    void setCheckedStates(const ToolbarShowConfig &config) {
+        for (int i = 0; i < itemCount(); ++i) {
+            QCheckBox *box = boxes_[static_cast<std::size_t>(i)];
+            const bool blocked = box->blockSignals(true);
+            box->setChecked(toolbarShowValue(config, keyAt(i)));
+            box->blockSignals(blocked);
+        }
+    }
+
+    void setToggleHandler(
+        std::function<void(const QString &, bool)> handler) {
+        toggleHandler_ = std::move(handler);
+    }
+    void setOpenSettingsHandler(std::function<void()> handler) {
+        openSettingsHandler_ = std::move(handler);
+    }
+    void setOpenGithubHandler(std::function<void()> handler) {
+        openGithubHandler_ = std::move(handler);
+    }
+
+    void setSkin(const SkinPalette &palette) {
+        OverlayWindow::setSkin(palette);
+        const QString checkStyle = checkBoxStyle(palette);
+        for (QCheckBox *box : boxes_) {
+            box->setStyleSheet(checkStyle);
+        }
+        const QString buttonStyle = popupButtonStyle(palette);
+        if (settingsButton_) {
+            settingsButton_->setStyleSheet(buttonStyle);
+        }
+        if (githubButton_) {
+            githubButton_->setStyleSheet(buttonStyle);
+        }
+    }
+
+private:
+    std::vector<QCheckBox *> boxes_;
+    QPushButton *settingsButton_ = nullptr;
+    QPushButton *githubButton_ = nullptr;
+    std::function<void(const QString &, bool)> toggleHandler_;
+    std::function<void()> openSettingsHandler_;
+    std::function<void()> openGithubHandler_;
+};
+
+/// 皮肤小窗的色块项。
+class SkinSwatchButton : public QAbstractButton {
+public:
+    SkinSwatchButton(const QString &theme, const QString &label,
+                     const SkinPalette &swatch, QWidget *parent = nullptr)
+        : QAbstractButton(parent),
+          theme_(theme),
+          label_(label),
+          swatch_(swatch),
+          chrome_(defaultOverlaySkin()) {
+        setCheckable(true);
+        setCursor(Qt::PointingHandCursor);
+        setFixedSize(156, 46);
+        setFocusPolicy(Qt::NoFocus);
+        setToolTip(theme.isEmpty() ? QStringLiteral("进入设置中心自定义皮肤")
+                                   : QStringLiteral("切换到 ") + label);
+    }
+
+    QString theme() const { return theme_; }
+    QString label() const { return label_; }
+
+    void setChromeSkin(const SkinPalette &palette) {
+        chrome_ = palette;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        const QRectF box = QRectF(rect()).adjusted(1, 1, -1, -1);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(isChecked() ? theme::withAlpha(chrome_.accent, 42)
+                                     : chrome_.buttonBackground);
+        painter.drawRoundedRect(box, 8, 8);
+        painter.setBrush(Qt::NoBrush);
+        painter.setPen(QPen(isChecked() ? chrome_.accent : chrome_.border,
+                            isChecked() ? 2 : 1));
+        painter.drawRoundedRect(box.adjusted(0.5, 0.5, -0.5, -0.5), 8, 8);
+
+        const QRectF swatchRect(10, 9, 28, 28);
+        painter.setPen(QPen(swatch_.border, 1));
+        painter.setBrush(swatch_.background);
+        painter.drawRoundedRect(swatchRect, 6, 6);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(swatch_.accent);
+        painter.drawRoundedRect(QRectF(15, 29, 18, 4), 2, 2);
+
+        painter.setPen(chrome_.text);
+        QFont titleFont = font();
+        titleFont.setPixelSize(13);
+        titleFont.setBold(isChecked());
+        painter.setFont(titleFont);
+        painter.drawText(QRect(48, 7, width() - 54, 20),
+                         Qt::AlignLeft | Qt::AlignVCenter, label_);
+        QFont idFont = font();
+        idFont.setPixelSize(10);
+        painter.setFont(idFont);
+        painter.setPen(chrome_.dimText);
+        const QString sub = theme_.isEmpty()
+                                ? QStringLiteral("进入设置中心自定义")
+                                : theme_;
+        painter.drawText(QRect(48, 25, width() - 54, 14),
+                         Qt::AlignLeft | Qt::AlignVCenter, sub);
+    }
+
+private:
+    QString theme_;
+    QString label_;
+    SkinPalette swatch_;
+    SkinPalette chrome_;
+};
+
+/// 皮肤选择小窗：只列全部皮肤 + 自定义入口，不抢焦点。
+class SkinPopupOverlay : public OverlayWindow {
+public:
+    explicit SkinPopupOverlay(QWidget *parent = nullptr)
+        : OverlayWindow(parent) {
+        setWindowTitle(QStringLiteral("皮肤切换"));
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(12, 12, 12, 12);
+        layout->setSpacing(8);
+        auto *grid = new QGridLayout;
+        grid->setHorizontalSpacing(8);
+        grid->setVerticalSpacing(8);
+        int index = 0;
+        for (const SkinMenuEntry &entry : skinMenuEntries()) {
+            const QString theme = QString::fromLatin1(entry.theme);
+            const QString label = QString::fromUtf8(entry.label);
+            auto *button = new SkinSwatchButton(
+                theme, label, skinPaletteForTheme(theme), this);
+            button->setObjectName(QStringLiteral("skinItem_") + theme);
+            connect(button, &QAbstractButton::clicked, this,
+                    [this, theme] {
+                        setCurrentTheme(theme);
+                        if (selectHandler_) {
+                            selectHandler_(theme);
+                        }
+                    });
+            grid->addWidget(button, index / 2, index % 2);
+            items_.push_back(button);
+            ++index;
+        }
+        auto *custom = new SkinSwatchButton(
+            QString(), QStringLiteral("自定义…"), defaultOverlaySkin(), this);
+        custom->setObjectName(QStringLiteral("skinItem_custom"));
+        connect(custom, &QAbstractButton::clicked, this, [this, custom] {
+            setCurrentTheme(currentTheme_);
+            custom->setChecked(false);
+            if (openSettingsHandler_) {
+                openSettingsHandler_();
+            }
+        });
+        grid->addWidget(custom, index / 2, index % 2);
+        items_.push_back(custom);
+        layout->addLayout(grid);
+
+        footerButton_ = new QPushButton(QStringLiteral("打开设置中心皮肤页…"),
+                                        this);
+        footerButton_->setObjectName(QStringLiteral("skinOpenSettings"));
+        footerButton_->setCursor(Qt::PointingHandCursor);
+        footerButton_->setFocusPolicy(Qt::NoFocus);
+        connect(footerButton_, &QPushButton::clicked, this, [this] {
+            if (openSettingsHandler_) {
+                openSettingsHandler_();
+            }
+        });
+        layout->addWidget(footerButton_);
+        setSkin(defaultOverlaySkin());
+        adjustSize();
+    }
+
+    int itemCount() const { return static_cast<int>(items_.size()); }
+
+    QString itemThemeAt(int index) const {
+        if (index < 0 || index >= itemCount()) {
+            return {};
+        }
+        return items_[static_cast<std::size_t>(index)]->theme();
+    }
+
+    QAbstractButton *itemButton(int index) const {
+        if (index < 0 || index >= itemCount()) {
+            return nullptr;
+        }
+        return items_[static_cast<std::size_t>(index)];
+    }
+
+    QPushButton *footerButton() const { return footerButton_; }
+    QString currentTheme() const { return currentTheme_; }
+
+    void setCurrentTheme(const QString &theme) {
+        currentTheme_ = theme;
+        for (SkinSwatchButton *button : items_) {
+            button->setChecked(!button->theme().isEmpty() &&
+                               button->theme() == theme);
+        }
+    }
+
+    void setSelectHandler(std::function<void(const QString &)> handler) {
+        selectHandler_ = std::move(handler);
+    }
+    void setOpenSettingsHandler(std::function<void()> handler) {
+        openSettingsHandler_ = std::move(handler);
+    }
+
+    void setSkin(const SkinPalette &palette) {
+        OverlayWindow::setSkin(palette);
+        for (SkinSwatchButton *button : items_) {
+            button->setChromeSkin(palette);
+        }
+        if (footerButton_) {
+            footerButton_->setStyleSheet(popupButtonStyle(palette));
+        }
+    }
+
+private:
+    std::vector<SkinSwatchButton *> items_;
+    QPushButton *footerButton_ = nullptr;
+    QString currentTheme_;
+    std::function<void(const QString &)> selectHandler_;
+    std::function<void()> openSettingsHandler_;
+};
+
 QString readConfiguredTheme(const QString &configPath) {
     QFile file(configPath);
     if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
@@ -1877,6 +2426,63 @@ SkinPalette skinPaletteForTheme(const QString &theme) {
 }
 
 QString panelConfigPath() { return configBaseDir() + "/huixin/panel.conf"; }
+
+bool ToolbarShowConfig::operator==(const ToolbarShowConfig &other) const {
+    for (const ShowConfigField &field : showConfigFields()) {
+        if ((this->*(field.member)) != (other.*(field.member))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ToolbarShowConfig::operator!=(const ToolbarShowConfig &other) const {
+    return !(*this == other);
+}
+
+ToolbarShowConfig defaultToolbarShowConfig() {
+    return ToolbarShowConfig{};
+}
+
+ToolbarShowConfig loadToolbarShowConfig(const QString &panelConfPath) {
+    if (panelConfPath.isEmpty()) {
+        return defaultToolbarShowConfig();
+    }
+    QSettings settings(panelConfPath, QSettings::IniFormat);
+    return loadShowConfigFromSettings(settings);
+}
+
+bool saveToolbarShowConfig(const QString &panelConfPath,
+                           const ToolbarShowConfig &config) {
+    if (panelConfPath.isEmpty()) {
+        return false;
+    }
+    QDir().mkpath(QFileInfo(panelConfPath).absolutePath());
+    QSettings settings(panelConfPath, QSettings::IniFormat);
+    storeShowConfig(settings, config);
+    settings.sync();
+    return settings.status() == QSettings::NoError;
+}
+
+bool toolbarShowValue(const ToolbarShowConfig &config, const QString &key) {
+    for (const ShowConfigField &field : showConfigFields()) {
+        if (key == QLatin1String(field.key)) {
+            return config.*(field.member);
+        }
+    }
+    return false;
+}
+
+bool setToolbarShowValue(ToolbarShowConfig &config, const QString &key,
+                         bool value) {
+    for (const ShowConfigField &field : showConfigFields()) {
+        if (key == QLatin1String(field.key)) {
+            config.*(field.member) = value;
+            return true;
+        }
+    }
+    return false;
+}
 
 QString panelLockPath() { return cacheBaseDir() + "/huixin/panel.lock"; }
 
@@ -2089,6 +2695,7 @@ Panel::Panel(const QString &configPath, QWidget *parent)
         lastShuangpinScheme_ == QLatin1String("none")) {
         lastShuangpinScheme_ = QStringLiteral("flypy");
     }
+    showConfig_ = loadToolbarShowConfig(configPath_);
 
     buildUi();
     altOverlay_ = std::make_unique<AltOverlay>();
@@ -2116,6 +2723,18 @@ Panel::Panel(const QString &configPath, QWidget *parent)
     connect(skinTimer_, &QTimer::timeout, this,
             &Panel::checkExternalThemeChange);
     skinTimer_->start();
+
+    // 首帧后按当前输入法校正中英按钮图标，不在构造里阻塞 D-Bus。
+    QTimer::singleShot(0, this, [this] {
+        const QString im = currentInputMethod();
+        if (!im.isEmpty()) {
+            const bool chinese = isChineseInputMethod(im);
+            if (chinese != zhEnChinese_) {
+                zhEnChinese_ = chinese;
+                updateZhEnButton();
+            }
+        }
+    });
 }
 
 void Panel::watchThemeConfig() {
@@ -2150,9 +2769,10 @@ void Panel::buildUi() {
     outer->setContentsMargins(10, 7, 10, 7);
     outer->setSpacing(3);
 
-    auto *layout = new QHBoxLayout();
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(4);
+    toolbarLayout_ = new QVBoxLayout;
+    toolbarLayout_->setContentsMargins(0, 0, 0, 0);
+    toolbarLayout_->setSpacing(4);
+    outer->addLayout(toolbarLayout_);
 
     // 按钮文字就是图标；不引图标主题之外的新资源。样式随皮肤在 applySkin 里设。
     logo_ = new QLabel(this);
@@ -2160,14 +2780,13 @@ void Panel::buildUi() {
     logo_->setFixedSize(kLogoPixels, kLogoPixels);
     logo_->setAlignment(Qt::AlignCenter);
     logo_->setCursor(Qt::PointingHandCursor);
-    logo_->setToolTip(QStringLiteral("会心输入法 · 打开项目主页"));
+    logo_->setToolTip(QStringLiteral("会心输入法 · 工具栏按钮"));
     logo_->setFocusPolicy(Qt::NoFocus);
-    layout->addWidget(logo_);
 
     // 全/双拼切换：紧挨 logo 右侧显示「全」或「双」，点一下切换并请求引擎重载。
     pinyinButton_ = new QToolButton(this);
     pinyinButton_->setObjectName(QStringLiteral("panelPinyinMode"));
-    pinyinButton_->setFixedSize(30, kIconButtonHeight);
+    pinyinButton_->setFixedSize(kIconButtonWidth, kIconButtonHeight);
     pinyinButton_->setCursor(Qt::PointingHandCursor);
     pinyinButton_->setFocusPolicy(Qt::NoFocus);
     pinyinButton_->setContextMenuPolicy(Qt::CustomContextMenu);
@@ -2179,32 +2798,51 @@ void Panel::buildUi() {
             });
     connect(pinyinButton_, &QToolButton::clicked, this,
             [this] { togglePinyinMode(); });
-    layout->addWidget(pinyinButton_);
 
-    for (const auto &spec : buttonSpecs()) {
+    auto makeButton = [this](const QString &actionName, const QString &label,
+                             const QString &tooltip) -> QToolButton * {
         auto *button = new QToolButton(this);
-        const QString action = QString::fromLatin1(spec.action);
-        button->setText(QString::fromUtf8(spec.label));
-        button->setToolTip(action == QLatin1String("huixin-fullwidth")
-                               ? fullwidthTooltip(fullwidth_)
-                               : buttonTooltip(action));
+        button->setText(label);
+        button->setToolTip(tooltip);
         button->setFixedSize(kIconButtonWidth, kIconButtonHeight);
         button->setCursor(Qt::PointingHandCursor);
         button->setFocusPolicy(Qt::NoFocus);
         button->setContextMenuPolicy(Qt::CustomContextMenu);
-        if (action == QLatin1String("huixin-fullwidth")) {
-            fullwidthButton_ = button;
-        }
         connect(button, &QWidget::customContextMenuRequested, this,
                 [this, button](const QPoint &pos) {
-                    showContextMenu(button->mapToGlobal(pos));
+                    if (button) {
+                        showContextMenu(button->mapToGlobal(pos));
+                    }
                 });
         connect(button, &QToolButton::clicked, this,
-                [this, action] { onButtonClicked(action); });
-        layout->addWidget(button);
+                [this, actionName] { onButtonClicked(actionName); });
         buttons_.push_back(button);
-    }
-    outer->addLayout(layout);
+        return button;
+    };
+
+    zhEnButton_ = makeButton(QStringLiteral("huixin-zh-en"),
+                             zhEnLabel(true), zhEnTooltip(true));
+    punctButton_ = makeButton(QStringLiteral("huixin-punct"),
+                              punctuationLabel(true), punctuationTooltip(true));
+    emojiButton_ = makeButton(QStringLiteral("huixin-emoji"),
+                              QStringLiteral("☺"),
+                              buttonTooltip(QStringLiteral("huixin-emoji")));
+    symbolsButton_ = makeButton(QStringLiteral("huixin-symbols"),
+                                QStringLiteral("§"),
+                                buttonTooltip(QStringLiteral("huixin-symbols")));
+    fullwidthButton_ = makeButton(QStringLiteral("huixin-fullwidth"),
+                                  fullwidthLabel(false),
+                                  fullwidthTooltip(fullwidth_));
+    keyboardButton_ = makeButton(
+        QStringLiteral("huixin-vkeyboard"), QStringLiteral("⌨"),
+        buttonTooltip(QStringLiteral("huixin-vkeyboard")));
+    skinButton_ = makeButton(QStringLiteral("huixin-skin"), QStringLiteral("👕"),
+                             buttonTooltip(QStringLiteral("huixin-skin")));
+    settingsButton_ = makeButton(
+        QStringLiteral("huixin-settings"), QStringLiteral("⚙"),
+        buttonTooltip(QStringLiteral("huixin-settings")));
+    hideButton_ = makeButton(QStringLiteral("huixin-hide"), QStringLiteral("×"),
+                             buttonTooltip(QStringLiteral("huixin-hide")));
 
     // 反馈放在按钮下面一行，不盖住按钮，计时到点就收。
     toast_ = new QLabel(this);
@@ -2218,6 +2856,73 @@ void Panel::buildUi() {
     toastTimer_ = new QTimer(this);
     toastTimer_->setSingleShot(true);
     connect(toastTimer_, &QTimer::timeout, this, &Panel::clearToast);
+
+    rebuildToolbar();
+}
+
+void Panel::rebuildToolbar() {
+    if (!toolbarLayout_) {
+        return;
+    }
+    setUpdatesEnabled(false);
+    while (QLayoutItem *item = toolbarLayout_->takeAt(0)) {
+        delete item;
+    }
+    struct Entry {
+        const char *showKey;
+        QWidget *widget;
+    };
+    const Entry entries[] = {
+        {"logo", logo_},
+        {nullptr, pinyinButton_},
+        {"zh_en", zhEnButton_},
+        {"punct", punctButton_},
+        {"emoji", emojiButton_},
+        {"symbols", symbolsButton_},
+        {"fullwidth", fullwidthButton_},
+        {"keyboard", keyboardButton_},
+        {"skin", skinButton_},
+        {"settings", settingsButton_},
+        {"hide", hideButton_},
+    };
+    constexpr int kMaxRowWidth = 380;
+    std::vector<QHBoxLayout *> rows;
+    QHBoxLayout *row = nullptr;
+    int rowWidth = 0;
+    for (const Entry &entry : entries) {
+        QWidget *widget = entry.widget;
+        if (!widget) {
+            continue;
+        }
+        const bool shown =
+            entry.showKey == nullptr ||
+            toolbarShowValue(showConfig_, QLatin1String(entry.showKey));
+        if (!shown) {
+            widget->hide();
+            continue;
+        }
+        const int widgetWidth =
+            std::max(widget->minimumWidth(), widget->sizeHint().width());
+        if (!row || rowWidth + 4 + widgetWidth > kMaxRowWidth) {
+            row = new QHBoxLayout;
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(4);
+            toolbarLayout_->addLayout(row);
+            rows.push_back(row);
+            rowWidth = 0;
+        } else {
+            rowWidth += 4;
+        }
+        row->addWidget(widget);
+        rowWidth += widgetWidth;
+        widget->show();
+    }
+    for (QHBoxLayout *rowLayout : rows) {
+        rowLayout->addStretch(1);
+    }
+    toolbarLayout_->activate();
+    setUpdatesEnabled(true);
+    relayout();
 }
 
 void Panel::onButtonClicked(const QString &action) {
@@ -2238,6 +2943,12 @@ void Panel::onButtonClicked(const QString &action) {
         sendToggleFullwidth();
     } else if (action == QLatin1String("huixin-vkeyboard")) {
         toggleVirtualKeyboard();
+    } else if (action == QLatin1String("huixin-zh-en")) {
+        toggleZhEn();
+    } else if (action == QLatin1String("huixin-punct")) {
+        togglePunctuation();
+    } else if (action == QLatin1String("huixin-skin")) {
+        toggleSkinPopup();
     }
 }
 
@@ -2247,6 +2958,12 @@ void Panel::hidePopovers() {
     }
     if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
         keyboardOverlay_->hide();
+    }
+    if (showMenu_ && showMenu_->isVisible()) {
+        showMenu_->hide();
+    }
+    if (skinPopup_ && skinPopup_->isVisible()) {
+        skinPopup_->hide();
     }
 }
 
@@ -2346,6 +3063,8 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
     }
     updateFullwidthButton();
     updatePinyinButton();
+    updateZhEnButton();
+    updatePunctuationButton();
     if (logo_) {
         logo_->clear();
         const qreal dpr = std::max<qreal>(1.0, logo_->devicePixelRatioF());
@@ -2373,6 +3092,12 @@ void Panel::applySkin(const QString &theme, const SkinPalette &palette) {
     if (keyboardOverlay_) {
         keyboardOverlay_->setSkin(palette_);
     }
+    if (showMenu_) {
+        showMenu_->setSkin(palette_);
+    }
+    if (skinPopup_) {
+        skinPopup_->setSkin(palette_);
+    }
     update();
 }
 
@@ -2382,13 +3107,20 @@ void Panel::checkExternalThemeChange() {
         applySkinFromConfig();
     } else {
         updatePinyinButton();
+        updatePunctuationButton();
     }
 }
 
-void Panel::openSettings() {
+void Panel::openSettings(const QString &page) {
     const QString ui = toolExecutable(QStringLiteral("huixin-settings-ui"));
-    if (!ui.isEmpty() && QProcess::startDetached(ui, QStringList())) {
-        return;
+    if (!ui.isEmpty()) {
+        QStringList args;
+        if (!page.isEmpty()) {
+            args << QStringLiteral("--page") << page;
+        }
+        if (QProcess::startDetached(ui, args)) {
+            return;
+        }
     }
     // 设置中心缺失：退回 huixin-settings --help 的首行文本。
     QString helpLine = QStringLiteral("huixin-settings --help");
@@ -2409,6 +3141,249 @@ void Panel::openSettings() {
         }
     }
     showToast(QStringLiteral("未找到设置中心：") + helpLine);
+}
+
+bool Panel::popupOpen() const {
+    return (showMenu_ && showMenu_->isVisible()) ||
+           (skinPopup_ && skinPopup_->isVisible()) ||
+           (pickerOverlay_ && pickerOverlay_->isVisible()) ||
+           (keyboardOverlay_ && keyboardOverlay_->isVisible());
+}
+
+void Panel::reloadAddonConfig(const QString &addon) {
+    QDBusInterface iface(kService, kControllerPath, kControllerInterface,
+                         QDBusConnection::sessionBus());
+    iface.setTimeout(500);
+    bool reloaded = false;
+    if (iface.isValid()) {
+        const QDBusMessage reply =
+            iface.call(QStringLiteral("ReloadAddonConfig"), addon);
+        reloaded = reply.type() == QDBusMessage::ReplyMessage;
+    }
+    if (!reloaded) {
+        QProcess::startDetached(QStringLiteral("dbus-send"),
+                                {QStringLiteral("--session"),
+                                 QStringLiteral("--type=method_call"),
+                                 QStringLiteral("--dest=org.fcitx.Fcitx5"),
+                                 QStringLiteral("/controller"),
+                                 QStringLiteral("org.fcitx.Fcitx.Controller1."
+                                                "ReloadAddonConfig"),
+                                 QStringLiteral("string:") + addon});
+    }
+}
+
+void Panel::switchInputMethod(const QString &im) {
+    if (im.isEmpty()) {
+        return;
+    }
+    QDBusInterface iface(kService, kControllerPath, kControllerInterface,
+                         QDBusConnection::sessionBus());
+    iface.setTimeout(500);
+    if (iface.isValid()) {
+        const QDBusMessage reply =
+            iface.call(QStringLiteral("SetCurrentIM"), im);
+        if (reply.type() == QDBusMessage::ReplyMessage) {
+            return;
+        }
+    }
+    QProcess::startDetached(QStringLiteral("fcitx5-remote"),
+                            {QStringLiteral("-s"), im});
+}
+
+void Panel::updateZhEnButton() {
+    if (!zhEnButton_) {
+        return;
+    }
+    zhEnButton_->setText(zhEnLabel(zhEnChinese_));
+    zhEnButton_->setToolTip(zhEnTooltip(zhEnChinese_));
+    zhEnButton_->setStyleSheet(buttonStyle(palette_, zhEnChinese_));
+}
+
+void Panel::toggleZhEn() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    const QString im = currentInputMethod();
+    if (!im.isEmpty()) {
+        zhEnChinese_ = isChineseInputMethod(im);
+    }
+    const QString target = zhEnToggleTarget(zhEnChinese_);
+    switchInputMethod(target);
+    zhEnChinese_ = isChineseInputMethod(target);
+    updateZhEnButton();
+    QTimer::singleShot(150, this, [this] {
+        const QString nowIm = currentInputMethod();
+        if (nowIm.isEmpty()) {
+            return;
+        }
+        const bool chinese = isChineseInputMethod(nowIm);
+        if (chinese != zhEnChinese_) {
+            zhEnChinese_ = chinese;
+            updateZhEnButton();
+        }
+    });
+}
+
+void Panel::updatePunctuationButton() {
+    if (!punctButton_) {
+        return;
+    }
+    punctuation_ = readPunctuationEnabled(huixinConfigPath());
+    punctButton_->setText(punctuationLabel(punctuation_));
+    punctButton_->setToolTip(punctuationTooltip(punctuation_));
+    punctButton_->setStyleSheet(buttonStyle(palette_, punctuation_));
+}
+
+void Panel::togglePunctuation() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    const QString path = huixinConfigPath();
+    const bool current = readPunctuationEnabled(path);
+    const bool target = !current;
+    bool ok = false;
+    const QString cli = toolExecutable(QStringLiteral("huixin-settings"));
+    if (!cli.isEmpty()) {
+        QProcess process;
+        process.start(cli,
+                      {QStringLiteral("set"), QStringLiteral("Punctuation"),
+                       target ? QStringLiteral("true") : QStringLiteral("false")});
+        if (process.waitForStarted(1500) && process.waitForFinished(2500) &&
+            process.exitStatus() == QProcess::NormalExit &&
+            process.exitCode() == 0) {
+            ok = true;
+        } else if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(500);
+        }
+    }
+    if (!ok) {
+        ok = writePunctuationEnabled(path, target);
+    }
+    if (!ok) {
+        showToast(QStringLiteral("标点切换失败：写不进配置"));
+        return;
+    }
+    reloadAddonConfig(QStringLiteral("huixin"));
+    if (settings_) {
+        settings_->sync();
+    }
+    punctuation_ = target;
+    updatePunctuationButton();
+    showToast(target ? QStringLiteral("中文标点：开")
+                     : QStringLiteral("中文标点：关"));
+}
+
+void Panel::toggleLogoMenu() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    if (!showMenu_) {
+        showMenu_ = std::make_unique<ShowMenuOverlay>();
+        showMenu_->setSkin(palette_);
+        showMenu_->setToggleHandler([this](const QString &key, bool on) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (!setToolbarShowValue(showConfig_, key, on)) {
+                return;
+            }
+            if (settings_) {
+                storeShowConfig(*settings_, showConfig_);
+                settings_->sync();
+            } else {
+                saveToolbarShowConfig(configPath_, showConfig_);
+            }
+            rebuildToolbar();
+        });
+        showMenu_->setOpenSettingsHandler([this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (showMenu_) {
+                showMenu_->hide();
+            }
+            openSettings();
+        });
+        showMenu_->setOpenGithubHandler([this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (showMenu_) {
+                showMenu_->hide();
+            }
+            QDesktopServices::openUrl(
+                QUrl(QString::fromLatin1(kRepositoryUrl)));
+        });
+    }
+    if (showMenu_->isVisible()) {
+        showMenu_->hide();
+        return;
+    }
+    if (pickerOverlay_ && pickerOverlay_->isVisible()) {
+        pickerOverlay_->hide();
+    }
+    if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
+        keyboardOverlay_->hide();
+    }
+    if (skinPopup_ && skinPopup_->isVisible()) {
+        skinPopup_->hide();
+    }
+    showMenu_->setCheckedStates(showConfig_);
+    showMenu_->adjustSize();
+    const QRect anchor =
+        (logo_ && logo_->isVisible())
+            ? QRect(logo_->mapToGlobal(QPoint(0, 0)), logo_->size())
+            : QRect(mapToGlobal(QPoint(0, 0)), size());
+    showMenu_->placeNear(anchor);
+    showMenu_->show();
+    showMenu_->raise();
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+}
+
+void Panel::toggleSkinPopup() {
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+    if (!skinPopup_) {
+        skinPopup_ = std::make_unique<SkinPopupOverlay>();
+        skinPopup_->setSkin(palette_);
+        skinPopup_->setSelectHandler([this](const QString &theme) {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            const QString tool = toolExecutable(QStringLiteral("huixin-theme"));
+            if (tool.isEmpty()) {
+                showToast(QStringLiteral("找不到 huixin-theme，无法切换皮肤"));
+                return;
+            }
+            QProcess::startDetached(
+                tool, {QStringLiteral("--json"), QStringLiteral("on"), theme});
+            if (skinPopup_) {
+                skinPopup_->setCurrentTheme(theme);
+            }
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+        });
+        skinPopup_->setOpenSettingsHandler([this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            if (skinPopup_) {
+                skinPopup_->hide();
+            }
+            openSettings(QStringLiteral("skin"));
+        });
+    }
+    if (skinPopup_->isVisible()) {
+        skinPopup_->hide();
+        return;
+    }
+    if (pickerOverlay_ && pickerOverlay_->isVisible()) {
+        pickerOverlay_->hide();
+    }
+    if (keyboardOverlay_ && keyboardOverlay_->isVisible()) {
+        keyboardOverlay_->hide();
+    }
+    if (showMenu_ && showMenu_->isVisible()) {
+        showMenu_->hide();
+    }
+    QString current = readConfiguredTheme(classicUiConfigPath());
+    if (current.isEmpty()) {
+        current = QStringLiteral("huixin");
+    }
+    skinPopup_->setCurrentTheme(current);
+    skinPopup_->adjustSize();
+    const QRect anchor =
+        (skinButton_ && skinButton_->isVisible())
+            ? QRect(skinButton_->mapToGlobal(QPoint(0, 0)),
+                    skinButton_->size())
+            : QRect(mapToGlobal(QPoint(0, 0)), size());
+    skinPopup_->placeNear(anchor);
+    skinPopup_->show();
+    skinPopup_->raise();
+    lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
 }
 
 void Panel::updateFullwidthButton() {
@@ -2465,26 +3440,7 @@ void Panel::togglePinyinMode() {
         showToast(QStringLiteral("方案切换失败：写不进配置"));
         return;
     }
-    QDBusInterface iface(kService, kControllerPath, kControllerInterface,
-                         QDBusConnection::sessionBus());
-    iface.setTimeout(500);
-    bool reloaded = false;
-    if (iface.isValid()) {
-        const QDBusMessage reply =
-            iface.call(QStringLiteral("ReloadAddonConfig"),
-                       QStringLiteral("huixin"));
-        reloaded = reply.type() == QDBusMessage::ReplyMessage;
-    }
-    if (!reloaded) {
-        QProcess::startDetached(QStringLiteral("dbus-send"),
-                                {QStringLiteral("--session"),
-                                 QStringLiteral("--type=method_call"),
-                                 QStringLiteral("--dest=org.fcitx.Fcitx5"),
-                                 QStringLiteral("/controller"),
-                                 QStringLiteral("org.fcitx.Fcitx.Controller1."
-                                                "ReloadAddonConfig"),
-                                 QStringLiteral("string:huixin")});
-    }
+    reloadAddonConfig(QStringLiteral("huixin"));
     if (settings_) {
         settings_->sync();
     }
@@ -2518,6 +3474,15 @@ void Panel::showContextMenu(const QPoint &globalPos) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
             showToast(QStringLiteral("会心输入法 · ") +
                       QString::fromLatin1(kRepositoryUrl));
+        },
+        [this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            QDesktopServices::openUrl(
+                QUrl(QString::fromLatin1(kRepositoryUrl)));
+        },
+        [this] {
+            lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
+            QTimer::singleShot(0, this, [this] { toggleLogoMenu(); });
         });
     menu->exec(globalPos);
     delete menu;
@@ -2526,19 +3491,7 @@ void Panel::showContextMenu(const QPoint &globalPos) {
 }
 
 void Panel::switchToHuixin() {
-    QDBusInterface iface(kService, kControllerPath, kControllerInterface,
-                         QDBusConnection::sessionBus());
-    iface.setTimeout(500);
-    if (iface.isValid()) {
-        const QDBusMessage reply = iface.call(
-            QStringLiteral("SetCurrentIM"), QStringLiteral("huixin"));
-        if (reply.type() == QDBusMessage::ReplyMessage) {
-            return;
-        }
-    }
-    // 兜底：命令行工具存在就用它，失败也静默。
-    QProcess::startDetached(QStringLiteral("fcitx5-remote"),
-                            {QStringLiteral("-s"), QStringLiteral("huixin")});
+    switchInputMethod(QStringLiteral("huixin"));
 }
 
 void Panel::switchToHuixinIfNeeded() {
@@ -2587,10 +3540,28 @@ void Panel::wireDbus() {
                 SLOT(onNameOwnerChanged(QString, QString, QString)));
 }
 
-void Panel::onInputMethodUpdated() { applyAutoShow(); }
+void Panel::onInputMethodUpdated() {
+    const QString im = currentInputMethod();
+    if (!im.isEmpty()) {
+        const bool chinese = isChineseInputMethod(im);
+        if (chinese != zhEnChinese_) {
+            zhEnChinese_ = chinese;
+            updateZhEnButton();
+        }
+    }
+    applyAutoShow();
+}
 
 void Panel::onPropertiesChanged(const QString &, const QVariantMap &,
                                 const QStringList &) {
+    const QString im = currentInputMethod();
+    if (!im.isEmpty()) {
+        const bool chinese = isChineseInputMethod(im);
+        if (chinese != zhEnChinese_) {
+            zhEnChinese_ = chinese;
+            updateZhEnButton();
+        }
+    }
     applyAutoShow();
 }
 
@@ -2627,7 +3598,7 @@ void Panel::applyAutoShow() {
     }
     if (shouldShowForIm(im, hideOnEnglish())) {
         showPanel();
-    } else if (!menuOpen_ &&
+    } else if (!menuOpen_ && !popupOpen() &&
                shouldHideForIm(im, true,
                                QDateTime::currentMSecsSinceEpoch(),
                                lastClickMs_, dragging_, hideOnEnglish())) {
@@ -2636,7 +3607,7 @@ void Panel::applyAutoShow() {
 }
 
 void Panel::autoHideIfNeeded() {
-    if (!autoShow() || dragging_ || menuOpen_) {
+    if (!autoShow() || dragging_ || menuOpen_ || popupOpen()) {
         return;
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
@@ -2647,6 +3618,11 @@ void Panel::autoHideIfNeeded() {
     if (im.isEmpty()) {
         // fcitx5 不可达/查询超时，保持现状。
         return;
+    }
+    const bool chinese = isChineseInputMethod(im);
+    if (chinese != zhEnChinese_) {
+        zhEnChinese_ = chinese;
+        updateZhEnButton();
     }
     // 切到英文键盘/拼音英文态时保持显示；其它输入法才收起。
     if (shouldShowForIm(im, hideOnEnglish())) {
@@ -2748,6 +3724,10 @@ void Panel::handleCommand(const QString &command) {
     if (cmd == QLatin1String("auto-show")) {
         // 插件刚切到会心：顺手问一次当前全角状态。
         sendFullwidthQuery();
+        if (!zhEnChinese_) {
+            zhEnChinese_ = true;
+            updateZhEnButton();
+        }
         if (autoShow()) {
             showPanel();
         }
@@ -2765,7 +3745,8 @@ void Panel::handleCommand(const QString &command) {
     } else if (cmd == QLatin1String("auto-hide")) {
         if (autoShow()) {
             const qint64 now = QDateTime::currentMSecsSinceEpoch();
-            if (!dragging_ && !menuOpen_ && now - lastClickMs_ >= kClickGuardMs) {
+            if (!dragging_ && !menuOpen_ && !popupOpen() &&
+                now - lastClickMs_ >= kClickGuardMs) {
                 // 等切换落定再查当前输入法，英文态不收起。
                 QTimer::singleShot(80, this, [this] { autoHideIfNeeded(); });
             }
@@ -2881,8 +3862,7 @@ void Panel::mouseReleaseEvent(QMouseEvent *event) {
         savePosition();
         if (wasLogoPress && moved <= QApplication::startDragDistance()) {
             lastClickMs_ = QDateTime::currentMSecsSinceEpoch();
-            QDesktopServices::openUrl(
-                QUrl(QString::fromLatin1(kRepositoryUrl)));
+            toggleLogoMenu();
         }
         event->accept();
         return;
@@ -3167,7 +4147,7 @@ bool selftestPinyinToggle() {
 bool selftestContextMenu() {
     std::unique_ptr<QMenu> menu(buildPanelContextMenu(
         nullptr, skinPaletteForTheme(QStringLiteral("huixin")),
-        [] {}, [] {}, [] {}, [] {}));
+        [] {}, [] {}, [] {}, [] {}, [] {}, [] {}));
     if (!menu || !menu->testAttribute(Qt::WA_ShowWithoutActivating) ||
         menu->styleSheet().isEmpty()) {
         return false;
@@ -3185,13 +4165,18 @@ bool selftestContextMenu() {
     bool hasClose = false;
     bool hasAbout = false;
     bool hasSettings = false;
+    bool hasGithub = false;
+    bool hasToolbar = false;
     for (const QString &text : texts) {
         hasHide = hasHide || text.contains(QStringLiteral("隐藏"));
         hasClose = hasClose || text.contains(QStringLiteral("关闭"));
         hasAbout = hasAbout || text.contains(QStringLiteral("关于"));
         hasSettings = hasSettings || text.contains(QStringLiteral("设置"));
+        hasGithub = hasGithub || text.contains(QStringLiteral("GitHub"));
+        hasToolbar = hasToolbar || text.contains(QStringLiteral("工具栏"));
     }
-    return hasHide && hasClose && hasAbout && hasSettings;
+    return hasHide && hasClose && hasAbout && hasSettings && hasGithub &&
+           hasToolbar;
 }
 
 bool selftestPhrasesGui() {
@@ -3771,8 +4756,246 @@ bool vkeyboardChecks() {
     return true;
 }
 
+bool selftestLogoMenu() {
+    ShowMenuOverlay menu;
+    if (!overlayNoFocus(menu)) {
+        return false;
+    }
+    if (menu.itemCount() < 8 ||
+        menu.findChildren<QCheckBox *>().size() < 8) {
+        return false;
+    }
+    const QSet<QString> expectedKeys = {
+        QStringLiteral("zh_en"),     QStringLiteral("punct"),
+        QStringLiteral("emoji"),     QStringLiteral("symbols"),
+        QStringLiteral("fullwidth"), QStringLiteral("keyboard"),
+        QStringLiteral("skin"),      QStringLiteral("settings"),
+        QStringLiteral("hide"),      QStringLiteral("logo"),
+    };
+    QSet<QString> keys;
+    menu.setCheckedStates(defaultToolbarShowConfig());
+    for (int i = 0; i < menu.itemCount(); ++i) {
+        QCheckBox *box = menu.checkBoxAt(i);
+        const QString key = menu.keyAt(i);
+        if (!box || key.isEmpty() || !box->isChecked()) {
+            return false;
+        }
+        keys.insert(key);
+    }
+    if (keys != expectedKeys) {
+        return false;
+    }
+    QString toggledKey;
+    bool toggledValue = true;
+    menu.setToggleHandler([&toggledKey, &toggledValue](const QString &key,
+                                                       bool on) {
+        toggledKey = key;
+        toggledValue = on;
+    });
+    QCheckBox *emojiBox = menu.checkBoxAt(2);
+    if (!emojiBox || menu.keyAt(2) != QLatin1String("emoji")) {
+        return false;
+    }
+    emojiBox->setChecked(false);
+    if (toggledKey != QLatin1String("emoji") || toggledValue) {
+        return false;
+    }
+    return menu.settingsButton() != nullptr && menu.githubButton() != nullptr;
+}
+
+bool selftestToggleZhEn() {
+    if (zhEnLabel(true) != QStringLiteral("中") ||
+        zhEnLabel(false) != QStringLiteral("英") ||
+        zhEnLabel(true) == zhEnLabel(false)) {
+        return false;
+    }
+    if (zhEnLabelForIm(QStringLiteral("huixin")) != QStringLiteral("中") ||
+        zhEnLabelForIm(QStringLiteral("keyboard-us")) != QStringLiteral("英")) {
+        return false;
+    }
+    if (zhEnToggleTarget(QStringLiteral("huixin")) !=
+            QLatin1String("keyboard-us") ||
+        zhEnToggleTarget(QStringLiteral("keyboard-us")) !=
+            QLatin1String("huixin") ||
+        zhEnToggleTarget(QStringLiteral("pinyin")) != QLatin1String("huixin")) {
+        return false;
+    }
+    return !zhEnTooltip(true).isEmpty() &&
+           zhEnTooltip(true) != zhEnTooltip(false);
+}
+
+bool selftestTogglePunct() {
+    if (punctuationLabel(true) != QStringLiteral("；。") ||
+        punctuationLabel(false) != QStringLiteral(";.") ||
+        punctuationLabel(true) == punctuationLabel(false)) {
+        return false;
+    }
+    if (punctuationTooltip(true).isEmpty() ||
+        punctuationTooltip(true) == punctuationTooltip(false)) {
+        return false;
+    }
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString path = dir.filePath(QStringLiteral("huixin.conf"));
+    if (!readPunctuationEnabled(path)) {
+        return false;
+    }
+    if (!writePunctuationEnabled(path, false) ||
+        readPunctuationEnabled(path)) {
+        return false;
+    }
+    if (!writePunctuationEnabled(path, true) ||
+        !readPunctuationEnabled(path)) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    if (!content.contains(QStringLiteral("Punctuation=true"))) {
+        return false;
+    }
+    QFile other(dir.filePath(QStringLiteral("keep.conf")));
+    if (!other.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    other.write("Shuangpin=ms\n");
+    other.close();
+    if (!writePunctuationEnabled(other.fileName(), false)) {
+        return false;
+    }
+    QFile verify(other.fileName());
+    if (!verify.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString kept = QString::fromUtf8(verify.readAll());
+    return kept.contains(QStringLiteral("Shuangpin=ms")) &&
+           kept.contains(QStringLiteral("Punctuation=false")) &&
+           !readPunctuationEnabled(other.fileName());
+}
+
+bool selftestPanelConfRoundtrip() {
+    const ToolbarShowConfig defaults = defaultToolbarShowConfig();
+    if (!(defaults == ToolbarShowConfig{}) ||
+        !toolbarShowValue(defaults, QStringLiteral("logo")) ||
+        toolbarShowValue(defaults, QStringLiteral("no_such_key"))) {
+        return false;
+    }
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString path = dir.filePath(QStringLiteral("panel.conf"));
+    if (!(loadToolbarShowConfig(path) == defaults)) {
+        return false;
+    }
+    ToolbarShowConfig changed = defaults;
+    if (!setToolbarShowValue(changed, QStringLiteral("emoji"), false) ||
+        !setToolbarShowValue(changed, QStringLiteral("settings"), false) ||
+        !setToolbarShowValue(changed, QStringLiteral("logo"), false) ||
+        setToolbarShowValue(changed, QStringLiteral("bogus"), false)) {
+        return false;
+    }
+    if (!saveToolbarShowConfig(path, changed) ||
+        !QFileInfo::exists(path) || QFileInfo(path).size() <= 0) {
+        return false;
+    }
+    if (!(loadToolbarShowConfig(path) == changed)) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    const QString content = QString::fromUtf8(file.readAll());
+    if (!content.contains(QStringLiteral("Show.emoji=false")) ||
+        !content.contains(QStringLiteral("Show.logo=false")) ||
+        !content.contains(QStringLiteral("Show.zh_en=true"))) {
+        return false;
+    }
+    const QString badPath = dir.filePath(QStringLiteral("bad.conf"));
+    QFile bad(badPath);
+    if (!bad.open(QIODevice::WriteOnly | QIODevice::Text)) {
+        return false;
+    }
+    bad.write("[General]\nShow.zh_en=maybe\nShow.punct=false\n");
+    bad.close();
+    const ToolbarShowConfig tolerant = loadToolbarShowConfig(badPath);
+    if (!tolerant.zhEn || tolerant.punct || !tolerant.emoji) {
+        return false;
+    }
+    return true;
+}
+
+bool selftestSkinPopup() {
+    SkinPopupOverlay popup;
+    if (!overlayNoFocus(popup) || popup.itemCount() < 6) {
+        return false;
+    }
+    const QSet<QString> expectedThemes = {
+        QStringLiteral("huixin"),     QStringLiteral("huixin-ink"),
+        QStringLiteral("huixin-ivory"), QStringLiteral("huixin-contrast"),
+        QStringLiteral("huixin-fresh"), QStringLiteral("huixin-neon"),
+    };
+    QSet<QString> themes;
+    bool hasCustom = false;
+    int inkIndex = -1;
+    int customIndex = -1;
+    for (int i = 0; i < popup.itemCount(); ++i) {
+        const QString theme = popup.itemThemeAt(i);
+        if (theme.isEmpty()) {
+            hasCustom = true;
+            customIndex = i;
+        } else {
+            themes.insert(theme);
+            if (theme == QLatin1String("huixin-ink")) {
+                inkIndex = i;
+            }
+        }
+    }
+    if (themes != expectedThemes || !hasCustom || inkIndex < 0) {
+        return false;
+    }
+    popup.setCurrentTheme(QStringLiteral("huixin-ink"));
+    for (int i = 0; i < popup.itemCount(); ++i) {
+        QAbstractButton *button = popup.itemButton(i);
+        if (!button) {
+            return false;
+        }
+        const bool wantChecked = (i == inkIndex);
+        if (button->isChecked() != wantChecked) {
+            return false;
+        }
+    }
+    QString picked;
+    popup.setSelectHandler([&picked](const QString &theme) { picked = theme; });
+    bool settingsOpened = false;
+    popup.setOpenSettingsHandler([&settingsOpened] { settingsOpened = true; });
+    QAbstractButton *inkButton = popup.itemButton(inkIndex);
+    if (!inkButton) {
+        return false;
+    }
+    inkButton->click();
+    if (picked != QLatin1String("huixin-ink")) {
+        return false;
+    }
+    QAbstractButton *customButton = popup.itemButton(customIndex);
+    if (!customButton) {
+        return false;
+    }
+    customButton->click();
+    if (!settingsOpened) {
+        return false;
+    }
+    return popup.footerButton() != nullptr;
+}
+
 bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
-                      bool &vkeyboardOk, bool &contextMenuOk) {
+                      bool &vkeyboardOk, bool &contextMenuOk,
+                      bool &logoMenuOk, bool &skinPopupOk) {
     const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
@@ -3785,6 +5008,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
     kaomojiOk = false;
     vkeyboardOk = false;
     contextMenuOk = false;
+    logoMenuOk = false;
+    skinPopupOk = false;
     {
         std::unique_ptr<QApplication> owned;
         if (!QCoreApplication::instance()) {
@@ -3798,6 +5023,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
         kaomojiOk = kaomojiChecks();
         vkeyboardOk = vkeyboardChecks();
         contextMenuOk = selftestContextMenu();
+        logoMenuOk = selftestLogoMenu();
+        skinPopupOk = selftestSkinPopup();
     }
     if (hadPlatform) {
         qputenv("QT_QPA_PLATFORM", oldPlatform);
@@ -3809,7 +5036,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
     } else {
         qunsetenv("DISPLAY");
     }
-    return altOk && emojiOk && kaomojiOk && vkeyboardOk && contextMenuOk;
+    return altOk && emojiOk && kaomojiOk && vkeyboardOk && contextMenuOk &&
+           logoMenuOk && skinPopupOk;
 }
 
 bool selftestClickHides() {
@@ -3886,13 +5114,18 @@ int runSelftest() {
     const bool themeMenuOk = selftestThemeMenu();
     const bool skinFollowOk = selftestSkinFollow();
     const bool phrasesGuiOk = selftestPhrasesGui();
+    const bool toggleZhEnOk = selftestToggleZhEn();
+    const bool togglePunctOk = selftestTogglePunct();
+    const bool confRoundtripOk = selftestPanelConfRoundtrip();
     bool altOverlayOk = false;
     bool emojiGridOk = false;
     bool kaomojiOk = false;
     bool vkeyboardOk = false;
     bool contextMenuOk = false;
+    bool logoMenuOk = false;
+    bool skinPopupOk = false;
     selftestOverlays(altOverlayOk, emojiGridOk, kaomojiOk, vkeyboardOk,
-                     contextMenuOk);
+                     contextMenuOk, logoMenuOk, skinPopupOk);
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -3921,6 +5154,11 @@ int runSelftest() {
               << " fullwidth_icon=" << (fullwidthIconOk ? "ok" : "fail")
               << " pinyin_toggle=" << (pinyinOk ? "ok" : "fail")
               << " context_menu=" << (contextMenuOk ? "ok" : "fail")
+              << " logo_menu=" << (logoMenuOk ? "ok" : "fail")
+              << " toggle_zh_en=" << (toggleZhEnOk ? "ok" : "fail")
+              << " toggle_punct=" << (togglePunctOk ? "ok" : "fail")
+              << " skin_popup=" << (skinPopupOk ? "ok" : "fail")
+              << " panel_conf_roundtrip=" << (confRoundtripOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
@@ -3933,9 +5171,12 @@ int runSelftest() {
         (skinFollowOk ? 1 : 0) + (logoTintOk ? 1 : 0) +
         (showOnEnglishOk ? 1 : 0) +
         (logoPxOk ? 1 : 0) + (altOverlayOk ? 1 : 0) +
-        (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0);
-    const int failCount = 22 - passCount;
-    std::cout << "total=22 pass=" << passCount << " fail=" << failCount
+        (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0) +
+        (logoMenuOk ? 1 : 0) + (toggleZhEnOk ? 1 : 0) +
+        (togglePunctOk ? 1 : 0) + (skinPopupOk ? 1 : 0) +
+        (confRoundtripOk ? 1 : 0);
+    const int failCount = 27 - passCount;
+    std::cout << "total=27 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -4004,13 +5245,28 @@ int runSelftest() {
     if (!contextMenuOk) {
         std::cerr << "selftest: 右键菜单失败\n";
     }
+    if (!logoMenuOk) {
+        std::cerr << "selftest: 工具栏按钮菜单失败\n";
+    }
+    if (!toggleZhEnOk) {
+        std::cerr << "selftest: 中英切换判定失败\n";
+    }
+    if (!togglePunctOk) {
+        std::cerr << "selftest: 标点切换判定失败\n";
+    }
+    if (!skinPopupOk) {
+        std::cerr << "selftest: 皮肤小窗失败\n";
+    }
+    if (!confRoundtripOk) {
+        std::cerr << "selftest: Show 配置往返失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             showOnEnglishOk && noAcceptFocusOk && logoOk && logoTintOk &&
-            emojiGridOk &&
-            kaomojiOk && vkeyboardOk && themeMenuOk && skinFollowOk &&
-            logoPxOk &&
-            altOverlayOk && phrasesGuiOk && iconsOk && fullwidthOk &&
-            fullwidthIconOk && pinyinOk && contextMenuOk)
+            emojiGridOk && kaomojiOk && vkeyboardOk && themeMenuOk &&
+            skinFollowOk && logoPxOk && altOverlayOk && phrasesGuiOk &&
+            iconsOk && fullwidthOk && fullwidthIconOk && pinyinOk &&
+            contextMenuOk && logoMenuOk && toggleZhEnOk && togglePunctOk &&
+            skinPopupOk && confRoundtripOk)
                ? 0
                : 1;
 }
