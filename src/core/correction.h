@@ -32,6 +32,12 @@ struct CorrectionVariant {
     CorrectionRule rule = CorrectionRule::None;
 };
 
+/// 高频打快错表的一条：错串（纯小写字母）→ 正确词。
+struct TypoCommonEntry {
+    std::string wrongKeys;
+    std::string rightText;
+};
+
 /// 敲错表 + 编辑距离 1 的修键。启动时读一次表，之后只读内存。
 class Corrector {
 public:
@@ -108,6 +114,11 @@ public:
 
     std::size_t typoCount() const { return typos_.size(); }
 
+    /// 高频打快错表：只收简拼一致性校验通过的条目，按错串查正确词。
+    void setCommonTypos(std::vector<TypoCommonEntry> entries);
+    std::vector<std::string> commonTypoRightTexts(std::string_view keys) const;
+    std::size_t commonTypoCount() const { return commonTypos_.size(); }
+
 private:
     /// 不做缓存的切分判定。
     static bool splitValid(std::string_view keys);
@@ -124,7 +135,22 @@ private:
     /// 学习权重表反向：目标 → 学过的 pattern。少键形状判据按文本回查用。
     std::unordered_map<std::string, std::vector<std::string>>
         learnedPatternsByTarget_;
+    /// 高频打快错：错串 → 正确词列表（保序去重，构造后只读）。
+    std::unordered_map<std::string, std::vector<std::string>> commonTypos_;
 };
+
+/// 错串的简拼：完整切开的音节取首字母；切不开时允许末尾一截半音节
+/// （`jius` = `jiu` + `s` → `js`、`jiush` = `jiu` + `sh` → `js`），
+/// 或一次相邻换位后整串是合法拼音（`jaing` → `jiang` → `j`）。
+/// 取不到返回空串。只认小写 ASCII 字母。
+std::string typoJianpin(std::string_view keys);
+
+/// 词典读音（带撇号全拼，如 `jiu'shi`）的简拼：每个音节首字母。
+/// 空段、非小写字母或多段都返回空串。
+std::string pinyinJianpin(std::string_view pinyin);
+
+/// 读高频打快错表，两列 `错串<TAB>正确词`；坏行与注释跳过。
+std::vector<TypoCommonEntry> loadTypoCommonFile(const std::string &path);
 
 /// 开发树（当前目录 / 源码目录）优先，系统安装路径兜底；都没有返回空串。
 /// 先看开发树是为了让构建树里的探针读到 `data/typos.tsv` 的最新改动，
@@ -132,5 +158,7 @@ private:
 std::string defaultSystemTyposPath();
 /// ~/.local/share/huixin/learning/typos.tsv。
 std::string defaultUserTyposPath();
+/// 高频打快错表 `data/typo-common.tsv` 的查找路径，规则同敲错表。
+std::string defaultSystemTypoCommonPath();
 
 } // namespace huixin

@@ -90,7 +90,7 @@ const char *const kBoolKeys[] = {
     "DualTrack",   "Traditional", "Learning",   "Migration",
     "EventLog",    "ClearLearning", "ShowFullPinyin", "Punctuation",
     "SmartPunctuation", "Assoc", "Money", "SmartSet",
-    "FuzzyZhiChiShi", "FuzzyNL", "FuzzyNasal", "FuzzyDelay",
+    "FuzzyZhiChiShi", "FuzzyNL", "FuzzyNasal", "FuzzyDelay", "TypoFix",
     "ProfCode",    "ProfMed",    "ProfLaw",
 };
 
@@ -200,7 +200,7 @@ const std::vector<std::string> &configKeyNames() {
         "Shuangpin",     "ShowFullPinyin",   "Traditional",
         "Punctuation",   "SmartPunctuation", "Assoc",
         "FuzzyZhiChiShi", "FuzzyNL",         "FuzzyNasal",
-        "FuzzyDelay",
+        "FuzzyDelay",     "TypoFix",
         "Migration",     "SmartSet",         "SmartSetSeconds",
         "ProfCode",      "ProfMed",          "ProfLaw",
         "Money",         "ContextWeight",
@@ -333,6 +333,7 @@ std::vector<ConfigEntry> coreConfigEntries(const CoreConfig &config) {
     setValue(entries, "FuzzyNL", boolText(config.FuzzyNL.value()));
     setValue(entries, "FuzzyNasal", boolText(config.FuzzyNasal.value()));
     setValue(entries, "FuzzyDelay", boolText(config.FuzzyDelay.value()));
+    setValue(entries, "TypoFix", boolText(config.TypoFix.value()));
     setValue(entries, "ProfCode", boolText(config.ProfCode.value()));
     setValue(entries, "ProfMed", boolText(config.ProfMed.value()));
     setValue(entries, "ProfLaw", boolText(config.ProfLaw.value()));
@@ -397,6 +398,8 @@ void applyConfigEntries(CoreConfig &config,
                 config.FuzzyNasal.setValue(flag);
             } else if (entry.key == "FuzzyDelay") {
                 config.FuzzyDelay.setValue(flag);
+            } else if (entry.key == "TypoFix") {
+                config.TypoFix.setValue(flag);
             } else if (entry.key == "ProfCode") {
                 config.ProfCode.setValue(flag);
             } else if (entry.key == "ProfMed") {

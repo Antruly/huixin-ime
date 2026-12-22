@@ -1,0 +1,12 @@
+# 高频打快错：错串<TAB>正确词。`#` 开头是注释，随包发布。
+# 每条加载时都过「简拼必须一致」校验：简拼(错串) == 简拼(正确词)，
+# 不一致的条目直接丢弃，不生效。简拼按音节首字母取（zh→z、ch→c、sh→s）。
+jisu	就是
+jius	就是
+jiush	就是
+pingyin	拼音
+pingying	拼音
+pinying	拼音
+ziti	字体
+zhiti	字体
+shurufa	输入法

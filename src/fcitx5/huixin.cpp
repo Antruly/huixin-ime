@@ -1888,6 +1888,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setContextWeight(config_.ContextWeight.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
     session->setFuzzyDelay(config_.FuzzyDelay.value());
+    session->setTypoFixEnabled(config_.TypoFix.value());
     session->setShuangpin(schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());
     // 三个专业词库开关每键同步：改了设置，下一键就按新值出词。

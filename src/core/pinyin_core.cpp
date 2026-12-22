@@ -825,6 +825,60 @@ std::vector<std::string> dictionaryReadings(const WordIndex &index,
     return readings;
 }
 
+/// 正确词的词典读音：多字词优先整词读音，缺整词时按单字首读音拼一条；
+/// 单字直接查字表。取不到返回空表。
+std::vector<std::string> wordReadingsOf(std::string_view word,
+                                        const PinyinOfChar &chars,
+                                        const WordIndex &index) {
+    std::vector<std::string> readings;
+    const auto units = utf8Units(word);
+    if (units.empty()) {
+        return readings;
+    }
+    if (units.size() == 1) {
+        const auto iter = chars.find(std::string(units.front()));
+        if (iter != chars.end()) {
+            for (const auto &pinyin : iter->second) {
+                if (!pinyin.empty()) {
+                    readings.push_back(pinyin);
+                }
+            }
+        }
+        return readings;
+    }
+    const auto iter = index.find(std::string(units.front()));
+    if (iter != index.end()) {
+        for (const auto &form : iter->second) {
+            if (form.text == word && !form.pinyin.empty() &&
+                std::find(readings.begin(), readings.end(), form.pinyin) ==
+                    readings.end()) {
+                readings.push_back(form.pinyin);
+            }
+        }
+    }
+    if (!readings.empty()) {
+        return readings;
+    }
+    // 整词不在词形表（如超过 4 字）：逐字取首读音，要求每个字都能取到。
+    std::string joined;
+    for (const auto unit : units) {
+        const auto found = chars.find(std::string(unit));
+        if (found == chars.end() || found->second.empty() ||
+            found->second.front().empty()) {
+            readings.clear();
+            return readings;
+        }
+        if (!joined.empty()) {
+            joined.push_back(kKeySeparator);
+        }
+        joined += found->second.front();
+    }
+    if (!joined.empty()) {
+        readings.push_back(std::move(joined));
+    }
+    return readings;
+}
+
 /// 一条目标词的全部候选读音：由它的全拼 pattern 得到。要唯一、
 /// 音节数等于字数，且键长落在补档窗口里。拿不到就不入表，不猜。
 struct LearnedSplit {
@@ -1426,6 +1480,13 @@ PinyinCore::PinyinCore(const std::string &dataRoot)
                 " 条，简拼索引 ", abbrevIndex_.size(), " 键 / ", abbrevForms,
                 " 条");
     }
+    // 学习纠正对的硬约束：错串与正确词简拼必须一致。校验回调要在读盘前挂好，
+    // 旧表里不过校验的行也不会进内存。
+    typoFix_.setValidator(
+        [this](std::string_view wrongKeys, std::string_view rightText) {
+            return typoJianpinConsistent(wrongKeys, rightText);
+        });
+    typoFix_.load();
     loadBigram();
     // 学习权重并进简拼表：与 ngram 同一个根、同一个时机，只在这里读盘。
     loadLearnedAbbrev();
@@ -1586,9 +1647,41 @@ void PinyinCore::loadLearnedAbbrev() {
     }
 }
 
+bool PinyinCore::typoJianpinConsistent(std::string_view wrongKeys,
+                                       std::string_view rightText) const {
+    const std::string wrong = typoJianpin(wrongKeys);
+    if (wrong.empty() || rightText.empty()) {
+        return false;
+    }
+    for (const auto &reading :
+         wordReadingsOf(rightText, charPinyin_, wordIndex_)) {
+        const std::string right = pinyinJianpin(reading);
+        if (!right.empty() && right == wrong) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void PinyinCore::setupCorrection() {
     // 敲错表启动时读一次，按键路径上只查内存。
     corrector_.load(defaultSystemTyposPath(), defaultUserTyposPath());
+    // 常用打快错表：每条都要过简拼一致性校验，不过的直接丢弃不生效。
+    std::vector<TypoCommonEntry> common;
+    const std::string commonPath = defaultSystemTypoCommonPath();
+    const auto rawCommon = loadTypoCommonFile(commonPath);
+    std::size_t rejectedCommon = 0;
+    for (auto entry : rawCommon) {
+        if (typoJianpinConsistent(entry.wrongKeys, entry.rightText)) {
+            common.push_back(std::move(entry));
+        } else {
+            ++rejectedCommon;
+        }
+    }
+    corrector_.setCommonTypos(std::move(common));
+    logLine(std::source_location::current(), platform::LogLevel::Info,
+            "常用打快错: ", corrector_.commonTypoCount(), " 条，简拼不一致丢弃 ",
+            rejectedCommon, " 条");
 
 #ifdef HUIXIN_HAS_PINYIN_CORRECTION
     std::unordered_map<char, std::string> neighbors;
@@ -2035,6 +2128,14 @@ void PinyinSession::setTypoFixStore(TypoFixStore *store) {
         return;
     }
     typoFix_ = store;
+    cacheValid_ = false;
+}
+
+void PinyinSession::setTypoFixEnabled(bool enabled) {
+    if (typoFixEnabled_ == enabled) {
+        return;
+    }
+    typoFixEnabled_ = enabled;
     cacheValid_ = false;
 }
 
@@ -4239,9 +4340,88 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
                 }
             }
         }
+        // 常用打快错与学到的纠正对：命中就作为 correction=true 的附加候选。
+        injectTypoCorrections();
         injectTypoFix();
     }
     return cache_;
+}
+
+void PinyinSession::injectTypoCorrections() const {
+    if (!typoFixEnabled_ || !corrector_ || keys_.empty() ||
+        keys_.find(kKeySeparator) != std::string::npos) {
+        return;
+    }
+    struct Hit {
+        std::string rightText;
+        const char *rule = nullptr;
+    };
+    std::vector<Hit> hits;
+    const auto addHit = [&hits](const std::string &rightText,
+                                const char *rule) {
+        if (rightText.empty()) {
+            return;
+        }
+        for (const auto &existing : hits) {
+            if (existing.rightText == rightText) {
+                return;
+            }
+        }
+        hits.push_back(Hit{rightText, rule});
+    };
+    for (const auto &rightText : corrector_->commonTypoRightTexts(keys_)) {
+        addHit(rightText, "typo-common");
+    }
+    if (typoFix_ != nullptr && typoFixThreshold_ > 0) {
+        for (const auto &entry :
+             typoFix_->entriesFor(keys_, typoFixThreshold_)) {
+            addHit(entry.rightText, "typo-learned");
+        }
+    }
+    if (hits.empty()) {
+        return;
+    }
+    const bool scoresAligned = ranked_.size() == cache_.size();
+    // 原串本身解不出合法拼音时，纠正候选允许提前；能解出的串一律追加在后。
+    const bool canAdvance = !Corrector::isValidPinyin(keys_);
+    std::size_t frontInserted = 0;
+    for (const auto &hit : hits) {
+        Candidate *duplicate = nullptr;
+        for (auto &existing : cache_) {
+            const std::string_view shown =
+                existing.plainText.empty()
+                    ? std::string_view(existing.text)
+                    : std::string_view(existing.plainText);
+            if (existing.text == hit.rightText || shown == hit.rightText) {
+                duplicate = &existing;
+                break;
+            }
+        }
+        if (duplicate != nullptr) {
+            // 原本已是纠错候选（jius/jiush 解出的 就是）：补上规则名，
+            // 位置不动；普通候选（ziti 的 字体）保持原样，不重复添加。
+            if (duplicate->correction && duplicate->rule.empty()) {
+                duplicate->rule = hit.rule;
+            }
+            continue;
+        }
+        Candidate candidate;
+        candidate.text = hit.rightText;
+        candidate.correction = true;
+        candidate.sentence = utf8CharCount(hit.rightText) > 1;
+        candidate.rule = hit.rule;
+        candidate.source = keys_;
+        const std::size_t pos =
+            canAdvance ? frontInserted++ : cache_.size();
+        const auto offset = static_cast<std::ptrdiff_t>(pos);
+        cache_.insert(cache_.begin() + offset, std::move(candidate));
+        originIndex_.insert(originIndex_.begin() + offset, kCorrectionItem);
+        if (scoresAligned) {
+            RankedIndex score;
+            score.baseIndex = kCorrectionItem;
+            ranked_.insert(ranked_.begin() + offset, score);
+        }
+    }
 }
 
 void PinyinSession::injectTypoFix() const {

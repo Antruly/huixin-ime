@@ -85,6 +85,7 @@ fi
 for f in usr/share/fcitx5/addon/huixin.conf \
          usr/share/fcitx5/inputmethod/huixin.conf \
          usr/share/huixin/typos.tsv \
+         usr/share/huixin/typo-common.tsv \
          usr/share/huixin/kaomoji.tsv \
          usr/share/fcitx5/themes/huixin/theme.conf \
          usr/share/fcitx5/themes/huixin-fresh/theme.conf \

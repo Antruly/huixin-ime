@@ -164,6 +164,11 @@ public:
     TypoFixStore &typoFix() { return typoFix_; }
     const TypoFixStore &typoFix() const { return typoFix_; }
 
+    /// 纠正对硬约束：错串与正确词的简拼必须一致（简拼按音节首字母）。
+    /// 词读音取自词典（整词读音优先，缺词按单字首读音兜底）；取不到返回 false。
+    bool typoJianpinConsistent(std::string_view wrongKeys,
+                               std::string_view rightText) const;
+
 private:
     /// 数据根目录；空表示按环境变量现取。
     std::string dataRoot_;
@@ -475,6 +480,10 @@ public:
     /// 常错表（B326）。空指针表示不挂常错功能；会话不拥有表。
     void setTypoFixStore(TypoFixStore *store);
     TypoFixStore *typoFixStore() const { return typoFix_; }
+    /// 常用打快错（B327）与学到的纠正对立即候选开关。默认开；
+    /// 关掉后两类纠正候选都不出现（B326 的延迟提示另由 FuzzyDelay 管）。
+    void setTypoFixEnabled(bool enabled);
+    bool typoFixEnabled() const { return typoFixEnabled_; }
     /// 常错提示阈值；0 关闭提示，默认 kTypoFixThreshold。
     void setTypoFixThreshold(std::size_t threshold);
     std::size_t typoFixThreshold() const { return typoFixThreshold_; }
@@ -556,6 +565,8 @@ private:
     bool maybeRevealTypoFixOnPause() const;
     /// 把常错表命中的纠正对作为附加候选插进列表。
     void injectTypoFix() const;
+    /// 把内置/学到的纠正对作为 correction=true 的附加候选插进列表（B327）。
+    void injectTypoCorrections() const;
     /// 新敲进一个键：记下本轮键串，看看是不是放弃后重打的那一串。
     void noteFuzzyTyped();
     /// 重排缓存。cacheValid_ 置位后调用。
@@ -671,6 +682,7 @@ private:
     std::unordered_map<std::string, int> fuzzyAbandonedKeys_;
     /// 常错表指针（PinyinCore 持有）；空时不提示也不记录。
     TypoFixStore *typoFix_ = nullptr;
+    bool typoFixEnabled_ = true;
     std::size_t typoFixThreshold_ = kTypoFixThreshold;
     /// 常错延迟状态：当前串是否已触发、最后按键时刻与键串。
     mutable bool typoFixRevealed_ = false;

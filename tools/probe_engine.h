@@ -954,6 +954,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     session->setContextWeight(config_.ContextWeight.value());
     session->setFuzzy(detail::fuzzyOptionsOf(config_));
     session->setFuzzyDelay(config_.FuzzyDelay.value());
+    session->setTypoFixEnabled(config_.TypoFix.value());
     session->setShuangpin(detail::schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());
     huixin::ProfMask profMask;

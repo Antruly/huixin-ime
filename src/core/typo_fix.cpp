@@ -124,7 +124,8 @@ bool TypoFixStore::load() {
         std::size_t count = 0;
         if (fields.size() != 4 || !cleanField(fields[0]) ||
             !cleanField(fields[1]) || !cleanField(fields[2]) ||
-            fields[0] == fields[1] || !parseCount(fields[3], count)) {
+            fields[0] == fields[1] || !parseCount(fields[3], count) ||
+            (validator_ && !validator_(fields[0], fields[2]))) {
             ++bad;
             continue;
         }
@@ -151,6 +152,10 @@ void TypoFixStore::record(std::string_view wrongKeys,
                           std::string_view rightText) {
     if (!cleanField(wrongKeys) || !cleanField(rightKeys) ||
         !cleanField(rightText) || wrongKeys == rightKeys) {
+        return;
+    }
+    // 硬约束：错串与正确词的简拼必须一致，不一致的纠正对不学、不写。
+    if (validator_ && !validator_(wrongKeys, rightText)) {
         return;
     }
     const std::string key = entryKey(wrongKeys, rightKeys, rightText);
