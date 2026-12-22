@@ -993,6 +993,7 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
         return;
     }
     const auto now = currentTime();
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::string> patterns;
     const auto addPattern = [&patterns](const std::string &raw) {
         const std::string clean = stripKeySeparators(raw);
