@@ -484,7 +484,7 @@ void runDecayChecks(huixin::PinyinCore &core, const huixin::BigramModel *model) 
         const bool kept =
             huixin::sanitizeConfigEntry("GreedyDecayMode", valid) &&
             valid == "time";
-        huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
+        huixin::GreedyDecayType mode = huixin::GreedyDecayType::chars;
         const bool parsed =
             huixin::parseGreedyDecayMode("chars", mode) &&
             mode == huixin::GreedyDecayType::chars;

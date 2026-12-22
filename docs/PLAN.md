@@ -111,7 +111,7 @@
 | 每页 | **5**（可配 3–9） | 第 4 位以后 0.3% |
 | 布局 | 竖排 5 行；拼音行在顶部，按音节分隔 | 与 Q 一致，降低迁移成本 |
 | 候选 0 标记 | 若来自会话学习：左侧 3px 竖条（仅 200ms 淡出） | 可解释但不吵 |
-| 双轨 | 默认关；开启后候选 0 = 本会话最优（●），候选 1 = 通用最优（○），仅当二者不同且 `conf_session > 0.25` | 避免硬插导致的跳动 |
+| 双轨 | 默认开（`DualTrack=True`）；开启后候选 0 = 本会话最优（●），候选 1 = 通用最优（○），仅当二者不同且 `conf_session > 0.25` | 避免硬插导致的跳动 |
 | 长候选 | 4 字以上，与首选不同的字用次级色 | 快速校验 |
 | 数字键 | 1–5 选词；6–9 保留给标点/符号候选 | |
 | 翻页 | `[` `]`，第 2 页起候选数降到 5；开着中文标点时 `[` `]` 改出 `【` `】`，翻页用 `-` `=` 或 PageUp / PageDown | 长尾不该占主视野 |
@@ -481,7 +481,7 @@ retype=189    retract=17
 ```ini
 [Behavior]
 PageSize=5
-DualTrack=False
+DualTrack=True
 ShowSessionBadge=True
 CommitKey=space
 Shuangpin=none
@@ -503,6 +503,9 @@ EtaStrong=0.30
 EtaWeak=0.08
 HalfLifeDays=30
 MaxEntries=2000
+GreedyDecayMode=chars
+GreedyDecayTime=3600
+GreedyDecayChars=1000
 
 [Privacy]
 InputLog=False

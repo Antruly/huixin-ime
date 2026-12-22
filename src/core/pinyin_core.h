@@ -469,7 +469,7 @@ public:
     }
     const EmojiTable *emojiTable() const { return emoji_; }
 
-    /// 双轨展示：本会话最优与通用最优各占一条。默认关。
+    /// 双轨展示：本会话最优与通用最优各占一条。默认开。
     void setDualTrack(bool enabled) {
         if (dualTrack_ == enabled) {
             return;

@@ -378,7 +378,7 @@ public:
     void setContextWeight(double weight);
     double contextWeight() const { return contextWeight_; }
 
-    /// 长效渐进衰减：默认 off（切上下文立即失效，与旧行为一致）。
+    /// 长效渐进衰减：默认 chars（按新上屏字数线性衰减）。
     /// time 按经过秒数、chars 按切换后新上屏字数线性降到 0。
     void setGreedyDecayMode(GreedyDecayType mode);
     GreedyDecayType greedyDecayMode() const { return greedyDecayMode_; }
