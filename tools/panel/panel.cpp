@@ -14,6 +14,7 @@
 #include <QDBusMessage>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -29,6 +30,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QLabel>
+#include <QLineEdit>
 #include <QLockFile>
 #include <QMenu>
 #include <QMouseEvent>
@@ -349,6 +351,109 @@ bool removeUserTableItem(const QString &path, UserTableKind kind,
         out += line;
         out += '\n';
     }
+    QSaveFile save(path);
+    if (!save.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    if (save.write(out) != out.size()) {
+        save.cancelWriting();
+        return false;
+    }
+    return save.commit();
+}
+
+/// 校验三列并拼出用户表一行；不合法返回空串。
+QString userTableEntryLine(UserTableKind kind, const QString &col1,
+                           const QString &col2, const QString &col3) {
+    for (const QString &col : {col1, col2, col3}) {
+        if (col.contains(QLatin1Char('\t')) ||
+            col.contains(QLatin1Char('\n')) ||
+            col.contains(QLatin1Char('\r'))) {
+            return {};
+        }
+    }
+    const QString first = col1.trimmed();
+    const QString second = col2.trimmed();
+    const QString third = col3.trimmed();
+    if (kind == UserTableKind::Emoji) {
+        if (first.isEmpty() || second.isEmpty() || third.isEmpty()) {
+            return {};
+        }
+        return first + QLatin1Char('\t') + second + QLatin1Char('\t') + third;
+    }
+    if (kind == UserTableKind::Kaomoji) {
+        if (first.isEmpty() || second.isEmpty()) {
+            return {};
+        }
+        return first + QLatin1Char('\t') + second;
+    }
+    if (first.isEmpty() || second.isEmpty() || third.isEmpty()) {
+        return {};
+    }
+    bool hasToken = false;
+    for (const QString &token :
+         second.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+        if (!token.trimmed().isEmpty()) {
+            hasToken = true;
+            break;
+        }
+    }
+    if (!hasToken) {
+        return {};
+    }
+    return first + QLatin1Char('\t') + second + QLatin1Char('\t') + third;
+}
+
+/// 追加一行到用户表：原字节原样保留，重复显示文本不写，写失败不动原文件。
+bool appendUserTableItem(const QString &path, UserTableKind kind,
+                         const QString &col1, const QString &col2,
+                         const QString &col3) {
+    if (path.isEmpty()) {
+        return false;
+    }
+    const QString entry = userTableEntryLine(kind, col1, col2, col3);
+    if (entry.isEmpty()) {
+        return false;
+    }
+    const QString second = col2.trimmed();
+    QStringList displayTexts;
+    if (kind == UserTableKind::Symbols) {
+        for (const QString &token :
+             second.split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+            const QString trimmed = token.trimmed();
+            if (!trimmed.isEmpty() && !displayTexts.contains(trimmed)) {
+                displayTexts << trimmed;
+            }
+        }
+    } else {
+        displayTexts << second;
+    }
+    QByteArray content;
+    QFile file(path);
+    if (file.exists()) {
+        if (!file.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        content = file.readAll();
+        file.close();
+        for (const QByteArray &rawLine : content.split('\n')) {
+            for (const QString &text : displayTexts) {
+                if (userTableLineMatches(rawLine, kind, text)) {
+                    return false;
+                }
+            }
+        }
+    }
+    const QString parent = QFileInfo(path).absolutePath();
+    if (!parent.isEmpty() && !QDir().mkpath(parent)) {
+        return false;
+    }
+    QByteArray out = content;
+    if (!out.isEmpty() && !out.endsWith('\n')) {
+        out += '\n';
+    }
+    out += entry.toUtf8();
+    out += '\n';
     QSaveFile save(path);
     if (!save.open(QIODevice::WriteOnly)) {
         return false;
@@ -1343,6 +1448,48 @@ public:
         return true;
     }
 
+    /// 按当前上下文追加到对应用户表；成功后重读并跳到新条目所在页。
+    bool addUserItem(const QString &col1, const QString &col2,
+                     const QString &col3) {
+        QString fileName;
+        UserTableKind tableKind = UserTableKind::Emoji;
+        if (kind_ == Kind::Symbols) {
+            fileName = QStringLiteral("symbols-user.tsv");
+            tableKind = UserTableKind::Symbols;
+        } else if (currentTab_ == 1) {
+            fileName = QStringLiteral("kaomoji-user.tsv");
+            tableKind = UserTableKind::Kaomoji;
+        } else {
+            fileName = QStringLiteral("emoji-user.tsv");
+        }
+        if (!appendUserTableItem(userConfigFile(fileName), tableKind, col1, col2,
+                                 col3)) {
+            return false;
+        }
+        QString displayText = col2.trimmed();
+        if (tableKind == UserTableKind::Symbols) {
+            displayText.clear();
+            for (const QString &token :
+                 col2.trimmed().split(QLatin1Char(' '), Qt::SkipEmptyParts)) {
+                const QString trimmed = token.trimmed();
+                if (!trimmed.isEmpty()) {
+                    displayText = trimmed;
+                    break;
+                }
+            }
+        }
+        reloadUserItems();
+        const int index = currentItems().indexOf(displayText);
+        if (index >= 0) {
+            pages_[slot()] = qBound(0, index / pageSize(), pageCount() - 1);
+        } else {
+            pages_[slot()] = qBound(0, pages_[slot()], pageCount() - 1);
+        }
+        hoverIndex_ = -1;
+        update();
+        return true;
+    }
+
     bool openSettingsCustomPage() {
         const QString exe = toolExecutable(QStringLiteral("huixin-settings-ui"));
         if (exe.isEmpty()) {
@@ -1368,6 +1515,89 @@ public:
         QObject::connect(settingsAction, &QAction::triggered, menu,
                          [this] { openSettingsCustomPage(); });
         return menu;
+    }
+
+    /// 空白格右键菜单；与自检共用。
+    QMenu *buildEmptyCellMenu(QWidget *parent = nullptr) {
+        auto *menu = new QMenu(parent ? parent : this);
+        menu->setAttribute(Qt::WA_ShowWithoutActivating, true);
+        menu->setAttribute(Qt::WA_X11DoNotAcceptFocus, true);
+        menu->setStyleSheet(contextMenuStyle(skin_));
+        QAction *addAction =
+            menu->addAction(QStringLiteral("添加自定义条目…"));
+        QObject::connect(addAction, &QAction::triggered, menu, [this] {
+            QDialog *dialog = buildAddDialog(this);
+            dialog->show();
+            dialog->raise();
+            dialog->activateWindow();
+        });
+        QAction *settingsAction =
+            menu->addAction(QStringLiteral("在设置中心管理…"));
+        QObject::connect(settingsAction, &QAction::triggered, menu,
+                         [this] { openSettingsCustomPage(); });
+        return menu;
+    }
+
+    /// 按当前上下文生成新增表单；不 exec，保存失败不关闭。
+    QDialog *buildAddDialog(QWidget *parent = nullptr) {
+        auto *dialog = new QDialog(parent);
+        dialog->setAttribute(Qt::WA_DeleteOnClose, true);
+        dialog->setWindowTitle(QStringLiteral("添加自定义条目"));
+        QStringList labels;
+        if (kind_ == Kind::Symbols) {
+            labels << QStringLiteral("别名") << QStringLiteral("符号")
+                   << QStringLiteral("说明");
+        } else if (currentTab_ == 1) {
+            labels << QStringLiteral("分类") << QStringLiteral("文本");
+        } else {
+            labels << QStringLiteral("别名") << QStringLiteral("表情")
+                   << QStringLiteral("说明");
+        }
+        auto *layout = new QVBoxLayout(dialog);
+        QList<QLineEdit *> edits;
+        for (const QString &label : labels) {
+            auto *row = new QHBoxLayout();
+            auto *name = new QLabel(label, dialog);
+            auto *edit = new QLineEdit(dialog);
+            edit->setFocusPolicy(Qt::StrongFocus);
+            row->addWidget(name);
+            row->addWidget(edit, 1);
+            layout->addLayout(row);
+            edits << edit;
+        }
+        auto *error = new QLabel(dialog);
+        error->setWordWrap(true);
+        error->setTextInteractionFlags(Qt::NoTextInteraction);
+        layout->addWidget(error);
+        auto *buttons = new QHBoxLayout();
+        buttons->addStretch(1);
+        auto *cancelButton = new QPushButton(QStringLiteral("取消"), dialog);
+        auto *saveButton = new QPushButton(QStringLiteral("保存"), dialog);
+        buttons->addWidget(cancelButton);
+        buttons->addWidget(saveButton);
+        layout->addLayout(buttons);
+        QObject::connect(cancelButton, &QPushButton::clicked, dialog,
+                         [dialog] { dialog->reject(); });
+        QObject::connect(saveButton, &QPushButton::clicked, dialog,
+                         [this, dialog, edits, error] {
+                             const QString col1 = edits.value(0)->text();
+                             const QString col2 = edits.value(1)->text();
+                             const QString col3 =
+                                 edits.size() > 2 ? edits.at(2)->text()
+                                                  : QString();
+                             if (!addUserItem(col1, col2, col3)) {
+                                 error->setText(QStringLiteral(
+                                     "保存失败：必填项不能为空、不能含制表符或"
+                                     "换行、不能重复，且需要写权限。"));
+                                 return;
+                             }
+                             dialog->accept();
+                         });
+        if (!edits.isEmpty()) {
+            dialog->setFocusProxy(edits.first());
+            edits.first()->setFocus();
+        }
+        return dialog;
     }
 
     void setKind(Kind kind) {
@@ -1543,7 +1773,10 @@ protected:
                 event->accept();
                 return;
             }
-            QWidget::mousePressEvent(event);
+            QMenu *menu = buildEmptyCellMenu(this);
+            menu->setAttribute(Qt::WA_DeleteOnClose, true);
+            menu->popup(event->globalPos());
+            event->accept();
             return;
         }
         if (event->button() != Qt::LeftButton) {
@@ -5289,6 +5522,379 @@ bool customMenuChecks() {
     return sysOk;
 }
 
+bool customAddChecks() {
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString root = dir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(root)) {
+        return false;
+    }
+    const QString emojiPath = root + QStringLiteral("/emoji-user.tsv");
+    const QString symbolsPath = root + QStringLiteral("/symbols-user.tsv");
+    const QString kaomojiPath = root + QStringLiteral("/kaomoji-user.tsv");
+    const QByteArray emojiInitial =
+        QStringLiteral("# 表情用户注释\n\nbroken\t只有两列\n"
+                       "olduser\t🦄\t原有")
+            .toUtf8();
+    const QByteArray symbolsInitial =
+        QStringLiteral("# 符号用户注释\n\nbadonlyone\n"
+                       "usym1\t♥\t用户符号\n")
+            .toUtf8();
+    const QByteArray kaomojiInitial =
+        QStringLiteral("# 颜文字用户注释\n\nbadkaomoji\n"
+                       "customk\t(o_o)\n")
+            .toUtf8();
+    if (!writeFileBytes(emojiPath, emojiInitial) ||
+        !writeFileBytes(symbolsPath, symbolsInitial) ||
+        !writeFileBytes(kaomojiPath, kaomojiInitial)) {
+        return false;
+    }
+    const QStringList systemEmoji =
+        loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv")));
+    const QStringList systemSymbols =
+        loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+    const QStringList systemKaomoji =
+        loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv")));
+    const bool hadConfig = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    struct ConfigRestore {
+        bool had;
+        QByteArray old;
+        ~ConfigRestore() {
+            if (had) {
+                qputenv("XDG_CONFIG_HOME", old);
+            } else {
+                qunsetenv("XDG_CONFIG_HOME");
+            }
+        }
+    } restore{hadConfig, oldConfig};
+    qputenv("XDG_CONFIG_HOME", dir.path().toLocal8Bit());
+
+    {
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        picker.setPage(0);
+        const int emojiBefore = picker.emojiCount();
+        if (!picker.addUserItem(QStringLiteral("新别名"),
+                                QStringLiteral("🦊"),
+                                QStringLiteral("新说明"))) {
+            return false;
+        }
+        const QByteArray emojiExpected =
+            emojiInitial +
+            QStringLiteral("\n新别名\t🦊\t新说明\n").toUtf8();
+        if (readFileBytes(emojiPath) != emojiExpected) {
+            return false;
+        }
+        const int foxDelta =
+            systemEmoji.contains(QStringLiteral("🦊")) ? 0 : 1;
+        if (picker.emojiCount() != emojiBefore + foxDelta) {
+            return false;
+        }
+        int foxPage = -1;
+        int foxIndex = -1;
+        bool foxUser = false;
+        if (!findItemOnAnyPage(picker, QStringLiteral("🦊"), foxPage,
+                               foxIndex, foxUser) ||
+            !foxUser || foxPage < 0 || foxIndex < 0 ||
+            picker.currentPage() != foxPage) {
+            return false;
+        }
+        picker.setPage(foxPage);
+        if (!picker.itemFromUser(foxIndex)) {
+            return false;
+        }
+        const QByteArray emojiAfterFox = readFileBytes(emojiPath);
+        const int emojiCountAfterFox = picker.emojiCount();
+        if (picker.addUserItem(QStringLiteral("另一"),
+                               QStringLiteral("🦊"), QStringLiteral("重复")) ||
+            picker.emojiCount() != emojiCountAfterFox ||
+            readFileBytes(emojiPath) != emojiAfterFox) {
+            return false;
+        }
+        if (picker.addUserItem(QString(), QStringLiteral("🐺"),
+                               QStringLiteral("说明")) ||
+            picker.addUserItem(QStringLiteral("别名"), QStringLiteral("   "),
+                               QStringLiteral("说明")) ||
+            picker.addUserItem(QStringLiteral("别名"), QStringLiteral("🐺"),
+                               QStringLiteral("  ")) ||
+            picker.addUserItem(QStringLiteral("别\t名"),
+                               QStringLiteral("🐺"),
+                               QStringLiteral("说明")) ||
+            picker.addUserItem(QStringLiteral("别名"),
+                               QStringLiteral("🐺\n"),
+                               QStringLiteral("说明")) ||
+            picker.addUserItem(QStringLiteral("别名"), QStringLiteral("🐺"),
+                               QStringLiteral("说\r明")) ||
+            picker.emojiCount() != emojiCountAfterFox ||
+            readFileBytes(emojiPath) != emojiAfterFox) {
+            return false;
+        }
+        // 系统表已有 🦊 时合并计数不变；用唯一条目验证新增 +1。
+        const int uniqueBefore = picker.emojiCount();
+        const QByteArray uniqueBytes = readFileBytes(emojiPath);
+        if (!picker.addUserItem(QStringLiteral("唯一别名"),
+                                QStringLiteral("🐺"),
+                                QStringLiteral("唯一说明")) ||
+            picker.emojiCount() != uniqueBefore + 1 ||
+            readFileBytes(emojiPath) !=
+                uniqueBytes +
+                    QStringLiteral("唯一别名\t🐺\t唯一说明\n").toUtf8()) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(1);
+        picker.setPage(0);
+        const int kaomojiBefore = picker.kaomojiCount();
+        if (!picker.addUserItem(QStringLiteral("测试"),
+                                QStringLiteral("(๑•̀ㅂ•́)و✧"), QString())) {
+            return false;
+        }
+        const QByteArray kaomojiExpected =
+            kaomojiInitial +
+            QStringLiteral("测试\t(๑•̀ㅂ•́)و✧\n").toUtf8();
+        const int kaomojiDelta =
+            systemKaomoji.contains(QStringLiteral("(๑•̀ㅂ•́)و✧")) ? 0 : 1;
+        if (readFileBytes(kaomojiPath) != kaomojiExpected ||
+            picker.kaomojiCount() != kaomojiBefore + kaomojiDelta) {
+            return false;
+        }
+        const int kaomojiUniqueBefore = picker.kaomojiCount();
+        const QByteArray kaomojiBytes = readFileBytes(kaomojiPath);
+        if (!picker.addUserItem(QStringLiteral("测试唯一"),
+                                QStringLiteral("(__ca_unique__)"), QString()) ||
+            picker.kaomojiCount() != kaomojiUniqueBefore + 1 ||
+            readFileBytes(kaomojiPath) !=
+                kaomojiBytes +
+                    QStringLiteral("测试唯一\t(__ca_unique__)\n").toUtf8()) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Symbols);
+        picker.setPage(0);
+        const int symbolsBefore = picker.symbolCount();
+        if (!picker.addUserItem(QStringLiteral("新符号"),
+                                QStringLiteral("★ ☆"),
+                                QStringLiteral("说明"))) {
+            return false;
+        }
+        const QByteArray symbolsAfterStar =
+            symbolsInitial +
+            QStringLiteral("新符号\t★ ☆\t说明\n").toUtf8();
+        const int starDelta =
+            (systemSymbols.contains(QStringLiteral("★")) ? 0 : 1) +
+            (systemSymbols.contains(QStringLiteral("☆")) ? 0 : 1);
+        if (readFileBytes(symbolsPath) != symbolsAfterStar ||
+            picker.symbolCount() != symbolsBefore + starDelta) {
+            return false;
+        }
+        const int starIndex = findItemOnPage(picker, QStringLiteral("★"));
+        if (starIndex < 0 || !picker.itemFromUser(starIndex)) {
+            return false;
+        }
+        if (picker.addUserItem(QStringLiteral("重复符号"),
+                               QStringLiteral("★ ♥"),
+                               QStringLiteral("说明")) ||
+            picker.symbolCount() != symbolsBefore + starDelta ||
+            readFileBytes(symbolsPath) != symbolsAfterStar) {
+            return false;
+        }
+        const int pairBefore = picker.symbolCount();
+        const QByteArray symbolsBeforePair = readFileBytes(symbolsPath);
+        if (!picker.addUserItem(QStringLiteral("新符号2"),
+                                QStringLiteral("__ca_sym_a__ __ca_sym_b__"),
+                                QStringLiteral("说明")) ||
+            picker.symbolCount() != pairBefore + 2 ||
+            readFileBytes(symbolsPath) !=
+                symbolsBeforePair +
+                    QStringLiteral(
+                        "新符号2\t__ca_sym_a__ __ca_sym_b__\t说明\n")
+                        .toUtf8()) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        picker.setPage(0);
+        const int readOnlyCount = picker.emojiCount();
+        const QByteArray readOnlyFile = readFileBytes(emojiPath);
+        if (::chmod(root.toLocal8Bit().constData(), 0500) != 0) {
+            return false;
+        }
+        const bool readOnlyAdded =
+            picker.addUserItem(QStringLiteral("只读"), QStringLiteral("🐯"),
+                               QStringLiteral("不行"));
+        const int chmodBack = ::chmod(root.toLocal8Bit().constData(), 0700);
+        if (readOnlyAdded || chmodBack != 0 ||
+            picker.emojiCount() != readOnlyCount ||
+            readFileBytes(emojiPath) != readOnlyFile) {
+            return false;
+        }
+
+        if (!QFile::remove(emojiPath)) {
+            return false;
+        }
+        if (!picker.addUserItem(QStringLiteral("重建"), QStringLiteral("🐺"),
+                                QStringLiteral("重建说明")) ||
+            !QFileInfo::exists(emojiPath) ||
+            readFileBytes(emojiPath) !=
+                QStringLiteral("重建\t🐺\t重建说明\n").toUtf8()) {
+            return false;
+        }
+    }
+
+    {
+        QTemporaryDir missingDir;
+        if (!missingDir.isValid()) {
+            return false;
+        }
+        qputenv("XDG_CONFIG_HOME",
+                (missingDir.path() + QStringLiteral("/xdg")).toLocal8Bit());
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        if (!picker.addUserItem(QStringLiteral("新建"), QStringLiteral("🐺"),
+                                QStringLiteral("新建说明"))) {
+            return false;
+        }
+        const QString path =
+            missingDir.path() + QStringLiteral("/xdg/huixin/emoji-user.tsv");
+        if (!QFileInfo::exists(path) ||
+            readFileBytes(path) !=
+                QStringLiteral("新建\t🐺\t新建说明\n").toUtf8()) {
+            return false;
+        }
+    }
+
+    QTemporaryDir pageDir;
+    if (!pageDir.isValid()) {
+        return false;
+    }
+    const QString pageRoot = pageDir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(pageRoot)) {
+        return false;
+    }
+    const QString pagePath = pageRoot + QStringLiteral("/emoji-user.tsv");
+    QByteArray pageInitial;
+    for (int i = 0; i < 30; ++i) {
+        pageInitial += "pad" + QByteArray::number(i) + "\t__ca_pad_" +
+                       QByteArray::number(i) + "\t填充\n";
+    }
+    if (!writeFileBytes(pagePath, pageInitial)) {
+        return false;
+    }
+    qputenv("XDG_CONFIG_HOME", pageDir.path().toLocal8Bit());
+    {
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        picker.setPage(0);
+        if (!picker.addUserItem(QStringLiteral("翻页"), QStringLiteral("🦊"),
+                                QStringLiteral("翻页说明"))) {
+            return false;
+        }
+        if (picker.pageCount() < 2 || picker.currentPage() != 1 ||
+            readFileBytes(pagePath) !=
+                pageInitial +
+                    QStringLiteral("翻页\t🦊\t翻页说明\n").toUtf8()) {
+            return false;
+        }
+        const int pageIndex =
+            findItemOnPage(picker, QStringLiteral("🦊"));
+        if (pageIndex < 0 || !picker.itemFromUser(pageIndex)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool customAddMenuChecks() {
+    PickerOverlay picker;
+    picker.setKind(PickerOverlay::Kind::Emoji);
+    picker.setCurrentTab(0);
+    QMenu *emptyMenu = picker.buildEmptyCellMenu(nullptr);
+    if (!emptyMenu ||
+        emptyMenu->styleSheet() != contextMenuStyle(picker.skin()) ||
+        !emptyMenu->testAttribute(Qt::WA_ShowWithoutActivating) ||
+        !emptyMenu->testAttribute(Qt::WA_X11DoNotAcceptFocus)) {
+        delete emptyMenu;
+        return false;
+    }
+    QAction *addAction =
+        findMenuAction(emptyMenu, QStringLiteral("添加自定义条目…"));
+    QAction *settingsAction =
+        findMenuAction(emptyMenu, QStringLiteral("在设置中心管理…"));
+    const bool menuOk = addAction && settingsAction &&
+                        addAction->isEnabled() &&
+                        settingsAction->isEnabled();
+    delete emptyMenu;
+    if (!menuOk) {
+        return false;
+    }
+
+    const auto checkDialog = [](QDialog *dialog, int expectedEdits,
+                                const QStringList &labels) {
+        if (!dialog) {
+            return false;
+        }
+        const QList<QLineEdit *> edits =
+            dialog->findChildren<QLineEdit *>();
+        bool ok = edits.size() == expectedEdits &&
+                  dialog->testAttribute(Qt::WA_DeleteOnClose) &&
+                  !(dialog->windowFlags() & Qt::WindowDoesNotAcceptFocus) &&
+                  dialog->focusProxy() != nullptr;
+        for (QLineEdit *edit : edits) {
+            ok = ok && edit != nullptr &&
+                 edit->focusPolicy() != Qt::NoFocus;
+        }
+        for (const QString &label : labels) {
+            bool found = false;
+            for (QLabel *item : dialog->findChildren<QLabel *>()) {
+                if (item && item->text() == label) {
+                    found = true;
+                    break;
+                }
+            }
+            ok = ok && found;
+        }
+        const auto hasButton = [dialog](const QString &text) {
+            for (QPushButton *button :
+                 dialog->findChildren<QPushButton *>()) {
+                if (button && button->text() == text) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        ok = ok && hasButton(QStringLiteral("保存")) &&
+             hasButton(QStringLiteral("取消"));
+        delete dialog;
+        return ok;
+    };
+
+    if (!checkDialog(picker.buildAddDialog(nullptr), 3,
+                     {QStringLiteral("别名"), QStringLiteral("表情"),
+                      QStringLiteral("说明")})) {
+        return false;
+    }
+    picker.setCurrentTab(1);
+    if (!checkDialog(picker.buildAddDialog(nullptr), 2,
+                     {QStringLiteral("分类"), QStringLiteral("文本")})) {
+        return false;
+    }
+    picker.setKind(PickerOverlay::Kind::Symbols);
+    if (!checkDialog(picker.buildAddDialog(nullptr), 3,
+                     {QStringLiteral("别名"), QStringLiteral("符号"),
+                      QStringLiteral("说明")})) {
+        return false;
+    }
+    return true;
+}
+
 bool vkeyboardChecks() {
     VirtualKeyboardOverlay keyboard;
     if (!overlayNoFocus(keyboard)) {
@@ -5700,7 +6306,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
                       bool &vkeyboardOk, bool &contextMenuOk,
                       bool &logoMenuOk, bool &skinPopupOk,
                       bool &userEmojiOk, bool &customRemoveOk,
-                      bool &customMenuOk) {
+                      bool &customMenuOk, bool &customAddOk,
+                      bool &customAddMenuOk) {
     const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
@@ -5718,6 +6325,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
     userEmojiOk = false;
     customRemoveOk = false;
     customMenuOk = false;
+    customAddOk = false;
+    customAddMenuOk = false;
     {
         std::unique_ptr<QApplication> owned;
         if (!QCoreApplication::instance()) {
@@ -5736,6 +6345,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
         userEmojiOk = userEmojiChecks();
         customRemoveOk = customRemoveChecks();
         customMenuOk = customMenuChecks();
+        customAddOk = customAddChecks();
+        customAddMenuOk = customAddMenuChecks();
     }
     if (hadPlatform) {
         qputenv("QT_QPA_PLATFORM", oldPlatform);
@@ -5748,7 +6359,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
         qunsetenv("DISPLAY");
     }
     return altOk && emojiOk && kaomojiOk && vkeyboardOk && contextMenuOk &&
-           logoMenuOk && skinPopupOk;
+           logoMenuOk && skinPopupOk && userEmojiOk && customRemoveOk &&
+           customMenuOk && customAddOk && customAddMenuOk;
 }
 
 bool selftestClickHides() {
@@ -5838,9 +6450,12 @@ int runSelftest() {
     bool userEmojiOk = false;
     bool customRemoveOk = false;
     bool customMenuOk = false;
+    bool customAddOk = false;
+    bool customAddMenuOk = false;
     selftestOverlays(altOverlayOk, emojiGridOk, kaomojiOk, vkeyboardOk,
                      contextMenuOk, logoMenuOk, skinPopupOk, userEmojiOk,
-                     customRemoveOk, customMenuOk);
+                     customRemoveOk, customMenuOk, customAddOk,
+                     customAddMenuOk);
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -5877,6 +6492,8 @@ int runSelftest() {
               << " user_emoji=" << (userEmojiOk ? "ok" : "fail")
               << " custom_remove=" << (customRemoveOk ? "ok" : "fail")
               << " custom_menu=" << (customMenuOk ? "ok" : "fail")
+              << " custom_add=" << (customAddOk ? "ok" : "fail")
+              << " custom_add_menu=" << (customAddMenuOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
@@ -5893,9 +6510,10 @@ int runSelftest() {
         (logoMenuOk ? 1 : 0) + (toggleZhEnOk ? 1 : 0) +
         (togglePunctOk ? 1 : 0) + (skinPopupOk ? 1 : 0) +
         (confRoundtripOk ? 1 : 0) + (userEmojiOk ? 1 : 0) +
-        (customRemoveOk ? 1 : 0) + (customMenuOk ? 1 : 0);
-    const int failCount = 30 - passCount;
-    std::cout << "total=30 pass=" << passCount << " fail=" << failCount
+        (customRemoveOk ? 1 : 0) + (customMenuOk ? 1 : 0) +
+        (customAddOk ? 1 : 0) + (customAddMenuOk ? 1 : 0);
+    const int failCount = 32 - passCount;
+    std::cout << "total=32 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -5988,6 +6606,12 @@ int runSelftest() {
     if (!customMenuOk) {
         std::cerr << "selftest: 选择器右键菜单失败\n";
     }
+    if (!customAddOk) {
+        std::cerr << "selftest: 选择器新增自定义条目失败\n";
+    }
+    if (!customAddMenuOk) {
+        std::cerr << "selftest: 选择器空白格菜单或表单失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             showOnEnglishOk && noAcceptFocusOk && logoOk && logoTintOk &&
             emojiGridOk && kaomojiOk && vkeyboardOk && themeMenuOk &&
@@ -5995,7 +6619,8 @@ int runSelftest() {
             iconsOk && fullwidthOk && fullwidthIconOk && pinyinOk &&
             contextMenuOk && logoMenuOk && toggleZhEnOk && togglePunctOk &&
             skinPopupOk && confRoundtripOk && userEmojiOk &&
-            customRemoveOk && customMenuOk)
+            customRemoveOk && customMenuOk && customAddOk &&
+            customAddMenuOk)
                ? 0
                : 1;
 }
