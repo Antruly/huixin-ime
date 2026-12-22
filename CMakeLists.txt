@@ -106,6 +106,8 @@ add_library(huixin_core STATIC
   src/core/system_data.h
   src/core/traditional.cpp
   src/core/traditional.h
+  src/core/typo_fix.cpp
+  src/core/typo_fix.h
   src/core/user_dict.cpp
   src/core/user_dict.h
   src/core/vmenu.cpp

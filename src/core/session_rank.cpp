@@ -665,6 +665,9 @@ std::string_view compactBadge(std::string_view badge) {
     if (badge == "模糊") {
         return "模";
     }
+    if (badge == "常错") {
+        return "错";
+    }
     if (badge == "短语") {
         return "短";
     }
@@ -1797,6 +1800,7 @@ void SessionTracker::expireLearning(
     // 待定选择与待定整串到 1 秒就转正。
     settlePendingSelections(false);
     settlePendingAssembliesAt(current, false);
+    settlePendingTypoFixesAt(current, false);
     // 连续操作期结束：草稿收尾并清空；只有全部转正的完整串才学。
     if (current - lastActivity_ >= kDraftIdle) {
         finalizeDraft(current);
@@ -1824,6 +1828,8 @@ void SessionTracker::noteOperation() {
 
 void SessionTracker::noteBoundary() {
     clearDraft();
+    typoWrongKeys_.clear();
+    typoWrongValid_ = false;
     lastActivity_ = now();
 }
 
@@ -1847,7 +1853,15 @@ void SessionTracker::noteBackspace(std::string_view oldKeys,
                                    std::string_view newKeys) {
     // 退格一票否决：待定选择、待定整串、草稿与刚记下的短时记忆一起作废。
     invalidatePendingLearning();
-    lastActivity_ = now();
+    const auto current = now();
+    // 记下这一轮首次退格前的原串：后面改对并上屏就配成常错纠正对。
+    if (typoFixEnabled_ && !oldKeys.empty() &&
+        (!typoWrongValid_ || current - typoWrongAt_ > kRetypeWindow)) {
+        typoWrongKeys_.assign(oldKeys);
+        typoWrongAt_ = current;
+        typoWrongValid_ = true;
+    }
+    lastActivity_ = current;
     // 退格回到拼装中的前缀上，这次拼装作废。
     run_.parts = 0;
     run_.keys.clear();
@@ -1892,6 +1906,8 @@ void SessionTracker::noteAbandon() {
         abandoned_.runId = run_.active ? run_.id : nextRunId_;
     }
     backspaceStart_.clear();
+    typoWrongKeys_.clear();
+    typoWrongValid_ = false;
     // Esc / 换行会截断 run。
     run_ = Run{};
     retractPending_ = false;
@@ -1915,6 +1931,7 @@ void SessionTracker::invalidatePendingLearning() {
     const auto current = now();
     dirtySelections();
     pendingAssemblies_.clear();
+    pendingTypoFixes_.clear();
     clearDraft();
     // 会话层刚记下的置顶 / 证据 / 删除短时记忆同样在干净窗口里作废。
     ranker_.cancelRecentLearning(current);
@@ -2145,6 +2162,7 @@ void SessionTracker::dirtySelections() {
 void SessionTracker::discardSelections() {
     pendingSelections_.clear();
     cleanSelections_.clear();
+    pendingTypoFixes_.clear();
 }
 
 void SessionTracker::settlePendingSelections(bool force) {
@@ -2176,6 +2194,69 @@ std::vector<CleanSelection> SessionTracker::takeCleanSelections() {
     std::vector<CleanSelection> out;
     out.swap(cleanSelections_);
     return out;
+}
+
+void SessionTracker::setTypoFixEnabled(bool enabled) {
+    typoFixEnabled_ = enabled;
+    if (!enabled) {
+        pendingTypoFixes_.clear();
+        typoWrongKeys_.clear();
+        typoWrongValid_ = false;
+    }
+}
+
+void SessionTracker::noteTypoFix(std::string_view wrongKeys,
+                                 std::string_view rightKeys,
+                                 std::string_view rightText) {
+    if (!typoFixEnabled_) {
+        return;
+    }
+    queueTypoFix(wrongKeys, rightKeys, rightText, now());
+}
+
+void SessionTracker::queueTypoFix(
+    std::string_view wrongKeys, std::string_view rightKeys,
+    std::string_view rightText, std::chrono::steady_clock::time_point current) {
+    if (!typoFixEnabled_ || wrongKeys.empty() || rightKeys.empty() ||
+        rightText.empty() || wrongKeys == rightKeys) {
+        return;
+    }
+    for (auto &pending : pendingTypoFixes_) {
+        if (pending.wrongKeys == wrongKeys &&
+            pending.rightKeys == rightKeys &&
+            pending.rightText == rightText) {
+            return;
+        }
+    }
+    PendingTypoFix pending;
+    pending.wrongKeys = std::string(wrongKeys);
+    pending.rightKeys = std::string(rightKeys);
+    pending.rightText = std::string(rightText);
+    pending.at = current;
+    pendingTypoFixes_.push_back(std::move(pending));
+}
+
+void SessionTracker::settlePendingTypoFixesAt(
+    std::chrono::steady_clock::time_point current, bool force) {
+    if (pendingTypoFixes_.empty()) {
+        return;
+    }
+    std::vector<PendingTypoFix> keep;
+    for (auto &pending : pendingTypoFixes_) {
+        if (force || current - pending.at >= kLearningCleanWindow) {
+            if (typoFixHook_) {
+                typoFixHook_(pending.wrongKeys, pending.rightKeys,
+                             pending.rightText);
+            }
+        } else {
+            keep.push_back(std::move(pending));
+        }
+    }
+    pendingTypoFixes_.swap(keep);
+}
+
+void SessionTracker::settlePendingTypoFixes(bool force) {
+    settlePendingTypoFixesAt(now(), force);
 }
 
 void SessionTracker::notePartial(const std::string &text,
@@ -2290,6 +2371,17 @@ void SessionTracker::noteCommit(const std::string &text,
         ++retypeSignals_;
         abandoned_.valid = false;
         corrected = true;
+    }
+
+    // 常错纠正对：这一轮退过格（或删掉刚上屏的旧词），最后上屏的
+    // 串与原来不同，就记一条 原串 → 新串 + 上屏文本，等 1 秒干净窗口。
+    if (typoWrongValid_) {
+        if (typoFixEnabled_ && current - typoWrongAt_ <= kRetypeWindow &&
+            !typoWrongKeys_.empty() && typoWrongKeys_ != keys) {
+            queueTypoFix(typoWrongKeys_, keys, text, current);
+        }
+        typoWrongKeys_.clear();
+        typoWrongValid_ = false;
     }
 
     // run：相邻上屏间隔 < 3s 算同一段，否则另起一段。
@@ -2444,6 +2536,13 @@ bool SessionTracker::noteDelete(std::size_t count) {
     // 小段删除可能是撤回，等下一次上屏定性。
     if (lastCommitValid_ && current - lastCommitAt_ <= kRetractWindow) {
         retractPending_ = true;
+        if (typoFixEnabled_ && !lastCommitKeys_.empty() &&
+            (!typoWrongValid_ ||
+             current - typoWrongAt_ > kRetypeWindow)) {
+            typoWrongKeys_ = lastCommitKeys_;
+            typoWrongAt_ = current;
+            typoWrongValid_ = true;
+        }
     }
     return false;
 }
@@ -2464,6 +2563,7 @@ void SessionTracker::reset() {
     // 已经作废的不在此列。cleanSelections_ 留到全局学习取走。
     // 先定案再清证据：新写的置顶跟着旧会话一起清掉。
     settlePendingSelections(true);
+    settlePendingTypoFixes(true);
     // 草稿与待定整串是进行中的连续操作，切换上下文直接丢弃不学。
     clearDraft();
     pendingAssemblies_.clear();
@@ -2483,6 +2583,8 @@ void SessionTracker::reset() {
     prefixTruncations_ = 0;
     retractPending_ = false;
     suppressNextRetract_ = false;
+    typoWrongKeys_.clear();
+    typoWrongValid_ = false;
     lastCommitValid_ = false;
     lastCommitText_.clear();
     lastCommitKeys_.clear();

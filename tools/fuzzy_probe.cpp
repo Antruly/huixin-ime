@@ -11,6 +11,7 @@
 #include "core/fuzzy.h"
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
+#include "core/typo_fix.h"
 #include "probe_engine.h"
 
 #include <algorithm>
@@ -22,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -473,6 +475,356 @@ void runDelayChecks(huixin::PinyinCore &core) {
 }
 
 
+/// B326 常错表：退格改对的纠正对、阈值 2、0.5 秒停顿提示、开关与选中。
+std::unique_ptr<huixin::PinyinSession>
+makeTypoSession(huixin::PinyinCore &core,
+                const std::shared_ptr<VirtualClock> &clock) {
+    auto session = std::make_unique<huixin::PinyinSession>(
+        core.ime(), &core.corrector(), clockOf(clock));
+    session->setLearningEnabled(true);
+    session->setDualTrack(false);
+    session->setCharPinyin(&core.charPinyin());
+    session->setWordIndex(&core.wordIndex());
+    session->setAbbrevIndex(&core.abbrevIndex());
+    session->setTypoFixStore(&core.typoFix());
+    session->setFuzzyDelay(true);
+    return session;
+}
+
+long findTypoFix(huixin::PinyinSession &session, std::string *plain = nullptr,
+                 std::string *shown = nullptr) {
+    const auto &list = session.candidates();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (!list[i].typoFix) {
+            continue;
+        }
+        if (plain) {
+            *plain = list[i].plainText;
+        }
+        if (shown) {
+            *shown = list[i].text;
+        }
+        return static_cast<long>(i);
+    }
+    return -1;
+}
+
+/// 模拟一次 pingyin 退格回 ping、改成 yin 上屏拼音的纠正。
+bool learnTypoPair(huixin::PinyinCore &core,
+                   const std::shared_ptr<VirtualClock> &clock,
+                   const std::string &wrongKeys,
+                   const std::string &rightKeys,
+                   const std::string &rightText,
+                   std::size_t backspaces = 4) {
+    auto session = makeTypoSession(core, clock);
+    if (!session->type(wrongKeys)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < backspaces; ++i) {
+        if (!session->backspace()) {
+            return false;
+        }
+    }
+    const std::string remain = session->keys();
+    if (!remain.empty() && rightKeys.rfind(remain, 0) == 0) {
+        if (!session->type(
+                std::string_view(rightKeys).substr(remain.size()))) {
+            return false;
+        }
+    } else {
+        session->clear();
+        if (!session->type(rightKeys)) {
+            return false;
+        }
+    }
+    const auto &list = session->candidates();
+    std::size_t pick = list.size();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].text == rightText && !list[i].typoFix) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick >= list.size()) {
+        return false;
+    }
+    std::string text;
+    bool complete = false;
+    if (!session->select(pick, text, &complete) || !complete ||
+        text != rightText) {
+        return false;
+    }
+    session->clear();
+    clock->advance(1000);
+    session->tracker().settlePendingTypoFixes(false);
+    return true;
+}
+
+void runTypoFixChecks(huixin::PinyinCore &core,
+                      const std::filesystem::path &dataRoot) {
+    using namespace huixin;
+
+    // 1. 第一次退格改对只记 count=1，未达阈值不提示。
+    const auto clock1 = std::make_shared<VirtualClock>();
+    const bool learned1 =
+        learnTypoPair(core, clock1, "pingyin", "pinyin", "拼音");
+    const std::size_t count1 =
+        core.typoFix().countOf("pingyin", "pinyin", "拼音");
+    bool prompt1 = false;
+    {
+        auto session = makeTypoSession(core, clock1);
+        session->type("pingyin");
+        clock1->advance(kTypoFixDelay.count());
+        prompt1 = findTypoFix(*session) >= 0;
+    }
+    report(("typo_fix: case=learn_once wrong=pingyin right=pinyin text=拼音 "
+            "count=" +
+            std::to_string(count1) + " prompt=" +
+            std::to_string(prompt1 ? 1 : 0))
+               .c_str(),
+           learned1 && count1 == 1 && !prompt1);
+
+    // 2. 第二次退格改对累计到阈值 2。
+    const auto clock2 = std::make_shared<VirtualClock>();
+    const bool learned2 =
+        learnTypoPair(core, clock2, "pingyin", "pinyin", "拼音");
+    const std::size_t count2 =
+        core.typoFix().countOf("pingyin", "pinyin", "拼音");
+    report(("typo_fix: case=learn_second count=" +
+            std::to_string(count2) + " threshold=" +
+            std::to_string(kTypoFixThreshold))
+               .c_str(),
+           learned2 && count2 == 2 && count2 >= kTypoFixThreshold);
+
+    // 3. 下次打 pingyin：499 ms 不出现，0.5 s 后出现带 (pin) 标注的附加项，
+    //    原有首条不变、不抢首条。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        const std::string strictFirst = session->candidates().front().text;
+        clock->advance(kTypoFixDelay.count() - 1);
+        const bool early = findTypoFix(*session) < 0;
+        clock->advance(1);
+        std::string plain;
+        std::string shown;
+        const long rank = findTypoFix(*session, &plain, &shown);
+        const std::string firstAfter = session->candidates().front().text;
+        const bool ok = early && rank > 0 && plain == "拼音" &&
+                        shown == "拼(pin)音" && firstAfter == strictFirst &&
+                        session->typoFixDelayedRevealed();
+        report(("typo_fix: case=prompt keys=pingyin first=" + strictFirst +
+                " rank=" + std::to_string(rank) + " shown=" +
+                (shown.empty() ? "-" : shown) + " same_first=" +
+                std::to_string(firstAfter == strictFirst ? 1 : 0))
+                   .c_str(),
+               ok);
+    }
+
+    // 4. 0.5 s 内继续打字或退格：提示立即取消，不出现。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        clock->advance(300);
+        session->backspace();
+        clock->advance(1000);
+        const bool backspaceGone =
+            findTypoFix(*session) < 0 && !session->typoFixDelayedRevealed();
+        report("typo_fix: case=cancel_backspace shown=0",
+               backspaceGone);
+    }
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        clock->advance(300);
+        session->type("g");
+        clock->advance(1000);
+        const bool typedGone = findTypoFix(*session) < 0;
+        report("typo_fix: case=cancel_type keys=pingying shown=0",
+               typedGone);
+    }
+
+    // 5. 阈值关掉 / 总开关关掉：不出现。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->setTypoFixThreshold(3);
+        session->type("pingyin");
+        clock->advance(1000);
+        const bool thresholdBlocked = findTypoFix(*session) < 0;
+        session->clear();
+        session->setTypoFixThreshold(0);
+        session->type("pingyin");
+        clock->advance(1000);
+        const bool disabledBlocked = findTypoFix(*session) < 0;
+        report(("typo_fix: case=threshold_off threshold=3,0 shown=" +
+                std::to_string(disabledBlocked ? 0 : 1))
+                   .c_str(),
+               thresholdBlocked && disabledBlocked);
+    }
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->setFuzzyDelay(false);
+        const std::size_t before =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        session->type("pingyin");
+        clock->advance(1000);
+        const bool masterBlocked = findTypoFix(*session) < 0 &&
+                                   !session->typoFixDelayPending();
+        // 退回主开关后，同样的 pingyin → pinyin 也不再记纠正对。
+        session->clear();
+        session->type("pingyin");
+        for (int i = 0; i < 4; ++i) {
+            session->backspace();
+        }
+        session->type("yin");
+        std::string text;
+        bool complete = false;
+        const bool selected = session->select(0, text, &complete);
+        session->clear();
+        clock->advance(1000);
+        session->tracker().settlePendingTypoFixes(false);
+        const std::size_t after =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        report(("typo_fix: case=master_off shown=0 record=" +
+                std::to_string(after - before) + " selected=" +
+                std::to_string(selected && complete && text == "拼音" ? 1 : 0))
+                   .c_str(),
+               masterBlocked && selected && complete && text == "拼音" &&
+                   after == before);
+    }
+
+    // 6. 选中提示：上屏纯文本 拼音，干净窗口写学习 source=typo，
+    //    纠正对计数 +1。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        clock->advance(kTypoFixDelay.count());
+        const long rank = findTypoFix(*session);
+        const std::size_t before =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        std::string text;
+        bool complete = false;
+        const bool selected =
+            rank >= 0 && session->select(static_cast<std::size_t>(rank),
+                                          text, &complete) &&
+            complete && text == "拼音";
+        session->clear();
+        clock->advance(1000);
+        session->tracker().settlePendingTypoFixes(false);
+        const auto clean = session->tracker().takeCleanSelections();
+        const bool cleanOk =
+            clean.size() >= 1 && clean.front().pattern == "pingyin" &&
+            clean.front().target == "拼音" && clean.front().source == "typo";
+        const std::size_t after =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        report(("typo_fix: case=select commit=" +
+                (text.empty() ? "-" : text) + " complete=" +
+                std::to_string(complete ? 1 : 0) + " count_before=" +
+                std::to_string(before) + " count_after=" +
+                std::to_string(after) + " clean_source=" +
+                (cleanOk ? "typo" : "-"))
+                   .c_str(),
+               selected && cleanOk && after == before + 1);
+    }
+
+    // 7. 改对后 1 秒内退格删掉：一票否决，这次不计。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("pingyin");
+        for (int i = 0; i < 4; ++i) {
+            session->backspace();
+        }
+        session->type("yin");
+        std::string text;
+        bool complete = false;
+        session->select(0, text, &complete);
+        const std::size_t before =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        session->clear();
+        clock->advance(300);
+        session->deleteCommitted(1);
+        clock->advance(1000);
+        session->tracker().settlePendingTypoFixes(false);
+        const std::size_t after =
+            core.typoFix().countOf("pingyin", "pinyin", "拼音");
+        report(("typo_fix: case=veto count_before=" +
+                std::to_string(before) + " count_after=" +
+                std::to_string(after))
+                   .c_str(),
+               complete && text == "拼音" && after == before);
+    }
+
+    // 8. 落盘格式与启动读回。
+    core.typoFix().flush();
+    std::string fileText;
+    {
+        std::ifstream input(dataRoot / "learning" / "typo-fix.tsv");
+        std::string line;
+        while (std::getline(input, line)) {
+            fileText += line;
+            fileText.push_back('\n');
+        }
+    }
+    const std::string expectLine = "pingyin\tpinyin\t拼音\t";
+    const bool formatOk =
+        fileText.find(expectLine) != std::string::npos &&
+        fileText.find("\t3\n") != std::string::npos;
+    huixin::TypoFixStore reloaded(core.typoFix().path());
+    const std::size_t reloadedCount =
+        reloaded.countOf("pingyin", "pinyin", "拼音");
+    report(("typo_fix: case=store format=" +
+            std::to_string(formatOk ? 1 : 0) + " reload_count=" +
+            std::to_string(reloadedCount))
+               .c_str(),
+           formatOk && reloadedCount == 3);
+
+    // 9. 覆盖面：学到的纠正对不依赖模糊规则开关。
+    //    平翘舌 zongguo → zhongguo（中国）、相邻换位 jaing → jiang（江）。
+    for (const auto &[wrong, right, text] :
+         std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"zongguo", "zhongguo", "中国"},
+             {"jaing", "jiang", "江"}}) {
+        core.typoFix().record(wrong, right, text);
+        core.typoFix().record(wrong, right, text);
+    }
+    bool zcsOk = false;
+    bool swapOk = false;
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("zongguo");
+        const std::string strictFirst = session->candidates().front().text;
+        clock->advance(kTypoFixDelay.count());
+        std::string plain;
+        std::string shown;
+        const long rank = findTypoFix(*session, &plain, &shown);
+        zcsOk = rank > 0 && plain == "中国" && shown == "中(zhong)国" &&
+                session->candidates().front().text == strictFirst;
+    }
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeTypoSession(core, clock);
+        session->type("jaing");
+        clock->advance(kTypoFixDelay.count());
+        std::string plain;
+        std::string shown;
+        const long rank = findTypoFix(*session, &plain, &shown);
+        swapOk = rank > 0 && plain == "江" &&
+                 shown.find("(jiang)") != std::string::npos;
+    }
+    report(("typo_fix: case=coverage nasal=1 zcs=" +
+            std::to_string(zcsOk ? 1 : 0) + " transpose=" +
+            std::to_string(swapOk ? 1 : 0))
+               .c_str(),
+           zcsOk && swapOk);
+}
+
 void runPerf() {
     using Clock = std::chrono::steady_clock;
     huixin::FuzzyOptions options;
@@ -788,6 +1140,15 @@ int main() {
             } else {
                 delayCore.setupCorrection();
                 runDelayChecks(delayCore);
+            }
+            {
+                huixin::PinyinCore typoCore((root / "typo-data").string());
+                if (!typoCore.available()) {
+                    report("typo_fix: case=core_available", false);
+                } else {
+                    typoCore.setupCorrection();
+                    runTypoFixChecks(typoCore, root / "typo-data");
+                }
             }
             // 引擎级翻页：真实 keyEvent 按 `=` 触发并展示带标注模糊候选。
             probe::ProbeEngine engine;

@@ -9,6 +9,7 @@
 #include "prof_dict.h"
 #include "session_rank.h"
 #include "shuangpin.h"
+#include "typo_fix.h"
 #include "user_dict.h"
 #include "vmenu.h"
 
@@ -159,6 +160,10 @@ public:
     /// 表缺失时对应包为空，开关打开也不出词。
     const ProfDict &profDict() const { return profdict_; }
 
+    /// 常错表（B326）：启动时读 <数据根>/learning/typo-fix.tsv。
+    TypoFixStore &typoFix() { return typoFix_; }
+    const TypoFixStore &typoFix() const { return typoFix_; }
+
 private:
     /// 数据根目录；空表示按环境变量现取。
     std::string dataRoot_;
@@ -173,6 +178,7 @@ private:
     KaomojiTable kaomoji_;
     UserDict userdict_;
     ProfDict profdict_;
+    TypoFixStore typoFix_;
 };
 
 /// 一次解码的一条结果：文本、句子分、音节数。
@@ -454,6 +460,7 @@ public:
     /// 模糊候选延迟开关。默认关（沿用旧的立即追加口径）；
     /// 引擎按 FuzzyDelay 配置打开：先只出精确候选，等停顿 / 翻页 /
     /// 重复尝试信号触发后再追加带拼音标注的模糊候选。
+    /// 同时是 B326 常错提示的总开关：关掉则常错不记录也不提示。
     void setFuzzyDelay(bool enabled);
     bool fuzzyDelay() const { return fuzzyDelay_; }
     /// 当前串仍在等模糊候选的延迟触发信号；宿主据此挂停顿定时器。
@@ -464,6 +471,27 @@ public:
     bool noteFuzzyPageTurn();
     /// 候选里是否已出现延迟模糊候选（探针断言用）。
     bool fuzzyDelayedRevealed() const;
+
+    /// 常错表（B326）。空指针表示不挂常错功能；会话不拥有表。
+    void setTypoFixStore(TypoFixStore *store);
+    TypoFixStore *typoFixStore() const { return typoFix_; }
+    /// 常错提示阈值；0 关闭提示，默认 kTypoFixThreshold。
+    void setTypoFixThreshold(std::size_t threshold);
+    std::size_t typoFixThreshold() const { return typoFixThreshold_; }
+    /// 当前串仍在等常错提示的 0.5 秒停顿；宿主据此挂定时器。
+    bool typoFixDelayPending() const;
+    /// 0.5 秒到点：把当前串的常错提示放出来。返回是否新触发。
+    bool revealTypoFixDelayed();
+    /// 候选里是否已出现延迟常错候选（探针断言用）。
+    bool typoFixDelayedRevealed() const;
+    /// 当前串是否还挂着任一延迟候选（模糊 1 s 或常错 0.5 s）。
+    bool delayPending() const {
+        return fuzzyDelayPending() || typoFixDelayPending();
+    }
+    /// 离最早到期的延迟候选还有多久；没有待触发时返回 0。
+    std::chrono::milliseconds delayPendingWait() const;
+    /// 到点后按各自阈值放行（模糊 1 s / 常错 0.5 s）；返回是否新触发。
+    bool revealDelayedDue();
 
     /// 每页候选数，3–9。只影响展示，下一键起生效。
     void setPageSize(int size);
@@ -522,6 +550,12 @@ private:
     bool maybeRevealFuzzyOnPause() const;
     /// 按键串变了就重置当前串的延迟信号与停顿计时。
     void syncFuzzyDelayKeys();
+    /// 常错延迟的键串同步；与模糊共用按键路径，另记 0.5 s 计时。
+    void syncTypoFixKeys() const;
+    /// 停顿满 0.5 秒就触发常错提示候选；candidates() 每次进来先查一次。
+    bool maybeRevealTypoFixOnPause() const;
+    /// 把常错表命中的纠正对作为附加候选插进列表。
+    void injectTypoFix() const;
     /// 新敲进一个键：记下本轮键串，看看是不是放弃后重打的那一串。
     void noteFuzzyTyped();
     /// 重排缓存。cacheValid_ 置位后调用。
@@ -635,6 +669,13 @@ private:
     bool fuzzyBackspaceRun_ = false;
     /// 本轮会话里被退格 / 清空放弃过的串 → 放弃次数。重打同串达到阈值触发。
     std::unordered_map<std::string, int> fuzzyAbandonedKeys_;
+    /// 常错表指针（PinyinCore 持有）；空时不提示也不记录。
+    TypoFixStore *typoFix_ = nullptr;
+    std::size_t typoFixThreshold_ = kTypoFixThreshold;
+    /// 常错延迟状态：当前串是否已触发、最后按键时刻与键串。
+    mutable bool typoFixRevealed_ = false;
+    mutable std::chrono::steady_clock::time_point typoFixInputAt_{};
+    mutable std::string typoFixKeys_;
     int pageSize_ = 5;
     Scheme shuangpin_ = Scheme::None;
     bool showFullPinyin_ = false;
