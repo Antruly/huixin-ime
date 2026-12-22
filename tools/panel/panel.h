@@ -17,6 +17,7 @@ class QSettings;
 class QSocketNotifier;
 class QTimer;
 class QToolButton;
+class QVBoxLayout;
 
 namespace huixin {
 namespace panel {
@@ -82,6 +83,35 @@ constexpr int kLogoPixels = 24;
 constexpr int kIconButtonWidth = 36;
 constexpr int kIconButtonHeight = 30;
 
+/// 工具栏按钮显隐配置，对应 panel.conf 的 Show.<键>。
+struct ToolbarShowConfig {
+    bool zhEn = true;
+    bool punct = true;
+    bool emoji = true;
+    bool symbols = true;
+    bool fullwidth = true;
+    bool keyboard = true;
+    bool skin = true;
+    bool settings = true;
+    bool hide = true;
+    bool logo = true;
+
+    bool operator==(const ToolbarShowConfig &other) const;
+    bool operator!=(const ToolbarShowConfig &other) const;
+};
+
+/// 缺省全部显示。
+ToolbarShowConfig defaultToolbarShowConfig();
+/// 从 panel.conf 读 Show.*；缺键或坏值按默认 true。
+ToolbarShowConfig loadToolbarShowConfig(const QString &panelConfPath);
+/// 写回 panel.conf 的 Show.*，保留其它键。失败返回 false。
+bool saveToolbarShowConfig(const QString &panelConfPath,
+                           const ToolbarShowConfig &config);
+/// 按键名读写单个字段。
+bool toolbarShowValue(const ToolbarShowConfig &config, const QString &key);
+bool setToolbarShowValue(ToolbarShowConfig &config, const QString &key,
+                         bool value);
+
 /// 当前输入法是否 fcitx5 的键盘/英文布局（keyboard-*、pinyin 等）。
 bool isEnglishLayoutIm(const QString &im);
 
@@ -127,6 +157,8 @@ QString readConfiguredTheme(const QString &configPath);
 class AltOverlay;
 class PickerOverlay;
 class VirtualKeyboardOverlay;
+class ShowMenuOverlay;
+class SkinPopupOverlay;
 
 /// 无边框小条。只做窗口、按钮与事件订阅，不常驻轮询。
 class Panel : public QWidget {
@@ -178,7 +210,17 @@ private:
     void buildUi();
     /// 按当前内容收紧窗口尺寸；反馈行出现/消失时调用。
     void relayout();
+    /// 按 Show 配置增删、重排工具栏按钮，宽度超限自动换行。
+    void rebuildToolbar();
     void onButtonClicked(const QString &action);
+    void toggleZhEn();
+    void togglePunctuation();
+    void toggleLogoMenu();
+    void toggleSkinPopup();
+    void updateZhEnButton();
+    void updatePunctuationButton();
+    void reloadAddonConfig(const QString &addon);
+    bool popupOpen() const;
 
     void wireDbus();
     bool autoShow() const;
@@ -192,7 +234,8 @@ private:
 
     void switchToHuixin();
     void switchToHuixinIfNeeded();
-    void openSettings();
+    void switchInputMethod(const QString &im);
+    void openSettings(const QString &page = QString());
     void updateFullwidthButton();
     void updatePinyinButton();
     void togglePinyinMode();
@@ -218,7 +261,16 @@ private:
     QString configPath_;
     std::unique_ptr<QSettings> settings_;
     std::vector<QToolButton *> buttons_;
+    QVBoxLayout *toolbarLayout_ = nullptr;
+    QToolButton *zhEnButton_ = nullptr;
+    QToolButton *punctButton_ = nullptr;
+    QToolButton *emojiButton_ = nullptr;
+    QToolButton *symbolsButton_ = nullptr;
     QToolButton *fullwidthButton_ = nullptr;
+    QToolButton *keyboardButton_ = nullptr;
+    QToolButton *skinButton_ = nullptr;
+    QToolButton *settingsButton_ = nullptr;
+    QToolButton *hideButton_ = nullptr;
     QToolButton *pinyinButton_ = nullptr;
     QString lastShuangpinScheme_;
     QLabel *logo_ = nullptr;
@@ -226,13 +278,18 @@ private:
     std::unique_ptr<AltOverlay> altOverlay_;
     std::unique_ptr<PickerOverlay> pickerOverlay_;
     std::unique_ptr<VirtualKeyboardOverlay> keyboardOverlay_;
+    std::unique_ptr<ShowMenuOverlay> showMenu_;
+    std::unique_ptr<SkinPopupOverlay> skinPopup_;
     QTimer *toastTimer_ = nullptr;
     QTimer *skinTimer_ = nullptr;
     QFileSystemWatcher *themeWatcher_ = nullptr;
 
     SkinPalette palette_;
     QString currentTheme_;
+    ToolbarShowConfig showConfig_;
     bool fullwidth_ = false;
+    bool zhEnChinese_ = true;
+    bool punctuation_ = true;
     bool menuOpen_ = false;
 
     int serverFd_ = -1;

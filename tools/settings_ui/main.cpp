@@ -116,7 +116,8 @@ constexpr int kExitUsage = 2;
 constexpr char kRepositoryUrl[] = "https://github.com/Antruly/huixin-ime";
 
 void usage(std::ostream &out) {
-    out << "用法: huixin-settings-ui [--selftest]\n"
+    out << "用法: huixin-settings-ui [--page <页面>] [--selftest]\n"
+           "  --page <页面>      启动时打开指定页：general/learn/phrase/skin/dict/about\n"
            "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --selftest         不开窗，验六页构造、学习页读写、配置写盘、皮肤卡片与词库导入\n"
            "  -h, --help         显示本帮助\n"
@@ -6883,7 +6884,39 @@ struct WindowOptions {
     QString userDictPath;
     QString classicUiPath;
     bool liveTools = true;
+    int startPage = 0;
 };
+
+/// 页面名映射到左侧列表行号；不认识返回 -1。
+int pageIndexForName(const QString &name) {
+    const QString key = name.trimmed().toLower();
+    if (key == QLatin1String("general") || key == QLatin1String("常规") ||
+        key == QLatin1String("0")) {
+        return 0;
+    }
+    if (key == QLatin1String("learn") || key == QLatin1String("学习") ||
+        key == QLatin1String("1")) {
+        return 1;
+    }
+    if (key == QLatin1String("phrase") || key == QLatin1String("phrases") ||
+        key == QLatin1String("短语") || key == QLatin1String("2")) {
+        return 2;
+    }
+    if (key == QLatin1String("skin") || key == QLatin1String("theme") ||
+        key == QLatin1String("皮肤") || key == QLatin1String("3")) {
+        return 3;
+    }
+    if (key == QLatin1String("dict") || key == QLatin1String("library") ||
+        key == QLatin1String("词库导入") || key == QLatin1String("词库") ||
+        key == QLatin1String("4")) {
+        return 4;
+    }
+    if (key == QLatin1String("about") || key == QLatin1String("关于") ||
+        key == QLatin1String("5")) {
+        return 5;
+    }
+    return -1;
+}
 
 class SettingsWindow : public QWidget {
 public:
@@ -7006,7 +7039,11 @@ private:
                 learnPage_->reloadData();
             }
         });
-        tabs_->setCurrentRow(0);
+        const int startPage =
+            (opts.startPage >= 0 && opts.startPage < tabs_->count())
+                ? opts.startPage
+                : 0;
+        tabs_->setCurrentRow(startPage);
         learnPage_->applyThemePalette(palette_);
     }
 
@@ -8790,6 +8827,8 @@ int main(int argc, char **argv) {
     bool hasJson = false;
     bool hasSelftest = false;
     bool hasHelp = false;
+    QString pageName;
+    bool pageOk = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--version") {
@@ -8800,7 +8839,27 @@ int main(int argc, char **argv) {
             hasSelftest = true;
         } else if (arg == "--help" || arg == "-h") {
             hasHelp = true;
+        } else if (arg == "--page") {
+            if (i + 1 >= argc) {
+                pageOk = false;
+            } else {
+                pageName = QString::fromLocal8Bit(argv[++i]);
+            }
+        } else if (arg.rfind("--page=", 0) == 0) {
+            pageName = QString::fromLocal8Bit(arg.substr(7).c_str());
         }
+    }
+    int startPage = 0;
+    if (!pageName.isEmpty()) {
+        startPage = pageIndexForName(pageName);
+        if (startPage < 0) {
+            pageOk = false;
+        }
+    }
+    if (!pageOk) {
+        std::cerr << "未知页面: " << pageName.toStdString() << '\n';
+        usage(std::cerr);
+        return kExitUsage;
     }
     if (hasVersion) {
         if (hasJson) {
@@ -8813,6 +8872,13 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--selftest" || arg == "--help" || arg == "-h") {
+            continue;
+        }
+        if (arg == "--page") {
+            ++i;
+            continue;
+        }
+        if (arg.rfind("--page=", 0) == 0) {
             continue;
         }
         std::cerr << "未知参数: " << arg << '\n';
@@ -8847,7 +8913,9 @@ int main(int argc, char **argv) {
                   << instanceError.toStdString() << '\n';
         return kExitFail;
     }
-    SettingsWindow window(WindowOptions{});
+    WindowOptions windowOptions;
+    windowOptions.startPage = startPage;
+    SettingsWindow window(windowOptions);
     instance.setRaiseHandler([&window] { window.raiseToFront(); });
     window.setMinimumSize(760, 520);
     window.resize(900, 640);
