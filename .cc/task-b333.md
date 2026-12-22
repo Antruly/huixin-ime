@@ -9,10 +9,10 @@ b332 已让核心与面板从 `<configDir()>/emoji-user.tsv`、`symbols-user.tsv
 - 当前 `origin/main` = `4eecedd`，`VERSION` = 0.4.62（开工 `cat VERSION` 现读，第三位 +1）。
 - 三张用户表路径与格式（`src/core/emoji_table.h:88-92`、`src/core/vmenu.h:60-61`、`docs/verification/b332.md` §2.1）：
   - 目录：`$XDG_CONFIG_HOME/huixin/`（缺省 `~/.config/huixin/`）
-  - `emoji-user.tsv`：`别名[,别名…]<TAB>表情<TAB>说明`（3 列，前两列必填，说明可空）
-  - `symbols-user.tsv`：`别名<TAB>空格分隔的符号列表<TAB>说明`（3 列，前两列必填，说明可空）
-  - `kaomoji-user.tsv`：`分类<TAB>文本`（2 列，两列必填）
-  - 加载跳过空行与 `#` 注释；列数不对或必填列为空是坏行。
+  - `emoji-user.tsv`：`别名[,别名…]<TAB>表情<TAB>说明`（3 列，**三列全必填**）
+  - `symbols-user.tsv`：`别名<TAB>空格分隔的符号列表<TAB>说明`（3 列，**三列全必填**，第二列至少一个非空符号）
+  - `kaomoji-user.tsv`：`分类<TAB>文本`（2 列，**两列全必填**）
+  - 加载跳过空行与 `#` 注释；列数不对或任一列为空即计坏行（`src/core/emoji_table.cpp:190/207/211-212`、`src/core/vmenu.cpp:119-123`；`data/emoji.tsv`、`data/symbols.tsv` 实测无说明为空的行）。
 - 设置中心在 `tools/settings_ui/main.cpp`（单文件，Qt5 Widgets，`huixin-settings-ui --selftest` 走 `QT_QPA_PLATFORM=offscreen`）：
   - `configBaseDir()` 在 `:143`，返回 `$XDG_CONFIG_HOME`（**不含** `huixin`）；`defaultPhrasesFile()` 在 `:296` 用 `configBaseDir() + "/huixin/phrases.txt"`，用户表目录照此拼 `configBaseDir() + "/huixin"`。
   - 页面结构在 `SettingsWindow`（`:6921`）：`WindowOptions`（`:6880` 起）带 `configPath/learningDir/phrasesPath/userDictPath/classicUiPath/startPage`；左侧 `QListWidget`（`:7005` 起）名字列表在 `:7008-7011` 共六项（常规/学习/短语/皮肤/词库导入/关于）；`QStackedWidget` 在 `:7017` 加六页（`:7027-7032`）；页面访问器在 `:6983-6988`。
@@ -27,7 +27,7 @@ b332 已让核心与面板从 `<configDir()>/emoji-user.tsv`、`symbols-user.tsv
    - 构造入参为「用户表目录」（即 `configBaseDir() + "/huixin"`；`WindowOptions` 加 `userTableDir`，缺省按此拼，自检可注入临时目录）。
    - 顶部用 `QComboBox` 或 `QTabWidget` 切换三张表：表情 / 符号 / 颜文字；下方 `QTableWidget` 显示已有条目（表情、符号 3 列，颜文字 2 列），加「新增行」「删除选中」「保存」「刷新」按钮，底部显示当前文件完整路径与状态提示（照 `PhrasePage` 的样式与配色，不引入新主题色）。
    - 加载：读当前表的用户文件；跳过空行与 `#` 注释；把有效行填入表格。文件不存在显示空表。切换表时重新加载。
-   - 保存：先校验——必填列为空或整行为空时拦住、状态栏报错并**不写文件**（文件字节保持不变）；通过后 `QDir().mkpath` 建目录，按上述列格式以 UTF-8、TAB 分隔写回对应文件（写 `别名\t表情\t说明` 等；空说明也写第三列或按现有格式补空串，保证再读列数一致）。注释行与空行不写回。
+   - 保存：先校验——**任一列为空（含说明列）或整行为空**时拦住、状态栏报错并**不写文件**（文件字节保持不变）；通过后 `QDir().mkpath` 建目录，按上述列格式以 UTF-8、TAB 分隔写回对应文件（三列齐全写 `别名\t表情\t说明` / `别名\t符号列表\t说明`，颜文字写 `分类\t文本`）。注释行与空行不写回。
    - 表格单元格可直接编辑；新增行默认空；删除选中行后未保存前不改文件。
 2. **接入主窗口与 `--page`**
    - 左侧页签加第 7 项「自定义」（放在「关于」之前或之后均可，但 `pageIndexForName` 与 stack 索引必须一致）；`SettingsWindow` 加 `customPage()` 访问器；`usage()` 和 `--help` 改成七页并列出 `custom/自定义` 及对应数字。
@@ -37,7 +37,7 @@ b332 已让核心与面板从 `<configDir()>/emoji-user.tsv`、`symbols-user.tsv
    - 新增断言（用临时 `XDG_CONFIG_HOME` / 临时用户表目录，路径只输出 `~` 形式）：
      - 预置三张用户表（含注释行、空行、一条坏行），`CustomPage` 切换三张表读到的有效条数正确、坏行被跳过；
      - 新增一条 + 改一条 + 删一条后保存，重新读文件逐行核对（列数、TAB、内容）；
-     - 必填列为空时保存被拦住，且文件内容与保存前逐字节相同；
+     - 任一列为空（分别覆盖表情说明空、符号说明空、颜文字文本空）时保存被拦住，且文件内容与保存前逐字节相同；
      - 文件不存在（目录也不存在）时保存会自动建目录并写文件，重新加载能读回。
    - 末尾 `total=… pass=… fail=0`；不要改旧字段名/顺序。
 4. **验收文档 `docs/verification/b333.md`**
