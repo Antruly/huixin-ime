@@ -280,6 +280,86 @@ QStringList mergeUniqueItems(const QStringList &user, const QStringList &system)
     return out;
 }
 
+enum class UserTableKind { Emoji, Symbols, Kaomoji };
+
+/// 与加载口径一致：判断这一行会不会产生指定显示文本。
+bool userTableLineMatches(const QByteArray &rawLine, UserTableKind kind,
+                          const QString &text) {
+    QString line = QString::fromUtf8(rawLine);
+    if (line.endsWith(QLatin1Char('\r'))) {
+        line.chop(1);
+    }
+    const QString trimmed = line.trimmed();
+    if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#'))) {
+        return false;
+    }
+    const QStringList fields = line.split(QLatin1Char('\t'));
+    if (kind == UserTableKind::Emoji) {
+        return fields.size() >= 3 && fields.at(1).trimmed() == text;
+    }
+    if (kind == UserTableKind::Kaomoji) {
+        return fields.size() >= 2 && fields.at(1).trimmed() == text;
+    }
+    if (fields.size() < 2) {
+        return false;
+    }
+    const QStringList tokens =
+        fields.at(1).split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    for (const QString &token : tokens) {
+        if (token.trimmed() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// 只删用户表里产生该显示文本的行，其余行原样写回。
+bool removeUserTableItem(const QString &path, UserTableKind kind,
+                         const QString &text) {
+    if (path.isEmpty()) {
+        return false;
+    }
+    QFile file(path);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    const QByteArray content = file.readAll();
+    file.close();
+    if (content.isEmpty()) {
+        return false;
+    }
+    QList<QByteArray> lines = content.split('\n');
+    if (content.endsWith('\n')) {
+        lines.removeLast();
+    }
+    QList<QByteArray> kept;
+    int removed = 0;
+    for (const QByteArray &line : lines) {
+        if (userTableLineMatches(line, kind, text)) {
+            ++removed;
+            continue;
+        }
+        kept << line;
+    }
+    if (removed == 0) {
+        return false;
+    }
+    QByteArray out;
+    for (const QByteArray &line : kept) {
+        out += line;
+        out += '\n';
+    }
+    QSaveFile save(path);
+    if (!save.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    if (save.write(out) != out.size()) {
+        save.cancelWriting();
+        return false;
+    }
+    return save.commit();
+}
+
 SkinPalette skinPaletteFromThemePalette(const theme::Palette &source) {
     SkinPalette p;
     p.background = source.bg;
@@ -1217,16 +1297,77 @@ public:
 
     explicit PickerOverlay(QWidget *parent = nullptr) : OverlayWindow(parent) {
         setWindowTitle(QStringLiteral("会心选择器"));
-        emojiItems_ = mergeUniqueItems(
-            loadEmojiItems(userConfigFile(QStringLiteral("emoji-user.tsv"))),
-            loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv"))));
-        kaomojiItems_ = mergeUniqueItems(
-            loadKaomojiItems(userConfigFile(QStringLiteral("kaomoji-user.tsv"))),
-            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv"))));
-        symbolItems_ = mergeUniqueItems(
-            loadSymbolItems(userConfigFile(QStringLiteral("symbols-user.tsv"))),
-            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv"))));
+        reloadUserItems();
         rebuildGeometry();
+    }
+
+    /// 当前页条目是否来自用户表；用户表与系统表同文本时归用户条目。
+    bool itemFromUser(int indexOnPage) const {
+        const QString text = itemText(indexOnPage);
+        if (text.isEmpty()) {
+            return false;
+        }
+        if (kind_ == Kind::Symbols) {
+            return symbolUserSet_.contains(text);
+        }
+        if (currentTab_ == 1) {
+            return kaomojiUserSet_.contains(text);
+        }
+        return emojiUserSet_.contains(text);
+    }
+
+    /// 只改对应用户表文件；成功后重读三张用户表并重排当前页。
+    bool removeUserItem(int indexOnPage) {
+        const QString text = itemText(indexOnPage);
+        if (text.isEmpty() || !itemFromUser(indexOnPage)) {
+            return false;
+        }
+        QString fileName;
+        UserTableKind tableKind = UserTableKind::Emoji;
+        if (kind_ == Kind::Symbols) {
+            fileName = QStringLiteral("symbols-user.tsv");
+            tableKind = UserTableKind::Symbols;
+        } else if (currentTab_ == 1) {
+            fileName = QStringLiteral("kaomoji-user.tsv");
+            tableKind = UserTableKind::Kaomoji;
+        } else {
+            fileName = QStringLiteral("emoji-user.tsv");
+        }
+        if (!removeUserTableItem(userConfigFile(fileName), tableKind, text)) {
+            return false;
+        }
+        reloadUserItems();
+        pages_[slot()] = qBound(0, pages_[slot()], pageCount() - 1);
+        hoverIndex_ = -1;
+        update();
+        return true;
+    }
+
+    bool openSettingsCustomPage() {
+        const QString exe = toolExecutable(QStringLiteral("huixin-settings-ui"));
+        if (exe.isEmpty()) {
+            return false;
+        }
+        return QProcess::startDetached(
+            exe, {QStringLiteral("--page"), QStringLiteral("custom")});
+    }
+
+    /// 右键菜单构造；右键路径与自检共用。
+    QMenu *buildItemMenu(int indexOnPage, QWidget *parent = nullptr) {
+        auto *menu = new QMenu(parent ? parent : this);
+        menu->setAttribute(Qt::WA_ShowWithoutActivating, true);
+        menu->setAttribute(Qt::WA_X11DoNotAcceptFocus, true);
+        menu->setStyleSheet(contextMenuStyle(skin_));
+        QAction *removeAction =
+            menu->addAction(QStringLiteral("删除自定义条目"));
+        removeAction->setEnabled(itemFromUser(indexOnPage));
+        QObject::connect(removeAction, &QAction::triggered, menu,
+                         [this, indexOnPage] { removeUserItem(indexOnPage); });
+        QAction *settingsAction =
+            menu->addAction(QStringLiteral("在设置中心管理…"));
+        QObject::connect(settingsAction, &QAction::triggered, menu,
+                         [this] { openSettingsCustomPage(); });
+        return menu;
     }
 
     void setKind(Kind kind) {
@@ -1393,6 +1534,18 @@ protected:
     }
 
     void mousePressEvent(QMouseEvent *event) override {
+        if (event->button() == Qt::RightButton) {
+            const int index = itemAt(event->pos());
+            if (index >= 0) {
+                QMenu *menu = buildItemMenu(index, this);
+                menu->setAttribute(Qt::WA_DeleteOnClose, true);
+                menu->popup(event->globalPos());
+                event->accept();
+                return;
+            }
+            QWidget::mousePressEvent(event);
+            return;
+        }
         if (event->button() != Qt::LeftButton) {
             QWidget::mousePressEvent(event);
             return;
@@ -1466,6 +1619,36 @@ private:
         return currentTab_ == 1 ? kaomojiItems_ : emojiItems_;
     }
 
+    void reloadUserItems() {
+        const QStringList userEmoji = loadEmojiItems(
+            userConfigFile(QStringLiteral("emoji-user.tsv")));
+        const QStringList userKaomoji = loadKaomojiItems(
+            userConfigFile(QStringLiteral("kaomoji-user.tsv")));
+        const QStringList userSymbols = loadSymbolItems(
+            userConfigFile(QStringLiteral("symbols-user.tsv")));
+        emojiUserSet_.clear();
+        for (const QString &item : userEmoji) {
+            emojiUserSet_.insert(item);
+        }
+        kaomojiUserSet_.clear();
+        for (const QString &item : userKaomoji) {
+            kaomojiUserSet_.insert(item);
+        }
+        symbolUserSet_.clear();
+        for (const QString &item : userSymbols) {
+            symbolUserSet_.insert(item);
+        }
+        emojiItems_ = mergeUniqueItems(
+            userEmoji,
+            loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv"))));
+        kaomojiItems_ = mergeUniqueItems(
+            userKaomoji,
+            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv"))));
+        symbolItems_ = mergeUniqueItems(
+            userSymbols,
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv"))));
+    }
+
     int gridTop() const {
         return kPickerPadTop +
                (kind_ == Kind::Emoji ? kPickerTabHeight + kPickerGap : 0);
@@ -1506,6 +1689,9 @@ private:
     QStringList emojiItems_;
     QStringList kaomojiItems_;
     QStringList symbolItems_;
+    QSet<QString> emojiUserSet_;
+    QSet<QString> kaomojiUserSet_;
+    QSet<QString> symbolUserSet_;
     std::function<void(const QString &)> commitHandler_;
 };
 
@@ -4667,6 +4853,442 @@ bool userEmojiChecks() {
     return ok;
 }
 
+bool writeFileBytes(const QString &path, const QByteArray &content) {
+    QFile file(path);
+    if (!file.open(QIODevice::WriteOnly)) {
+        return false;
+    }
+    return file.write(content) == content.size();
+}
+
+QByteArray readFileBytes(const QString &path) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    return file.readAll();
+}
+
+int findItemOnPage(const PickerOverlay &picker, const QString &text) {
+    const int count = picker.pageItemCount();
+    for (int i = 0; i < count; ++i) {
+        if (picker.itemText(i) == text) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool findItemOnAnyPage(PickerOverlay &picker, const QString &text, int &page,
+                       int &index, bool &fromUser) {
+    const int originalPage = picker.currentPage();
+    bool found = false;
+    for (int p = 0; p < picker.pageCount() && !found; ++p) {
+        picker.setPage(p);
+        for (int i = 0; i < picker.pageItemCount(); ++i) {
+            if (picker.itemText(i) == text) {
+                page = p;
+                index = i;
+                fromUser = picker.itemFromUser(i);
+                found = true;
+                break;
+            }
+        }
+    }
+    picker.setPage(originalPage);
+    return found;
+}
+
+bool findNonUserOnAnyPage(PickerOverlay &picker, int &page, int &index) {
+    const int originalPage = picker.currentPage();
+    bool found = false;
+    for (int p = 0; p < picker.pageCount() && !found; ++p) {
+        picker.setPage(p);
+        for (int i = 0; i < picker.pageItemCount(); ++i) {
+            if (!picker.itemText(i).isEmpty() && !picker.itemFromUser(i)) {
+                page = p;
+                index = i;
+                found = true;
+                break;
+            }
+        }
+    }
+    picker.setPage(originalPage);
+    return found;
+}
+
+QAction *findMenuAction(QMenu *menu, const QString &text) {
+    for (QAction *action : menu->actions()) {
+        if (action && !action->isSeparator() && action->text() == text) {
+            return action;
+        }
+    }
+    return nullptr;
+}
+
+bool customRemoveChecks() {
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString root = dir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(root)) {
+        return false;
+    }
+    const QString emojiPath = root + QStringLiteral("/emoji-user.tsv");
+    const QString symbolsPath = root + QStringLiteral("/symbols-user.tsv");
+    const QString kaomojiPath = root + QStringLiteral("/kaomoji-user.tsv");
+
+    const QStringList systemEmojiItems =
+        loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv")));
+    if (systemEmojiItems.isEmpty() || systemEmojiItems.at(0).isEmpty()) {
+        return false;
+    }
+    const QString systemEmoji = systemEmojiItems.at(0);
+
+    const QByteArray emojiHead =
+        QStringLiteral("# 表情用户注释\n\nbroken\t只有两列\n").toUtf8();
+    const QByteArray emojiTail =
+        QStringLiteral("\t同名覆盖\nusertest2\t🐬\t第二条\n").toUtf8();
+    const QByteArray emojiInitial =
+        emojiHead +
+        QStringLiteral("usertest\t🦄\t自测表情\ndupuser\t").toUtf8() +
+        systemEmoji.toUtf8() + emojiTail;
+    const QByteArray emojiAfterUnicorn =
+        emojiHead + QStringLiteral("dupuser\t").toUtf8() +
+        systemEmoji.toUtf8() + emojiTail;
+    const QByteArray emojiAfterDup =
+        emojiHead + QStringLiteral("usertest2\t🐬\t第二条\n").toUtf8();
+    const QByteArray symbolsInitial =
+        QStringLiteral("# 符号用户注释\n\nbadonlyone\n"
+                       "usym1\t★ ☆\t用户符号\n"
+                       "usym2\t♥\t另一个\n")
+            .toUtf8();
+    const QByteArray symbolsAfter =
+        QStringLiteral("# 符号用户注释\n\nbadonlyone\n"
+                       "usym2\t♥\t另一个\n")
+            .toUtf8();
+    const QByteArray kaomojiInitial =
+        QStringLiteral("# 颜文字用户注释\n\nbadkaomoji\n"
+                       "customk\t(o_o)\n"
+                       "customk2\t(^_^)\n")
+            .toUtf8();
+    const QByteArray kaomojiAfter =
+        QStringLiteral("# 颜文字用户注释\n\nbadkaomoji\n"
+                       "customk2\t(^_^)\n")
+            .toUtf8();
+    if (!writeFileBytes(emojiPath, emojiInitial) ||
+        !writeFileBytes(symbolsPath, symbolsInitial) ||
+        !writeFileBytes(kaomojiPath, kaomojiInitial)) {
+        return false;
+    }
+    const bool hadConfig = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    struct ConfigRestore {
+        bool had;
+        QByteArray old;
+        ~ConfigRestore() {
+            if (had) {
+                qputenv("XDG_CONFIG_HOME", old);
+            } else {
+                qunsetenv("XDG_CONFIG_HOME");
+            }
+        }
+    } restore{hadConfig, oldConfig};
+    qputenv("XDG_CONFIG_HOME", dir.path().toLocal8Bit());
+
+    {
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        picker.setPage(0);
+
+        const int emojiBefore = picker.emojiCount();
+        const int unicornIndex =
+            findItemOnPage(picker, QStringLiteral("🦄"));
+        if (unicornIndex < 0 || !picker.itemFromUser(unicornIndex)) {
+            return false;
+        }
+        if (!picker.removeUserItem(unicornIndex)) {
+            return false;
+        }
+        if (picker.emojiCount() != emojiBefore - 1 ||
+            readFileBytes(emojiPath) != emojiAfterUnicorn) {
+            return false;
+        }
+
+        const int dupIndex = findItemOnPage(picker, systemEmoji);
+        if (dupIndex < 0 || !picker.itemFromUser(dupIndex)) {
+            return false;
+        }
+        const int countBeforeDup = picker.emojiCount();
+        if (!picker.removeUserItem(dupIndex)) {
+            return false;
+        }
+        if (picker.emojiCount() != countBeforeDup ||
+            readFileBytes(emojiPath) != emojiAfterDup) {
+            return false;
+        }
+        int dupPage = -1;
+        int dupAfterIndex = -1;
+        bool dupFromUser = true;
+        if (!findItemOnAnyPage(picker, systemEmoji, dupPage, dupAfterIndex,
+                               dupFromUser) ||
+            dupFromUser || dupPage < 0 || dupAfterIndex < 0) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Symbols);
+        picker.setPage(0);
+        const QStringList systemSymbols =
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+        const int starIndex = findItemOnPage(picker, QStringLiteral("★"));
+        if (starIndex < 0 || !picker.itemFromUser(starIndex)) {
+            return false;
+        }
+        const int symbolsBefore = picker.symbolCount();
+        if (!picker.removeUserItem(starIndex)) {
+            return false;
+        }
+        const int symbolDrop =
+            (systemSymbols.contains(QStringLiteral("★")) ? 0 : 1) +
+            (systemSymbols.contains(QStringLiteral("☆")) ? 0 : 1);
+        if (picker.symbolCount() != symbolsBefore - symbolDrop ||
+            readFileBytes(symbolsPath) != symbolsAfter) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(1);
+        picker.setPage(0);
+        const QStringList systemKaomoji =
+            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv")));
+        const int kaomojiIndex =
+            findItemOnPage(picker, QStringLiteral("(o_o)"));
+        if (kaomojiIndex < 0 || !picker.itemFromUser(kaomojiIndex)) {
+            return false;
+        }
+        const int kaomojiBefore = picker.kaomojiCount();
+        if (!picker.removeUserItem(kaomojiIndex)) {
+            return false;
+        }
+        const int kaomojiDrop =
+            systemKaomoji.contains(QStringLiteral("(o_o)")) ? 0 : 1;
+        if (picker.kaomojiCount() != kaomojiBefore - kaomojiDrop ||
+            readFileBytes(kaomojiPath) != kaomojiAfter) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        int sysPage = -1;
+        int sysIndex = -1;
+        if (!findNonUserOnAnyPage(picker, sysPage, sysIndex)) {
+            return false;
+        }
+        picker.setPage(sysPage);
+        const int countSnap = picker.emojiCount();
+        if (picker.itemFromUser(sysIndex) ||
+            picker.removeUserItem(sysIndex) ||
+            picker.emojiCount() != countSnap ||
+            readFileBytes(emojiPath) != emojiAfterDup ||
+            readFileBytes(symbolsPath) != symbolsAfter ||
+            readFileBytes(kaomojiPath) != kaomojiAfter) {
+            return false;
+        }
+
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        picker.setPage(0);
+        const int dolphinIndex =
+            findItemOnPage(picker, QStringLiteral("🐬"));
+        if (dolphinIndex < 0 || !picker.itemFromUser(dolphinIndex)) {
+            return false;
+        }
+        const int readOnlyBefore = picker.emojiCount();
+        const QByteArray readOnlyFile = readFileBytes(emojiPath);
+        if (::chmod(root.toLocal8Bit().constData(), 0500) != 0) {
+            return false;
+        }
+        const bool readOnlyRemoved = picker.removeUserItem(dolphinIndex);
+        const int chmodBack = ::chmod(root.toLocal8Bit().constData(), 0700);
+        if (readOnlyRemoved || chmodBack != 0 ||
+            picker.emojiCount() != readOnlyBefore ||
+            !picker.itemFromUser(dolphinIndex) ||
+            readFileBytes(emojiPath) != readOnlyFile) {
+            return false;
+        }
+
+        if (!QFile::remove(emojiPath)) {
+            return false;
+        }
+        const int missingIndex =
+            findItemOnPage(picker, QStringLiteral("🐬"));
+        if (missingIndex < 0 || !picker.itemFromUser(missingIndex)) {
+            return false;
+        }
+        if (picker.removeUserItem(missingIndex) ||
+            QFileInfo::exists(emojiPath) ||
+            picker.emojiCount() != readOnlyBefore) {
+            return false;
+        }
+    }
+
+    QTemporaryDir pageDir;
+    if (!pageDir.isValid()) {
+        return false;
+    }
+    const QString pageRoot = pageDir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(pageRoot)) {
+        return false;
+    }
+    QStringList uniqueSystem;
+    QSet<QString> seenSystem;
+    for (const QString &item : systemEmojiItems) {
+        if (!item.isEmpty() && !seenSystem.contains(item)) {
+            seenSystem.insert(item);
+            uniqueSystem << item;
+        }
+    }
+    const int pageSize = 30;
+    const int targetCount =
+        ((uniqueSystem.size() / pageSize) + 1) * pageSize + 1;
+    const int padCount = targetCount - uniqueSystem.size() - 1;
+    QByteArray pageContent;
+    for (int i = 0; i < uniqueSystem.size(); ++i) {
+        pageContent += QByteArray("u") + QByteArray::number(i) + "\t" +
+                       uniqueSystem.at(i).toUtf8() + "\t填充\n";
+    }
+    for (int i = 0; i < padCount; ++i) {
+        pageContent += QByteArray("p") + QByteArray::number(i) +
+                       "\t__zsy_pad_" + QByteArray::number(i) + "\t填充\n";
+    }
+    pageContent += "target\t__zsy_target__\t目标\n";
+    if (!writeFileBytes(pageRoot + QStringLiteral("/emoji-user.tsv"),
+                        pageContent)) {
+        return false;
+    }
+    qputenv("XDG_CONFIG_HOME", pageDir.path().toLocal8Bit());
+    {
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        if (picker.emojiCount() != targetCount) {
+            return false;
+        }
+        picker.setPage(picker.pageCount() - 1);
+        if (picker.pageCount() < 2) {
+            return false;
+        }
+        const int lastIndex = picker.pageItemCount() - 1;
+        if (lastIndex < 0 ||
+            picker.itemText(lastIndex) !=
+                QLatin1String("__zsy_target__") ||
+            !picker.itemFromUser(lastIndex)) {
+            return false;
+        }
+        if (!picker.removeUserItem(lastIndex)) {
+            return false;
+        }
+        if (picker.pageCount() < 1 || picker.currentPage() < 0 ||
+            picker.currentPage() >= picker.pageCount() ||
+            picker.currentPage() != picker.pageCount() - 1 ||
+            picker.emojiCount() != targetCount - 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool customMenuChecks() {
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString root = dir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(root)) {
+        return false;
+    }
+    const QString emojiPath = root + QStringLiteral("/emoji-user.tsv");
+    if (!writeFileBytes(
+            emojiPath,
+            QStringLiteral("menuuser\t🦄\t菜单\nkeepme\t🐬\t保留\n")
+                .toUtf8())) {
+        return false;
+    }
+    const bool hadConfig = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    struct ConfigRestore {
+        bool had;
+        QByteArray old;
+        ~ConfigRestore() {
+            if (had) {
+                qputenv("XDG_CONFIG_HOME", old);
+            } else {
+                qunsetenv("XDG_CONFIG_HOME");
+            }
+        }
+    } restore{hadConfig, oldConfig};
+    qputenv("XDG_CONFIG_HOME", dir.path().toLocal8Bit());
+
+    PickerOverlay picker;
+    picker.setKind(PickerOverlay::Kind::Emoji);
+    picker.setCurrentTab(0);
+    picker.setPage(0);
+    const int userIndex = findItemOnPage(picker, QStringLiteral("🦄"));
+    if (userIndex < 0 || !picker.itemFromUser(userIndex)) {
+        return false;
+    }
+    const int countBefore = picker.emojiCount();
+    QMenu *userMenu = picker.buildItemMenu(userIndex, nullptr);
+    if (!userMenu ||
+        userMenu->styleSheet() != contextMenuStyle(picker.skin())) {
+        delete userMenu;
+        return false;
+    }
+    QAction *removeAction =
+        findMenuAction(userMenu, QStringLiteral("删除自定义条目"));
+    QAction *settingsAction =
+        findMenuAction(userMenu, QStringLiteral("在设置中心管理…"));
+    if (!removeAction || !settingsAction || !removeAction->isEnabled() ||
+        !settingsAction->isEnabled()) {
+        delete userMenu;
+        return false;
+    }
+    removeAction->trigger();
+    delete userMenu;
+    const int keepIndex = findItemOnPage(picker, QStringLiteral("🐬"));
+    if (picker.emojiCount() != countBefore - 1 ||
+        keepIndex < 0 || !picker.itemFromUser(keepIndex) ||
+        readFileBytes(emojiPath) !=
+            QStringLiteral("keepme\t🐬\t保留\n").toUtf8()) {
+        return false;
+    }
+
+    picker.setKind(PickerOverlay::Kind::Emoji);
+    picker.setCurrentTab(0);
+    int sysPage = -1;
+    int sysIndex = -1;
+    if (!findNonUserOnAnyPage(picker, sysPage, sysIndex)) {
+        return false;
+    }
+    picker.setPage(sysPage);
+    QMenu *sysMenu = picker.buildItemMenu(sysIndex, nullptr);
+    if (!sysMenu ||
+        sysMenu->styleSheet() != contextMenuStyle(picker.skin())) {
+        delete sysMenu;
+        return false;
+    }
+    QAction *sysRemove =
+        findMenuAction(sysMenu, QStringLiteral("删除自定义条目"));
+    QAction *sysSettings =
+        findMenuAction(sysMenu, QStringLiteral("在设置中心管理…"));
+    const bool sysOk = sysRemove && sysSettings && !sysRemove->isEnabled() &&
+                       sysSettings->isEnabled();
+    delete sysMenu;
+    return sysOk;
+}
+
 bool vkeyboardChecks() {
     VirtualKeyboardOverlay keyboard;
     if (!overlayNoFocus(keyboard)) {
@@ -5077,7 +5699,8 @@ bool selftestSkinPopup() {
 bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
                       bool &vkeyboardOk, bool &contextMenuOk,
                       bool &logoMenuOk, bool &skinPopupOk,
-                      bool &userEmojiOk) {
+                      bool &userEmojiOk, bool &customRemoveOk,
+                      bool &customMenuOk) {
     const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
@@ -5093,6 +5716,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
     logoMenuOk = false;
     skinPopupOk = false;
     userEmojiOk = false;
+    customRemoveOk = false;
+    customMenuOk = false;
     {
         std::unique_ptr<QApplication> owned;
         if (!QCoreApplication::instance()) {
@@ -5109,6 +5734,8 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
         logoMenuOk = selftestLogoMenu();
         skinPopupOk = selftestSkinPopup();
         userEmojiOk = userEmojiChecks();
+        customRemoveOk = customRemoveChecks();
+        customMenuOk = customMenuChecks();
     }
     if (hadPlatform) {
         qputenv("QT_QPA_PLATFORM", oldPlatform);
@@ -5209,8 +5836,11 @@ int runSelftest() {
     bool logoMenuOk = false;
     bool skinPopupOk = false;
     bool userEmojiOk = false;
+    bool customRemoveOk = false;
+    bool customMenuOk = false;
     selftestOverlays(altOverlayOk, emojiGridOk, kaomojiOk, vkeyboardOk,
-                     contextMenuOk, logoMenuOk, skinPopupOk, userEmojiOk);
+                     contextMenuOk, logoMenuOk, skinPopupOk, userEmojiOk,
+                     customRemoveOk, customMenuOk);
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -5245,6 +5875,8 @@ int runSelftest() {
               << " skin_popup=" << (skinPopupOk ? "ok" : "fail")
               << " panel_conf_roundtrip=" << (confRoundtripOk ? "ok" : "fail")
               << " user_emoji=" << (userEmojiOk ? "ok" : "fail")
+              << " custom_remove=" << (customRemoveOk ? "ok" : "fail")
+              << " custom_menu=" << (customMenuOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
@@ -5260,9 +5892,10 @@ int runSelftest() {
         (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0) +
         (logoMenuOk ? 1 : 0) + (toggleZhEnOk ? 1 : 0) +
         (togglePunctOk ? 1 : 0) + (skinPopupOk ? 1 : 0) +
-        (confRoundtripOk ? 1 : 0) + (userEmojiOk ? 1 : 0);
-    const int failCount = 28 - passCount;
-    std::cout << "total=28 pass=" << passCount << " fail=" << failCount
+        (confRoundtripOk ? 1 : 0) + (userEmojiOk ? 1 : 0) +
+        (customRemoveOk ? 1 : 0) + (customMenuOk ? 1 : 0);
+    const int failCount = 30 - passCount;
+    std::cout << "total=30 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -5349,13 +5982,20 @@ int runSelftest() {
     if (!userEmojiOk) {
         std::cerr << "selftest: 用户表合并失败\n";
     }
+    if (!customRemoveOk) {
+        std::cerr << "selftest: 选择器删除自定义条目失败\n";
+    }
+    if (!customMenuOk) {
+        std::cerr << "selftest: 选择器右键菜单失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             showOnEnglishOk && noAcceptFocusOk && logoOk && logoTintOk &&
             emojiGridOk && kaomojiOk && vkeyboardOk && themeMenuOk &&
             skinFollowOk && logoPxOk && altOverlayOk && phrasesGuiOk &&
             iconsOk && fullwidthOk && fullwidthIconOk && pinyinOk &&
             contextMenuOk && logoMenuOk && toggleZhEnOk && togglePunctOk &&
-            skinPopupOk && confRoundtripOk && userEmojiOk)
+            skinPopupOk && confRoundtripOk && userEmojiOk &&
+            customRemoveOk && customMenuOk)
                ? 0
                : 1;
 }
