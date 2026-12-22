@@ -1349,7 +1349,7 @@ bool applyConfigValue(huixin::HuixinConfig &config, const QString &key,
         return true;
     }
     if (canonical == "GreedyDecayMode") {
-        huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
+        huixin::GreedyDecayType mode = huixin::GreedyDecayType::chars;
         if (!huixin::parseGreedyDecayMode(text, mode)) {
             reason = QStringLiteral("GreedyDecayMode 只认 off / time / chars");
             return false;
@@ -1476,7 +1476,8 @@ const std::vector<KeyMeta> &keyMetas() {
     static const std::vector<KeyMeta> metas = {
         {"PageSize", "每页候选数", "每页候选数，取值 3–9，默认 5。",
          KnobKind::Int, huixin::kPageSizeMin, huixin::kPageSizeMax},
-        {"DualTrack", "双轨展示", "候选窗排出学习排序与原始顺序两条轨。",
+        {"DualTrack", "双轨展示",
+         "候选窗排出学习排序与原始顺序两条轨，默认开。",
          KnobKind::Bool, 0, 0},
         {"Traditional", "繁体输出", "上屏汉字按单字简转繁。",
          KnobKind::Bool, 0, 0},
@@ -1484,7 +1485,7 @@ const std::vector<KeyMeta> &keyMetas() {
          "退格重打或撤回改选后的置顶时长，0 关闭。", KnobKind::Int,
          huixin::kRetopSecondsMin, huixin::kRetopSecondsMax},
         {"GreedyDecayMode", "贪心长效衰减模式",
-         "off 立即失效；time 按时间、chars 按新上屏字数线性衰减。",
+         "off 立即失效；time 按时间、chars 按新上屏字数线性衰减，默认 chars。",
          KnobKind::Enum, 0, 0},
         {"GreedyDecayTime", "贪心衰减时长（秒）",
          "按时间衰减的时长，预设 1 小时 / 1 天 / 1 周。",
@@ -5546,7 +5547,7 @@ inline QString LearningPage::detailText() const {
 
 inline huixin::GreedyDecayType LearningPage::decayModeFromDisk() const {
     if (configPath_.isEmpty()) {
-        return huixin::GreedyDecayType::off;
+        return huixin::kCoreDefaults.GreedyDecayMode.value();
     }
     huixin::HuixinConfig config;
     huixin::loadConfig(config, configPath_.toStdString());
@@ -8094,6 +8095,17 @@ int runSelftest() {
                       QStringLiteral("rows=%1").arg(window.tabs()->count()));
 
         GeneralPage *general = window.generalPage();
+        const bool generalDefaults =
+            general->widgetValue(QStringLiteral("DualTrack")) ==
+                QLatin1String("true") &&
+            general->widgetValue(QStringLiteral("Shuangpin")) ==
+                QLatin1String("none");
+        harness.check("general-defaults", generalDefaults,
+                      QStringLiteral("DualTrack=%1 Shuangpin=%2")
+                          .arg(general->widgetValue(
+                                   QStringLiteral("DualTrack")),
+                               general->widgetValue(
+                                   QStringLiteral("Shuangpin"))));
         const bool controlsOk = general->controlCount() >= 22;
         const bool writePageSize = general->setConfigValue(
             QStringLiteral("PageSize"), QStringLiteral("8"));
