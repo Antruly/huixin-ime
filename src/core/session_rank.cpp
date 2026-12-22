@@ -1936,13 +1936,15 @@ std::vector<AssemblySignal> SessionTracker::takeAssemblies() {
 void SessionTracker::queueSelection(std::string_view pattern,
                                     std::string_view target,
                                     std::size_t count, std::size_t index,
-                                    std::string_view leading) {
+                                    std::string_view leading,
+                                    std::string_view source) {
     if (pattern.empty() || target.empty()) {
         return;
     }
+    const bool fuzzyChosen = source == "fuzzy";
     const std::string sibling =
         isAbbreviatedKeys(pattern) ? std::string() : abbreviationKey(pattern);
-    if (index == 0) {
+    if (index == 0 && !fuzzyChosen) {
         // 选第一条是默认，本键不记正向权重（老口径）；但全拼键的选择
         // 仍要传给它的首字母串：打 yigu 选「一股」，yg 也跟着加权。
         if (sibling.empty()) {
@@ -1955,12 +1957,14 @@ void SessionTracker::queueSelection(std::string_view pattern,
         selection.pattern = std::string(pattern);
         selection.target = std::string(target);
         selection.sibling = sibling;
+        selection.source = std::string(source);
         selection.primary = false;
         pendingSelections_.push_back(std::move(selection));
         return;
     }
-    // 只有一条没得选；选了后面的条目才有信息量。
-    if (count < 2) {
+    // 只有一条没得选；选了后面的条目才有信息量。模糊候选即使只有一条
+    // 也是用户明确在犹豫后选中的，照样记一次学习。
+    if (count < 2 && !fuzzyChosen) {
         return;
     }
     if (pendingSelections_.empty()) {
@@ -1969,6 +1973,7 @@ void SessionTracker::queueSelection(std::string_view pattern,
     CleanSelection selection;
     selection.pattern = std::string(pattern);
     selection.target = std::string(target);
+    selection.source = std::string(source);
     if (isAbbreviatedKeys(pattern)) {
         // 原第 1 名只记在简拼键上：全拼路径不受简拼侧降权影响。
         selection.leading = std::string(leading);
@@ -2177,7 +2182,8 @@ void SessionTracker::noteCommit(const std::string &text,
     }
     // 干净的选择先挂成待定，不当场进全局权重。
     if (info && !assembled) {
-        queueSelection(keys, text, info->count, info->index, info->leading);
+        queueSelection(keys, text, info->count, info->index, info->leading,
+                       info->source);
     }
     if (assembled) {
         // 同一次输入分次选完的整串也进 1 秒干净窗口，退格即作废。

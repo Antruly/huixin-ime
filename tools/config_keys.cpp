@@ -98,6 +98,7 @@ bool isBoolKey(std::string_view canonical) {
            canonical == "SmartPunctuation" ||
            canonical == "Assoc" || canonical == "FuzzyZhiChiShi" ||
            canonical == "FuzzyNL" || canonical == "FuzzyNasal" ||
+           canonical == "FuzzyDelay" ||
            canonical == "Migration" || canonical == "SmartSet" ||
            canonical == "ProfCode" || canonical == "ProfMed" ||
            canonical == "ProfLaw" || canonical == "Money";

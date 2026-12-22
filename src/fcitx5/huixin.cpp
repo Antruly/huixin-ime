@@ -821,6 +821,7 @@ void Engine::settleLearning(State *state) {
         weak.leading = selection.leading;
         weak.sibling = selection.sibling;
         weak.primary = selection.primary;
+        weak.source = selection.source;
         weak.app = state->learnApp;
         learner_->noteSelection(weak);
     }
@@ -1002,6 +1003,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     if (state->smartTimer) {
         state->smartTimer.reset();
     }
+    cancelFuzzyTimer(state);
     inputContext->inputPanel().reset();
     // 失焦 / 切换输入法时备用集浮层跟着收起。
     notifyAltPanel(inputContext, state, false);
@@ -1208,6 +1210,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
             weak.leading = selection.leading;
             weak.sibling = selection.sibling;
             weak.primary = selection.primary;
+            weak.source = selection.source;
             weak.app = inputContext->program();
             learner_->noteSelection(weak);
         }
@@ -1342,6 +1345,7 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
             weak.leading = selection.leading;
             weak.sibling = selection.sibling;
             weak.primary = selection.primary;
+            weak.source = selection.source;
             weak.app = inputContext->program();
             learner_->noteSelection(weak);
         }
@@ -1453,6 +1457,7 @@ void Engine::updateUI(fcitx::InputContext *inputContext) {
     auto *session = state->session();
     auto &panel = inputContext->inputPanel();
     panel.reset();
+    syncFuzzyTimer(inputContext, state);
 
     // v/ 快捷菜单：preedit 固定显示 v/，分类层 5 项常驻一页，
     // 条目层按 PageSize 分页；两份都走同一套候选组件。
@@ -1703,6 +1708,56 @@ void Engine::scheduleSmartTimer(State *state,
         });
 }
 
+void Engine::cancelFuzzyTimer(State *state) {
+    if (state && state->fuzzyTimer) {
+        state->fuzzyTimer->setEnabled(false);
+        state->fuzzyTimer.reset();
+    }
+}
+
+void Engine::syncFuzzyTimer(fcitx::InputContext *inputContext, State *state) {
+    if (!instance_ || !inputContext || !state) {
+        return;
+    }
+    auto *session = state->session();
+    const bool pending =
+        !session->empty() && session->fuzzyDelayPending() &&
+        !state->vmenu.active && !state->calcActive &&
+        !state->moneyJActive && !state->assocActive && !state->smart.active();
+    if (!pending) {
+        cancelFuzzyTimer(state);
+        return;
+    }
+    const std::uint64_t deadline =
+        fcitx::now(CLOCK_MONOTONIC) +
+        static_cast<std::uint64_t>(kFuzzyDelayPause.count()) * 1000ULL;
+    if (state->fuzzyTimer) {
+        state->fuzzyTimer->setTime(deadline);
+        state->fuzzyTimer->setEnabled(true);
+        return;
+    }
+    // 1 s 内无按键才放模糊候选；按键会重置时间，清空 / 失焦直接取消。
+    // 回调只触发一次重建，不挂重复定时器，候选窗不会来回闪。
+    auto ref = inputContext->watch();
+    state->fuzzyTimer = instance_->eventLoop().addTimeEvent(
+        CLOCK_MONOTONIC, deadline, 100000,
+        [this, state, ref](fcitx::EventSourceTime *, std::uint64_t) {
+            state->fuzzyTimer.reset();
+            fcitx::InputContext *current = ref.get();
+            if (current == nullptr) {
+                return true;
+            }
+            State *st = current->propertyFor(&factory_);
+            if (st != state) {
+                return true;
+            }
+            if (st->session()->revealFuzzyDelayed()) {
+                updateUI(current);
+            }
+            return true;
+        });
+}
+
 void Engine::keyEvent(const fcitx::InputMethodEntry &,
                       fcitx::KeyEvent &keyEvent) {
     if (keyEvent.isRelease()) {
@@ -1766,6 +1821,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setRetopSeconds(config_.RetopSeconds.value());
     session->setContextWeight(config_.ContextWeight.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
+    session->setFuzzyDelay(config_.FuzzyDelay.value());
     session->setShuangpin(schemeOf(config_.Shuangpin.value()));
     session->setShowFullPinyin(config_.ShowFullPinyin.value());
     // 三个专业词库开关每键同步：改了设置，下一键就按新值出词。
@@ -2473,6 +2529,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                                      key.check(FcitxKey_bracketright) ||
                                      key.check(FcitxKey_Next);
                 if (prevKey || nextKey) {
+                    if (session->noteFuzzyPageTurn()) {
+                        // 翻页信号刚触发模糊候选：列表已换内容，停在新
+                        // 首页展示追加的模糊候选，不把这一下再翻走。
+                        state->smartMainPage = 0;
+                        session->noteOperation();
+                        updateUI(inputContext);
+                        keyEvent.filterAndAccept();
+                        return;
+                    }
                     if (prevKey && pageable->hasPrev()) {
                         pageable->prev();
                         inputContext->updateUserInterface(

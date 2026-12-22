@@ -13,6 +13,7 @@ expect	ClearLearning=false
 expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
+expect	FuzzyDelay=true
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
@@ -34,6 +35,7 @@ expect	EventLog=false
 expect	FuzzyZhiChiShi=false
 expect	FuzzyNL=false
 expect	FuzzyNasal=false
+expect	FuzzyDelay=true
 expect	Punctuation=true
 expect	SmartPunctuation=true
 expect	Assoc=false
@@ -93,10 +95,14 @@ set	FuzzyNL=yes
 expect	FuzzyNL=true
 set	FuzzyNasal=maybe
 expect	FuzzyNasal=false
+set	FuzzyDelay=no
+expect	FuzzyDelay=false
+expect	FuzzyZhiChiShi=true
 reload
 expect	FuzzyZhiChiShi=true
 expect	FuzzyNL=true
 expect	FuzzyNasal=false
+expect	FuzzyDelay=false
 
 case	页大小夹取
 set	PageSize=2

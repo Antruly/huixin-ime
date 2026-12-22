@@ -93,6 +93,8 @@ struct WeakSelection {
     /// 全拼键的首字母串（`yigu` → `yg`）；非空时同一次选择也记到这个键。
     /// 不是全拼键（单音节、切不开）时为空。
     std::string sibling;
+    /// 信号来源：空表示普通选择（select），模糊候选选择记 fuzzy。
+    std::string source;
     /// false 表示只转记 sibling，pattern 本身不进正向表。全拼键第 1 条的
     /// 选择走这一档：本键「默认选择不学」不变，简拼键照样拿到权重。
     bool primary = true;

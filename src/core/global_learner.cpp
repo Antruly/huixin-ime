@@ -74,7 +74,7 @@ std::string readWholeFile(const std::filesystem::path &path, bool &ok) {
 /// 强信号给 0.30 档，弱信号给 0.08 档。选择与重打（按会话结算的老路径）
 /// 归弱档；重打另有 noteCorrection 的当场入表路径，settle 时跳过。
 bool isWeakSource(std::string_view source) {
-    return source == "retype" || source == "select";
+    return source == "retype" || source == "select" || source == "fuzzy";
 }
 
 /// 表键：pattern 先归一到无分隔符写法，`ji'an` 与 `jian` 落到同一条。
@@ -759,15 +759,19 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
     }
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string sibling = stripKeySeparators(selection.sibling);
+    const std::string source =
+        selection.source.empty() ? std::string(kSelectSource)
+                                 : selection.source;
     // 三层录制：上下文由会话排序器处理，这里写应用层与全局层。
     // 应用名非空时同一选择也记进应用层桶，速率更快、互不串应用。
     if (selection.primary) {
         recordSelectionLocked(selection.pattern, selection.target,
-                              selection.session, selection.leading);
+                              selection.session, selection.leading, 1.0,
+                              source);
         if (!selection.app.empty()) {
             recordSelectionLocked(selection.pattern, selection.target,
                                   selection.session, selection.leading, 1.0,
-                                  "select", selection.app);
+                                  source, selection.app);
         }
     }
     // 全拼键的同一次选择转记到首字母串：全拼 → 简拼单向增强。
@@ -1440,7 +1444,7 @@ int GlobalLearner::promotionLevel(const std::string &pattern,
     if (entry.source == "sibling") {
         return entry.sessions >= 2 ? 2 : 1;
     }
-    if (entry.source != kSelectSource) {
+    if (entry.source != kSelectSource && entry.source != "fuzzy") {
         return 0;
     }
     // 一次干净选择就进前 2，不用等跨会话攒够 3 次；
@@ -1609,7 +1613,7 @@ int GlobalLearner::promotionLevelApp(const std::string &app,
     if (entry.source == "sibling") {
         return entry.sessions >= 2 ? 2 : 1;
     }
-    if (entry.source != kSelectSource) {
+    if (entry.source != kSelectSource && entry.source != "fuzzy") {
         return 0;
     }
     // 应用层比全局更快：一次干净选择进前 2，跨 3 个会话置顶。

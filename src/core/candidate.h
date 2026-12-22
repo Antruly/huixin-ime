@@ -11,7 +11,8 @@ namespace huixin {
 /// 不并进候选文本。
 /// phrase 标记这条来自用户短语表或用户词库，不参与拼音打分与学习。
 /// emoji 标记这条来自表情/符号表，同样不参与拼音打分与学习。
-/// fuzzy 标记这条来自模糊音展开，永远排在精确候选之后。
+/// fuzzy 标记这条来自模糊音展开；延迟模式触发后排在精确候选后的指定位置。
+/// plainText 非空时是上屏与学习用的纯文本，text 只用于展示（带拼音标注）。
 struct Candidate {
     std::string text;
     bool correction = false;
@@ -22,6 +23,7 @@ struct Candidate {
     bool phrase = false;
     bool fuzzy = false;
     bool emoji = false;
+    std::string plainText;
 };
 
 } // namespace huixin

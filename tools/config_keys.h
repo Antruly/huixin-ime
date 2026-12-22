@@ -102,6 +102,8 @@ bool readKeyValue(const Config &config, std::string_view key,
         value = config.FuzzyNL.value();
     } else if (name == "FuzzyNasal") {
         value = config.FuzzyNasal.value();
+    } else if (name == "FuzzyDelay") {
+        value = config.FuzzyDelay.value();
     } else if (name == "SmartSet") {
         value = config.SmartSet.value();
     } else if (name == "ProfCode") {

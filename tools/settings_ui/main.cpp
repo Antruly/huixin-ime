@@ -1169,6 +1169,8 @@ bool applyConfigValue(huixin::HuixinConfig &config, const QString &key,
         config.FuzzyNL.setValue(flag);
     } else if (canonical == "FuzzyNasal") {
         config.FuzzyNasal.setValue(flag);
+    } else if (canonical == "FuzzyDelay") {
+        config.FuzzyDelay.setValue(flag);
     } else if (canonical == "ProfCode") {
         config.ProfCode.setValue(flag);
     } else if (canonical == "ProfMed") {
@@ -1250,6 +1252,10 @@ const std::vector<KeyMeta> &keyMetas() {
         {"FuzzyNL", "模糊音 n/l", "音节开头的 n 与 l 互通。",
          KnobKind::Bool, 0, 0},
         {"FuzzyNasal", "模糊音前后鼻音", "en/eng、in/ing、an/ang 互通。",
+         KnobKind::Bool, 0, 0},
+        {"FuzzyDelay", "模糊音延迟优选",
+         "犹豫 1 秒、翻页或重复尝试后才出现模糊候选并标正确拼音；关闭则按"
+         "模糊音开关立即给出。",
          KnobKind::Bool, 0, 0},
         {"ProfCode", "专业词库（编程）", "整串拼音命中编程词条时给出候选。",
          KnobKind::Bool, 0, 0},

@@ -188,6 +188,12 @@ FCITX_CONFIGURATION(
         kCoreDefaults.FuzzyNasal.value(), {}, {},
         fcitx::ToolTipAnnotation("打开后 en/eng、in/ing、an/ang 互通，模糊"
                                  "出来的候选排在精确候选之后。默认关。")};
+    ToolTipBool FuzzyDelay{
+        this, "FuzzyDelay", "模糊音延迟优选",
+        kCoreDefaults.FuzzyDelay.value(), {}, {},
+        fcitx::ToolTipAnnotation(
+            "打开后模糊候选只在犹豫 1 秒、翻页或重复尝试后才出现，并附"
+            "正确拼音标注；关掉按模糊音各开关立即给出。默认开。")};
     ToolTipBool ProfCode{
         this, "ProfCode", "专业词库包（编程）",
         kCoreDefaults.ProfCode.value(), {}, {},

@@ -191,7 +191,8 @@ int rowSourceRank(const std::vector<std::string_view> &fields) {
         if (source == "assemble") {
             return 2;
         }
-        if (source == "sibling" || source == "select") {
+        if (source == "sibling" || source == "select" ||
+            source == "fuzzy") {
             return 1;
         }
     }

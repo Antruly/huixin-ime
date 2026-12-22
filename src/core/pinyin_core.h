@@ -427,6 +427,20 @@ public:
     void setFuzzy(const FuzzyOptions &options);
     const FuzzyOptions &fuzzyOptions() const { return fuzzy_; }
 
+    /// 模糊候选延迟开关。默认关（沿用旧的立即追加口径）；
+    /// 引擎按 FuzzyDelay 配置打开：先只出精确候选，等停顿 / 翻页 /
+    /// 重复尝试信号触发后再追加带拼音标注的模糊候选。
+    void setFuzzyDelay(bool enabled);
+    bool fuzzyDelay() const { return fuzzyDelay_; }
+    /// 当前串仍在等模糊候选的延迟触发信号；宿主据此挂停顿定时器。
+    bool fuzzyDelayPending() const;
+    /// 停顿定时器到点：把当前串的模糊候选放出来。返回是否新触发。
+    bool revealFuzzyDelayed();
+    /// 用户按过翻页键：计数达到阈值就触发；返回是否新触发。
+    bool noteFuzzyPageTurn();
+    /// 候选里是否已出现延迟模糊候选（探针断言用）。
+    bool fuzzyDelayedRevealed() const;
+
     /// 每页候选数，3–9。只影响展示，下一键起生效。
     void setPageSize(int size);
     int pageSize() const { return pageSize_; }
@@ -474,9 +488,18 @@ private:
     /// 解码一个模糊写法，结果追加到 out。textSeen 是已有候选文本，
     /// keySeen 是「文本 + 音节位置」，两处命中都跳过。
     void decodeFuzzy(const std::string &variant,
+                     const std::string &decodeKeys,
                      std::unordered_set<std::string> &textSeen,
                      std::unordered_set<std::string> &keySeen,
-                     std::vector<Candidate> &out) const;
+                     std::vector<Candidate> &out, bool annotate) const;
+    /// 当前按键串能否生成模糊候选：规则开着，且非延迟模式或已触发。
+    bool fuzzyActiveNow() const;
+    /// 停顿已满阈值就触发延迟模糊候选；candidates() 每次进来先查一次。
+    bool maybeRevealFuzzyOnPause() const;
+    /// 按键串变了就重置当前串的延迟信号与停顿计时。
+    void syncFuzzyDelayKeys();
+    /// 新敲进一个键：记下本轮键串，看看是不是放弃后重打的那一串。
+    void noteFuzzyTyped();
     /// 重排缓存。cacheValid_ 置位后调用。
     void rerank() const;
     /// 把短语与表情/符号候选按给定顺序插到最前；与已有同文本候选去重。
@@ -579,6 +602,15 @@ private:
     bool hasUnlearn_ = false;
     std::chrono::steady_clock::time_point lastUnlearnAt_{};
     FuzzyOptions fuzzy_;
+    bool fuzzyDelay_ = false;
+    /// 延迟信号状态：当前串已触发？翻了几页？最后按键时刻？
+    mutable bool fuzzyRevealed_ = false;
+    mutable int fuzzyPageTurns_ = 0;
+    mutable std::chrono::steady_clock::time_point fuzzyInputAt_{};
+    mutable std::string fuzzyDelayKeys_;
+    bool fuzzyBackspaceRun_ = false;
+    /// 本轮会话里被退格 / 清空放弃过的串 → 放弃次数。重打同串达到阈值触发。
+    std::unordered_map<std::string, int> fuzzyAbandonedKeys_;
     int pageSize_ = 5;
     Scheme shuangpin_ = Scheme::None;
     bool showFullPinyin_ = false;

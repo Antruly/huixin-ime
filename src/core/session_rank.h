@@ -91,6 +91,8 @@ struct CleanSelection {
     std::string leading;
     /// 全拼键的首字母串（`yigu` → `yg`）；非空时全局学习同一次记到这个键。
     std::string sibling;
+    /// 信号来源：空表示普通选择（select），模糊候选选择记 fuzzy。
+    std::string source;
     /// false 表示只转记 sibling，pattern 本身不记。选第 1 条的全拼串
     /// 走这一档：全拼键「默认选择不学」的老口径不动，只把权重传给简拼键。
     bool primary = true;
@@ -306,6 +308,8 @@ struct SelectionInfo {
     std::string leading;
     /// 这条候选对应的全拼键首字母串（`yigu` → `yg`）；空表示不是全拼键。
     std::string sibling;
+    /// 信号来源：空表示普通选择，模糊候选传 fuzzy。
+    std::string source;
 };
 
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
@@ -673,7 +677,8 @@ private:
     /// leading 是选择前候选第 1 名的文本。
     void queueSelection(std::string_view pattern, std::string_view target,
                         std::size_t count, std::size_t index,
-                        std::string_view leading);
+                        std::string_view leading,
+                        std::string_view source = {});
     /// 退格、删除、放弃缓冲都会让待定选择作废。
     void dirtySelections();
 public:
