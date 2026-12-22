@@ -20,6 +20,7 @@ b332 让三张用户表（`emoji-user.tsv` / `symbols-user.tsv` / `kaomoji-user.
   - 入口 `selftestOverlays(...)` 定义在 `:5077`、`:5212` 调用；`userEmojiOk` 走 `userEmojiChecks()`（`QTemporaryDir` + `qputenv("XDG_CONFIG_HOME", ...)` 夹具，`:4621`）——照它写新断言，测完恢复原 `XDG_CONFIG_HOME`。
   - 汇总输出行 `:5214-5248`，当前末字段 `user_emoji=` 在 `:5247`，下一行 `"\n"` 在 `:5248`；`passCount` 在其后（`:5250` 起）累加。**新字段追加在 `user_emoji=` 之后**，旧字段名/顺序一条不改。
   - `scripts/check-cli-selftest.sh:171` 的正则以 `user_emoji=ok$` 结尾，新增字段必须同步进这条正则，否则门禁红。
+  - `scripts/check-deb.sh:158` 的面板自检字段正则同样以 `user_emoji=ok$` 结尾；CI `build (ubuntu-*)` 的 deb 校验会跑它，新增字段必须同步进这条正则，否则 CI 红（`total=63 pass=62 fail=1`，`FAIL huixin-panel --selftest（…）: 输出字段不符`）。
   - 面板 `--selftest` 在 `QT_QPA_PLATFORM=offscreen` 跑，不弹真窗口。
 
 ## 要做
@@ -49,14 +50,14 @@ b332 让三张用户表（`emoji-user.tsv` / `symbols-user.tsv` / `kaomoji-user.
      - 只读目录（测试内临时 `chmod 0500`，测完恢复权限再清理）删除 → false 且内存列表不变；
      - 删到最后一页最后一条后 `currentPage()` 仍在合法范围、`pageCount() >= 1`。
    - `custom_menu=ok`：用户条目上构造菜单，含「删除自定义条目」（enabled）与「在设置中心管理…」；系统条目上「删除自定义条目」disabled；触发菜单删除动作后结果与 `removeUserItem` 一致（不实际启动 GUI 进程）。
-   - `scripts/check-cli-selftest.sh:171` 正则同步追加 `custom_remove=ok custom_menu=ok`。
+   - `scripts/check-cli-selftest.sh:171` 与 `scripts/check-deb.sh:158` 两条正则同步追加 `custom_remove=ok custom_menu=ok`。
 4. **验收文档 `docs/verification/b334.md`**
-   - `## 3. 原始输出` 贴：`./scripts/build.sh` 末尾、`QT_QPA_PLATFORM=offscreen ./build/huixin-panel --selftest` 完整输出（含新字段与 `total=` 行）、`./scripts/check-cli-selftest.sh` 相关行。§4 逐条对 #1382，真机右键与启动设置中心列「未验证（留给人）」。
+   - `## 3. 原始输出` 贴：`./scripts/build.sh` 末尾、`QT_QPA_PLATFORM=offscreen ./build/huixin-panel --selftest` 完整输出（含新字段与 `total=` 行）、`./scripts/check-cli-selftest.sh` 相关行、`./scripts/build.sh --deb` 出包行与 `./scripts/check-deb.sh <deb>` 末尾（须 `total=63 pass=63 fail=0`）。§4 逐条对 #1382，真机右键与启动设置中心列「未验证（留给人）」。
 
 ## 不许
 
 - 不执行 `git commit`、`git push`、`gh pr create`、`gh pr merge`、`git switch main`、`git merge`。
-- 不改 `src/`、`tools/settings_ui/`、`data/`、`scripts/check-delivery.sh` 等其它门禁；不改面板其它交互；不改旧断言。
+- 不改 `src/`、`tools/settings_ui/`、`data/`、`scripts/check-delivery.sh` 等其它门禁；不改面板其它交互；不改旧断言。`scripts/check-deb.sh:158` 那条面板自检字段正则不在此限，必须同步。
 - 不跑 `fcitx5`/`dpkg`/`apt`/`systemctl`；不写用户正在用的 `~/.config/`（自检只用临时目录）。
 - 文档、注释、提交信息里不出现代理/IDE 工具名；文档里不写家目录点目录的绝对路径（写 `~`）。
 
@@ -64,6 +65,7 @@ b332 让三张用户表（`emoji-user.tsv` / `symbols-user.tsv` / `kaomoji-user.
 
 - `tools/panel/panel.cpp`
 - `scripts/check-cli-selftest.sh`
+- `scripts/check-deb.sh`（第 158 行面板自检字段正则）
 - `VERSION`（第三位 +1：0.4.63 → 0.4.64）
 - `docs/verification/b334.md`
 
