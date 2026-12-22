@@ -290,6 +290,7 @@ void runDecayChecks(huixin::PinyinCore &core, const huixin::BigramModel *model) 
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDecaySession(core, model, clock);
+        session->setGreedyDecayMode(huixin::GreedyDecayType::off);
         const bool built = establishGreedy(*session, clock, keys, target);
         session->resetSession();
         const bool cleared =
@@ -473,22 +474,22 @@ void runDecayChecks(huixin::PinyinCore &core, const huixin::BigramModel *model) 
                    row.decay < 1.0 && row.context >= row.decay - 1e-9);
     }
 
-    // 6. 配置读取口径：非法模式经 sanitize 回退 off，合法值原样保留。
+    // 6. 配置读取口径：非法模式经 sanitize 回退 chars，合法值原样保留。
     {
         std::string invalid = "bogus";
         const bool sanitized =
             huixin::sanitizeConfigEntry("GreedyDecayMode", invalid) &&
-            invalid == "off";
-        std::string valid = "chars";
+            invalid == "chars";
+        std::string valid = "time";
         const bool kept =
             huixin::sanitizeConfigEntry("GreedyDecayMode", valid) &&
-            valid == "chars";
+            valid == "time";
         huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
         const bool parsed =
             huixin::parseGreedyDecayMode("chars", mode) &&
             mode == huixin::GreedyDecayType::chars;
         report("decay: name=mode_parse invalid=" + invalid +
-                   " fallback=off valid=" + valid,
+                   " fallback=chars valid=" + valid,
                sanitized && kept && parsed);
     }
 

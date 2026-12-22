@@ -588,7 +588,7 @@ private:
     double contextWeight_ = kContextWeight;
     int retopSeconds_ = kRetopSecondsDefault;
     int deletedMemoryTtlSeconds_ = kDeletedMemoryTtlSeconds;
-    GreedyDecayType greedyDecayMode_ = GreedyDecayType::off;
+    GreedyDecayType greedyDecayMode_ = GreedyDecayType::chars;
     int greedyDecayTime_ = kGreedyDecayTimeDefault;
     int greedyDecayChars_ = kGreedyDecayCharsDefault;
     /// 最后一次 rank() 里 bigram 上下文给出的逐词加成；换上下文时迁入衰减。

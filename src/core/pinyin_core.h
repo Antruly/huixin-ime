@@ -687,7 +687,7 @@ private:
     ProfMask profmask_;
     const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
-    bool dualTrack_ = false;
+    bool dualTrack_ = true;
     /// 撤销防误触状态：本串已撤几次、上一次有效撤销的时刻。
     int unlearnUsed_ = 0;
     bool hasUnlearn_ = false;
