@@ -25,7 +25,7 @@ constexpr double kContextWeightMax = 5.0;
 enum class ShuangpinScheme { none, flypy, ms, abc };
 
 /// 上下文贪心（会话置顶 / 上下文加权）的长效渐进衰减模式。
-/// off 立即失效（默认，与旧行为一致）；time 按时间线性衰减；chars 按新上屏字数线性衰减。
+/// chars 按新上屏字数线性衰减（默认）；time 按时间线性衰减；off 立即失效。
 enum class GreedyDecayType { off, time, chars };
 
 /// 衰减时长（秒）与字数预设 / 范围。
@@ -36,7 +36,7 @@ inline constexpr int kGreedyDecayCharsDefault = 1000;
 inline constexpr int kGreedyDecayCharsMin = 1;
 inline constexpr int kGreedyDecayCharsMax = 1000000;
 
-/// 模式与 conf 文本互转；非法文本解析失败，调用方回退 off。
+/// 模式与 conf 文本互转；非法文本解析失败，调用方回退 chars。
 const char *greedyDecayModeText(GreedyDecayType mode);
 bool parseGreedyDecayMode(std::string_view text, GreedyDecayType &mode);
 
@@ -59,7 +59,7 @@ private:
 /// 跟 conf 文件一一对应，宿主那边照这个建 fcitx 配置描述。
 struct CoreConfig {
     ConfigValue<int> PageSize{5};
-    ConfigValue<bool> DualTrack{false};
+    ConfigValue<bool> DualTrack{true};
     ConfigValue<int> RetopSeconds{90};
     ConfigValue<bool> Learning{false};
     ConfigValue<bool> Migration{false};
@@ -83,7 +83,7 @@ struct CoreConfig {
     ConfigValue<bool> ProfMed{false};
     ConfigValue<bool> ProfLaw{false};
     ConfigValue<double> ContextWeight{kContextWeightDefault};
-    ConfigValue<GreedyDecayType> GreedyDecayMode{GreedyDecayType::off};
+    ConfigValue<GreedyDecayType> GreedyDecayMode{GreedyDecayType::chars};
     ConfigValue<int> GreedyDecayTime{kGreedyDecayTimeDefault};
     ConfigValue<int> GreedyDecayChars{kGreedyDecayCharsDefault};
 };

@@ -3,7 +3,7 @@
 
 [Behavior]
 PageSize=5
-DualTrack=False
+DualTrack=True
 ShowSessionBadge=True
 CommitKey=space
 
@@ -19,6 +19,10 @@ RetractPenalty=-0.50
 [Learning]
 SessionLearning=True
 GlobalLearning=True
+# 上下文贪心的长效衰减：off 立即失效 / time 按时间 / chars 按字数（默认）
+GreedyDecayMode=chars
+GreedyDecayTime=3600
+GreedyDecayChars=1000
 # 强信号（撤回重选 / 拆字拼装）：n_eff >= 3 且跨 >= 2 会话
 StrongThreshold=3
 StrongSessions=2

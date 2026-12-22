@@ -54,7 +54,7 @@ std::string defaultDataDir() {
     return platform::dataDir();
 }
 
-/// 双轨开关只认 HUIXIN_DUAL=1，默认单轨。配置打开后仍生效。
+/// 环境变量 HUIXIN_DUAL=1 可强制打开双轨；配置默认双轨，显式 False 仍可被覆盖。
 bool envDualTrack() {
     return platform::envFlag("HUIXIN_DUAL");
 }

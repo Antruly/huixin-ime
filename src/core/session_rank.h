@@ -378,7 +378,7 @@ public:
     void setContextWeight(double weight);
     double contextWeight() const { return contextWeight_; }
 
-    /// 长效渐进衰减：默认 off（切上下文立即失效，与旧行为一致）。
+    /// 长效渐进衰减：默认 chars（按新上屏字数线性衰减）。
     /// time 按经过秒数、chars 按切换后新上屏字数线性降到 0。
     void setGreedyDecayMode(GreedyDecayType mode);
     GreedyDecayType greedyDecayMode() const { return greedyDecayMode_; }
@@ -588,7 +588,7 @@ private:
     double contextWeight_ = kContextWeight;
     int retopSeconds_ = kRetopSecondsDefault;
     int deletedMemoryTtlSeconds_ = kDeletedMemoryTtlSeconds;
-    GreedyDecayType greedyDecayMode_ = GreedyDecayType::off;
+    GreedyDecayType greedyDecayMode_ = GreedyDecayType::chars;
     int greedyDecayTime_ = kGreedyDecayTimeDefault;
     int greedyDecayChars_ = kGreedyDecayCharsDefault;
     /// 最后一次 rank() 里 bigram 上下文给出的逐词加成；换上下文时迁入衰减。

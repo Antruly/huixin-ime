@@ -99,7 +99,7 @@ FCITX_CONFIGURATION(
         this, "DualTrack", "双轨展示",
         kCoreDefaults.DualTrack.value(), {}, {},
         fcitx::ToolTipAnnotation("双轨展示，取值 true/false；打开后候选窗排"
-                                 "出学习排序与原始顺序两条轨，默认 false。")};
+                                 "出学习排序与原始顺序两条轨，默认 true。")};
     ToolTipBool Traditional{
         this, "Traditional", "繁体输出",
         kCoreDefaults.Traditional.value(), {}, {},
@@ -231,8 +231,9 @@ FCITX_CONFIGURATION(
         kCoreDefaults.GreedyDecayMode.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "上下文贪心在换上下文、清空、切应用或会话重置后的留存方式，"
-            "取值 off / time / chars，默认 off（立即失效，与旧行为一致）。"
-            "time 按时长线性降到 0，chars 按切换后新上屏字数线性降到 0。")};
+            "取值 off / time / chars，默认 chars（按新上屏字数线性衰减）。"
+            "off 立即失效，time 按时长线性降到 0，chars 按切换后新上屏字数"
+            "线性降到 0。")};
     ToolTipInt GreedyDecayTime{
         this, "GreedyDecayTime", "贪心衰减时长（秒）",
         kCoreDefaults.GreedyDecayTime.value(),

@@ -5,7 +5,7 @@ case	默认值
 set	PageSize=5
 expect	PageSize=5
 expect	RetopSeconds=90
-expect	DualTrack=false
+expect	DualTrack=true
 expect	Learning=false
 expect	Migration=false
 expect	EventLog=false
@@ -26,13 +26,13 @@ expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
 expect	Money=false
-expect	GreedyDecayMode=off
+expect	GreedyDecayMode=chars
 expect	GreedyDecayTime=3600
 expect	GreedyDecayChars=1000
 missing
 expect	PageSize=5
 expect	RetopSeconds=90
-expect	DualTrack=false
+expect	DualTrack=true
 expect	Learning=false
 expect	Migration=false
 expect	EventLog=false
@@ -52,7 +52,7 @@ expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
 expect	Money=false
-expect	GreedyDecayMode=off
+expect	GreedyDecayMode=chars
 expect	GreedyDecayTime=3600
 expect	GreedyDecayChars=1000
 
@@ -163,13 +163,13 @@ expect	ClearLearning=false
 case	坏行与未知键
 badline
 expect	PageSize=5
-expect	DualTrack=false
+expect	DualTrack=true
 expect	Learning=false
 expect	Migration=false
 expect	EventLog=false
 unknown
 expect	PageSize=7
-expect	DualTrack=false
+expect	DualTrack=true
 
 case	学习数据保留
 set	Learning=true
@@ -252,7 +252,7 @@ set	Money=maybe
 expect	Money=false
 
 case	贪心长效衰减配置
-expect	GreedyDecayMode=off
+expect	GreedyDecayMode=chars
 expect	GreedyDecayTime=3600
 expect	GreedyDecayChars=1000
 set	GreedyDecayMode=time
@@ -268,7 +268,7 @@ expect	GreedyDecayChars=10000
 set	GreedyDecayMode=chars
 expect	GreedyDecayMode=chars
 set	GreedyDecayMode=bogus
-expect	GreedyDecayMode=off
+expect	GreedyDecayMode=chars
 set	GreedyDecayTime=0
 expect	GreedyDecayTime=1
 set	GreedyDecayChars=2000000
@@ -277,3 +277,13 @@ set	GreedyDecayTime=604800
 expect	GreedyDecayTime=604800
 set	GreedyDecayChars=1000
 expect	GreedyDecayChars=1000
+
+case	显式旧值保留
+set	DualTrack=false
+expect	DualTrack=false
+set	GreedyDecayMode=off
+expect	GreedyDecayMode=off
+reload
+expect	DualTrack=false
+expect	GreedyDecayMode=off
+expect	Shuangpin=none
