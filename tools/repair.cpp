@@ -1091,6 +1091,9 @@ std::vector<ManualHint> dependencyHints(
     std::vector<ManualHint> hints;
     for (const auto &entry : advice) {
         const std::string lowered = lower(entry.second);
+        if (entry.second.find("不用单独处理") != std::string::npos) {
+            continue;
+        }
         if (lowered.find("apt ") != std::string::npos ||
             lowered.find("apt-get") != std::string::npos ||
             lowered.find("sudo") != std::string::npos ||
@@ -1664,8 +1667,7 @@ void writeJson(const Report &report, std::ostream &out) {
             << escapeJson(item.before) << "\",\"action\":\""
             << escapeJson(item.action) << "\",\"result\":\""
             << resultName(item.result) << "\",\"note\":\""
-            << escapeJson(item.note) << "\",\"manual\":"
-            << (item.manual ? "true" : "false") << '}';
+            << escapeJson(item.note) << "\"}";
     }
     out << "]}\n";
 }

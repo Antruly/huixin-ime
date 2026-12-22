@@ -7583,10 +7583,23 @@ private:
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
         customPage_ = new CustomPage(opts.userTableDir, this);
-        repairPage_ = new RepairPage(
+        huixin::repair::Environment repairEnv =
             opts.hasRepairEnv ? opts.repairEnv
-                              : huixin::repair::defaultEnvironment(),
-            this);
+                              : huixin::repair::defaultEnvironment();
+        if (!opts.hasRepairEnv) {
+            repairEnv.launchDetached = [](const std::vector<std::string> &argv) {
+                if (argv.empty()) {
+                    return false;
+                }
+                QStringList args;
+                for (std::size_t i = 1; i < argv.size(); ++i) {
+                    args << QString::fromStdString(argv[i]);
+                }
+                return QProcess::startDetached(
+                    QString::fromStdString(argv[0]), args);
+            };
+        }
+        repairPage_ = new RepairPage(repairEnv, this);
         stack_->addWidget(generalPage_);
         stack_->addWidget(learnPage_);
         stack_->addWidget(phrasePage_);
@@ -7933,13 +7946,140 @@ int runSelftest() {
         writeFileUtf8(options.learningDir + QStringLiteral("/ngram.tsv"),
                       "# 前文\t后词\t次数\n我们\t中国\t3\n");
 
+        // 修复页自检注入假环境：不拉起真面板、不重启真输入法、不碰真实目录。
+        const QString repairBase = dir.filePath(QStringLiteral("repair"));
+        const QString repairConfig = repairBase + QStringLiteral("/config");
+        const QString repairCache = repairBase + QStringLiteral("/cache");
+        const QString repairData = repairBase + QStringLiteral("/data");
+        const QString repairProc = repairBase + QStringLiteral("/proc");
+        const QString repairLib = repairBase + QStringLiteral("/libhuixin.so");
+        QDir().mkpath(repairConfig + QStringLiteral("/huixin"));
+        QDir().mkpath(repairCache + QStringLiteral("/huixin"));
+        QDir().mkpath(repairProc);
+        writeFileUtf8(repairLib, "lib");
+        struct stat repairLibStat {};
+        ::stat(repairLib.toLocal8Bit().constData(), &repairLibStat);
+        const std::string repairInode =
+            std::to_string(static_cast<unsigned long long>(
+                repairLibStat.st_ino));
+        writeFileUtf8(repairConfig + QStringLiteral("/huixin/panel.conf"),
+                      "[General]\nvisible=false\npos/x=12\n");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel.lock"),
+                      "99999\nhost\n");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel.sock"), "");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel-pick.sock"),
+                      "");
+
+        bool fakePanelRunning = false;
+        bool fakeFcitxRunning = false;
+        bool fakePluginLoaded = false;
+        bool fakeActive = false;
+        std::string fakeCurrentIm = "keyboard-us";
+        huixin::repair::Environment fakeRepairEnv;
+        fakeRepairEnv.home = repairBase.toStdString();
+        fakeRepairEnv.configBase = repairConfig.toStdString();
+        fakeRepairEnv.cacheBase = repairCache.toStdString();
+        fakeRepairEnv.dataBase = repairData.toStdString();
+        fakeRepairEnv.dataRoot = (repairData + QStringLiteral("/huixin"))
+                                     .toStdString();
+        fakeRepairEnv.procRoot = repairProc.toStdString();
+        fakeRepairEnv.libPath = repairLib.toStdString();
+        fakeRepairEnv.panelBin = "huixin-panel";
+        fakeRepairEnv.fcitx5Bin = "fcitx5";
+        fakeRepairEnv.fcitx5RemoteBin = "fcitx5-remote";
+        fakeRepairEnv.systemdRunBin = "systemd-run";
+        fakeRepairEnv.pollAttempts = 2;
+        fakeRepairEnv.pollIntervalMs = 0;
+        fakeRepairEnv.exitPollAttempts = 2;
+        fakeRepairEnv.exitPollIntervalMs = 0;
+        fakeRepairEnv.sleepMs = [](int) {};
+        fakeRepairEnv.socketHasPeer = [](const std::string &) {
+            return false;
+        };
+        fakeRepairEnv.launchDetached = [&](const std::vector<std::string> &) {
+            fakePanelRunning = true;
+            return true;
+        };
+        fakeRepairEnv.run = [&,
+                             repairInode](const std::vector<std::string> &args)
+            -> huixin::repair::CommandResult {
+            huixin::repair::CommandResult result;
+            result.started = true;
+            result.exitCode = 0;
+            const std::string cmd = args.empty() ? std::string() : args[0];
+            const QString procPid =
+                repairProc + QStringLiteral("/200");
+            if (cmd == "huixin-panel") {
+                if (args.size() > 1 && args[1] == "--status") {
+                    result.out = fakePanelRunning ? "running=1\n"
+                                                  : "running=0\n";
+                }
+            } else if (cmd == "systemd-run") {
+                fakePanelRunning = true;
+            } else if (cmd == "fcitx5" && args.size() > 1 &&
+                       args[1] == "-d") {
+                writeFileUtf8(procPid + QStringLiteral("/comm"), "fcitx5\n");
+                writeFileUtf8(procPid + QStringLiteral("/maps"), "");
+                fakeFcitxRunning = true;
+                fakePluginLoaded = false;
+                fakeActive = false;
+            } else if (cmd == "fcitx5-remote") {
+                if (args.size() == 1) {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = fakeActive ? "2\n" : "1\n";
+                    }
+                } else if (args[1] == "-n") {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = fakeCurrentIm + "\n";
+                    }
+                } else if (args[1] == "-s" && args.size() > 2) {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        fakeCurrentIm = args[2];
+                        if (args[2] == "huixin" && !fakePluginLoaded) {
+                            writeFileUtf8(
+                                procPid + QStringLiteral("/maps"),
+                                "00400000-00401000 r-xp 00000000 08:01 " +
+                                    repairInode +
+                                    " /usr/lib/x86_64-linux-gnu/fcitx5/"
+                                    "libhuixin.so\n");
+                            fakePluginLoaded = true;
+                        }
+                    }
+                } else if (args[1] == "-o") {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        fakeActive = true;
+                    }
+                } else if (args[1] == "-e") {
+                    if (fakeFcitxRunning) {
+                        QDir(procPid).removeRecursively();
+                        fakeFcitxRunning = false;
+                        fakePluginLoaded = false;
+                        fakeActive = false;
+                    }
+                }
+            } else {
+                result.exitCode = 127;
+            }
+            return result;
+        };
+        options.hasRepairEnv = true;
+        options.repairEnv = fakeRepairEnv;
+
         SettingsWindow window(options);
         harness.check("pages",
-                      window.pageCount() == 7 && window.tabs()->count() == 7 &&
+                      window.pageCount() == 8 && window.tabs()->count() == 8 &&
                           window.generalPage() && window.learnPage() &&
                           window.phrasePage() && window.skinPage() &&
                           window.dictPage() && window.aboutPage() &&
-                          window.customPage(),
+                          window.customPage() && window.repairPage(),
                       QStringLiteral("count=%1").arg(window.pageCount()));
 
         bool switchOk = true;
@@ -9542,6 +9682,76 @@ int runSelftest() {
                 .arg(pageIndexForName(QStringLiteral("custom")))
                 .arg(pageIndexForName(QStringLiteral("about")))
                 .arg(window.tabs()->item(6)->text()));
+
+        const bool repairIndexOk =
+            pageIndexForName(QStringLiteral("repair")) == 7 &&
+            pageIndexForName(QStringLiteral("修复")) == 7 &&
+            pageIndexForName(QStringLiteral("7")) == 7 &&
+            window.tabs()->item(7)->text() == QStringLiteral("修复") &&
+            window.pageAt(7) == window.repairPage();
+        harness.check(
+            "repair-page-index", repairIndexOk,
+            QStringLiteral("repair=%1 tab=%2")
+                .arg(pageIndexForName(QStringLiteral("repair")))
+                .arg(window.tabs()->item(7)->text()));
+
+        RepairPage *repair = window.repairPage();
+        const bool repairUiOk =
+            repair != nullptr && repair->checkButton() != nullptr &&
+            repair->fixButton() != nullptr &&
+            repair->summaryLabel() != nullptr &&
+            repair->fixButton()->isEnabled() &&
+            repair->outputText().isEmpty();
+        if (repair != nullptr) {
+            repair->checkButton()->click();
+        }
+        const QString checkText =
+            repair != nullptr ? repair->outputText() : QString();
+        const bool repairCheckOk =
+            checkText.contains(QStringLiteral("检查结果")) &&
+            checkText.contains(QStringLiteral("ok=")) &&
+            checkText.contains(QStringLiteral("warn=")) &&
+            checkText.contains(QStringLiteral("fail="));
+        if (repair != nullptr) {
+            repair->fixButton()->click();
+        }
+        const QString fixSummary =
+            repair != nullptr ? repair->summaryText() : QString();
+        const QString fixOutput =
+            repair != nullptr ? repair->outputText() : QString();
+        bool repairFilesOk =
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel.lock")) &&
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel.sock")) &&
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel-pick.sock")) &&
+            QDir(repairData + QStringLiteral("/huixin/learning")).exists() &&
+            QDir(repairConfig + QStringLiteral("/fcitx5/conf")).exists();
+        std::string repairConfText;
+        readFileUtf8(repairConfig + QStringLiteral("/huixin/panel.conf"),
+                     repairConfText);
+        repairFilesOk =
+            repairFilesOk &&
+            repairConfText.find("visible=true") != std::string::npos &&
+            repairConfText.find("pos/x=12") != std::string::npos;
+        const bool repairEnvOk =
+            fakePanelRunning && fakeFcitxRunning && fakePluginLoaded &&
+            fakeActive && fakeCurrentIm == "huixin";
+        harness.check(
+            "repair-page",
+            repairUiOk && repairCheckOk &&
+                fixSummary.contains(QStringLiteral("已修复")) &&
+                fixSummary.contains(QStringLiteral("仍需手动处理项")) &&
+                fixOutput.contains(QStringLiteral("修复后重新检查")) &&
+                repairFilesOk && repairEnvOk &&
+                repair != nullptr && repair->fixButton()->isEnabled() &&
+                repair->checkButton()->isEnabled(),
+            fixSummary + QStringLiteral(" | ") +
+                QString::fromStdString(std::to_string(
+                    repairFilesOk ? 1 : 0)) +
+                QStringLiteral(" | ") +
+                QString::fromStdString(std::to_string(repairEnvOk ? 1 : 0)));
 
         harness.check("offscreen",
                       QGuiApplication::platformName() ==
