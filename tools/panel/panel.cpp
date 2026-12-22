@@ -253,6 +253,33 @@ QStringList loadKaomojiItems(const QString &path) {
     return items;
 }
 
+/// 用户表：`<configDir()>/huixin/<name>`，与核心的 configDir() 同口径。
+QString userConfigFile(const QString &name) {
+    return configBaseDir() + QStringLiteral("/huixin/") + name;
+}
+
+/// 先用户后系统，结果按文本去重保首条。
+/// 用户文件缺失或没有有效条目时原样返回系统列表，与未接用户表前逐项相同。
+QStringList mergeUniqueItems(const QStringList &user, const QStringList &system) {
+    if (user.isEmpty()) {
+        return system;
+    }
+    QStringList out;
+    QSet<QString> seen;
+    const auto append = [&out, &seen](const QStringList &items) {
+        for (const QString &item : items) {
+            if (item.isEmpty() || seen.contains(item)) {
+                continue;
+            }
+            seen.insert(item);
+            out << item;
+        }
+    };
+    append(user);
+    append(system);
+    return out;
+}
+
 SkinPalette skinPaletteFromThemePalette(const theme::Palette &source) {
     SkinPalette p;
     p.background = source.bg;
@@ -1190,11 +1217,15 @@ public:
 
     explicit PickerOverlay(QWidget *parent = nullptr) : OverlayWindow(parent) {
         setWindowTitle(QStringLiteral("会心选择器"));
-        emojiItems_ = loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv")));
-        kaomojiItems_ =
-            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv")));
-        symbolItems_ =
-            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+        emojiItems_ = mergeUniqueItems(
+            loadEmojiItems(userConfigFile(QStringLiteral("emoji-user.tsv"))),
+            loadEmojiItems(findDataFile(QStringLiteral("emoji.tsv"))));
+        kaomojiItems_ = mergeUniqueItems(
+            loadKaomojiItems(userConfigFile(QStringLiteral("kaomoji-user.tsv"))),
+            loadKaomojiItems(findDataFile(QStringLiteral("kaomoji.tsv"))));
+        symbolItems_ = mergeUniqueItems(
+            loadSymbolItems(userConfigFile(QStringLiteral("symbols-user.tsv"))),
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv"))));
         rebuildGeometry();
     }
 
@@ -1486,8 +1517,9 @@ public:
     explicit VirtualKeyboardOverlay(QWidget *parent = nullptr)
         : OverlayWindow(parent) {
         setWindowTitle(QStringLiteral("会心软键盘"));
-        symbolItems_ =
-            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv")));
+        symbolItems_ = mergeUniqueItems(
+            loadSymbolItems(userConfigFile(QStringLiteral("symbols-user.tsv"))),
+            loadSymbolItems(findDataFile(QStringLiteral("symbols.tsv"))));
         if (symbolItems_.size() < 48) {
             symbolItems_ = fallbackSymbols();
         }
@@ -4586,6 +4618,55 @@ bool kaomojiChecks() {
     return picker.currentTab() == 0 && picker.emojiCount() > 0;
 }
 
+bool userEmojiChecks() {
+    QTemporaryDir dir;
+    if (!dir.isValid()) {
+        return false;
+    }
+    const QString root = dir.path() + QStringLiteral("/huixin");
+    if (!QDir().mkpath(root)) {
+        return false;
+    }
+    const auto write = [&root](const QString &name, const QByteArray &content) {
+        QFile file(root + QLatin1Char('/') + name);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Text)) {
+            return false;
+        }
+        return file.write(content) == content.size();
+    };
+    if (!write(QStringLiteral("emoji-user.tsv"),
+               "usertest\t🦄\t自测\n") ||
+        !write(QStringLiteral("symbols-user.tsv"),
+               "usym\t★\t用户符号\n") ||
+        !write(QStringLiteral("kaomoji-user.tsv"), "自定义\t(o_o)\n")) {
+        return false;
+    }
+    const bool hadConfig = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    const QByteArray oldConfig = qgetenv("XDG_CONFIG_HOME");
+    qputenv("XDG_CONFIG_HOME", dir.path().toLocal8Bit());
+    bool ok = false;
+    {
+        PickerOverlay picker;
+        picker.setKind(PickerOverlay::Kind::Emoji);
+        picker.setCurrentTab(0);
+        ok = picker.emojiCount() > 0 &&
+             picker.itemText(0) == QStringLiteral("🦄");
+        picker.setCurrentTab(1);
+        ok = ok && picker.kaomojiCount() > 0 &&
+             picker.itemText(0) == QStringLiteral("(o_o)");
+        picker.setKind(PickerOverlay::Kind::Symbols);
+        picker.setPage(0);
+        ok = ok && picker.symbolCount() > 0 &&
+             picker.itemText(0) == QStringLiteral("★");
+    }
+    if (hadConfig) {
+        qputenv("XDG_CONFIG_HOME", oldConfig);
+    } else {
+        qunsetenv("XDG_CONFIG_HOME");
+    }
+    return ok;
+}
+
 bool vkeyboardChecks() {
     VirtualKeyboardOverlay keyboard;
     if (!overlayNoFocus(keyboard)) {
@@ -4995,7 +5076,8 @@ bool selftestSkinPopup() {
 
 bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
                       bool &vkeyboardOk, bool &contextMenuOk,
-                      bool &logoMenuOk, bool &skinPopupOk) {
+                      bool &logoMenuOk, bool &skinPopupOk,
+                      bool &userEmojiOk) {
     const bool hadPlatform = qEnvironmentVariableIsSet("QT_QPA_PLATFORM");
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     const bool hadDisplay = qEnvironmentVariableIsSet("DISPLAY");
@@ -5010,6 +5092,7 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
     contextMenuOk = false;
     logoMenuOk = false;
     skinPopupOk = false;
+    userEmojiOk = false;
     {
         std::unique_ptr<QApplication> owned;
         if (!QCoreApplication::instance()) {
@@ -5025,6 +5108,7 @@ bool selftestOverlays(bool &altOk, bool &emojiOk, bool &kaomojiOk,
         contextMenuOk = selftestContextMenu();
         logoMenuOk = selftestLogoMenu();
         skinPopupOk = selftestSkinPopup();
+        userEmojiOk = userEmojiChecks();
     }
     if (hadPlatform) {
         qputenv("QT_QPA_PLATFORM", oldPlatform);
@@ -5124,8 +5208,9 @@ int runSelftest() {
     bool contextMenuOk = false;
     bool logoMenuOk = false;
     bool skinPopupOk = false;
+    bool userEmojiOk = false;
     selftestOverlays(altOverlayOk, emojiGridOk, kaomojiOk, vkeyboardOk,
-                     contextMenuOk, logoMenuOk, skinPopupOk);
+                     contextMenuOk, logoMenuOk, skinPopupOk, userEmojiOk);
     const int logoPx = kLogoPixels;
     const bool logoPxOk = logoPx == 24;
     const bool dbusOk = dbusState == QLatin1String("ok") ||
@@ -5159,6 +5244,7 @@ int runSelftest() {
               << " toggle_punct=" << (togglePunctOk ? "ok" : "fail")
               << " skin_popup=" << (skinPopupOk ? "ok" : "fail")
               << " panel_conf_roundtrip=" << (confRoundtripOk ? "ok" : "fail")
+              << " user_emoji=" << (userEmojiOk ? "ok" : "fail")
               << "\n";
 
     const int passCount =
@@ -5174,9 +5260,9 @@ int runSelftest() {
         (phrasesGuiOk ? 1 : 0) + (contextMenuOk ? 1 : 0) +
         (logoMenuOk ? 1 : 0) + (toggleZhEnOk ? 1 : 0) +
         (togglePunctOk ? 1 : 0) + (skinPopupOk ? 1 : 0) +
-        (confRoundtripOk ? 1 : 0);
-    const int failCount = 27 - passCount;
-    std::cout << "total=27 pass=" << passCount << " fail=" << failCount
+        (confRoundtripOk ? 1 : 0) + (userEmojiOk ? 1 : 0);
+    const int failCount = 28 - passCount;
+    std::cout << "total=28 pass=" << passCount << " fail=" << failCount
               << "\n";
 
     if (!configOk) {
@@ -5260,13 +5346,16 @@ int runSelftest() {
     if (!confRoundtripOk) {
         std::cerr << "selftest: Show 配置往返失败\n";
     }
+    if (!userEmojiOk) {
+        std::cerr << "selftest: 用户表合并失败\n";
+    }
     return (configOk && lockOk && mapOk && dbusOk && clickHidesOk &&
             showOnEnglishOk && noAcceptFocusOk && logoOk && logoTintOk &&
             emojiGridOk && kaomojiOk && vkeyboardOk && themeMenuOk &&
             skinFollowOk && logoPxOk && altOverlayOk && phrasesGuiOk &&
             iconsOk && fullwidthOk && fullwidthIconOk && pinyinOk &&
             contextMenuOk && logoMenuOk && toggleZhEnOk && togglePunctOk &&
-            skinPopupOk && confRoundtripOk)
+            skinPopupOk && confRoundtripOk && userEmojiOk)
                ? 0
                : 1;
 }

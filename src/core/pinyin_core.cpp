@@ -1497,13 +1497,17 @@ PinyinCore::PinyinCore(const std::string &dataRoot)
             learnedStats_.syllableMismatch, " / 键超长 ",
             learnedStats_.keyTooLong, "，坏行 ", learnedStats_.badRows);
     // 表情/符号表只在启动时读一次，按键路径上不碰文件。
+    // 用户表先装，同别名/同文本去重时保留用户条目并排在前面。
+    emoji_.loadUser(userEmojiPath());
     emoji_.load(defaultEmojiPath());
+    emoji_.loadUser(userSymbolsPath());
     emoji_.load(defaultSymbolsPath());
     if (emoji_.enabled()) {
         logLine(std::source_location::current(), platform::LogLevel::Info, "huixin: 表情 ", emoji_.size(), " 条，符号 ",
                 emoji_.symbolCount(), " 条，坏行 ", emoji_.badLines());
     }
-    // 颜文字表同理，启动时读入内存供 v/ 快捷菜单使用。
+    // 颜文字表同理，启动时读入内存供 v/ 快捷菜单使用；用户表在前。
+    kaomoji_.loadUser(userKaomojiPath());
     kaomoji_.load(defaultKaomojiPath());
     if (kaomoji_.enabled()) {
         logLine(std::source_location::current(), platform::LogLevel::Info,

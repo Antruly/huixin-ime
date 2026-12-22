@@ -4,7 +4,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -79,10 +81,52 @@ bool isValidVMenuCategory(int category) {
 
 std::string defaultKaomojiPath() { return defaultDataFile("kaomoji.tsv"); }
 
-bool KaomojiTable::load(const std::string &path) {
-    texts_.clear();
-    badLines_ = 0;
-    enabled_ = false;
+std::string userKaomojiPath() {
+    const std::string root = platform::configDir();
+    if (root.empty()) {
+        return {};
+    }
+    return (std::filesystem::path(root) / "kaomoji-user.tsv").string();
+}
+
+namespace {
+
+/// 解析颜文字表：分类<TAB>文本。坏行计数，文本按出现顺序去重。
+void parseKaomoji(std::string_view content, std::vector<std::string> &texts,
+                  std::size_t &badLines) {
+    texts.clear();
+    badLines = 0;
+    std::size_t start = 0;
+    while (start <= content.size()) {
+        const auto newline = content.find('\n', start);
+        const std::string_view raw =
+            newline == std::string_view::npos
+                ? content.substr(start)
+                : content.substr(start, newline - start);
+        start = newline == std::string_view::npos ? content.size() + 1
+                                                  : newline + 1;
+        const std::string_view trimmed = trim(raw);
+        if (trimmed.empty() || trimmed.front() == '#') {
+            continue;
+        }
+        const auto tab = trimmed.find('\t');
+        if (tab == std::string_view::npos) {
+            ++badLines;
+            continue;
+        }
+        const std::string_view category = trim(trimmed.substr(0, tab));
+        const std::string_view text = trim(trimmed.substr(tab + 1));
+        if (category.empty() || text.empty()) {
+            ++badLines;
+            continue;
+        }
+        if (!contains(texts, text)) {
+            texts.emplace_back(text);
+        }
+    }
+}
+
+bool readWholeFile(const std::string &path, std::string &content) {
     if (path.empty()) {
         return false;
     }
@@ -90,28 +134,49 @@ bool KaomojiTable::load(const std::string &path) {
     if (!in) {
         return false;
     }
-    std::string line;
-    while (std::getline(in, line)) {
-        const std::string_view trimmed = trim(line);
-        if (trimmed.empty() || trimmed.front() == '#') {
-            continue;
-        }
-        const auto tab = trimmed.find('\t');
-        if (tab == std::string_view::npos) {
-            ++badLines_;
-            continue;
-        }
-        const std::string_view category = trim(trimmed.substr(0, tab));
-        const std::string_view text = trim(trimmed.substr(tab + 1));
-        if (category.empty() || text.empty()) {
-            ++badLines_;
-            continue;
-        }
+    content.assign(std::istreambuf_iterator<char>(in),
+                   std::istreambuf_iterator<char>());
+    return true;
+}
+
+} // namespace
+
+void KaomojiTable::rebuild() {
+    texts_.clear();
+    for (const auto &text : userTexts_) {
         if (!contains(texts_, text)) {
             texts_.emplace_back(text);
         }
     }
+    for (const auto &text : systemTexts_) {
+        if (!contains(texts_, text)) {
+            texts_.emplace_back(text);
+        }
+    }
+    badLines_ = userBadLines_ + systemBadLines_;
     enabled_ = !texts_.empty();
+}
+
+bool KaomojiTable::load(const std::string &path) {
+    systemTexts_.clear();
+    systemBadLines_ = 0;
+    std::string content;
+    if (!readWholeFile(path, content)) {
+        rebuild();
+        return false;
+    }
+    parseKaomoji(content, systemTexts_, systemBadLines_);
+    rebuild();
+    return true;
+}
+
+bool KaomojiTable::loadUser(const std::string &path) {
+    std::string content;
+    if (!readWholeFile(path, content)) {
+        return false;
+    }
+    parseKaomoji(content, userTexts_, userBadLines_);
+    rebuild();
     return true;
 }
 
