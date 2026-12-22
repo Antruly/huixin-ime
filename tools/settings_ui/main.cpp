@@ -1,8 +1,10 @@
 // huixin-settings-ui：会心输入法的自有设置中心窗口。
-// 七个页面：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于 / 自定义。
+// 八个页面：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于 / 自定义 / 修复。
 // 配置直接读写 huixin.conf；皮肤调用 huixin-theme；不启动 fcitx5-configtool。
 
 #include "config_keys.h"
+#include "doctor.h"
+#include "repair.h"
 #include "single_instance.h"
 #include "theme_palette.h"
 #include "core/platform.h"
@@ -118,10 +120,10 @@ constexpr char kRepositoryUrl[] = "https://github.com/Antruly/huixin-ime";
 void usage(std::ostream &out) {
     out << "用法: huixin-settings-ui [--page <页面>] [--selftest]\n"
            "  --page <页面>      启动时打开指定页：general/0、learn/1、phrase/2、"
-           "skin/3、dict/4、about/5、custom/自定义/6\n"
+           "skin/3、dict/4、about/5、custom/自定义/6、repair/修复/7\n"
            "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
-           "  --selftest         不开窗，验七页构造、学习页读写、配置写盘、"
-           "皮肤卡片、词库导入与自定义用户表\n"
+           "  --selftest         不开窗，验八页构造、学习页读写、配置写盘、"
+           "皮肤卡片、词库导入、自定义用户表与修复页\n"
            "  -h, --help         显示本帮助\n"
            "退出码: 0 成功，1 自检失败，2 用法错误\n";
 }
@@ -7238,6 +7240,183 @@ private:
     QLabel *versionLabel_ = nullptr;
 };
 
+// ---- 修复页 ----
+
+class RepairPage : public QWidget {
+public:
+    explicit RepairPage(const huixin::repair::Environment &env,
+                        QWidget *parent = nullptr)
+        : QWidget(parent), env_(env) {
+        setObjectName(QStringLiteral("repairPage"));
+        buildUi();
+    }
+
+    QPushButton *checkButton() const { return checkButton_; }
+    QPushButton *fixButton() const { return fixButton_; }
+    QLabel *summaryLabel() const { return summary_; }
+    QString summaryText() const {
+        return summary_ != nullptr ? summary_->text() : QString();
+    }
+    QString outputText() const {
+        return output_ != nullptr ? output_->toPlainText() : QString();
+    }
+
+    void runCheck() {
+        const huixin::doctor::Diagnosis diagnosis =
+            huixin::doctor::diagnose(dataRoot(), configRoot());
+        output_->setPlainText(formatDiagnosis(diagnosis));
+        summary_->setText(QStringLiteral("检查结果：ok=%1 warn=%2 fail=%3")
+                              .arg(diagnosis.ok)
+                              .arg(diagnosis.warn)
+                              .arg(diagnosis.fail));
+    }
+
+    void runFix() {
+        if (busy_) {
+            return;
+        }
+        setBusy(true);
+        summary_->setText(QStringLiteral("正在修复…"));
+        QApplication::processEvents();
+
+        const huixin::doctor::Diagnosis before =
+            huixin::doctor::diagnose(dataRoot(), configRoot());
+        std::vector<std::pair<std::string, std::string>> advicePairs;
+        for (const auto &row : before.advice) {
+            if (row.status != huixin::doctor::Status::Ok) {
+                advicePairs.emplace_back(row.item, row.value);
+            }
+        }
+        const std::vector<huixin::repair::ManualHint> hints =
+            huixin::repair::dependencyHints(advicePairs);
+        const huixin::repair::Report report =
+            huixin::repair::runFix(env_, hints);
+        const huixin::doctor::Diagnosis after =
+            huixin::doctor::diagnose(dataRoot(), configRoot());
+
+        std::ostringstream repairStream;
+        huixin::repair::writeText(report, repairStream);
+        QString text = QString::fromStdString(repairStream.str());
+        text += QStringLiteral("\n修复后重新检查：\n");
+        text += formatDiagnosis(after);
+        output_->setPlainText(text);
+        summary_->setText(
+            QStringLiteral("已修复 %1 项 / 仍需手动处理项 %2 项")
+                .arg(report.fixedCount())
+                .arg(report.manualCount()));
+        setBusy(false);
+    }
+
+private:
+    void buildUi() {
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(18, 16, 18, 14);
+        layout->setSpacing(10);
+
+        auto *title = new QLabel(QStringLiteral("修复"), this);
+        ui_theme::setRole(title, "pageTitle");
+        layout->addWidget(title);
+
+        auto *subtitle = new QLabel(
+            QStringLiteral("检查悬浮栏、fcitx5 插件、输入法状态与残留目录，"
+                           "一键修复后自动复查。"),
+            this);
+        ui_theme::setRole(subtitle, "muted");
+        subtitle->setWordWrap(true);
+        layout->addWidget(subtitle);
+
+        auto *actions = new QHBoxLayout;
+        actions->setSpacing(10);
+        checkButton_ = new QPushButton(QStringLiteral("检查"), this);
+        checkButton_->setObjectName(QStringLiteral("repairCheckButton"));
+        connect(checkButton_, &QPushButton::clicked, this,
+                [this] { runCheck(); });
+        actions->addWidget(checkButton_);
+
+        fixButton_ = new QPushButton(QStringLiteral("一键修复"), this);
+        fixButton_->setObjectName(QStringLiteral("repairFixButton"));
+        fixButton_->setStyleSheet(
+            QStringLiteral("font-weight: bold; padding: 9px 18px;"));
+        fixButton_->setMinimumHeight(40);
+        connect(fixButton_, &QPushButton::clicked, this, [this] { runFix(); });
+        actions->addWidget(fixButton_);
+        actions->addStretch();
+        layout->addLayout(actions);
+
+        summary_ = new QLabel(QStringLiteral("先检查，再一键修复。"), this);
+        summary_->setObjectName(QStringLiteral("repairSummary"));
+        layout->addWidget(summary_);
+
+        output_ = new QPlainTextEdit(this);
+        output_->setObjectName(QStringLiteral("repairOutput"));
+        output_->setReadOnly(true);
+        output_->setPlaceholderText(
+            QStringLiteral("检查与修复结果会显示在这里。"));
+        layout->addWidget(output_, 1);
+    }
+
+    void setBusy(bool busy) {
+        busy_ = busy;
+        checkButton_->setEnabled(!busy);
+        fixButton_->setEnabled(!busy);
+    }
+
+    std::string dataRoot() const {
+        if (!env_.dataRoot.empty()) {
+            return env_.dataRoot;
+        }
+        if (env_.dataBase.empty()) {
+            return {};
+        }
+        return env_.dataBase + "/huixin";
+    }
+
+    std::string configRoot() const {
+        return env_.configBase.empty() ? std::string()
+                                       : env_.configBase + "/huixin";
+    }
+
+    QString formatDiagnosis(const huixin::doctor::Diagnosis &diagnosis) const {
+        QStringList lines;
+        lines << QStringLiteral("检查结果：ok=%1 warn=%2 fail=%3")
+                     .arg(diagnosis.ok)
+                     .arg(diagnosis.warn)
+                     .arg(diagnosis.fail);
+        bool anyKey = false;
+        for (const auto &row : diagnosis.rows) {
+            if (row.status == huixin::doctor::Status::Ok) {
+                continue;
+            }
+            anyKey = true;
+            lines << QStringLiteral("[%1] %2/%3：%4")
+                         .arg(QString::fromLatin1(
+                             huixin::doctor::statusName(row.status)),
+                              QString::fromStdString(row.section),
+                              QString::fromStdString(row.item),
+                              QString::fromStdString(row.value));
+        }
+        for (const auto &row : diagnosis.advice) {
+            if (row.status == huixin::doctor::Status::Ok) {
+                continue;
+            }
+            lines << QStringLiteral("建议 %1：%2")
+                         .arg(QString::fromStdString(row.item),
+                              QString::fromStdString(row.value));
+        }
+        if (!anyKey) {
+            lines << QStringLiteral("所有检查项正常。");
+        }
+        return lines.join(QLatin1Char('\n'));
+    }
+
+    huixin::repair::Environment env_;
+    QPushButton *checkButton_ = nullptr;
+    QPushButton *fixButton_ = nullptr;
+    QLabel *summary_ = nullptr;
+    QPlainTextEdit *output_ = nullptr;
+    bool busy_ = false;
+};
+
 // ---- 主窗口 ----
 
 struct WindowOptions {
@@ -7248,6 +7427,8 @@ struct WindowOptions {
     QString classicUiPath;
     QString userTableDir;
     bool liveTools = true;
+    bool hasRepairEnv = false;
+    huixin::repair::Environment repairEnv;
     int startPage = 0;
 };
 
@@ -7282,6 +7463,10 @@ int pageIndexForName(const QString &name) {
     if (key == QLatin1String("custom") || key == QStringLiteral("自定义") ||
         key == QLatin1String("6")) {
         return 6;
+    }
+    if (key == QLatin1String("repair") || key == QStringLiteral("修复") ||
+        key == QLatin1String("7")) {
+        return 7;
     }
     return -1;
 }
@@ -7358,6 +7543,7 @@ public:
     DictPage *dictPage() const { return dictPage_; }
     AboutPage *aboutPage() const { return aboutPage_; }
     CustomPage *customPage() const { return customPage_; }
+    RepairPage *repairPage() const { return repairPage_; }
 
 private:
     void buildUi(const WindowOptions &opts) {
@@ -7382,7 +7568,7 @@ private:
             QStringLiteral("常规"),     QStringLiteral("学习"),
             QStringLiteral("短语"),     QStringLiteral("皮肤"),
             QStringLiteral("词库导入"), QStringLiteral("关于"),
-            QStringLiteral("自定义")};
+            QStringLiteral("自定义"),   QStringLiteral("修复")};
         tabs_->addItems(names);
         side->addWidget(tabs_, 1);
         root->addLayout(side);
@@ -7398,6 +7584,23 @@ private:
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
         customPage_ = new CustomPage(opts.userTableDir, this);
+        huixin::repair::Environment repairEnv =
+            opts.hasRepairEnv ? opts.repairEnv
+                              : huixin::repair::defaultEnvironment();
+        if (!opts.hasRepairEnv) {
+            repairEnv.launchDetached = [](const std::vector<std::string> &argv) {
+                if (argv.empty()) {
+                    return false;
+                }
+                QStringList args;
+                for (std::size_t i = 1; i < argv.size(); ++i) {
+                    args << QString::fromStdString(argv[i]);
+                }
+                return QProcess::startDetached(
+                    QString::fromStdString(argv[0]), args);
+            };
+        }
+        repairPage_ = new RepairPage(repairEnv, this);
         stack_->addWidget(generalPage_);
         stack_->addWidget(learnPage_);
         stack_->addWidget(phrasePage_);
@@ -7405,6 +7608,7 @@ private:
         stack_->addWidget(dictPage_);
         stack_->addWidget(aboutPage_);
         stack_->addWidget(customPage_);
+        stack_->addWidget(repairPage_);
         root->addWidget(stack_, 1);
 
         connect(tabs_, &QListWidget::currentRowChanged, stack_,
@@ -7471,6 +7675,7 @@ private:
     DictPage *dictPage_ = nullptr;
     AboutPage *aboutPage_ = nullptr;
     CustomPage *customPage_ = nullptr;
+    RepairPage *repairPage_ = nullptr;
 };
 
 // ---- 自检 ----
@@ -7742,13 +7947,140 @@ int runSelftest() {
         writeFileUtf8(options.learningDir + QStringLiteral("/ngram.tsv"),
                       "# 前文\t后词\t次数\n我们\t中国\t3\n");
 
+        // 修复页自检注入假环境：不拉起真面板、不重启真输入法、不碰真实目录。
+        const QString repairBase = dir.filePath(QStringLiteral("repair"));
+        const QString repairConfig = repairBase + QStringLiteral("/config");
+        const QString repairCache = repairBase + QStringLiteral("/cache");
+        const QString repairData = repairBase + QStringLiteral("/data");
+        const QString repairProc = repairBase + QStringLiteral("/proc");
+        const QString repairLib = repairBase + QStringLiteral("/libhuixin.so");
+        QDir().mkpath(repairConfig + QStringLiteral("/huixin"));
+        QDir().mkpath(repairCache + QStringLiteral("/huixin"));
+        QDir().mkpath(repairProc);
+        writeFileUtf8(repairLib, "lib");
+        struct stat repairLibStat {};
+        ::stat(repairLib.toLocal8Bit().constData(), &repairLibStat);
+        const std::string repairInode =
+            std::to_string(static_cast<unsigned long long>(
+                repairLibStat.st_ino));
+        writeFileUtf8(repairConfig + QStringLiteral("/huixin/panel.conf"),
+                      "[General]\nvisible=false\npos/x=12\n");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel.lock"),
+                      "99999\nhost\n");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel.sock"), "");
+        writeFileUtf8(repairCache + QStringLiteral("/huixin/panel-pick.sock"),
+                      "");
+
+        bool fakePanelRunning = false;
+        bool fakeFcitxRunning = false;
+        bool fakePluginLoaded = false;
+        bool fakeActive = false;
+        std::string fakeCurrentIm = "keyboard-us";
+        huixin::repair::Environment fakeRepairEnv;
+        fakeRepairEnv.home = repairBase.toStdString();
+        fakeRepairEnv.configBase = repairConfig.toStdString();
+        fakeRepairEnv.cacheBase = repairCache.toStdString();
+        fakeRepairEnv.dataBase = repairData.toStdString();
+        fakeRepairEnv.dataRoot = (repairData + QStringLiteral("/huixin"))
+                                     .toStdString();
+        fakeRepairEnv.procRoot = repairProc.toStdString();
+        fakeRepairEnv.libPath = repairLib.toStdString();
+        fakeRepairEnv.panelBin = "huixin-panel";
+        fakeRepairEnv.fcitx5Bin = "fcitx5";
+        fakeRepairEnv.fcitx5RemoteBin = "fcitx5-remote";
+        fakeRepairEnv.systemdRunBin = "systemd-run";
+        fakeRepairEnv.pollAttempts = 2;
+        fakeRepairEnv.pollIntervalMs = 0;
+        fakeRepairEnv.exitPollAttempts = 2;
+        fakeRepairEnv.exitPollIntervalMs = 0;
+        fakeRepairEnv.sleepMs = [](int) {};
+        fakeRepairEnv.socketHasPeer = [](const std::string &) {
+            return false;
+        };
+        fakeRepairEnv.launchDetached = [&](const std::vector<std::string> &) {
+            fakePanelRunning = true;
+            return true;
+        };
+        fakeRepairEnv.run = [&,
+                             repairInode](const std::vector<std::string> &args)
+            -> huixin::repair::CommandResult {
+            huixin::repair::CommandResult result;
+            result.started = true;
+            result.exitCode = 0;
+            const std::string cmd = args.empty() ? std::string() : args[0];
+            const QString procPid =
+                repairProc + QStringLiteral("/200");
+            if (cmd == "huixin-panel") {
+                if (args.size() > 1 && args[1] == "--status") {
+                    result.out = fakePanelRunning ? "running=1\n"
+                                                  : "running=0\n";
+                }
+            } else if (cmd == "systemd-run") {
+                fakePanelRunning = true;
+            } else if (cmd == "fcitx5" && args.size() > 1 &&
+                       args[1] == "-d") {
+                writeFileUtf8(procPid + QStringLiteral("/comm"), "fcitx5\n");
+                writeFileUtf8(procPid + QStringLiteral("/maps"), "");
+                fakeFcitxRunning = true;
+                fakePluginLoaded = false;
+                fakeActive = false;
+            } else if (cmd == "fcitx5-remote") {
+                if (args.size() == 1) {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = fakeActive ? "2\n" : "1\n";
+                    }
+                } else if (args[1] == "-n") {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = fakeCurrentIm + "\n";
+                    }
+                } else if (args[1] == "-s" && args.size() > 2) {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        fakeCurrentIm = args[2];
+                        if (args[2] == "huixin" && !fakePluginLoaded) {
+                            writeFileUtf8(
+                                procPid + QStringLiteral("/maps"),
+                                "00400000-00401000 r-xp 00000000 08:01 " +
+                                    repairInode +
+                                    " /usr/lib/x86_64-linux-gnu/fcitx5/"
+                                    "libhuixin.so\n");
+                            fakePluginLoaded = true;
+                        }
+                    }
+                } else if (args[1] == "-o") {
+                    if (!fakeFcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        fakeActive = true;
+                    }
+                } else if (args[1] == "-e") {
+                    if (fakeFcitxRunning) {
+                        QDir(procPid).removeRecursively();
+                        fakeFcitxRunning = false;
+                        fakePluginLoaded = false;
+                        fakeActive = false;
+                    }
+                }
+            } else {
+                result.exitCode = 127;
+            }
+            return result;
+        };
+        options.hasRepairEnv = true;
+        options.repairEnv = fakeRepairEnv;
+
         SettingsWindow window(options);
         harness.check("pages",
-                      window.pageCount() == 7 && window.tabs()->count() == 7 &&
+                      window.pageCount() == 8 && window.tabs()->count() == 8 &&
                           window.generalPage() && window.learnPage() &&
                           window.phrasePage() && window.skinPage() &&
                           window.dictPage() && window.aboutPage() &&
-                          window.customPage(),
+                          window.customPage() && window.repairPage(),
                       QStringLiteral("count=%1").arg(window.pageCount()));
 
         bool switchOk = true;
@@ -9362,6 +9694,76 @@ int runSelftest() {
                 .arg(pageIndexForName(QStringLiteral("custom")))
                 .arg(pageIndexForName(QStringLiteral("about")))
                 .arg(window.tabs()->item(6)->text()));
+
+        const bool repairIndexOk =
+            pageIndexForName(QStringLiteral("repair")) == 7 &&
+            pageIndexForName(QStringLiteral("修复")) == 7 &&
+            pageIndexForName(QStringLiteral("7")) == 7 &&
+            window.tabs()->item(7)->text() == QStringLiteral("修复") &&
+            window.pageAt(7) == window.repairPage();
+        harness.check(
+            "repair-page-index", repairIndexOk,
+            QStringLiteral("repair=%1 tab=%2")
+                .arg(pageIndexForName(QStringLiteral("repair")))
+                .arg(window.tabs()->item(7)->text()));
+
+        RepairPage *repair = window.repairPage();
+        const bool repairUiOk =
+            repair != nullptr && repair->checkButton() != nullptr &&
+            repair->fixButton() != nullptr &&
+            repair->summaryLabel() != nullptr &&
+            repair->fixButton()->isEnabled() &&
+            repair->outputText().isEmpty();
+        if (repair != nullptr) {
+            repair->checkButton()->click();
+        }
+        const QString checkText =
+            repair != nullptr ? repair->outputText() : QString();
+        const bool repairCheckOk =
+            checkText.contains(QStringLiteral("检查结果")) &&
+            checkText.contains(QStringLiteral("ok=")) &&
+            checkText.contains(QStringLiteral("warn=")) &&
+            checkText.contains(QStringLiteral("fail="));
+        if (repair != nullptr) {
+            repair->fixButton()->click();
+        }
+        const QString fixSummary =
+            repair != nullptr ? repair->summaryText() : QString();
+        const QString fixOutput =
+            repair != nullptr ? repair->outputText() : QString();
+        bool repairFilesOk =
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel.lock")) &&
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel.sock")) &&
+            !QFileInfo::exists(repairCache +
+                               QStringLiteral("/huixin/panel-pick.sock")) &&
+            QDir(repairData + QStringLiteral("/huixin/learning")).exists() &&
+            QDir(repairConfig + QStringLiteral("/fcitx5/conf")).exists();
+        std::string repairConfText;
+        readFileUtf8(repairConfig + QStringLiteral("/huixin/panel.conf"),
+                     repairConfText);
+        repairFilesOk =
+            repairFilesOk &&
+            repairConfText.find("visible=true") != std::string::npos &&
+            repairConfText.find("pos/x=12") != std::string::npos;
+        const bool repairEnvOk =
+            fakePanelRunning && fakeFcitxRunning && fakePluginLoaded &&
+            fakeActive && fakeCurrentIm == "huixin";
+        harness.check(
+            "repair-page",
+            repairUiOk && repairCheckOk &&
+                fixSummary.contains(QStringLiteral("已修复")) &&
+                fixSummary.contains(QStringLiteral("仍需手动处理项")) &&
+                fixOutput.contains(QStringLiteral("修复后重新检查")) &&
+                repairFilesOk && repairEnvOk &&
+                repair != nullptr && repair->fixButton()->isEnabled() &&
+                repair->checkButton()->isEnabled(),
+            fixSummary + QStringLiteral(" | ") +
+                QString::fromStdString(std::to_string(
+                    repairFilesOk ? 1 : 0)) +
+                QStringLiteral(" | ") +
+                QString::fromStdString(std::to_string(repairEnvOk ? 1 : 0)));
 
         harness.check("offscreen",
                       QGuiApplication::platformName() ==

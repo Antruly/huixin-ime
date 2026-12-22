@@ -19,6 +19,9 @@
 #include <utility>
 #include <vector>
 
+#include <sys/stat.h>
+#include <sys/time.h>
+
 namespace {
 
 constexpr int kSelftestOk = 0;
@@ -388,6 +391,7 @@ void restoreEnv(const char *name, const SavedEnv &saved) {
 namespace huixin::doctor {
 
 int selftest() {
+    using namespace huixin::repair;
     std::error_code ec;
     const std::string tempBase =
         std::filesystem::temp_directory_path(ec).string();
@@ -423,6 +427,17 @@ int selftest() {
     std::filesystem::create_directories(otherRoot, ec);
 
     Harness harness;
+    const auto writeTextFile = [](const std::string &path,
+                                  const std::string &text) {
+        std::error_code dirEc;
+        const std::filesystem::path target(path);
+        if (!target.parent_path().empty()) {
+            std::filesystem::create_directories(target.parent_path(), dirEc);
+        }
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << text;
+        return static_cast<bool>(out);
+    };
 
     // 1. 帮助含 --selftest
     {
@@ -1009,6 +1024,440 @@ int selftest() {
         }
         harness.check("--version --json 输出裸版本号单行 JSON 且不建目录", ok,
                       detail);
+    }
+
+    // 21. --fix 参数面与帮助
+    {
+        std::string helpOut;
+        std::string helpErr;
+        const int helpCode = runDoctor({"--help"}, helpOut, helpErr);
+        Options parsed;
+        std::string parseError;
+        const ParseStatus fixParse = parseArgs({"--fix"}, parsed, parseError);
+        Options parsedJson;
+        std::string parseJsonError;
+        const ParseStatus fixJsonParse =
+            parseArgs({"--fix", "--json"}, parsedJson, parseJsonError);
+        std::string badOut;
+        std::string badErr;
+        const int badCode = runDoctor({"--fix", "--bogus"}, badOut, badErr);
+        harness.check("--fix 参数面与帮助",
+                      helpCode == 0 && helpErr.empty() &&
+                          contains(helpOut, "--fix") &&
+                          contains(helpOut, "不执行 sudo/apt") &&
+                          fixParse == ParseStatus::Ok && parsed.fix &&
+                          !parsed.json && fixJsonParse == ParseStatus::Ok &&
+                          parsedJson.fix && parsedJson.json &&
+                          badCode == 2 && badOut.empty() &&
+                          contains(badErr, "不认识的选项: --bogus"),
+                      helpOut + badOut + badErr);
+    }
+
+    // 22. 修复报告文本与 JSON 输出
+    {
+        Report report;
+        report.items.push_back({"panel", "悬浮栏", "running=0", "后台拉起",
+                                Result::Fixed, "running=1", false});
+        report.items.push_back({"plugin", "fcitx5 插件", "已加载", "无需处理",
+                                Result::Ok, "", false});
+        report.items.push_back({"dirs", "基础目录", "缺失", "创建",
+                                Result::Failed, "建不了目录", false});
+        report.items.push_back({"manual_1", "词典/首个词库", "诊断告警",
+                                "未自动安装（需手动处理）", Result::Skipped,
+                                "sudo apt install libime-data", true});
+        std::ostringstream text;
+        writeText(report, text);
+        const std::string textOut = text.str();
+        std::ostringstream json;
+        writeJson(report, json);
+        const std::string jsonOut = json.str();
+        JsonValue parsed;
+        bool jsonOk = false;
+        if (!jsonOut.empty() && jsonOut.back() == '\n' &&
+            jsonOut.find('\n') == jsonOut.size() - 1) {
+            JsonParser parser(jsonOut);
+            jsonOk = parser.parse(parsed) &&
+                     parsed.kind == JsonValue::Kind::Object &&
+                     jsonString(parsed.member("status")) == "fail";
+            long long fixed = 0;
+            long long failed = 0;
+            long long manual = 0;
+            const JsonValue *items = parsed.member("items");
+            jsonOk = jsonOk && jsonNumber(parsed.member("fixed"), fixed) &&
+                     fixed == 1 && jsonNumber(parsed.member("failed"), failed) &&
+                     failed == 1 && jsonNumber(parsed.member("manual"), manual) &&
+                     manual == 2 && items != nullptr &&
+                     items->kind == JsonValue::Kind::Array &&
+                     items->elements.size() == 4 &&
+                     jsonString(items->elements[0].member("result")) ==
+                         "fixed" &&
+                     jsonString(items->elements[3].member("result")) ==
+                         "skipped" &&
+                     jsonString(items->elements[3].member("note")) ==
+                         "sudo apt install libime-data";
+        }
+        const auto hints = repair::dependencyHints(
+            {{"词典/首个词库", "装 libime：sudo apt install libime-data"},
+             {"学习/坏行", "不用管，已经跳过"}});
+        harness.check("修复报告文本与 JSON",
+                      contains(textOut, "已修复 1 项 / 仍需手动处理项 2 项") &&
+                          contains(textOut, "悬浮栏") &&
+                          contains(textOut, "sudo apt install libime-data") &&
+                          jsonOk && hints.size() == 1 &&
+                          hints.front().advice ==
+                              "装 libime：sudo apt install libime-data",
+                      textOut + jsonOut);
+    }
+
+    const std::string repairBase = tempRoot + "/repair-base";
+    {
+        // 23. 锁 PID 解析与 panel.conf visible 改写
+        const std::string confPath = repairBase + "/panel.conf";
+        writeTextFile(confPath,
+                      "[General]\nvisible=false\npos/x=12\n[Other]\nkeep=1\n");
+        long long pid = 0;
+        const bool pidOk = panelLockPid("4321\nhost\napp\n", pid) &&
+                           pid == 4321 && !panelLockPid("bogus\n", pid) &&
+                           !panelLockPid("", pid) &&
+                           !panelLockPid("0\n", pid);
+        const bool hiddenBefore = panelConfHidden(confPath);
+        bool changed = false;
+        const bool wrote = ensurePanelConfVisible(confPath, changed);
+        bool changedAgain = true;
+        const bool wroteAgain =
+            ensurePanelConfVisible(confPath, changedAgain);
+        std::string confText;
+        {
+            std::ifstream input(confPath, std::ios::binary);
+            confText.assign(std::istreambuf_iterator<char>(input),
+                            std::istreambuf_iterator<char>());
+        }
+        harness.check(
+            "锁 PID 与 panel.conf 判定",
+            pidOk && hiddenBefore && wrote && changed && wroteAgain &&
+                !changedAgain && !panelConfHidden(confPath) &&
+                contains(confText, "visible=true") &&
+                contains(confText, "pos/x=12") &&
+                contains(confText, "[Other]") && contains(confText, "keep=1"),
+            confText);
+    }
+
+    {
+        // 24. inspectPlugin：缺映射 / inode / (deleted) / map_files / 启动时间
+        const std::string proc = repairBase + "/proc-inspect";
+        std::error_code ec;
+        std::filesystem::create_directories(proc, ec);
+        Environment env;
+        env.procRoot = proc;
+        env.libPath = repairBase + "/libhuixin-inspect.so";
+        writeTextFile(env.libPath, "lib");
+        struct stat libStat {};
+        ::stat(env.libPath.c_str(), &libStat);
+        const std::string inode = std::to_string(libStat.st_ino);
+        struct timeval times[2] = {{2000, 0}, {2000, 0}};
+        ::utimes(env.libPath.c_str(), times);
+        writeTextFile(proc + "/stat", "cpu 0 0 0\nbtime 3000\n");
+
+        const PluginStatus none = inspectPlugin(env);
+        writeTextFile(proc + "/100/comm", "fcitx5\n");
+        writeTextFile(proc + "/100/maps", "");
+        const PluginStatus notLoaded = inspectPlugin(env);
+        const std::string freshMaps =
+            "00400000-00401000 r-xp 00000000 08:01 " + inode +
+            " /usr/lib/x86_64-linux-gnu/fcitx5/libhuixin.so\n";
+        writeTextFile(proc + "/100/maps", freshMaps);
+        std::string pidStat = "100 (fcitx5) S";
+        for (int i = 0; i < 19; ++i) {
+            pidStat += " 0";
+        }
+        pidStat += "\n";
+        writeTextFile(proc + "/100/stat", pidStat);
+        const PluginStatus fresh = inspectPlugin(env);
+
+        writeTextFile(proc + "/100/maps",
+                      "00400000-00401000 r-xp 00000000 08:01 " + inode +
+                          " /usr/lib/x86_64-linux-gnu/fcitx5/"
+                          "libhuixin.so (deleted)\n");
+        const PluginStatus deleted = inspectPlugin(env);
+
+        writeTextFile(proc + "/100/maps",
+                      "00400000-00401000 r-xp 00000000 08:01 123456 "
+                      "/usr/lib/x86_64-linux-gnu/fcitx5/libhuixin.so\n");
+        const PluginStatus mismatch = inspectPlugin(env);
+
+        writeTextFile(proc + "/100/maps", freshMaps);
+        std::filesystem::create_directories(proc + "/100/map_files", ec);
+        std::filesystem::create_symlink(
+            "/usr/lib/x86_64-linux-gnu/fcitx5/libhuixin.so (deleted)",
+            proc + "/100/map_files/7000", ec);
+        const PluginStatus mapDeleted = inspectPlugin(env);
+        std::filesystem::remove(proc + "/100/map_files/7000", ec);
+
+        writeTextFile(proc + "/stat", "cpu 0 0 0\nbtime 1000\n");
+        const PluginStatus oldProcess = inspectPlugin(env);
+        harness.check(
+            "插件映射判定",
+            none.state == PluginState::NoProcess &&
+                notLoaded.state == PluginState::NotLoaded &&
+                fresh.state == PluginState::Fresh &&
+                deleted.state == PluginState::Stale &&
+                contains(deleted.detail, "(deleted)") &&
+                mismatch.state == PluginState::Stale &&
+                contains(mismatch.detail, "inode") &&
+                mapDeleted.state == PluginState::Stale &&
+                contains(mapDeleted.detail, "map_files") &&
+                oldProcess.state == PluginState::Stale &&
+                contains(oldProcess.detail, "启动时间"),
+            deleted.detail + " | " + mismatch.detail + " | " +
+                mapDeleted.detail + " | " + oldProcess.detail);
+    }
+
+    {
+        // 25. runFix 全流程：残留锁/socket、panel.conf、拉起面板、插件、
+        //     恢复输入法、基础目录、手动建议，以及第二次幂等。
+        const std::string base = repairBase + "/run";
+        const std::string config = base + "/config";
+        const std::string cache = base + "/cache";
+        const std::string data = base + "/data";
+        const std::string proc = base + "/proc";
+        std::error_code ec;
+        std::filesystem::create_directories(config + "/huixin", ec);
+        std::filesystem::create_directories(cache + "/huixin", ec);
+        std::filesystem::create_directories(proc, ec);
+        const std::string libPath = base + "/libhuixin.so";
+        writeTextFile(libPath, "lib");
+        struct stat libStat {};
+        ::stat(libPath.c_str(), &libStat);
+        const std::string inode = std::to_string(libStat.st_ino);
+        writeTextFile(config + "/huixin/panel.conf",
+                      "[General]\nvisible=false\npos/x=12\n[Other]\nkeep=1\n");
+        writeTextFile(cache + "/huixin/panel.lock", "99999\nhost\n");
+        writeTextFile(cache + "/huixin/panel.sock", "");
+        writeTextFile(cache + "/huixin/panel-pick.sock", "");
+
+        bool panelRunning = false;
+        bool fcitxRunning = false;
+        bool pluginLoaded = false;
+        bool active = false;
+        int selectCalls = 0;
+        std::string currentIm = "keyboard-us";
+        Environment env;
+        env.home = base;
+        env.configBase = config;
+        env.cacheBase = cache;
+        env.dataBase = data;
+        env.dataRoot = data + "/huixin";
+        env.procRoot = proc;
+        env.libPath = libPath;
+        env.panelBin = "huixin-panel";
+        env.fcitx5Bin = "fcitx5";
+        env.fcitx5RemoteBin = "fcitx5-remote";
+        env.systemdRunBin = "systemd-run";
+        env.pollAttempts = 2;
+        env.pollIntervalMs = 0;
+        env.exitPollAttempts = 2;
+        env.exitPollIntervalMs = 0;
+        env.sleepMs = [](int) {};
+        env.socketHasPeer = [](const std::string &) { return false; };
+        env.launchDetached = [&](const std::vector<std::string> &) {
+            panelRunning = true;
+            return true;
+        };
+        env.run = [&](const std::vector<std::string> &args) {
+            CommandResult result;
+            result.started = true;
+            result.exitCode = 0;
+            const std::string cmd = args.empty() ? std::string() : args[0];
+            if (cmd == "huixin-panel") {
+                if (args.size() > 1 && args[1] == "--status") {
+                    result.out = panelRunning ? "running=1\n" : "running=0\n";
+                }
+            } else if (cmd == "systemd-run") {
+                panelRunning = true;
+            } else if (cmd == "fcitx5" && args.size() > 1 &&
+                       args[1] == "-d") {
+                writeTextFile(proc + "/200/comm", "fcitx5\n");
+                writeTextFile(proc + "/200/maps", "");
+                fcitxRunning = true;
+                pluginLoaded = false;
+                active = false;
+            } else if (cmd == "fcitx5-remote") {
+                if (args.size() == 1) {
+                    if (!fcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = active ? "2\n" : "1\n";
+                    }
+                } else if (args[1] == "-n") {
+                    if (!fcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        result.out = currentIm + "\n";
+                    }
+                } else if (args[1] == "-s" && args.size() > 2) {
+                    ++selectCalls;
+                    if (!fcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        currentIm = args[2];
+                        if (args[2] == "huixin" && !pluginLoaded) {
+                            writeTextFile(
+                                proc + "/200/maps",
+                                "00400000-00401000 r-xp 00000000 08:01 " +
+                                    inode +
+                                    " /usr/lib/x86_64-linux-gnu/fcitx5/"
+                                    "libhuixin.so\n");
+                            pluginLoaded = true;
+                        }
+                    }
+                } else if (args[1] == "-o") {
+                    if (!fcitxRunning) {
+                        result.exitCode = 1;
+                    } else {
+                        active = true;
+                    }
+                } else if (args[1] == "-e") {
+                    if (fcitxRunning) {
+                        std::filesystem::remove_all(proc + "/200", ec);
+                        fcitxRunning = false;
+                        pluginLoaded = false;
+                        active = false;
+                    }
+                }
+            } else {
+                result.exitCode = 127;
+            }
+            return result;
+        };
+
+        const std::vector<ManualHint> hints = {
+            {"词典/首个词库", "装 libime：sudo apt install libime-data"}};
+        const Report report = runFix(env, hints);
+        const bool filesOk =
+            !std::filesystem::exists(cache + "/huixin/panel.lock") &&
+            !std::filesystem::exists(cache + "/huixin/panel.sock") &&
+            !std::filesystem::exists(cache + "/huixin/panel-pick.sock") &&
+            !panelConfHidden(config + "/huixin/panel.conf") &&
+            std::filesystem::is_directory(data + "/huixin/learning") &&
+            std::filesystem::is_directory(config + "/fcitx5/conf") &&
+            !std::filesystem::exists(data + "/huixin/learning/weights.tsv");
+        std::string confText;
+        {
+            std::ifstream input(config + "/huixin/panel.conf",
+                                std::ios::binary);
+            confText.assign(std::istreambuf_iterator<char>(input),
+                            std::istreambuf_iterator<char>());
+        }
+        harness.check(
+            "runFix 全流程",
+            filesOk && panelRunning && fcitxRunning && pluginLoaded &&
+                active && currentIm == "huixin" &&
+                report.fixedCount() == 4 && report.failedCount() == 0 &&
+                report.manualCount() == 1 &&
+                contains(confText, "visible=true") &&
+                contains(confText, "pos/x=12") &&
+                contains(confText, "keep=1"),
+            "fixed=" + std::to_string(report.fixedCount()) +
+                " failed=" + std::to_string(report.failedCount()) +
+                " manual=" + std::to_string(report.manualCount()));
+
+        const Report again = runFix(env);
+        harness.check("runFix 幂等",
+                      again.fixedCount() == 0 &&
+                          again.failedCount() == 0 &&
+                          again.manualCount() == 0 &&
+                          again.overallStatus() == std::string("ok") &&
+                          panelRunning && fcitxRunning && active,
+                      "fixed=" + std::to_string(again.fixedCount()) +
+                          " failed=" + std::to_string(again.failedCount()));
+
+        // 当前是别的输入法且本次没动 fcitx5：不能改。
+        currentIm = "keyboard-us";
+        active = false;
+        selectCalls = 0;
+        const Report other = runFix(env);
+        harness.check("runFix 不抢别的输入法",
+                      other.failedCount() == 0 && selectCalls == 0 &&
+                          currentIm == "keyboard-us" &&
+                          other.items.size() >= 3 &&
+                          other.items[2].result == Result::Skipped,
+                      "selectCalls=" + std::to_string(selectCalls) +
+                          " current=" + currentIm);
+
+        // fcitx5 在跑时 panel-pick.sock 是插件 socket，不能删。
+        writeTextFile(cache + "/huixin/panel-pick.sock", "");
+        runFix(env);
+        const bool pickKept =
+            std::filesystem::exists(cache + "/huixin/panel-pick.sock");
+        // fcitx5 不在跑时才算残留可删。
+        std::filesystem::remove_all(proc + "/200", ec);
+        fcitxRunning = false;
+        pluginLoaded = false;
+        runFix(env);
+        const bool pickRemoved =
+            !std::filesystem::exists(cache + "/huixin/panel-pick.sock");
+        harness.check("panel-pick.sock 清理条件", pickKept && pickRemoved,
+                      std::string("kept=") + (pickKept ? "1" : "0") +
+                          " removed=" + (pickRemoved ? "1" : "0"));
+    }
+
+    {
+        // 26. 启动失败要给出原因文字
+        const std::string base = repairBase + "/fail";
+        Environment env;
+        env.home = base;
+        env.configBase = base + "/config";
+        env.cacheBase = base + "/cache";
+        env.dataBase = base + "/data";
+        env.dataRoot = base + "/data/huixin";
+        env.procRoot = base + "/proc";
+        env.libPath = repairBase + "/run/libhuixin.so";
+        env.panelBin = "huixin-panel";
+        env.fcitx5Bin = "fcitx5";
+        env.fcitx5RemoteBin = "fcitx5-remote";
+        env.systemdRunBin = "systemd-run";
+        env.pollAttempts = 1;
+        env.pollIntervalMs = 0;
+        env.exitPollAttempts = 1;
+        env.exitPollIntervalMs = 0;
+        env.sleepMs = [](int) {};
+        env.socketHasPeer = [](const std::string &) { return false; };
+        env.launchDetached = [](const std::vector<std::string> &) {
+            return false;
+        };
+        env.run = [](const std::vector<std::string> &args) {
+            CommandResult result;
+            result.started = true;
+            const std::string cmd = args.empty() ? std::string() : args[0];
+            if (cmd == "huixin-panel") {
+                result.exitCode = 0;
+                result.out = "running=0\n";
+            } else {
+                result.exitCode = 1;
+            }
+            return result;
+        };
+        std::error_code ec;
+        std::filesystem::create_directories(base + "/config/huixin", ec);
+        std::filesystem::create_directories(base + "/cache/huixin", ec);
+        std::filesystem::create_directories(base + "/proc", ec);
+        const Report report = runFix(env);
+        bool panelFailed = false;
+        bool pluginFailed = false;
+        for (const auto &item : report.items) {
+            if (item.id == "panel" && item.result == Result::Failed &&
+                contains(item.note, "running=0")) {
+                panelFailed = true;
+            }
+            if (item.id == "plugin" && item.result == Result::Failed &&
+                contains(item.note, "fcitx5 未运行")) {
+                pluginFailed = true;
+            }
+        }
+        harness.check("runFix 失败原因", panelFailed && pluginFailed &&
+                                              report.failedCount() >= 2,
+                      report.items.empty() ? std::string()
+                                           : report.items.front().note);
     }
 
     std::error_code cleanupEc;
