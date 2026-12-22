@@ -67,7 +67,7 @@ git tag -a v0.1.2 -m "v0.1.2: M2 完成（日志与回放器）"
 git push origin v0.1.2
 ```
 
-tag 触发 Release 工作流：22.04 / 24.04 / 26.04 各出一个 deb + SHA256SUMS，0.x 自动标 pre-release。
+tag 触发 Release 工作流：22.04 / 24.04 / 26.04 各出一个 deb + SHA256SUMS，按正式版本发布（v0.5.1 起不再标 pre-release）。
 
 ## 5. 发完
 
