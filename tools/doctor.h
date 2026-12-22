@@ -4,6 +4,7 @@
 // weights.tsv；全程不建目录、不写文件、不加锁、不改学习数据。
 #pragma once
 
+#include "repair.h"
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
 #include "core/platform.h"
@@ -64,6 +65,8 @@ struct Options {
     bool quiet = false;
     /// 用户导出的日志文件；空表示未给 --crash。
     std::string crashLog;
+    /// 跑同一套修复逻辑，再输出结果；默认 false，保持只读。
+    bool fix = false;
 };
 
 enum class ParseStatus { Ok, Help, Error };
@@ -78,10 +81,13 @@ inline std::string helpText() {
            "  --json            单行 JSON 输出，固定字段；不能与 --tsv 同用；配合 --version 输出单行 JSON\n"
            "  --quiet            人类可读与 --tsv 输出省略 ok 事实行，保留建议与结论；--json 不变\n"
            "  --crash <文件>    读一份日志找崩溃证据（segfault / SIGSEGV / terminate / 断言），不改文件\n"
+           "  --fix             尝试自动修复悬浮栏、fcitx5 插件、输入法状态、残留 socket 与基础目录；\n"
+           "                    系统依赖类建议只列出，不执行 sudo/apt；配合 --json 输出单行 JSON\n"
            "  -h, --help        打这份帮助\n"
            "  --version         打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --selftest        在临时目录里跑内置自检\n"
-           "退出码: 0 全 ok，1 崩溃日志读不了，2 用法错误，3 有 warn，4 有 fail\n";
+           "退出码: 0 全 ok（--fix 时无可修且无手动项），1 崩溃日志读不了，2 用法错误，"
+           "3 有 warn 或仍有手动项，4 有 fail 或修复失败\n";
 }
 
 /// 逐项解析。未知选项、缺值都算错误，原因写 error。
@@ -156,6 +162,8 @@ inline ParseStatus parseArgs(const std::vector<std::string> &args,
             options.json = true;
         } else if (arg == "--quiet") {
             options.quiet = true;
+        } else if (arg == "--fix") {
+            options.fix = true;
         } else if (!arg.empty() && arg.front() == '-') {
             error = "不认识的选项: " + arg;
             return ParseStatus::Error;
@@ -712,9 +720,12 @@ inline void checkEngine(const std::string &root, std::vector<Row> &rows) {
                     "charPinyin 条目数", std::to_string(charForms)});
 }
 
-inline void checkConfig(std::vector<Row> &rows) {
+inline void checkConfig(std::vector<Row> &rows,
+                        const std::string &configRootOverride = {}) {
     const std::string label = "配置";
-    const std::string configRoot = platform::configDir();
+    const std::string configRoot =
+        configRootOverride.empty() ? platform::configDir()
+                                   : configRootOverride;
     if (configRoot.empty()) {
         rows.push_back({label, Status::Warn, "huixin.conf",
                         "（拿不到配置目录）"});
@@ -976,6 +987,56 @@ inline std::vector<Row> buildAdvice(const std::vector<Row> &rows,
 
 } // namespace detail
 
+/// 一份诊断快照：事实行、建议行与统计。供设置中心修复页复用。
+struct Diagnosis {
+    std::vector<Row> rows;
+    std::vector<Row> advice;
+    std::size_t ok = 0;
+    std::size_t warn = 0;
+    std::size_t fail = 0;
+    Status overall = Status::Ok;
+};
+
+inline Diagnosis diagnose(const std::string &root,
+                          const std::string &configRoot = {}) {
+    Diagnosis result;
+    checkRoot(root, result.rows);
+    checkLearning(root, result.rows);
+    checkDictionaries(result.rows);
+    checkEngine(root, result.rows);
+    checkConfig(result.rows, configRoot);
+    for (const auto &row : result.rows) {
+        switch (row.status) {
+            case Status::Ok:
+                ++result.ok;
+                break;
+            case Status::Warn:
+                ++result.warn;
+                break;
+            case Status::Fail:
+                ++result.fail;
+                break;
+        }
+    }
+    result.advice = detail::buildAdvice(result.rows, root);
+    result.overall = result.fail > 0   ? Status::Fail
+                     : result.warn > 0 ? Status::Warn
+                                       : Status::Ok;
+    return result;
+}
+
+/// 诊断建议里需要 apt/sudo 的项，原样转成修复页的手动提示。
+inline std::vector<repair::ManualHint> dependencyHints(
+    const std::vector<Row> &advice) {
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (const auto &row : advice) {
+        if (row.status != Status::Ok) {
+            pairs.emplace_back(row.item, row.value);
+        }
+    }
+    return repair::dependencyHints(pairs);
+}
+
 inline int run(const std::vector<std::string> &args, std::ostream &out,
                std::ostream &err) {
     Options options;
@@ -995,6 +1056,28 @@ inline int run(const std::vector<std::string> &args, std::ostream &out,
                                                  : options.dir;
     // 诊断结果要能直接贴给人看，core 的启动日志只留告警。
     huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
+    if (options.fix) {
+        repair::Environment env = repair::defaultEnvironment();
+        if (!options.dir.empty()) {
+            env.dataRoot = options.dir;
+        }
+        const std::string configRoot =
+            env.configBase.empty() ? std::string()
+                                   : env.configBase + "/huixin";
+        const Diagnosis pre = diagnose(root, configRoot);
+        const std::vector<repair::ManualHint> hints =
+            dependencyHints(pre.advice);
+        const repair::Report report = repair::runFix(env, hints);
+        if (options.json) {
+            repair::writeJson(report, out);
+        } else {
+            repair::writeText(report, out);
+        }
+        if (report.failedCount() > 0) {
+            return 4;
+        }
+        return report.manualCount() > 0 ? 3 : 0;
+    }
     std::vector<Row> rows;
     checkRoot(root, rows);
     checkLearning(root, rows);
