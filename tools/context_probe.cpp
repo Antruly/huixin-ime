@@ -491,6 +491,47 @@ void runDecayChecks(huixin::PinyinCore &core, const huixin::BigramModel *model) 
                    " fallback=off valid=" + valid,
                sanitized && kept && parsed);
     }
+
+    // 7. 设置中心操作：reset 把 factor 拉回 1，remove 让条目数减一。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeDecaySession(core, model, clock);
+        session->setGreedyDecayMode(huixin::GreedyDecayType::time);
+        session->setGreedyDecayTime(3600);
+        const bool built = establishGreedy(*session, clock, keys, target);
+        session->resetSession();
+        const std::size_t beforeReset =
+            session->ranker().greedyDecayCount();
+        clock->advanceMs(1800LL * 1000);
+        const double decayed = session->ranker().greedyDecayFactor(target);
+        const bool resetHit =
+            session->ranker().resetGreedyDecayFactor(target);
+        const double afterReset =
+            session->ranker().greedyDecayFactor(target);
+        std::printf("decay: name=remove_reset\n");
+        printDecayEntries(*session);
+        const std::size_t beforeRemove =
+            session->ranker().greedyDecayCount();
+        const bool removed =
+            session->ranker().removeGreedyDecay(target);
+        const std::size_t afterRemove =
+            session->ranker().greedyDecayCount();
+        const bool removedAgain =
+            session->ranker().removeGreedyDecay(target);
+        report("decay: name=remove_reset count=" +
+                   std::to_string(beforeReset) + "->" +
+                   std::to_string(beforeRemove) + "->" +
+                   std::to_string(afterRemove) + " decayed=" +
+                   std::to_string(decayed) + " after_reset=" +
+                   std::to_string(afterReset) + " reset_hit=" +
+                   (resetHit ? "1" : "0") + " removed=" +
+                   (removed ? "1" : "0") + " second_remove=" +
+                   (removedAgain ? "1" : "0"),
+               built && beforeReset == 1 && beforeRemove == 1 &&
+                   closeEnough(decayed, 0.5) && resetHit &&
+                   afterReset == 1.0 && removed && afterRemove + 1 ==
+                   beforeRemove && !removedAgain);
+    }
 }
 
 } // namespace

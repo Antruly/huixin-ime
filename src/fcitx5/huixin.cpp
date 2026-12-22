@@ -31,6 +31,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -443,7 +444,10 @@ void Engine::pollPanelPick() {
         return;
     }
     for (;;) {
-        const std::string line = acceptPanelPickLine(panelPickFd_);
+        const std::string line = acceptPanelPickLine(
+            panelPickFd_, [this](std::string_view request) {
+                return handleDecayRequest(request);
+            });
         if (line.empty()) {
             break;
         }
@@ -533,6 +537,58 @@ FcitxKeySym panelKeySym(std::string_view name) {
         }
     }
     return FcitxKey_None;
+}
+
+std::optional<std::string> Engine::handleDecayRequest(
+    std::string_view line) {
+    if (line != "decay" && line.rfind("decay ", 0) != 0) {
+        return std::nullopt;
+    }
+    fcitx::InputContext *inputContext = panelTargetContext();
+    State *state =
+        inputContext ? inputContext->propertyFor(&factory_) : nullptr;
+    if (!state || !state->session()) {
+        return std::string("err no-context\n");
+    }
+    SessionRanker &ranker = state->session()->ranker();
+    if (line == "decay list") {
+        std::string out;
+        for (const GreedyDecayInfo &info : ranker.greedyDecayEntries()) {
+            out += info.word;
+            out.push_back('\t');
+            out += info.pattern;
+            char buffer[192];
+            std::snprintf(buffer, sizeof(buffer),
+                          "\t%.6f\t%.6f\t%.6f\t%d\t%.3f\t%zu\n",
+                          info.weight, info.factor, info.effective,
+                          info.pinned ? 1 : 0, info.elapsedSeconds,
+                          info.chars);
+            out += buffer;
+        }
+        out += "end\n";
+        return out;
+    }
+    const std::string_view clearPrefix = "decay clear ";
+    const std::string_view resetPrefix = "decay reset ";
+    if (line.rfind(clearPrefix, 0) == 0) {
+        const std::string word(line.substr(clearPrefix.size()));
+        if (word.empty()) {
+            return std::string("err empty-word\n");
+        }
+        return ranker.removeGreedyDecay(word)
+                   ? std::string("ok\n")
+                   : std::string("err not-found\n");
+    }
+    if (line.rfind(resetPrefix, 0) == 0) {
+        const std::string word(line.substr(resetPrefix.size()));
+        if (word.empty()) {
+            return std::string("err empty-word\n");
+        }
+        return ranker.resetGreedyDecayFactor(word)
+                   ? std::string("ok\n")
+                   : std::string("err not-found\n");
+    }
+    return std::string("err usage: decay list|clear <word>|reset <word>\n");
 }
 
 void Engine::handlePanelPickLine(std::string_view line) {

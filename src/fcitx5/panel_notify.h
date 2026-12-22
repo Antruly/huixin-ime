@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -25,8 +27,15 @@ void notifyPanel(const std::string &command);
 /// 路径过长、父目录建不了、已被占用都当失败，不抛异常。
 int openPanelPickListener(const std::string &path);
 
+/// 一行请求的应答回调；返回空 optional 表示不回包，只处理请求。
+using PanelPickResponder =
+    std::function<std::optional<std::string>(std::string_view)>;
+
 /// 从监听 fd 接受连接并读出一行（去掉行尾）。没连接时返回空串。
 /// 调用方在事件循环的 IO 回调里调，不阻塞：单条连接最多等 100 ms。
+/// responder 返回应答时写回并关闭连接；收发都设 100 ms 超时。
+std::string acceptPanelPickLine(int listenerFd,
+                                const PanelPickResponder &responder);
 std::string acceptPanelPickLine(int listenerFd);
 
 } // namespace huixin
