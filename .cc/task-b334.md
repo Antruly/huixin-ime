@@ -9,16 +9,16 @@ b332 让三张用户表（`emoji-user.tsv` / `symbols-user.tsv` / `kaomoji-user.
 - 当前 `origin/main` = `3cc6cb4`，`VERSION` = 0.4.63（开工 `cat VERSION` 现读，第三位 +1）。
 - `tools/panel/panel.cpp` 的选择器：
   - `PickerOverlay` 类在 `:1214`，`Kind { Emoji, Symbols }`，构造 `:1218-1230` 里用 `mergeUniqueItems(load*(userConfigFile(...)), load*(findDataFile(...)))` 装出 `emojiItems_` / `kaomojiItems_` / `symbolItems_`（成员在 `:1506-1508`）。
-  - `userConfigFile(name)` 在 `:257`：`configBaseDir() + "/huixin/" + name`；`configBaseDir()` 在 `:141` 读 `XDG_CONFIG_HOME`。
+  - `userConfigFile(name)` 在 `:257`：`configBaseDir() + "/huixin/" + name`；`configBaseDir()` 在 `:145` 读 `XDG_CONFIG_HOME`。
   - 加载口径：`loadEmojiItems` `:205` 取 3 列里的 `fields[1]`（表情）；`loadSymbolItems` `:221` 取 `fields[1]` 按空格展开成单个符号（**只要求 `fields.size() >= 2`**）；`loadKaomojiItems` `:241` 取 `fields[1]`（文本）；`readTsvLines` 跳过空行与 `#` 注释。
-  - `mergeUniqueItems` `:266`：用户在前、系统在后，同文本去重保首条；用户文件缺失/无有效条目时返回系统列表原样。
-  - 交互：`mousePressEvent` `:1393` 只处理 `Qt::LeftButton`（其它键直接交给 QWidget，目前没有右键菜单）；`itemAt(pos)` `:1492`；`cellRect` `:1330` 附近；`currentItems()` `:1462` 按 `kind_` / `currentTab_` 选列表；分页状态 `pages_[3]`，`currentPage()/pageCount()/pageItemCount()` `:1262-1271`。
-  - `OverlayWindow` 为无边框 `Tool` + `WindowDoesNotAcceptFocus` 弹窗；面板已有 `QMenu` 样式模板（`buildPanelContextMenu` `:759` 附近，`QMenu { ... }` 样式串 `:740`）可照抄配色。
+  - `mergeUniqueItems` `:263`：用户在前、系统在后，同文本去重保首条；用户文件缺失/无有效条目时返回系统列表原样。
+  - 交互：`mousePressEvent` `:1395` 只处理 `Qt::LeftButton`（其它键直接交给 QWidget，目前没有右键菜单）；`itemAt(pos)` `:1492`；`cellRect` `:1296`；`currentItems()` `:1462` 按 `kind_` / `currentTab_` 选列表；分页状态 `pages_[3]`，`currentPage()/pageCount()/pageItemCount()` `:1261-1272`。
+  - `OverlayWindow` 为无边框 `Tool` + `WindowDoesNotAcceptFocus` 弹窗；面板已有 `QMenu` 样式模板（`contextMenuStyle` `:738`，`QMenu { ... }` 样式串 `:741`；`buildPanelContextMenu` `:759`）可照抄配色。
 - 设置中心已支持直达自定义页：`tools/settings_ui/main.cpp:7281`（`--page custom` / `自定义` / `6` → 第 6 页）；本单不改设置中心。
 - 三种用户表格式（与核心一致，见 `docs/verification/b332.md`、`b333.md`）：表情 `别名[,别名…]<TAB>表情<TAB>说明`（3 列全必填）；符号 `别名<TAB>空格分隔符号<TAB>说明`（3 列全必填）；颜文字 `分类<TAB>文本`（2 列必填）。空行与 `#` 注释跳过。
 - 面板自检：
-  - 入口 `selftestOverlays(...)` 在 `:5206` 附近，`userEmojiOk` 走 `userEmojiChecks()`（`QTemporaryDir` + `qputenv("XDG_CONFIG_HOME", ...)` 夹具，`:4589` 附近）——照它写新断言，测完恢复原 `XDG_CONFIG_HOME`。
-  - 汇总输出行 `:5223-5236`，当前末字段是 `user_emoji=ok`，下一行是 `"\n"`；`passCount` 在其后累加。**新字段追加在 `user_emoji=` 之后**，旧字段名/顺序一条不改。
+  - 入口 `selftestOverlays(...)` 定义在 `:5077`、`:5212` 调用；`userEmojiOk` 走 `userEmojiChecks()`（`QTemporaryDir` + `qputenv("XDG_CONFIG_HOME", ...)` 夹具，`:4621`）——照它写新断言，测完恢复原 `XDG_CONFIG_HOME`。
+  - 汇总输出行 `:5214-5248`，当前末字段 `user_emoji=` 在 `:5247`，下一行 `"\n"` 在 `:5248`；`passCount` 在其后（`:5250` 起）累加。**新字段追加在 `user_emoji=` 之后**，旧字段名/顺序一条不改。
   - `scripts/check-cli-selftest.sh:171` 的正则以 `user_emoji=ok$` 结尾，新增字段必须同步进这条正则，否则门禁红。
   - 面板 `--selftest` 在 `QT_QPA_PLATFORM=offscreen` 跑，不弹真窗口。
 
@@ -69,4 +69,4 @@ b332 让三张用户表（`emoji-user.tsv` / `symbols-user.tsv` / `kaomoji-user.
 
 ## 预算
 
-`--max-turns 200`，单文件主改 + 正则 + 文档；先读再增量改，别重写整文件。
+最多 200 轮，构建最多 8 次。第 3 次 Bash 之前先建 `docs/verification/b334.md` 骨架（节标题 + 口径写满），第 8 轮前改过 `tools/panel/panel.cpp`，第 20 轮前让 `huixin-panel --selftest` 出 `custom_remove=ok custom_menu=ok` 并通过。先读再增量改，别重写整文件。
