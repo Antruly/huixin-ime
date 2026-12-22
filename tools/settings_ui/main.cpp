@@ -1,5 +1,5 @@
 // huixin-settings-ui：会心输入法的自有设置中心窗口。
-// 六个页面：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于。
+// 七个页面：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于 / 自定义。
 // 配置直接读写 huixin.conf；皮肤调用 huixin-theme；不启动 fcitx5-configtool。
 
 #include "config_keys.h"
@@ -117,9 +117,11 @@ constexpr char kRepositoryUrl[] = "https://github.com/Antruly/huixin-ime";
 
 void usage(std::ostream &out) {
     out << "用法: huixin-settings-ui [--page <页面>] [--selftest]\n"
-           "  --page <页面>      启动时打开指定页：general/learn/phrase/skin/dict/about\n"
+           "  --page <页面>      启动时打开指定页：general/0、learn/1、phrase/2、"
+           "skin/3、dict/4、about/5、custom/自定义/6\n"
            "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
-           "  --selftest         不开窗，验六页构造、学习页读写、配置写盘、皮肤卡片与词库导入\n"
+           "  --selftest         不开窗，验七页构造、学习页读写、配置写盘、"
+           "皮肤卡片、词库导入与自定义用户表\n"
            "  -h, --help         显示本帮助\n"
            "退出码: 0 成功，1 自检失败，2 用法错误\n";
 }
@@ -295,6 +297,18 @@ QString defaultConfigFile() {
 
 QString defaultPhrasesFile() {
     return configBaseDir() + QStringLiteral("/huixin/phrases.txt");
+}
+
+QString defaultUserTableDir() {
+    return configBaseDir() + QStringLiteral("/huixin");
+}
+
+QString displayHomePath(const QString &path) {
+    const QString home = homeDir();
+    if (!home.isEmpty() && path.startsWith(home)) {
+        return QLatin1Char('~') + path.mid(home.size());
+    }
+    return path;
 }
 
 QString defaultClassicUiFile() {
@@ -2243,6 +2257,354 @@ private:
     std::vector<PhraseEntry> entries_;
     QLineEdit *phraseEdit_ = nullptr;
     QLineEdit *codeEdit_ = nullptr;
+    QTableWidget *table_ = nullptr;
+    QLabel *hint_ = nullptr;
+    QLabel *pathLabel_ = nullptr;
+    QPushButton *saveButton_ = nullptr;
+};
+
+// ---- 自定义页：用户表情/符号/颜文字表 ----
+
+class CustomPage : public QWidget {
+public:
+    enum TableKind {
+        EmojiTable = 0,
+        SymbolsTable = 1,
+        KaomojiTable = 2,
+    };
+
+    explicit CustomPage(const QString &tableDir, QWidget *parent = nullptr)
+        : QWidget(parent), tableDir_(tableDir) {
+        setObjectName(QStringLiteral("customPage"));
+        buildUi();
+        reloadFromDisk();
+    }
+
+    int tableIndex() const { return tableIndex_; }
+
+    int rowCount() const { return table_ ? table_->rowCount() : 0; }
+
+    int lastSkippedBadLines() const { return skippedBadLines_; }
+
+    QTableWidget *table() const { return table_; }
+
+    QString hintText() const { return hint_ ? hint_->text() : QString(); }
+
+    QString currentFilePath() const {
+        return QDir(tableDir_).filePath(fileNameFor(tableIndex_));
+    }
+
+    bool selectTable(int index) {
+        if (index < 0 || index > 2) {
+            return false;
+        }
+        if (selector_ == nullptr) {
+            return false;
+        }
+        if (index == tableIndex_) {
+            reloadFromDisk();
+            return true;
+        }
+        selector_->setCurrentIndex(index);
+        return true;
+    }
+
+    void addRow() {
+        const int row = table_->rowCount();
+        table_->insertRow(row);
+        for (int col = 0; col < table_->columnCount(); ++col) {
+            table_->setItem(row, col, new QTableWidgetItem(QString()));
+        }
+        table_->setCurrentCell(row, 0);
+        setHint(QStringLiteral("已新增行，填完后点保存"), false);
+    }
+
+    bool deleteSelectedRow() {
+        const int row = table_->currentRow();
+        if (row < 0 || row >= table_->rowCount()) {
+            setHint(QStringLiteral("先选中一行再删除"), true);
+            return false;
+        }
+        table_->removeRow(row);
+        setHint(QStringLiteral("已删除，点保存写入文件"), false);
+        return true;
+    }
+
+    bool saveToDisk(QString *reason = nullptr) {
+        const int columns = table_->columnCount();
+        QString why;
+        for (int row = 0; row < table_->rowCount() && why.isEmpty(); ++row) {
+            bool allEmpty = true;
+            for (int col = 0; col < columns; ++col) {
+                const QTableWidgetItem *item = table_->item(row, col);
+                if (item != nullptr &&
+                    !item->text().trimmed().isEmpty()) {
+                    allEmpty = false;
+                    break;
+                }
+            }
+            if (allEmpty) {
+                why = QStringLiteral("第 %1 行为空").arg(row + 1);
+                break;
+            }
+            for (int col = 0; col < columns; ++col) {
+                const QTableWidgetItem *item = table_->item(row, col);
+                const QString text =
+                    item != nullptr ? item->text().trimmed() : QString();
+                if (text.isEmpty()) {
+                    why = QStringLiteral("第 %1 行第 %2 列为空")
+                              .arg(row + 1)
+                              .arg(col + 1);
+                    break;
+                }
+                if (text.contains(QLatin1Char('\t')) ||
+                    text.contains(QLatin1Char('\n')) ||
+                    text.contains(QLatin1Char('\r'))) {
+                    why = QStringLiteral("第 %1 行第 %2 列含制表符或换行")
+                              .arg(row + 1)
+                              .arg(col + 1);
+                    break;
+                }
+            }
+        }
+        if (!why.isEmpty()) {
+            if (reason) {
+                *reason = why;
+            }
+            setHint(QStringLiteral("未写入: ") + why, true);
+            return false;
+        }
+        QString content;
+        for (int row = 0; row < table_->rowCount(); ++row) {
+            for (int col = 0; col < columns; ++col) {
+                if (col > 0) {
+                    content += QLatin1Char('\t');
+                }
+                const QTableWidgetItem *item = table_->item(row, col);
+                content += item != nullptr ? item->text().trimmed()
+                                           : QString();
+            }
+            content += QLatin1Char('\n');
+        }
+        const QString path = currentFilePath();
+        if (!writeFileUtf8(path, content.toUtf8().toStdString())) {
+            why = QStringLiteral("写不进: ") + displayHomePath(path);
+            if (reason) {
+                *reason = why;
+            }
+            setHint(QStringLiteral("保存失败: ") + why, true);
+            return false;
+        }
+        setHint(QStringLiteral("已保存 %1 条").arg(table_->rowCount()), false);
+        return true;
+    }
+
+    void reloadFromDisk() {
+        if (selector_ != nullptr) {
+            tableIndex_ = selector_->currentIndex();
+        }
+        const int columns = columnCountFor(tableIndex_);
+        const QString path = currentFilePath();
+        pathLabel_->setText(path);
+        table_->clearContents();
+        table_->setRowCount(0);
+        table_->setColumnCount(columns);
+        table_->setHorizontalHeaderLabels(headersFor(tableIndex_));
+        if (columns == 2) {
+            table_->horizontalHeader()->setSectionResizeMode(
+                0, QHeaderView::ResizeToContents);
+            table_->horizontalHeader()->setSectionResizeMode(
+                1, QHeaderView::Stretch);
+        } else {
+            table_->horizontalHeader()->setSectionResizeMode(
+                0, QHeaderView::ResizeToContents);
+            table_->horizontalHeader()->setSectionResizeMode(
+                1, QHeaderView::ResizeToContents);
+            table_->horizontalHeader()->setSectionResizeMode(
+                2, QHeaderView::Stretch);
+        }
+        skippedBadLines_ = 0;
+        QFile file(path);
+        if (!file.exists()) {
+            setHint(QStringLiteral("文件不存在，保存时创建"), false);
+            return;
+        }
+        if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            setHint(QStringLiteral("读不了: ") + displayHomePath(path), true);
+            return;
+        }
+        const QStringList lines =
+            QString::fromUtf8(file.readAll()).split(QLatin1Char('\n'));
+        int row = 0;
+        for (QString line : lines) {
+            line.remove(QLatin1Char('\r'));
+            const QString trimmed = line.trimmed();
+            if (trimmed.isEmpty() || trimmed.startsWith(QLatin1Char('#'))) {
+                continue;
+            }
+            const QStringList fields = trimmed.split(QLatin1Char('\t'));
+            if (fields.size() != columns) {
+                ++skippedBadLines_;
+                continue;
+            }
+            QStringList cells;
+            bool valid = true;
+            for (const QString &raw : fields) {
+                const QString cell = raw.trimmed();
+                if (cell.isEmpty()) {
+                    valid = false;
+                    break;
+                }
+                cells << cell;
+            }
+            if (valid && tableIndex_ == EmojiTable) {
+                bool anyAlias = false;
+                for (const QString &token :
+                     cells[0].split(QLatin1Char(','))) {
+                    if (!token.trimmed().isEmpty()) {
+                        anyAlias = true;
+                        break;
+                    }
+                }
+                valid = anyAlias;
+            }
+            if (!valid) {
+                ++skippedBadLines_;
+                continue;
+            }
+            table_->insertRow(row);
+            for (int col = 0; col < columns; ++col) {
+                table_->setItem(row, col,
+                                new QTableWidgetItem(cells[col]));
+            }
+            ++row;
+        }
+        table_->clearSelection();
+        table_->setCurrentCell(-1, -1);
+        if (skippedBadLines_ > 0) {
+            setHint(QStringLiteral("已载入 %1 条，跳过 %2 条坏行")
+                        .arg(row)
+                        .arg(skippedBadLines_),
+                    false);
+        } else {
+            setHint(QStringLiteral("已载入 %1 条").arg(row), false);
+        }
+    }
+
+private:
+    static int columnCountFor(int index) { return index == 2 ? 2 : 3; }
+
+    static QString fileNameFor(int index) {
+        switch (index) {
+        case EmojiTable:
+            return QStringLiteral("emoji-user.tsv");
+        case SymbolsTable:
+            return QStringLiteral("symbols-user.tsv");
+        default:
+            return QStringLiteral("kaomoji-user.tsv");
+        }
+    }
+
+    static QStringList headersFor(int index) {
+        switch (index) {
+        case EmojiTable:
+            return {QStringLiteral("别名"), QStringLiteral("表情"),
+                    QStringLiteral("说明")};
+        case SymbolsTable:
+            return {QStringLiteral("别名"), QStringLiteral("符号"),
+                    QStringLiteral("说明")};
+        default:
+            return {QStringLiteral("分类"), QStringLiteral("文本")};
+        }
+    }
+
+    void buildUi() {
+        auto *layout = new QVBoxLayout(this);
+        layout->setContentsMargins(18, 16, 18, 14);
+        layout->setSpacing(10);
+
+        auto *title = new QLabel(QStringLiteral("自定义"), this);
+        ui_theme::setRole(title, "pageTitle");
+        layout->addWidget(title);
+
+        auto *subtitle = new QLabel(
+            QStringLiteral("管理用户表情、符号、颜文字表；保存后下次打开选择器"
+                           "或重启面板生效。"),
+            this);
+        ui_theme::setRole(subtitle, "muted");
+        layout->addWidget(subtitle);
+
+        auto *top = new QHBoxLayout;
+        top->addWidget(new QLabel(QStringLiteral("表"), this));
+        selector_ = new QComboBox(this);
+        selector_->setObjectName(QStringLiteral("customTableSelect"));
+        selector_->addItems({QStringLiteral("表情"), QStringLiteral("符号"),
+                             QStringLiteral("颜文字")});
+        top->addWidget(selector_);
+        top->addStretch();
+        layout->addLayout(top);
+
+        auto *buttons = new QHBoxLayout;
+        auto *addButton = new QPushButton(QStringLiteral("新增行"), this);
+        addButton->setObjectName(QStringLiteral("customAdd"));
+        auto *delButton = new QPushButton(QStringLiteral("删除选中"), this);
+        delButton->setObjectName(QStringLiteral("customDelete"));
+        saveButton_ = new QPushButton(QStringLiteral("保存"), this);
+        saveButton_->setObjectName(QStringLiteral("customSave"));
+        auto *reloadButton = new QPushButton(QStringLiteral("刷新"), this);
+        reloadButton->setObjectName(QStringLiteral("customReload"));
+        buttons->addWidget(addButton);
+        buttons->addWidget(delButton);
+        buttons->addWidget(saveButton_);
+        buttons->addWidget(reloadButton);
+        buttons->addStretch();
+        layout->addLayout(buttons);
+
+        table_ = new QTableWidget(0, 3, this);
+        table_->setObjectName(QStringLiteral("customTable"));
+        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        table_->setSelectionMode(QAbstractItemView::SingleSelection);
+        table_->verticalHeader()->setVisible(false);
+        layout->addWidget(table_, 1);
+
+        hint_ = new QLabel(this);
+        hint_->setObjectName(QStringLiteral("customHint"));
+        hint_->setWordWrap(true);
+        ui_theme::setRole(hint_, "muted");
+        layout->addWidget(hint_);
+
+        pathLabel_ = new QLabel(this);
+        pathLabel_->setObjectName(QStringLiteral("customPath"));
+        pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        ui_theme::setRole(pathLabel_, "muted");
+        layout->addWidget(pathLabel_);
+
+        connect(selector_,
+                static_cast<void (QComboBox::*)(int)>(
+                    &QComboBox::currentIndexChanged),
+                this, [this](int index) {
+                    tableIndex_ = index;
+                    reloadFromDisk();
+                });
+        connect(addButton, &QPushButton::clicked, this,
+                [this] { addRow(); });
+        connect(delButton, &QPushButton::clicked, this,
+                [this] { deleteSelectedRow(); });
+        connect(saveButton_, &QPushButton::clicked, this,
+                [this] { saveToDisk(); });
+        connect(reloadButton, &QPushButton::clicked, this,
+                [this] { reloadFromDisk(); });
+    }
+
+    void setHint(const QString &text, bool error) {
+        ui_theme::setErrorState(hint_, error);
+        hint_->setText(text);
+    }
+
+    QString tableDir_;
+    int tableIndex_ = EmojiTable;
+    int skippedBadLines_ = 0;
+    QComboBox *selector_ = nullptr;
     QTableWidget *table_ = nullptr;
     QLabel *hint_ = nullptr;
     QLabel *pathLabel_ = nullptr;
@@ -6883,6 +7245,7 @@ struct WindowOptions {
     QString phrasesPath;
     QString userDictPath;
     QString classicUiPath;
+    QString userTableDir;
     bool liveTools = true;
     int startPage = 0;
 };
@@ -6890,30 +7253,34 @@ struct WindowOptions {
 /// 页面名映射到左侧列表行号；不认识返回 -1。
 int pageIndexForName(const QString &name) {
     const QString key = name.trimmed().toLower();
-    if (key == QLatin1String("general") || key == QLatin1String("常规") ||
+    if (key == QLatin1String("general") || key == QStringLiteral("常规") ||
         key == QLatin1String("0")) {
         return 0;
     }
-    if (key == QLatin1String("learn") || key == QLatin1String("学习") ||
+    if (key == QLatin1String("learn") || key == QStringLiteral("学习") ||
         key == QLatin1String("1")) {
         return 1;
     }
     if (key == QLatin1String("phrase") || key == QLatin1String("phrases") ||
-        key == QLatin1String("短语") || key == QLatin1String("2")) {
+        key == QStringLiteral("短语") || key == QLatin1String("2")) {
         return 2;
     }
     if (key == QLatin1String("skin") || key == QLatin1String("theme") ||
-        key == QLatin1String("皮肤") || key == QLatin1String("3")) {
+        key == QStringLiteral("皮肤") || key == QLatin1String("3")) {
         return 3;
     }
     if (key == QLatin1String("dict") || key == QLatin1String("library") ||
-        key == QLatin1String("词库导入") || key == QLatin1String("词库") ||
+        key == QStringLiteral("词库导入") || key == QStringLiteral("词库") ||
         key == QLatin1String("4")) {
         return 4;
     }
-    if (key == QLatin1String("about") || key == QLatin1String("关于") ||
+    if (key == QLatin1String("about") || key == QStringLiteral("关于") ||
         key == QLatin1String("5")) {
         return 5;
+    }
+    if (key == QLatin1String("custom") || key == QStringLiteral("自定义") ||
+        key == QLatin1String("6")) {
+        return 6;
     }
     return -1;
 }
@@ -6940,6 +7307,9 @@ public:
         }
         if (opts.classicUiPath.isEmpty()) {
             opts.classicUiPath = defaultClassicUiFile();
+        }
+        if (opts.userTableDir.isEmpty()) {
+            opts.userTableDir = defaultUserTableDir();
         }
         classicUiPath_ = opts.classicUiPath;
         currentTheme_ = readTopLevelTheme(classicUiPath_);
@@ -6986,6 +7356,7 @@ public:
     SkinPage *skinPage() const { return skinPage_; }
     DictPage *dictPage() const { return dictPage_; }
     AboutPage *aboutPage() const { return aboutPage_; }
+    CustomPage *customPage() const { return customPage_; }
 
 private:
     void buildUi(const WindowOptions &opts) {
@@ -7009,7 +7380,8 @@ private:
         const QStringList names = {
             QStringLiteral("常规"),     QStringLiteral("学习"),
             QStringLiteral("短语"),     QStringLiteral("皮肤"),
-            QStringLiteral("词库导入"), QStringLiteral("关于")};
+            QStringLiteral("词库导入"), QStringLiteral("关于"),
+            QStringLiteral("自定义")};
         tabs_->addItems(names);
         side->addWidget(tabs_, 1);
         root->addLayout(side);
@@ -7024,12 +7396,14 @@ private:
         skinPage_->setThemeChangedHandler([this] { applyConfiguredTheme(); });
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
+        customPage_ = new CustomPage(opts.userTableDir, this);
         stack_->addWidget(generalPage_);
         stack_->addWidget(learnPage_);
         stack_->addWidget(phrasePage_);
         stack_->addWidget(skinPage_);
         stack_->addWidget(dictPage_);
         stack_->addWidget(aboutPage_);
+        stack_->addWidget(customPage_);
         root->addWidget(stack_, 1);
 
         connect(tabs_, &QListWidget::currentRowChanged, stack_,
@@ -7095,6 +7469,7 @@ private:
     SkinPage *skinPage_ = nullptr;
     DictPage *dictPage_ = nullptr;
     AboutPage *aboutPage_ = nullptr;
+    CustomPage *customPage_ = nullptr;
 };
 
 // ---- 自检 ----
@@ -7330,6 +7705,7 @@ int runSelftest() {
         options.phrasesPath = dir.filePath(QStringLiteral("phrases.txt"));
         options.userDictPath = dir.filePath(QStringLiteral("userdict.txt"));
         options.classicUiPath = dir.filePath(QStringLiteral("classicui.conf"));
+        options.userTableDir = dir.filePath(QStringLiteral("huixin-tables"));
         options.liveTools = false;
 
         writeFileUtf8(options.phrasesPath, "demo\t示例\n");
@@ -7367,10 +7743,11 @@ int runSelftest() {
 
         SettingsWindow window(options);
         harness.check("pages",
-                      window.pageCount() == 6 && window.tabs()->count() == 6 &&
+                      window.pageCount() == 7 && window.tabs()->count() == 7 &&
                           window.generalPage() && window.learnPage() &&
                           window.phrasePage() && window.skinPage() &&
-                          window.dictPage() && window.aboutPage(),
+                          window.dictPage() && window.aboutPage() &&
+                          window.customPage(),
                       QStringLiteral("count=%1").arg(window.pageCount()));
 
         bool switchOk = true;
@@ -8797,6 +9174,182 @@ int runSelftest() {
                     .arg(lockGone ? 1 : 0)
                     .arg(reacquired ? 1 : 0));
         }
+
+        // 自定义页：三张用户表读写、校验与建目录。
+        {
+            const QString customDir =
+                dir.filePath(QStringLiteral("custom-user-tables"));
+            writeFileUtf8(customDir + QStringLiteral("/emoji-user.tsv"),
+                          "# 表情用户表\n"
+                          "\n"
+                          "wx\t😊\t微笑\n"
+                          "bad-line-no-tabs\n"
+                          "xy\t😄\t大笑\n");
+            writeFileUtf8(customDir + QStringLiteral("/symbols-user.tsv"),
+                          "# 符号用户表\n"
+                          "\n"
+                          "s1\t， 。 ？\t标点\n"
+                          "broken\tonly-two\n"
+                          "s2\t＋ ×\t数学\n");
+            writeFileUtf8(customDir + QStringLiteral("/kaomoji-user.tsv"),
+                          "# 颜文字用户表\n"
+                          "\n"
+                          "开心\t(＾▽＾)\n"
+                          "badline\n"
+                          "生气\t(╯°□°）╯\n");
+            CustomPage custom(customDir);
+            const bool emojiLoad =
+                custom.tableIndex() == CustomPage::EmojiTable &&
+                custom.rowCount() == 2 && custom.lastSkippedBadLines() == 1 &&
+                custom.table()->columnCount() == 3 &&
+                custom.currentFilePath().endsWith(
+                    QStringLiteral("/emoji-user.tsv"));
+            const bool symbolsSelected = custom.selectTable(1);
+            const bool symbolsLoad =
+                symbolsSelected &&
+                custom.tableIndex() == CustomPage::SymbolsTable &&
+                custom.rowCount() == 2 && custom.lastSkippedBadLines() == 1 &&
+                custom.table()->columnCount() == 3 &&
+                custom.currentFilePath().endsWith(
+                    QStringLiteral("/symbols-user.tsv"));
+            const bool kaomojiSelected = custom.selectTable(2);
+            const bool kaomojiLoad =
+                kaomojiSelected &&
+                custom.tableIndex() == CustomPage::KaomojiTable &&
+                custom.rowCount() == 2 && custom.lastSkippedBadLines() == 1 &&
+                custom.table()->columnCount() == 2 &&
+                custom.currentFilePath().endsWith(
+                    QStringLiteral("/kaomoji-user.tsv"));
+            harness.check(
+                "custom-load", emojiLoad && symbolsLoad && kaomojiLoad,
+                QStringLiteral("emoji=2/1 symbols=2/1 kaomoji=2/1"));
+
+            custom.selectTable(0);
+            std::string emojiBefore;
+            readFileUtf8(customDir + QStringLiteral("/emoji-user.tsv"),
+                         emojiBefore);
+            custom.addRow();
+            const int newRow = custom.rowCount() - 1;
+            custom.table()->item(newRow, 0)->setText(QStringLiteral("xz"));
+            custom.table()->item(newRow, 1)->setText(QStringLiteral("😎"));
+            custom.table()->item(newRow, 2)->setText(QStringLiteral("酷"));
+            custom.table()->item(1, 0)->setText(QStringLiteral("xy,xx"));
+            custom.table()->item(1, 1)->setText(QStringLiteral("😆"));
+            custom.table()->item(1, 2)->setText(QStringLiteral("更大笑"));
+            custom.table()->setCurrentCell(0, 0);
+            custom.table()->selectRow(0);
+            const bool deleted = custom.deleteSelectedRow();
+            std::string emojiMid;
+            readFileUtf8(customDir + QStringLiteral("/emoji-user.tsv"),
+                         emojiMid);
+            const bool untouchedBeforeSave = emojiMid == emojiBefore;
+            QString saveReason;
+            const bool saved = custom.saveToDisk(&saveReason);
+            std::string emojiAfter;
+            readFileUtf8(customDir + QStringLiteral("/emoji-user.tsv"),
+                         emojiAfter);
+            const std::string emojiExpected =
+                "xy,xx\t😆\t更大笑\nxz\t😎\t酷\n";
+            custom.reloadFromDisk();
+            const bool reloadOk =
+                custom.rowCount() == 2 &&
+                custom.table()->item(0, 0)->text() ==
+                    QStringLiteral("xy,xx") &&
+                custom.table()->item(1, 2)->text() == QStringLiteral("酷");
+            harness.check(
+                "custom-edit-save",
+                emojiBefore.find("wx\t😊\t微笑\n") != std::string::npos &&
+                    deleted && untouchedBeforeSave && saved &&
+                    emojiAfter == emojiExpected && reloadOk,
+                QStringLiteral("rows=%1 bytes=%2 unsaved=%3 reason=%4")
+                    .arg(custom.rowCount())
+                    .arg(emojiAfter.size())
+                    .arg(untouchedBeforeSave ? QStringLiteral("yes")
+                                             : QStringLiteral("no"))
+                    .arg(saveReason));
+
+            custom.selectTable(1);
+            std::string symbolsBefore;
+            readFileUtf8(customDir + QStringLiteral("/symbols-user.tsv"),
+                         symbolsBefore);
+            custom.table()->item(0, 2)->setText(QString());
+            QString descReason;
+            const bool descBlocked = !custom.saveToDisk(&descReason);
+            std::string symbolsAfterDesc;
+            readFileUtf8(customDir + QStringLiteral("/symbols-user.tsv"),
+                         symbolsAfterDesc);
+            const bool descHint =
+                custom.hintText().contains(QStringLiteral("未写入"));
+            custom.table()->item(0, 2)->setText(QStringLiteral("标点"));
+            custom.addRow();
+            QString emptyReason;
+            const bool emptyBlocked = !custom.saveToDisk(&emptyReason);
+            std::string symbolsAfterEmpty;
+            readFileUtf8(customDir + QStringLiteral("/symbols-user.tsv"),
+                         symbolsAfterEmpty);
+            const bool blankHint =
+                custom.hintText().contains(QStringLiteral("未写入"));
+            harness.check(
+                "custom-validate",
+                descBlocked && descHint &&
+                    symbolsAfterDesc == symbolsBefore && emptyBlocked &&
+                    blankHint && symbolsAfterEmpty == symbolsBefore &&
+                    !descReason.isEmpty() && !emptyReason.isEmpty(),
+                QStringLiteral("desc=%1 empty=%2 unchanged=%3")
+                    .arg(descBlocked ? QStringLiteral("blocked")
+                                     : QStringLiteral("bad"),
+                         emptyBlocked ? QStringLiteral("blocked")
+                                      : QStringLiteral("bad"),
+                         symbolsAfterEmpty == symbolsBefore
+                             ? QStringLiteral("yes")
+                             : QStringLiteral("no")));
+
+            const QString missingDir =
+                customDir + QStringLiteral("/nested/new");
+            CustomPage missingPage(missingDir);
+            const bool missingEmpty =
+                !QFileInfo::exists(missingDir) && missingPage.rowCount() == 0;
+            missingPage.addRow();
+            missingPage.table()->item(0, 0)->setText(QStringLiteral("nn"));
+            missingPage.table()->item(0, 1)->setText(QStringLiteral("🌟"));
+            missingPage.table()->item(0, 2)->setText(QStringLiteral("新"));
+            QString missingReason;
+            const bool created = missingPage.saveToDisk(&missingReason);
+            const bool dirExists = QFileInfo(missingDir).isDir();
+            std::string missingText;
+            readFileUtf8(missingDir + QStringLiteral("/emoji-user.tsv"),
+                         missingText);
+            missingPage.reloadFromDisk();
+            const bool readBack =
+                missingPage.rowCount() == 1 &&
+                missingPage.table()->item(0, 0)->text() ==
+                    QStringLiteral("nn") &&
+                missingPage.table()->item(0, 2)->text() ==
+                    QStringLiteral("新");
+            harness.check(
+                "custom-create-dir",
+                missingEmpty && created && dirExists && readBack &&
+                    missingText == "nn\t🌟\t新\n",
+                QStringLiteral("empty=%1 created=%2 dir=%3 readback=%4")
+                    .arg(missingEmpty ? 1 : 0)
+                    .arg(created ? 1 : 0)
+                    .arg(dirExists ? 1 : 0)
+                    .arg(readBack ? 1 : 0));
+        }
+
+        const bool customIndexOk =
+            pageIndexForName(QStringLiteral("custom")) == 6 &&
+            pageIndexForName(QStringLiteral("自定义")) == 6 &&
+            pageIndexForName(QStringLiteral("6")) == 6 &&
+            pageIndexForName(QStringLiteral("about")) == 5 &&
+            window.tabs()->item(6)->text() == QStringLiteral("自定义") &&
+            window.pageAt(6) == window.customPage();
+        harness.check(
+            "custom-page-index", customIndexOk,
+            QStringLiteral("custom=%1 about=%2 tab=%3")
+                .arg(pageIndexForName(QStringLiteral("custom")))
+                .arg(pageIndexForName(QStringLiteral("about")))
+                .arg(window.tabs()->item(6)->text()));
 
         harness.check("offscreen",
                       QGuiApplication::platformName() ==
