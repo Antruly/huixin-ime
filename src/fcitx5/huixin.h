@@ -120,6 +120,9 @@ public:
     /// 分类层 / 条目层 + 当前分类；独立于拼音缓冲，preedit 固定显示 v/。
     VMenuState vmenu;
 
+    // ---- 光标回溯纠正：退格删已上屏文本后重打 ----
+    BacktrackState backtrack;
+
     // ---- 全局学习用的会话边界 ----
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;

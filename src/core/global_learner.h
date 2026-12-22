@@ -214,11 +214,14 @@ public:
     /// 立即入表并请求落盘：一次纠正重开应用后也要还在，不等会话结算。
     /// rejected 非空且不同于 target 时，给旧目标记一条抑制（source=suppress）：
     /// 撤回改选明确否掉了它，只降位、不删除，下次同串它仍在候选里。
+    /// jianpin 非空时同时把「简拼 → target」按同一强信号写入两层。
     void noteCorrection(const std::string &pattern, const std::string &target,
                         const std::string &rejected = {},
-                        const std::string &app = {});
-    /// 退格作废：1 秒内且之后没有别的写入时，撤掉上一次当场纠正。
-    void cancelLastCorrection();
+                        const std::string &app = {},
+                        const std::string &jianpin = {});
+    /// 回溯纠正的新词在 1 秒内又被退格：撤掉刚落盘的新词学习，
+    /// 旧词的 Delete 降权保持不动。返回是否确实回滚了。
+    bool cancelLastCorrection();
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -366,21 +369,6 @@ private:
         std::size_t streak = 0;
     };
 
-    /// 上一次当场纠正前的状态，供退格作废恢复。
-    struct CorrectionBackup {
-        bool valid = false;
-        std::string key;
-        std::string app;
-        std::string appKey;
-        bool hadEntry = false;
-        Entry entry;
-        bool hadSuppress = false;
-        Entry suppress;
-        bool hadApp = false;
-        Entry appEntry;
-        std::chrono::system_clock::time_point at{};
-    };
-
     /// 一次修改前该 key 的旧状态。正向表与抑制表各存一份原值。
     /// 落盘到 learning/undo.tsv，跨实例可接着回滚。
     struct Snapshot {
@@ -393,7 +381,40 @@ private:
         Entry suppress;
     };
 
+    /// 一次 noteCorrection 改表前的新词侧快照：每个被碰到的 key 存
+    /// 正向 / 抑制 / 应用层的原值，1 秒内退格新词时整段恢复。
+    struct CorrectionBackup {
+        struct Slot {
+            std::string key;
+            bool hadEntry = false;
+            Entry entry;
+            bool hadSuppress = false;
+            Entry suppress;
+            bool hadApp = false;
+            Entry appEntry;
+            bool hadAppStreak = false;
+            std::size_t appStreak = 0;
+        };
+        struct CorrectedFlag {
+            std::string key;
+            bool had = false;
+        };
+        bool valid = false;
+        std::string app;
+        std::chrono::system_clock::time_point at{};
+        std::size_t historyBefore = 0;
+        std::size_t historyAfter = 0;
+        std::vector<Slot> slots;
+        std::vector<CorrectedFlag> corrected;
+    };
+
     std::chrono::system_clock::time_point currentTime() const;
+    /// noteCorrection 的加锁内实现：单个 pattern 的强信号写入。
+    void applyCorrectionLocked(const std::string &pattern,
+                               const std::string &target,
+                               const std::string &rejected,
+                               const std::string &app,
+                               std::chrono::system_clock::time_point now);
     void startThread();
     void stopThread();
     void run();

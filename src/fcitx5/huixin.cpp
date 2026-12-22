@@ -99,6 +99,36 @@ void popContextTail(State *state) {
     }
 }
 
+/// 读客户端 surroundingText：光标回移到了最近一次上屏文本内部就挂起回溯。
+/// 只在客户端支持且配置有效时读；不复制整段文本。
+void observeBacktrackCursor(State *state,
+                            const fcitx::InputContext *inputContext,
+                            std::chrono::steady_clock::time_point now) {
+    if (!state->backtrack.hasRecentCommit) {
+        return;
+    }
+    if (!inputContext->capabilityFlags().test(
+            fcitx::CapabilityFlag::SurroundingText)) {
+        return;
+    }
+    const fcitx::SurroundingText &surrounding =
+        inputContext->surroundingText();
+    if (!surrounding.isValid()) {
+        return;
+    }
+    const std::string &text = surrounding.text();
+    const unsigned int cursor = surrounding.cursor();
+    if (cursor > fcitx_utf8_strnlen(text.c_str(), text.size())) {
+        return;
+    }
+    if (backtrackCursorInside(text, cursor, state->backtrack.recentText)) {
+        state->backtrack.startPending(
+            state->backtrack.recentText, state->backtrack.recentKeys,
+            state->backtrack.recentJianpin, state->backtrack.recentApp,
+            true, now);
+    }
+}
+
 /// 取尾巴最后 count 个字符；不够 count 个返回空串。
 std::string tailSuffixChars(const std::string &tail, std::size_t count) {
     std::size_t start = tail.size();
@@ -310,6 +340,7 @@ State::State(PinyinCore *core, bool dualTrack, int pageSize)
 }
 
 void State::resetLogState() {
+    backtrack.clear();
     composing = false;
     hasLastCommit = false;
     retractPending = false;
@@ -1030,6 +1061,7 @@ void Engine::commitMoney(fcitx::InputContext *inputContext, State *state,
     if (!state->moneyJActive || index >= state->moneyJResults.size()) {
         return;
     }
+    state->backtrack.clear();
     const std::string text = state->moneyJResults[index];
     if (!text.empty()) {
         inputContext->commitString(commitText(text));
@@ -1051,6 +1083,7 @@ void Engine::commitCalc(fcitx::InputContext *inputContext, State *state,
         state->calcKeys.empty()) {
         return;
     }
+    state->backtrack.clear();
     const std::string result = state->calcResults[index];
     const std::string expr = state->calcKeys;
     const bool replace = index != 0;
@@ -1090,6 +1123,7 @@ void Engine::commitVMenuItem(fcitx::InputContext *inputContext, State *state,
     if (!state->vmenu.active) {
         return;
     }
+    state->backtrack.clear();
     if (!state->vmenu.entries) {
         if (index >= static_cast<std::size_t>(kVMenuCategoryCount)) {
             return;
@@ -1141,6 +1175,12 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     // select 之后候选缓存会失效，日志要的字段先取下来。
     const std::string keys = session->keys();
     const std::string pinyin = session->preedit();
+    const auto commitNow = std::chrono::steady_clock::now();
+    const bool canTrack = loggable(inputContext) && learning();
+    state->backtrack.expire(commitNow);
+    if (canTrack && state->backtrack.pendingAlive(commitNow)) {
+        session->suppressNextRetract();
+    }
     const bool logging = eventLog_.enabled() && loggable(inputContext);
     std::vector<std::string> top;
     bool corrected = false;
@@ -1163,6 +1203,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     std::string text;
     bool complete = false;
     if (!session->select(index, text, &complete)) {
+        session->clearSuppressNextRetract();
         session->clear();
         state->composing = false;
         updateUI(inputContext);
@@ -1175,6 +1216,7 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     if (!complete) {
         // 只上屏了前缀，剩余拼音留在缓冲里接着选。
         // 不写 commit 日志：这次组句还没结束，等整段上屏时一起记。
+        session->clearSuppressNextRetract();
         updateUI(inputContext);
         return;
     }
@@ -1216,6 +1258,11 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         }
         learner_->noteCommit();
     }
+    if (canTrack && !text.empty() && !keys.empty()) {
+        session->finishBacktrackCommit(state->backtrack, learner_.get(),
+                                       inputContext->program(), keys, text,
+                                       std::chrono::steady_clock::now(), true);
+    }
     state->composing = false;
     // 会话词对：上一次上屏按词级追加，供会话内联想用。
     // 去重要用到上一次上屏，先在入队前取下来。
@@ -1239,6 +1286,7 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
     const std::string word = state->assocWords[index];
     const std::string ctx = state->assocCtx;
     const bool logging = eventLog_.enabled() && loggable(inputContext);
+    state->backtrack.clear();
     if (!word.empty()) {
         inputContext->commitString(commitText(word));
         appendContextTail(state, word);
@@ -1317,6 +1365,12 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
     }
 
     // 主候选没有这条：整段上屏。缓冲随之清空，日志 origin 记 smart。
+    const auto smartNow = std::chrono::steady_clock::now();
+    const bool canTrack = loggable(inputContext) && learning();
+    state->backtrack.expire(smartNow);
+    if (canTrack && state->backtrack.pendingAlive(smartNow)) {
+        session->suppressNextRetract();
+    }
     session->clear();
     inputContext->commitString(commitText(text));
     appendContextTail(state, text);
@@ -1350,6 +1404,11 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();
+    }
+    if (canTrack && !text.empty() && !keys.empty()) {
+        session->finishBacktrackCommit(state->backtrack, learner_.get(),
+                                       inputContext->program(), keys, text,
+                                       std::chrono::steady_clock::now(), true);
     }
     state->composing = false;
     const std::string previous = state->assocPrev;
@@ -1807,6 +1866,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         state->calcResults.clear();
         // 快捷菜单同理，不跨会话残留。
         state->vmenu.reset();
+        state->backtrack.clear();
         // 面板若还挂着上一会话的联想，立刻收掉。
         updateUI(inputContext);
     }
@@ -1975,6 +2035,21 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
          key.check(FcitxKey_Up) || key.check(FcitxKey_Down) ||
          key.check(FcitxKey_Tab))) {
         session->noteBoundary();
+    }
+
+    // 光标回溯：光标回移到刚上屏文本内部，或退格后的 1 秒连续操作期，
+    // 都在这条状态机里推进；学习关闭 / 密码框整组清掉。
+    state->backtrack.expire(now);
+    const bool canTrackBacktrack = loggable(inputContext) && learning();
+    if (!canTrackBacktrack) {
+        state->backtrack.clear();
+    } else {
+        if (session->empty()) {
+            observeBacktrackCursor(state, inputContext, now);
+        }
+        if (state->backtrack.pending) {
+            state->backtrack.touchPending(now);
+        }
     }
 
     // Ctrl+Shift+Z：回滚最近一条学习。缓冲非空一律不拦，组句中的撤销
@@ -2311,6 +2386,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             inputContext->commitString(commitText(fw));
             appendContextTail(state, fw);
+            state->backtrack.clear();
             state->session()->tracker().noteContext(fw);
             updateUI(inputContext);
             keyEvent.filterAndAccept();
@@ -2347,6 +2423,30 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 updateUI(inputContext);
             }
             // 缓冲是空的，这一下删的是上次上屏的字。先挂起，等下次上屏定性。
+            const bool canTrack = loggable(inputContext) && learning();
+            state->backtrack.expire(now);
+            bool cancelCorrection = false;
+            if (canTrack && state->backtrack.correctionActive &&
+                now - state->backtrack.correctionAt <= kBacktrackWindow &&
+                state->backtrack.hasRecentCommit &&
+                state->backtrack.recentText ==
+                    state->backtrack.correction.newText) {
+                bool touches = true;
+                if (inputContext->capabilityFlags().test(
+                        fcitx::CapabilityFlag::SurroundingText)) {
+                    const fcitx::SurroundingText &surrounding =
+                        inputContext->surroundingText();
+                    if (surrounding.isValid() &&
+                        surrounding.cursor() <= fcitx_utf8_strnlen(
+                            surrounding.text().c_str(),
+                            surrounding.text().size())) {
+                        touches = backtrackDeleteTouches(
+                            surrounding.text(), surrounding.cursor(),
+                            state->backtrack.recentText);
+                    }
+                }
+                cancelCorrection = touches;
+            }
             if (logging && state->hasLastCommit &&
                 now - state->lastCommitAt <= kRetractWindow) {
                 state->retractPending = true;
@@ -2357,6 +2457,21 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
             // 会话层单独记一次删除：连续删超过 8 字就整段作废。
             session->deleteCommitted(1);
+            if (cancelCorrection) {
+                session->cancelBacktrackCorrection(
+                    state->backtrack, learner_.get(), now);
+            }
+            if (canTrack && state->backtrack.hasRecentCommit) {
+                if (!state->backtrack.pendingAlive(now)) {
+                    state->backtrack.startPending(
+                        state->backtrack.recentText,
+                        state->backtrack.recentKeys,
+                        state->backtrack.recentJianpin,
+                        state->backtrack.recentApp, false, now);
+                }
+                state->backtrack.pendingLastAt = now;
+                ++state->backtrack.deletedChars;
+            }
             // 刚上屏的标点被退格删掉：按场景记一次还原。删半角只让下
             // 一次全角；删全角才是撤销，窗口内第二次删全角才升会话级。
             if (state->punctPending &&
@@ -2472,6 +2587,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 // 上屏的标点一律进尾巴：客户端确实多了这个字符，退格时
                 // 按一个字符弹掉，下一键才判得准。
                 appendContextTail(state, hit->text);
+                state->backtrack.clear();
                 // 标点进上下文尾巴：后面的词只在断点之后取上文。
                 state->session()->tracker().noteContext(hit->text);
                 // 记下这次上屏的标点：退格删掉它就按场景记还原。
@@ -2601,6 +2717,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             // 空白也上屏了：URL 判定到空白为止；分段草稿到此断开。
             session->noteBoundary();
             appendContextTail(state, " ");
+            state->backtrack.clear();
             return;
         }
         auto candidateList = inputContext->inputPanel().candidateList();
@@ -2629,6 +2746,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (session->empty()) {
             session->noteBoundary();
             appendContextTail(state, "\n");
+            state->backtrack.clear();
             return; // 空缓冲不吞回车
         }
         // 带音节分隔符的串：回车按当前 1 号候选上屏，别把拼音原样写进应用。
@@ -2645,6 +2763,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         const std::string pinyin = session->preedit();
         inputContext->commitString(commitText(text));
         appendContextTail(state, text);
+        state->backtrack.clear();
         if (loggable(inputContext)) {
             state->session()->tracker().noteContext(text);
         }
