@@ -11,6 +11,7 @@
 #include "fcitx5/config.h"
 
 #include <QAbstractButton>
+#include <QAction>
 #include <QApplication>
 #include <QCheckBox>
 #include <QColor>
@@ -32,6 +33,7 @@
 #include <QHeaderView>
 #include <QImage>
 #include <QInputDialog>
+#include <QItemSelectionModel>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -40,6 +42,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMap>
+#include <QMenu>
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QSlider>
@@ -68,10 +71,13 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <functional>
@@ -87,6 +93,15 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #ifndef HUIXIN_VERSION
 #define HUIXIN_VERSION "0.0.0"
@@ -551,6 +566,17 @@ struct NgramRow {
     long long count = 0;
 };
 
+struct DecayRow {
+    std::string word;
+    std::string pattern;
+    double weight = 0.0;
+    double factor = 0.0;
+    double effective = 0.0;
+    bool pinned = false;
+    double elapsedSeconds = 0.0;
+    long long chars = 0;
+};
+
 std::vector<GlobalWeightRow>
 parseGlobalRows(const LearningFile &file) {
     std::vector<GlobalWeightRow> rows;
@@ -642,6 +668,192 @@ std::vector<NgramRow> parseNgramRows(const LearningFile &file) {
         rows.push_back(std::move(row));
     }
     return rows;
+}
+
+QString decaySocketPathUi() {
+    const QString cache = xdgDir("XDG_CACHE_HOME", ".cache");
+    return cache + QStringLiteral("/huixin/panel-pick.sock");
+}
+
+/// 往插件本地 socket 发一行命令并读回包；收发都有超时，失败不抛。
+bool unixSocketExchange(const QString &path, const std::string &command,
+                        std::string *response, QString *reason) {
+    response->clear();
+    const QByteArray encoded = path.toLocal8Bit();
+    if (encoded.isEmpty() ||
+        static_cast<std::size_t>(encoded.size()) >=
+            sizeof(sockaddr_un::sun_path)) {
+        if (reason) {
+            *reason = QStringLiteral("socket 路径无效");
+        }
+        return false;
+    }
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        if (reason) {
+            *reason = QStringLiteral("socket 打不开");
+        }
+        return false;
+    }
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, encoded.constData(),
+                static_cast<std::size_t>(encoded.size()) + 1);
+    if (::connect(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
+        0) {
+        ::close(fd);
+        if (reason) {
+            *reason = QStringLiteral("连接失败");
+        }
+        return false;
+    }
+    timeval timeout{};
+    timeout.tv_sec = 0;
+    timeout.tv_usec = 200 * 1000;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    std::string line(command);
+    line.push_back('\n');
+    std::size_t sent = 0;
+    while (sent < line.size()) {
+        const ssize_t n = ::send(fd, line.data() + sent, line.size() - sent,
+                                 MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ::close(fd);
+            if (reason) {
+                *reason = QStringLiteral("命令发不出去");
+            }
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        sent += static_cast<std::size_t>(n);
+    }
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(1500);
+    bool complete = false;
+    char buffer[4096];
+    while (std::chrono::steady_clock::now() < deadline) {
+        pollfd waiter{fd, POLLIN, 0};
+        const int ready = ::poll(&waiter, 1, 100);
+        if (ready < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (ready == 0) {
+            continue;
+        }
+        const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n > 0) {
+            response->append(buffer, static_cast<std::size_t>(n));
+            if (response->size() > 4 * 1024 * 1024) {
+                break;
+            }
+            continue;
+        }
+        if (n == 0) {
+            complete = true;
+            break;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+            continue;
+        }
+        break;
+    }
+    ::close(fd);
+    if (response->empty()) {
+        if (reason) {
+            *reason = QStringLiteral("没有回包");
+        }
+        return false;
+    }
+    (void)complete;
+    return true;
+}
+
+bool parseDecayListReply(const std::string &response,
+                         std::vector<DecayRow> *rows, QString *reason) {
+    rows->clear();
+    std::size_t pos = 0;
+    bool sawEnd = false;
+    while (pos < response.size()) {
+        const std::size_t nl = response.find('\n', pos);
+        std::string line = nl == std::string::npos
+                               ? response.substr(pos)
+                               : response.substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        pos = nl == std::string::npos ? response.size() : nl + 1;
+        if (line.empty()) {
+            continue;
+        }
+        if (line == "end") {
+            sawEnd = true;
+            break;
+        }
+        if (line.rfind("err ", 0) == 0) {
+            if (reason) {
+                *reason = QString::fromStdString(line.substr(4));
+            }
+            return false;
+        }
+        const auto fields = splitTabFields(line);
+        if (fields.size() < 8) {
+            if (reason) {
+                *reason = QStringLiteral("回包字段不足");
+            }
+            return false;
+        }
+        DecayRow row;
+        row.word = fields[0];
+        row.pattern = stripSeparatorsUi(fields[1]);
+        row.pinned = fields[5] == "1";
+        if (row.word.empty() ||
+            !parseDoubleStrict(fields[2], row.weight) ||
+            !parseDoubleStrict(fields[3], row.factor) ||
+            !parseDoubleStrict(fields[4], row.effective) ||
+            !parseDoubleStrict(fields[6], row.elapsedSeconds) ||
+            !parseLongStrict(fields[7], row.chars)) {
+            if (reason) {
+                *reason = QStringLiteral("回包字段无法解析");
+            }
+            return false;
+        }
+        rows->push_back(std::move(row));
+    }
+    if (!sawEnd) {
+        if (reason) {
+            *reason = QStringLiteral("回包未以 end 结束");
+        }
+        return false;
+    }
+    return true;
+}
+
+bool parseDecayCommandReply(const std::string &response, QString *reason) {
+    const std::size_t nl = response.find('\n');
+    std::string line =
+        nl == std::string::npos ? response : response.substr(0, nl);
+    if (!line.empty() && line.back() == '\r') {
+        line.pop_back();
+    }
+    if (line == "ok") {
+        return true;
+    }
+    if (line.rfind("err", 0) == 0) {
+        *reason = QString::fromStdString(
+            line.size() > 4 ? line.substr(4) : line);
+    } else {
+        *reason = QString::fromStdString(line);
+    }
+    return false;
 }
 
 std::vector<std::string> utf8UnitsOf(std::string_view text) {
@@ -3337,6 +3549,26 @@ public:
     bool setContextWeight(double value);
     double contextWeight() const;
     QString learningDir() const { return learningDir_; }
+    int decayEntryCount() const {
+        return static_cast<int>(decayRows_.size());
+    }
+    bool decayEngineAvailable() const { return decayEngineAvailable_; }
+    QString decayNoticeText() const {
+        return decayNotice_ != nullptr ? decayNotice_->text() : QString();
+    }
+    int visibleRowCount() const;
+    QString resultCountText() const;
+    QString detailText() const;
+    QString toastText() const { return toastText_; }
+    QStringList decaySummary() const;
+    bool batchAdjustSelected(double delta);
+    bool resetWordToDefault(const QString &pattern, const QString &target);
+    bool renameAbbrevKey(const QString &oldKey, const QString &word,
+                         const QString &newKey, QString *reason = nullptr);
+    bool clearDecayEntry(const QString &word,
+                         const QString &pattern = QString());
+    bool resetDecayFactor(const QString &word,
+                          const QString &pattern = QString());
 
     void applyThemePalette(const huixin::theme::Palette &palette) {
         if (chart_) {
@@ -3370,11 +3602,13 @@ private:
                      QWidget *parent);
 
     void setStatus(const QString &text, bool error);
+    void showToast(const QString &text);
     bool confirmAction(const QString &title, const QString &text);
     void maybeReload(const QString &savedText);
     void updateOverview();
     void refillAppFilter();
     void refreshWeightTable();
+    void updateDetailPanel();
     void rebuildAppCards();
     void refreshGreedyFromDisk();
     void updateGreedyLabel(double value);
@@ -3382,8 +3616,22 @@ private:
     void refreshBackspace();
     void refreshAbbrevTable();
     QString selectedWeightKey(QString &appOut) const;
+    QList<QPair<QString, QString>> selectedWeightKeys() const;
     void editWeightCell(int row, int column);
+    void handleWeightItemChanged(QTableWidgetItem *item);
+    void showWeightContextMenu(const QPoint &pos);
+    void promptEditAbbrevKey();
+    void resetSelectedToDefault();
     double contextWeightFromDisk() const;
+    huixin::GreedyDecayType decayModeFromDisk() const;
+    int decayTimeFromDisk() const;
+    int decayCharsFromDisk() const;
+    double decayFactorOf(const DecayRow &row) const;
+    QString decayRemainingText(const DecayRow &row) const;
+    const DecayRow *findDecayRow(const std::string &pattern,
+                                 const std::string &word) const;
+    void refreshDecayFromEngine();
+    bool sendDecayCommand(const QString &command, QString *reason);
 
     QString configPath_;
     QString learningDir_;
@@ -3391,12 +3639,15 @@ private:
     std::vector<GlobalWeightRow> globalRows_;
     std::vector<AppWeightRow> appRows_;
     std::vector<NgramRow> ngramRows_;
+    std::vector<DecayRow> decayRows_;
+    bool decayEngineAvailable_ = false;
     std::vector<AbbrevEntry> abbrevEntries_;
     std::map<std::string, WordAggregate> aggregates_;
     std::vector<std::tuple<std::string, std::string, int>> backspaceRows_;
 
     QTabWidget *tabs_ = nullptr;
     QLabel *status_ = nullptr;
+    QLabel *decayNotice_ = nullptr;
 
     // 总览
     QLabel *totalLabel_ = nullptr;
@@ -3409,8 +3660,20 @@ private:
     // 权重表
     QLineEdit *searchEdit_ = nullptr;
     QComboBox *appFilter_ = nullptr;
+    QComboBox *sortCombo_ = nullptr;
+    QCheckBox *scopeGlobal_ = nullptr;
+    QCheckBox *scopeApp_ = nullptr;
+    QCheckBox *scopeContext_ = nullptr;
+    QCheckBox *scopeAbbrev_ = nullptr;
+    QCheckBox *scopeDecay_ = nullptr;
+    QLabel *resultCountLabel_ = nullptr;
+    QLabel *detailLabel_ = nullptr;
+    QLabel *toast_ = nullptr;
+    QTimer *toastTimer_ = nullptr;
     QTableWidget *weightTable_ = nullptr;
     bool firstWeightFill_ = true;
+    bool fillingTable_ = false;
+    QString toastText_;
 
     // 应用
     QWidget *appsHost_ = nullptr;
@@ -3467,7 +3730,20 @@ inline void LearningPage::buildUi() {
     status_->setObjectName(QStringLiteral("learnStatus"));
     status_->setWordWrap(true);
     ui_theme::setRole(status_, "muted");
-    layout->addWidget(status_);
+    auto *bottom = new QHBoxLayout;
+    bottom->addWidget(status_, 1);
+    toast_ = new QLabel(QStringLiteral("已保存"), this);
+    toast_->setObjectName(QStringLiteral("learnToast"));
+    toast_->setVisible(false);
+    bottom->addWidget(toast_);
+    layout->addLayout(bottom);
+    toastTimer_ = new QTimer(this);
+    toastTimer_->setSingleShot(true);
+    connect(toastTimer_, &QTimer::timeout, this, [this] {
+        if (toast_ != nullptr) {
+            toast_->setVisible(false);
+        }
+    });
 }
 
 inline QFrame *LearningPage::makeCard(const QString &title,
@@ -3553,39 +3829,113 @@ inline QWidget *LearningPage::buildWeightsPage() {
     auto *filters = new QHBoxLayout;
     searchEdit_ = new QLineEdit(page);
     searchEdit_->setObjectName(QStringLiteral("learnSearch"));
-    searchEdit_->setPlaceholderText(QStringLiteral("搜索词或拼音/简拼"));
-    appFilter_ = new QComboBox(page);
-    appFilter_->setObjectName(QStringLiteral("learnAppFilter"));
+    searchEdit_->setPlaceholderText(
+        QStringLiteral("搜索词、拼音/简拼、keys（即时过滤）"));
+    auto *clearSearch = new QPushButton(QStringLiteral("清除"), page);
+    clearSearch->setObjectName(QStringLiteral("learnSearchClear"));
     filters->addWidget(new QLabel(QStringLiteral("搜索"), page));
-    filters->addWidget(searchEdit_, 2);
-    filters->addWidget(new QLabel(QStringLiteral("应用筛选"), page));
-    filters->addWidget(appFilter_, 1);
+    filters->addWidget(searchEdit_, 3);
+    filters->addWidget(clearSearch);
     layout->addLayout(filters);
 
+    auto *query = new QHBoxLayout;
+    query->addWidget(new QLabel(QStringLiteral("作用域"), page));
+    auto makeScope = [this, page, query](const QString &text,
+                                         const QString &name,
+                                         QCheckBox *&box) {
+        box = new QCheckBox(text, page);
+        box->setObjectName(name);
+        box->setChecked(true);
+        query->addWidget(box);
+    };
+    makeScope(QStringLiteral("全局"), QStringLiteral("learnScopeGlobal"),
+              scopeGlobal_);
+    makeScope(QStringLiteral("应用"), QStringLiteral("learnScopeApp"),
+              scopeApp_);
+    makeScope(QStringLiteral("上下文(贪心)"),
+              QStringLiteral("learnScopeContext"), scopeContext_);
+    makeScope(QStringLiteral("简拼"), QStringLiteral("learnScopeAbbrev"),
+              scopeAbbrev_);
+    makeScope(QStringLiteral("贪心衰减中"),
+              QStringLiteral("learnScopeDecay"), scopeDecay_);
+    query->addSpacing(8);
+    query->addWidget(new QLabel(QStringLiteral("应用筛选"), page));
+    appFilter_ = new QComboBox(page);
+    appFilter_->setObjectName(QStringLiteral("learnAppFilter"));
+    query->addWidget(appFilter_);
+    query->addWidget(new QLabel(QStringLiteral("排序"), page));
+    sortCombo_ = new QComboBox(page);
+    sortCombo_->setObjectName(QStringLiteral("learnSort"));
+    sortCombo_->addItem(QStringLiteral("按权重降序"),
+                        QStringLiteral("weight"));
+    sortCombo_->addItem(QStringLiteral("按次数"), QStringLiteral("count"));
+    sortCombo_->addItem(QStringLiteral("按最近时间"),
+                        QStringLiteral("recent"));
+    query->addWidget(sortCombo_);
+    resultCountLabel_ = new QLabel(QStringLiteral("匹配 0 条 / 共 0 条"), page);
+    resultCountLabel_->setObjectName(QStringLiteral("learnResultCount"));
+    ui_theme::setRole(resultCountLabel_, "muted");
+    query->addWidget(resultCountLabel_);
+    query->addStretch();
+    layout->addLayout(query);
+
     auto *actions = new QHBoxLayout;
-    auto *deleteButton = new QPushButton(QStringLiteral("删除选中词条"), page);
-    deleteButton->setObjectName(QStringLiteral("learnDeleteWord"));
-    auto *deleteGlobal = new QPushButton(QStringLiteral("仅删全局权重"), page);
-    deleteGlobal->setObjectName(QStringLiteral("learnDeleteGlobalInline"));
-    actions->addWidget(deleteButton);
-    actions->addWidget(deleteGlobal);
-    auto *hint = new QLabel(
-        QStringLiteral("双击 app / global 权重格可手动改权重；排序点表头。"), page);
-    ui_theme::setRole(hint, "muted");
-    actions->addWidget(hint);
+    auto makeButton = [page, actions](const QString &text, const QString &name) {
+        auto *button = new QPushButton(text, page);
+        button->setObjectName(name);
+        actions->addWidget(button);
+        return button;
+    };
+    auto *batchPlus = makeButton(QStringLiteral("批量 +0.1"),
+                                 QStringLiteral("learnBatchPlus"));
+    auto *batchMinus = makeButton(QStringLiteral("批量 −0.1"),
+                                  QStringLiteral("learnBatchMinus"));
+    auto *batchZero = makeButton(QStringLiteral("批量置零…"),
+                                 QStringLiteral("learnBatchZero"));
+    auto *batchDelete = makeButton(QStringLiteral("批量删除…"),
+                                   QStringLiteral("learnBatchDelete"));
+    auto *editAbbrev = makeButton(QStringLiteral("编辑简拼键…"),
+                                  QStringLiteral("learnEditAbbrevKey"));
+    auto *resetDefault = makeButton(QStringLiteral("重置为默认"),
+                                    QStringLiteral("learnResetDefault"));
+    auto *deleteButton = makeButton(QStringLiteral("删除选中词条"),
+                                    QStringLiteral("learnDeleteWord"));
+    auto *deleteGlobal = makeButton(QStringLiteral("仅删全局权重"),
+                                    QStringLiteral("learnDeleteGlobalInline"));
+    auto *decayClear = makeButton(QStringLiteral("立即清除衰减条目"),
+                                  QStringLiteral("learnDecayClear"));
+    auto *decayReset = makeButton(QStringLiteral("衰减 factor 重置为 1"),
+                                  QStringLiteral("learnDecayReset"));
     actions->addStretch();
     layout->addLayout(actions);
 
-    weightTable_ = new QTableWidget(0, 7, page);
+    auto *hint = new QLabel(
+        QStringLiteral("双击 app / global 权重格行内改数值，回车提交并读回校验；"
+                       "双击词行查看详情；右键有单行菜单。批量操作针对选中行。"
+                       "贪心衰减条目只在当前输入法会话内存里，设置中心实时查询；"
+                       "关掉或重启输入法会话后清空。"),
+        page);
+    hint->setWordWrap(true);
+    ui_theme::setRole(hint, "muted");
+    layout->addWidget(hint);
+    decayNotice_ = new QLabel(page);
+    decayNotice_->setObjectName(QStringLiteral("learnDecayNotice"));
+    decayNotice_->setWordWrap(true);
+    ui_theme::setErrorState(decayNotice_, true);
+    decayNotice_->setVisible(false);
+    layout->addWidget(decayNotice_);
+
+    weightTable_ = new QTableWidget(0, 10, page);
     weightTable_->setObjectName(QStringLiteral("learnTable"));
     weightTable_->setHorizontalHeaderLabels(
         {QStringLiteral("词"), QStringLiteral("拼音/简拼"),
-         QStringLiteral("context 权重"), QStringLiteral("app 权重"),
+         QStringLiteral("context 权重/原权重"), QStringLiteral("app 权重"),
          QStringLiteral("global 权重"), QStringLiteral("次数 n"),
-         QStringLiteral("最近时间")});
+         QStringLiteral("最近时间"), QStringLiteral("作用域"),
+         QStringLiteral("衰减 factor"), QStringLiteral("剩余")});
     weightTable_->horizontalHeader()->setSectionResizeMode(
         0, QHeaderView::Stretch);
-    for (int col = 1; col < 6; ++col) {
+    for (int col = 1; col < 9; ++col) {
         weightTable_->horizontalHeader()->setSectionResizeMode(
             col, QHeaderView::ResizeToContents);
     }
@@ -3593,17 +3943,118 @@ inline QWidget *LearningPage::buildWeightsPage() {
     weightTable_->verticalHeader()->setVisible(false);
     weightTable_->setAlternatingRowColors(true);
     weightTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    weightTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    weightTable_->setSelectionMode(QAbstractItemView::ExtendedSelection);
     weightTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    weightTable_->setSortingEnabled(true);
+    weightTable_->setSortingEnabled(false);
+    weightTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(weightTable_, 1);
+
+    detailLabel_ = new QLabel(QStringLiteral("选中一行查看详情"), page);
+    detailLabel_->setObjectName(QStringLiteral("learnDetail"));
+    detailLabel_->setWordWrap(true);
+    detailLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    ui_theme::setRole(detailLabel_, "muted");
+    layout->addWidget(detailLabel_);
 
     connect(searchEdit_, &QLineEdit::textChanged, this,
             [this](const QString &) { refreshWeightTable(); });
+    connect(clearSearch, &QPushButton::clicked, this,
+            [this] { searchEdit_->clear(); });
+    for (QCheckBox *scope : {scopeGlobal_, scopeApp_, scopeContext_,
+                             scopeAbbrev_, scopeDecay_}) {
+        connect(scope, &QCheckBox::toggled, this, [this](bool) {
+            refreshDecayFromEngine();
+            refreshWeightTable();
+        });
+    }
     connect(appFilter_, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            this, [this](int) {
+                refreshDecayFromEngine();
+                refreshWeightTable();
+            });
+    connect(sortCombo_, QOverload<int>::of(&QComboBox::currentIndexChanged),
             this, [this](int) { refreshWeightTable(); });
+    connect(weightTable_, &QTableWidget::itemChanged, this,
+            [this](QTableWidgetItem *item) { handleWeightItemChanged(item); });
     connect(weightTable_, &QTableWidget::cellDoubleClicked, this,
-            [this](int row, int column) { editWeightCell(row, column); });
+            [this](int row, int column) {
+                if (column == 3 || column == 4) {
+                    editWeightCell(row, column);
+                } else {
+                    weightTable_->setCurrentCell(row, 0);
+                    updateDetailPanel();
+                }
+            });
+    connect(weightTable_, &QTableWidget::currentCellChanged, this,
+            [this](int, int, int, int) { updateDetailPanel(); });
+    connect(weightTable_, &QTableWidget::customContextMenuRequested, this,
+            [this](const QPoint &pos) { showWeightContextMenu(pos); });
+    connect(batchPlus, &QPushButton::clicked, this, [this] {
+        if (batchAdjustSelected(0.1)) {
+            maybeReload(QStringLiteral("已批量增加权重 0.1"));
+        } else {
+            setStatus(QStringLiteral("没有可调整的选中行"), true);
+        }
+    });
+    connect(batchMinus, &QPushButton::clicked, this, [this] {
+        if (batchAdjustSelected(-0.1)) {
+            maybeReload(QStringLiteral("已批量减少权重 0.1"));
+        } else {
+            setStatus(QStringLiteral("没有可调整的选中行"), true);
+        }
+    });
+    connect(batchZero, &QPushButton::clicked, this, [this] {
+        const auto keys = selectedWeightKeys();
+        if (keys.isEmpty()) {
+            setStatus(QStringLiteral("先选中至少一行再置零"), true);
+            return;
+        }
+        if (!confirmAction(
+                QStringLiteral("批量置零"),
+                QStringLiteral("把选中的 %1 个词条权重置零并写抑制？")
+                    .arg(keys.size()))) {
+            return;
+        }
+        int changed = 0;
+        for (const auto &[pattern, target] : keys) {
+            if (zeroWord(pattern, target)) {
+                ++changed;
+            }
+        }
+        if (changed > 0) {
+            maybeReload(QStringLiteral("已批量置零 %1 条").arg(changed));
+        } else {
+            setStatus(QStringLiteral("没有可置零的选中行"), true);
+        }
+    });
+    connect(batchDelete, &QPushButton::clicked, this, [this] {
+        const auto keys = selectedWeightKeys();
+        if (keys.isEmpty()) {
+            setStatus(QStringLiteral("先选中至少一行再删除"), true);
+            return;
+        }
+        if (!confirmAction(
+                QStringLiteral("批量删除"),
+                QStringLiteral("删除选中的 %1 个词条在全局层与应用层的全部权重？")
+                    .arg(keys.size()))) {
+            return;
+        }
+        int changed = 0;
+        for (const auto &[pattern, target] : keys) {
+            if (removeWord(pattern, target)) {
+                ++changed;
+            }
+        }
+        if (changed > 0) {
+            maybeReload(QStringLiteral("已批量删除 %1 条").arg(changed));
+        } else {
+            setStatus(QStringLiteral("没有可删除的选中行"), true);
+        }
+    });
+    connect(editAbbrev, &QPushButton::clicked, this,
+            [this] { promptEditAbbrevKey(); });
+    connect(resetDefault, &QPushButton::clicked, this,
+            [this] { resetSelectedToDefault(); });
     connect(deleteButton, &QPushButton::clicked, this, [this] {
         QString app;
         const QString key = selectedWeightKey(app);
@@ -3646,6 +4097,55 @@ inline QWidget *LearningPage::buildWeightsPage() {
             maybeReload(QStringLiteral("已删除全局权重：") + target);
         } else {
             setStatus(QStringLiteral("没有可删除的全局权重"), true);
+        }
+    });
+    connect(decayClear, &QPushButton::clicked, this, [this] {
+        QString app;
+        const QString key = selectedWeightKey(app);
+        if (key.isEmpty()) {
+            setStatus(QStringLiteral("先在「贪心衰减中」选中一条"), true);
+            return;
+        }
+        const int tab = key.indexOf(QLatin1Char('\t'));
+        const QString pattern = key.left(tab);
+        const QString target = key.mid(tab + 1);
+        const DecayRow *row = findDecayRow(pattern.toStdString(),
+                                           target.toStdString());
+        if (row == nullptr) {
+            setStatus(QStringLiteral("选中行当前不在贪心衰减中"), true);
+            return;
+        }
+        const QString word = QString::fromStdString(row->word);
+        if (clearDecayEntry(word, pattern)) {
+            setStatus(QStringLiteral("已立即清除衰减条目：") + word, false);
+            showToast(QStringLiteral("已清除"));
+        } else {
+            setStatus(QStringLiteral("清除衰减条目失败"), true);
+        }
+    });
+    connect(decayReset, &QPushButton::clicked, this, [this] {
+        QString app;
+        const QString key = selectedWeightKey(app);
+        if (key.isEmpty()) {
+            setStatus(QStringLiteral("先在「贪心衰减中」选中一条"), true);
+            return;
+        }
+        const int tab = key.indexOf(QLatin1Char('\t'));
+        const QString pattern = key.left(tab);
+        const QString target = key.mid(tab + 1);
+        const DecayRow *row = findDecayRow(pattern.toStdString(),
+                                           target.toStdString());
+        if (row == nullptr) {
+            setStatus(QStringLiteral("选中行当前不在贪心衰减中"), true);
+            return;
+        }
+        const QString word = QString::fromStdString(row->word);
+        if (resetDecayFactor(word, pattern)) {
+            setStatus(QStringLiteral("已把衰减 factor 重置为 1：") + word,
+                      false);
+            showToast(QStringLiteral("已重置"));
+        } else {
+            setStatus(QStringLiteral("重置衰减 factor 失败"), true);
         }
     });
     return page;
@@ -4075,7 +4575,20 @@ inline bool LearningPage::confirmAction(const QString &title,
                                  QMessageBox::No) == QMessageBox::Yes;
 }
 
+inline void LearningPage::showToast(const QString &text) {
+    toastText_ = text;
+    if (toast_ == nullptr) {
+        return;
+    }
+    toast_->setText(text);
+    toast_->setVisible(true);
+    if (toastTimer_ != nullptr) {
+        toastTimer_->start(1800);
+    }
+}
+
 inline void LearningPage::maybeReload(const QString &savedText) {
+    showToast(QStringLiteral("已保存"));
     if (!liveTools_) {
         setStatus(savedText, false);
         return;
@@ -4101,6 +4614,8 @@ inline void LearningPage::reloadData() {
     appRows_ = appOk ? parseAppRows(app) : std::vector<AppWeightRow>{};
     ngramRows_ = ngramOk ? parseNgramRows(ngram)
                          : std::vector<NgramRow>{};
+    decayRows_.clear();
+    refreshDecayFromEngine();
     aggregates_ = buildAggregates(globalRows_, appRows_, ngramRows_);
     abbrevEntries_ = deriveAbbrevEntries(globalRows_);
     updateOverview();
@@ -4221,82 +4736,224 @@ inline void LearningPage::refreshWeightTable() {
     }
     const QString search =
         searchEdit_ ? searchEdit_->text().trimmed().toLower() : QString();
+    QString searchNorm = search;
+    searchNorm.remove(QLatin1Char('\''));
+    searchNorm.remove(QLatin1Char(' '));
     const QString appFilter =
         appFilter_ ? appFilter_->currentData().toString() : QString();
-    const int sortColumn =
-        weightTable_->horizontalHeader()->sortIndicatorSection();
-    const Qt::SortOrder sortOrder =
-        weightTable_->horizontalHeader()->sortIndicatorOrder();
-    weightTable_->setSortingEnabled(false);
-    weightTable_->setRowCount(0);
-    int row = 0;
-    for (const auto &[key, agg] : aggregates_) {
-        (void)key;
-        if (!appFilter.isEmpty() && agg.appW.find(appFilter.toStdString()) ==
-                                        agg.appW.end()) {
-            continue;
+    const bool wantGlobal = scopeGlobal_ && scopeGlobal_->isChecked();
+    const bool wantApp = scopeApp_ && scopeApp_->isChecked();
+    const bool wantContext = scopeContext_ && scopeContext_->isChecked();
+    const bool wantAbbrev = scopeAbbrev_ && scopeAbbrev_->isChecked();
+    const bool wantDecay = scopeDecay_ && scopeDecay_->isChecked();
+    const bool onlyDecay =
+        wantDecay && !wantGlobal && !wantApp && !wantContext && !wantAbbrev;
+
+    std::map<std::string, std::set<std::string>> abbrevKeysByWord;
+    for (const AbbrevEntry &entry : abbrevEntries_) {
+        abbrevKeysByWord[entry.word].insert(entry.key);
+    }
+
+    struct VisibleRow {
+        const WordAggregate *agg = nullptr;
+        const DecayRow *decay = nullptr;
+        std::string pattern;
+        std::string target;
+    };
+    std::vector<VisibleRow> rows;
+    std::set<const DecayRow *> consumedDecay;
+
+    const auto rowMatchesSearch = [&](const std::string &pattern,
+                                      const std::string &target) {
+        if (search.isEmpty()) {
+            return true;
         }
-        if (!search.isEmpty()) {
-            const QString target =
-                QString::fromStdString(agg.target).toLower();
-            const QString pattern =
-                QString::fromStdString(agg.pattern).toLower();
-            if (!target.contains(search) && !pattern.contains(search)) {
-                continue;
+        const QString targetQ = QString::fromStdString(target).toLower();
+        const QString patternQ = QString::fromStdString(pattern).toLower();
+        const QString patternNorm = QString::fromStdString(
+                                        stripSeparatorsUi(pattern))
+                                        .toLower();
+        if (targetQ.contains(search) || patternQ.contains(search) ||
+            patternNorm.contains(searchNorm)) {
+            return true;
+        }
+        const auto keyIter = abbrevKeysByWord.find(target);
+        if (keyIter == abbrevKeysByWord.end()) {
+            return false;
+        }
+        for (const std::string &key : keyIter->second) {
+            if (QString::fromStdString(key).toLower().contains(search)) {
+                return true;
             }
         }
-        weightTable_->insertRow(row);
-        auto *wordItem = new QTableWidgetItem(QString::fromStdString(agg.target));
+        return false;
+    };
+
+    std::vector<VisibleRow> allRows;
+    for (const auto &[key, agg] : aggregates_) {
+        (void)key;
+        const DecayRow *decay =
+            findDecayRow(agg.pattern, agg.target);
+        if (decay != nullptr) {
+            consumedDecay.insert(decay);
+        }
+        const bool hasGlobal = agg.globalW >= 0.0;
+        const bool hasApp = !agg.appW.empty();
+        const bool hasContext = agg.contextW >= 0.0;
+        const auto abbrevIter = abbrevKeysByWord.find(agg.target);
+        const bool hasAbbrev =
+            abbrevIter != abbrevKeysByWord.end() &&
+            !abbrevIter->second.empty();
+        const bool hasDecay = decay != nullptr;
+        const bool scopeOk =
+            (wantGlobal && hasGlobal) || (wantApp && hasApp) ||
+            (wantContext && hasContext) || (wantAbbrev && hasAbbrev) ||
+            (wantDecay && hasDecay);
+        if (!scopeOk) {
+            continue;
+        }
+        if (!appFilter.isEmpty() &&
+            agg.appW.find(appFilter.toStdString()) == agg.appW.end()) {
+            continue;
+        }
+        allRows.push_back(VisibleRow{&agg, decay, agg.pattern, agg.target});
+    }
+    if (wantDecay && appFilter.isEmpty()) {
+        for (const DecayRow &row : decayRows_) {
+            if (consumedDecay.find(&row) != consumedDecay.end()) {
+                continue;
+            }
+            allRows.push_back(
+                VisibleRow{nullptr, &row, row.pattern, row.word});
+        }
+    }
+
+    const int totalCount = static_cast<int>(allRows.size());
+    for (const VisibleRow &row : allRows) {
+        if (rowMatchesSearch(row.pattern, row.target)) {
+            rows.push_back(row);
+        }
+    }
+    const int matchedCount = static_cast<int>(rows.size());
+
+    const QString sortMode =
+        sortCombo_ ? sortCombo_->currentData().toString()
+                   : QStringLiteral("weight");
+    const auto weightOfRow = [&](const VisibleRow &row) {
+        double best = -1.0;
+        if (row.agg != nullptr) {
+            best = std::max(best, row.agg->globalW);
+            best = std::max(best, row.agg->contextW);
+            for (const auto &[appName, value] : row.agg->appW) {
+                (void)appName;
+                best = std::max(best, value);
+            }
+        }
+        if (row.decay != nullptr) {
+            best = std::max(best,
+                            row.decay->weight * decayFactorOf(*row.decay));
+        }
+        return best;
+    };
+    std::sort(rows.begin(), rows.end(),
+              [&](const VisibleRow &a, const VisibleRow &b) {
+                  if (sortMode == QLatin1String("count")) {
+                      const long long ac =
+                          a.agg != nullptr ? std::max(0LL, a.agg->picks) : 0;
+                      const long long bc =
+                          b.agg != nullptr ? std::max(0LL, b.agg->picks) : 0;
+                      if (ac != bc) {
+                          return ac > bc;
+                      }
+                  } else if (sortMode == QLatin1String("recent")) {
+                      const std::string al = a.agg ? a.agg->last : std::string();
+                      const std::string bl = b.agg ? b.agg->last : std::string();
+                      if (al != bl) {
+                          return al > bl;
+                      }
+                  } else {
+                      const double aw = weightOfRow(a);
+                      const double bw = weightOfRow(b);
+                      if (std::fabs(aw - bw) > 1e-12) {
+                          return aw > bw;
+                      }
+                  }
+                  if (a.target != b.target) {
+                      return a.target < b.target;
+                  }
+                  return a.pattern < b.pattern;
+              });
+
+    fillingTable_ = true;
+    weightTable_->setRowCount(0);
+    weightTable_->setRowCount(static_cast<int>(rows.size()));
+    for (int row = 0; row < static_cast<int>(rows.size()); ++row) {
+        const VisibleRow &view = rows[static_cast<std::size_t>(row)];
+        const WordAggregate *agg = view.agg;
+        const DecayRow *decay = view.decay;
+        const QString pattern = QString::fromStdString(view.pattern);
+        const QString target = QString::fromStdString(view.target);
+        auto *wordItem = new QTableWidgetItem(target);
         wordItem->setData(Qt::UserRole,
-                          QString::fromStdString(agg.pattern) +
-                              QLatin1Char('\t') +
-                              QString::fromStdString(agg.target));
+                          pattern + QLatin1Char('\t') + target);
         weightTable_->setItem(row, 0, wordItem);
-        weightTable_->setItem(
-            row, 1,
-            new QTableWidgetItem(QString::fromStdString(agg.pattern)));
-        if (agg.contextW >= 0.0) {
+        weightTable_->setItem(row, 1, new QTableWidgetItem(pattern));
+        if (decay != nullptr &&
+            (onlyDecay || agg == nullptr || agg->contextW < 0.0)) {
+            auto *item = new NumericItem(
+                QString::number(decay->weight, 'f', 4), decay->weight);
+            item->setToolTip(QStringLiteral("衰减原权重"));
+            weightTable_->setItem(row, 2, item);
+        } else if (agg != nullptr && agg->contextW >= 0.0) {
             weightTable_->setItem(
                 row, 2,
-                new NumericItem(QString::number(agg.contextW, 'f', 4),
-                                agg.contextW));
+                new NumericItem(QString::number(agg->contextW, 'f', 4),
+                                agg->contextW));
         } else {
             weightTable_->setItem(row, 2,
                                   new NumericItem(QStringLiteral("—"), -1.0));
         }
         double appWeight = -1.0;
         QString appTip;
-        if (!appFilter.isEmpty()) {
-            const auto iter = agg.appW.find(appFilter.toStdString());
-            if (iter != agg.appW.end()) {
-                appWeight = iter->second;
-                appTip = appFilter + QStringLiteral(": ") +
-                         QString::number(appWeight, 'f', 4);
-            }
-        } else {
-            for (const auto &[app, value] : agg.appW) {
-                if (value > appWeight) {
-                    appWeight = value;
+        QString appName;
+        if (agg != nullptr) {
+            if (!appFilter.isEmpty()) {
+                const auto iter = agg->appW.find(appFilter.toStdString());
+                if (iter != agg->appW.end()) {
+                    appWeight = iter->second;
+                    appName = appFilter;
+                    appTip = appFilter + QStringLiteral(": ") +
+                             QString::number(appWeight, 'f', 4);
                 }
-                appTip += (appTip.isEmpty() ? QString() : QStringLiteral("  ")) +
-                          QString::fromStdString(app) + QStringLiteral(": ") +
-                          QString::number(value, 'f', 4);
+            } else {
+                for (const auto &[app, value] : agg->appW) {
+                    if (value > appWeight) {
+                        appWeight = value;
+                        appName = QString::fromStdString(app);
+                    }
+                    appTip +=
+                        (appTip.isEmpty() ? QString() : QStringLiteral("  ")) +
+                        QString::fromStdString(app) + QStringLiteral(": ") +
+                        QString::number(value, 'f', 4);
+                }
             }
         }
         if (appWeight >= 0.0) {
             auto *item = new NumericItem(QString::number(appWeight, 'f', 4),
                                          appWeight);
             item->setToolTip(appTip);
+            item->setData(Qt::UserRole, appName);
+            item->setFlags(item->flags() | Qt::ItemIsEditable);
             weightTable_->setItem(row, 3, item);
         } else {
             weightTable_->setItem(row, 3,
                                   new NumericItem(QStringLiteral("—"), -1.0));
         }
-        if (agg.globalW >= 0.0) {
-            auto *item =
-                new NumericItem(QString::number(agg.globalW, 'f', 4),
-                                agg.globalW);
-            item->setToolTip(QString::fromStdString(agg.globalSource));
+        if (agg != nullptr && agg->globalW >= 0.0) {
+            auto *item = new NumericItem(
+                QString::number(agg->globalW, 'f', 4), agg->globalW);
+            item->setToolTip(QString::fromStdString(agg->globalSource));
+            item->setFlags(item->flags() | Qt::ItemIsEditable);
             weightTable_->setItem(row, 4, item);
         } else {
             weightTable_->setItem(row, 4,
@@ -4304,21 +4961,67 @@ inline void LearningPage::refreshWeightTable() {
         }
         weightTable_->setItem(
             row, 5,
-            new NumericItem(agg.picks >= 0 ? QString::number(agg.picks)
-                                           : QStringLiteral("—"),
-                            agg.picks >= 0 ? static_cast<double>(agg.picks)
-                                           : -1.0));
+            new NumericItem(agg != nullptr && agg->picks >= 0
+                                ? QString::number(agg->picks)
+                                : QStringLiteral("—"),
+                            agg != nullptr && agg->picks >= 0
+                                ? static_cast<double>(agg->picks)
+                                : -1.0));
         weightTable_->setItem(
-            row, 6, new QTableWidgetItem(QString::fromStdString(agg.last)));
-        ++row;
+            row, 6,
+            new QTableWidgetItem(agg != nullptr
+                                     ? QString::fromStdString(agg->last)
+                                     : QString()));
+
+        QStringList scopes;
+        if (agg != nullptr && agg->globalW >= 0.0) {
+            scopes << QStringLiteral("全局");
+        }
+        if (agg != nullptr && !agg->appW.empty()) {
+            scopes << QStringLiteral("应用");
+        }
+        if (agg != nullptr && agg->contextW >= 0.0) {
+            scopes << QStringLiteral("上下文");
+        }
+        const auto abbrevIter = abbrevKeysByWord.find(view.target);
+        if (abbrevIter != abbrevKeysByWord.end() &&
+            !abbrevIter->second.empty()) {
+            scopes << QStringLiteral("简拼");
+        }
+        if (decay != nullptr) {
+            scopes << QStringLiteral("衰减中");
+        }
+        weightTable_->setItem(
+            row, 7,
+            new QTableWidgetItem(scopes.join(QStringLiteral(" / "))));
+        if (decay != nullptr) {
+            const double factor = decayFactorOf(*decay);
+            auto *item = new NumericItem(QString::number(factor, 'f', 4),
+                                         factor);
+            item->setToolTip(
+                QStringLiteral("原权重 %1，factor %2")
+                    .arg(QString::number(decay->weight, 'f', 4),
+                         QString::number(factor, 'f', 4)));
+            weightTable_->setItem(row, 8, item);
+            weightTable_->setItem(row, 9,
+                                  new QTableWidgetItem(
+                                      decayRemainingText(*decay)));
+        } else {
+            weightTable_->setItem(
+                row, 8, new NumericItem(QStringLiteral("—"), -1.0));
+            weightTable_->setItem(row, 9, new QTableWidgetItem(QString()));
+        }
     }
-    if (firstWeightFill_ && row > 0) {
-        weightTable_->sortItems(4, Qt::DescendingOrder);
-        firstWeightFill_ = false;
-    } else if (sortColumn >= 0) {
-        weightTable_->sortItems(sortColumn, sortOrder);
+    fillingTable_ = false;
+    if (resultCountLabel_ != nullptr) {
+        resultCountLabel_->setText(
+            matchedCount == 0
+                ? QStringLiteral("没有匹配")
+                : QStringLiteral("匹配 %1 条 / 共 %2 条")
+                      .arg(matchedCount)
+                      .arg(totalCount));
     }
-    weightTable_->setSortingEnabled(true);
+    updateDetailPanel();
 }
 
 inline QString LearningPage::selectedWeightKey(QString &appOut) const {
@@ -4326,11 +5029,7 @@ inline QString LearningPage::selectedWeightKey(QString &appOut) const {
     if (weightTable_ == nullptr) {
         return {};
     }
-    const int row = weightTable_->currentRow();
-    if (row < 0) {
-        return {};
-    }
-    QTableWidgetItem *item = weightTable_->item(row, 0);
+    QTableWidgetItem *item = weightTable_->item(weightTable_->currentRow(), 0);
     if (item == nullptr) {
         return {};
     }
@@ -4340,7 +5039,60 @@ inline QString LearningPage::selectedWeightKey(QString &appOut) const {
     return item->data(Qt::UserRole).toString();
 }
 
+inline QList<QPair<QString, QString>>
+LearningPage::selectedWeightKeys() const {
+    QList<QPair<QString, QString>> keys;
+    if (weightTable_ == nullptr) {
+        return keys;
+    }
+    std::set<int> rowSet;
+    if (weightTable_->selectionModel() != nullptr) {
+        const auto selected = weightTable_->selectionModel()->selectedRows(0);
+        for (const QModelIndex &index : selected) {
+            rowSet.insert(index.row());
+        }
+    }
+    if (rowSet.empty() && weightTable_->currentRow() >= 0) {
+        rowSet.insert(weightTable_->currentRow());
+    }
+    for (const int row : rowSet) {
+        QTableWidgetItem *item = weightTable_->item(row, 0);
+        if (item == nullptr) {
+            continue;
+        }
+        const QString key = item->data(Qt::UserRole).toString();
+        const int tab = key.indexOf(QLatin1Char('\t'));
+        if (tab < 0) {
+            continue;
+        }
+        keys.append(qMakePair(key.left(tab), key.mid(tab + 1)));
+    }
+    return keys;
+}
+
 inline void LearningPage::editWeightCell(int row, int column) {
+    if (column != 3 && column != 4) {
+        return;
+    }
+    if (weightTable_ == nullptr) {
+        return;
+    }
+    QTableWidgetItem *item = weightTable_->item(row, column);
+    if (item == nullptr ||
+        !(item->flags() & Qt::ItemIsEditable)) {
+        setStatus(QStringLiteral("该行没有可编辑的权重"), true);
+        return;
+    }
+    weightTable_->setCurrentCell(row, column);
+    weightTable_->editItem(item);
+}
+
+inline void LearningPage::handleWeightItemChanged(QTableWidgetItem *item) {
+    if (fillingTable_ || item == nullptr || weightTable_ == nullptr) {
+        return;
+    }
+    const int row = item->row();
+    const int column = item->column();
     if (column != 3 && column != 4) {
         return;
     }
@@ -4353,82 +5105,837 @@ inline void LearningPage::editWeightCell(int row, int column) {
     if (tab < 0) {
         return;
     }
-    const std::string pattern = key.left(tab).toUtf8().toStdString();
-    const std::string target = key.mid(tab + 1).toUtf8().toStdString();
-    const auto iter = aggregates_.find(pattern + "\t" + target);
-    if (iter == aggregates_.end()) {
-        return;
-    }
-    const WordAggregate &agg = iter->second;
-    if (column == 4) {
-        if (agg.globalW < 0.0) {
-            setStatus(QStringLiteral("该词没有全局权重"), true);
-            return;
-        }
-        bool ok = false;
-        const double value = QInputDialog::getDouble(
-            this, QStringLiteral("修改 global 权重"),
-            QStringLiteral("%1 (%2)：")
-                .arg(QString::fromStdString(target),
-                     QString::fromStdString(pattern)),
-            agg.globalW, 0.0001, 1.0, 4, &ok);
-        if (!ok) {
-            return;
-        }
-        if (setGlobalWeight(QString::fromStdString(pattern),
-                            QString::fromStdString(target), value)) {
-            maybeReload(QStringLiteral("已修改 global 权重为 %1")
-                            .arg(QString::number(value, 'f', 4)));
-        } else {
-            setStatus(QStringLiteral("写回 weights.tsv 失败"), true);
-        }
-        return;
-    }
-    std::string app;
-    double current = -1.0;
-    if (!agg.appW.empty()) {
-        const QString selected =
-            appFilter_ ? appFilter_->currentData().toString() : QString();
-        if (!selected.isEmpty()) {
-            const auto found = agg.appW.find(selected.toStdString());
-            if (found != agg.appW.end()) {
-                app = found->first;
-                current = found->second;
-            }
-        }
-        if (app.empty()) {
-            for (const auto &[name, value] : agg.appW) {
-                if (value > current) {
-                    current = value;
-                    app = name;
+    const QString pattern = key.left(tab);
+    const QString target = key.mid(tab + 1);
+    const QString text = item->text().trimmed();
+    double value = 0.0;
+    if (!parseDoubleStrict(text.toUtf8().toStdString(), value) ||
+        !(value > 0.0) || value > 1.0) {
+        setStatus(QStringLiteral("权重必须在 0.0001–1 之间"), true);
+        fillingTable_ = true;
+        const auto iter = aggregates_.find(pattern.toUtf8().toStdString() +
+                                           "\t" +
+                                           target.toUtf8().toStdString());
+        if (iter != aggregates_.end()) {
+            double oldValue = -1.0;
+            if (column == 4) {
+                oldValue = iter->second.globalW;
+            } else if (item->data(Qt::UserRole).isValid()) {
+                const std::string app =
+                    item->data(Qt::UserRole).toString().toUtf8().toStdString();
+                const auto found = iter->second.appW.find(app);
+                if (found != iter->second.appW.end()) {
+                    oldValue = found->second;
                 }
             }
+            if (oldValue >= 0.0) {
+                item->setText(QString::number(oldValue, 'f', 4));
+            }
         }
-    }
-    if (app.empty() || current < 0.0) {
-        setStatus(QStringLiteral("该词没有应用层权重"), true);
+        fillingTable_ = false;
         return;
     }
+    const QString appName =
+        column == 3 ? item->data(Qt::UserRole).toString() : QString();
+    QTimer::singleShot(
+        0, this,
+        [this, pattern, target, column, appName, value] {
+            bool ok = false;
+            if (column == 4) {
+                ok = setGlobalWeight(pattern, target, value);
+            } else {
+                ok = setAppWeight(appName, pattern, target, value);
+            }
+            if (!ok) {
+                setStatus(QStringLiteral("写回权重失败"), true);
+                reloadData();
+                return;
+            }
+            const double readback =
+                column == 4 ? globalWeightOf(pattern, target)
+                            : appWeightOf(appName, pattern, target);
+            if (std::fabs(readback - value) > 1e-4) {
+                setStatus(
+                    QStringLiteral("权重读回校验失败：期望 %1，实际 %2")
+                        .arg(QString::number(value, 'f', 4),
+                             QString::number(readback, 'f', 4)),
+                    true);
+                return;
+            }
+            maybeReload(QStringLiteral("已保存权重 %1（读回 %2）")
+                            .arg(QString::number(value, 'f', 4),
+                                 QString::number(readback, 'f', 4)));
+        });
+}
+inline int LearningPage::visibleRowCount() const {
+    return weightTable_ != nullptr ? weightTable_->rowCount() : 0;
+}
+
+inline QString LearningPage::resultCountText() const {
+    return resultCountLabel_ != nullptr ? resultCountLabel_->text() : QString();
+}
+
+inline QString LearningPage::detailText() const {
+    return detailLabel_ != nullptr ? detailLabel_->text() : QString();
+}
+
+inline huixin::GreedyDecayType LearningPage::decayModeFromDisk() const {
+    if (configPath_.isEmpty()) {
+        return huixin::GreedyDecayType::off;
+    }
+    huixin::HuixinConfig config;
+    huixin::loadConfig(config, configPath_.toStdString());
+    return config.GreedyDecayMode.value();
+}
+
+inline int LearningPage::decayTimeFromDisk() const {
+    if (configPath_.isEmpty()) {
+        return huixin::kGreedyDecayTimeDefault;
+    }
+    huixin::HuixinConfig config;
+    huixin::loadConfig(config, configPath_.toStdString());
+    return config.GreedyDecayTime.value();
+}
+
+inline int LearningPage::decayCharsFromDisk() const {
+    if (configPath_.isEmpty()) {
+        return huixin::kGreedyDecayCharsDefault;
+    }
+    huixin::HuixinConfig config;
+    huixin::loadConfig(config, configPath_.toStdString());
+    return config.GreedyDecayChars.value();
+}
+
+inline double LearningPage::decayFactorOf(const DecayRow &row) const {
+    return std::clamp(row.factor, 0.0, 1.0);
+}
+
+inline QString LearningPage::decayRemainingText(const DecayRow &row) const {
+    const huixin::GreedyDecayType mode = decayModeFromDisk();
+    if (mode == huixin::GreedyDecayType::time) {
+        const double remaining =
+            std::max(0.0, static_cast<double>(decayTimeFromDisk()) -
+                              row.elapsedSeconds);
+        return QStringLiteral("剩余 %1 秒")
+            .arg(static_cast<long long>(std::llround(remaining)));
+    }
+    if (mode == huixin::GreedyDecayType::chars) {
+        const long long remaining =
+            std::max(0LL, static_cast<long long>(decayCharsFromDisk()) -
+                              row.chars);
+        return QStringLiteral("剩余 %1 字").arg(remaining);
+    }
+    return QStringLiteral("—");
+}
+
+inline const DecayRow *LearningPage::findDecayRow(
+    const std::string &pattern, const std::string &word) const {
+    (void)pattern;
+    for (const DecayRow &row : decayRows_) {
+        if (row.word == word) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+inline QStringList LearningPage::decaySummary() const {
+    QStringList out;
+    for (const DecayRow &row : decayRows_) {
+        out << QStringLiteral("%1\t%2\t%3\t%4\t%5")
+                   .arg(QString::fromStdString(row.word),
+                        QString::fromStdString(row.pattern),
+                        QString::number(row.weight, 'f', 4),
+                        QString::number(decayFactorOf(row), 'f', 4),
+                        decayRemainingText(row));
+    }
+    return out;
+}
+
+inline void LearningPage::updateDetailPanel() {
+    if (detailLabel_ == nullptr) {
+        return;
+    }
+    if (fillingTable_ || weightTable_ == nullptr ||
+        weightTable_->currentRow() < 0) {
+        if (!fillingTable_) {
+            detailLabel_->setText(QStringLiteral("选中一行查看详情"));
+        }
+        return;
+    }
+    const int row = weightTable_->currentRow();
+    QTableWidgetItem *keyItem = weightTable_->item(row, 0);
+    if (keyItem == nullptr) {
+        detailLabel_->setText(QStringLiteral("选中一行查看详情"));
+        return;
+    }
+    const QString key = keyItem->data(Qt::UserRole).toString();
+    const int tab = key.indexOf(QLatin1Char('\t'));
+    if (tab < 0) {
+        return;
+    }
+    const std::string pattern = key.left(tab).toUtf8().toStdString();
+    const std::string target = key.mid(tab + 1).toUtf8().toStdString();
+    const auto aggIter = aggregates_.find(pattern + "\t" + target);
+    const WordAggregate *agg =
+        aggIter != aggregates_.end() ? &aggIter->second : nullptr;
+    const DecayRow *decay = findDecayRow(pattern, target);
+
+    QStringList lines;
+    lines << QStringLiteral("词：%1（%2）")
+                 .arg(QString::fromStdString(target),
+                      QString::fromStdString(pattern));
+    QStringList layers;
+    if (agg != nullptr && agg->globalW >= 0.0) {
+        layers << QStringLiteral("全局");
+    }
+    if (agg != nullptr && !agg->appW.empty()) {
+        layers << QStringLiteral("应用");
+    }
+    if (agg != nullptr && agg->contextW >= 0.0) {
+        layers << QStringLiteral("上下文");
+    }
+    if (decay != nullptr) {
+        layers << QStringLiteral("贪心衰减中");
+    }
+    lines << QStringLiteral("作用域：%1")
+                 .arg(layers.isEmpty() ? QStringLiteral("—")
+                                       : layers.join(QStringLiteral(" / ")));
+    if (agg != nullptr) {
+        lines << QStringLiteral("context 权重：%1")
+                     .arg(agg->contextW >= 0.0
+                              ? QString::number(agg->contextW, 'f', 4)
+                              : QStringLiteral("—"));
+        QStringList appParts;
+        for (const auto &[app, value] : agg->appW) {
+            appParts << QStringLiteral("%1=%2")
+                            .arg(QString::fromStdString(app),
+                                 QString::number(value, 'f', 4));
+        }
+        lines << QStringLiteral("app 权重（来源 app）：%1")
+                     .arg(appParts.isEmpty() ? QStringLiteral("—")
+                                             : appParts.join(QStringLiteral("，")));
+        long long nEff = -1;
+        long long sessions = -1;
+        for (const GlobalWeightRow &entry : globalRows_) {
+            if (!entry.suppress && entry.pattern == pattern &&
+                entry.target == target) {
+                nEff = std::max(nEff, entry.nEff);
+                sessions = std::max(sessions, entry.sessions);
+            }
+        }
+        lines << QStringLiteral(
+                     "global 权重：%1（来源 %2，n=%3，sessions=%4，"
+                     "picks=%5，最近 %6）")
+                     .arg(agg->globalW >= 0.0
+                              ? QString::number(agg->globalW, 'f', 4)
+                              : QStringLiteral("—"),
+                          agg->globalSource.empty()
+                              ? QStringLiteral("—")
+                              : QString::fromStdString(agg->globalSource))
+                     .arg(nEff >= 0 ? QString::number(nEff)
+                                    : QStringLiteral("—"),
+                          sessions >= 0 ? QString::number(sessions)
+                                        : QStringLiteral("—"),
+                          agg->picks >= 0 ? QString::number(agg->picks)
+                                          : QStringLiteral("—"),
+                          agg->last.empty()
+                              ? QStringLiteral("—")
+                              : QString::fromStdString(agg->last));
+        QStringList abbrevKeys;
+        for (const AbbrevEntry &entry : abbrevEntries_) {
+            if (entry.word == target) {
+                abbrevKeys << QString::fromStdString(entry.key);
+            }
+        }
+        lines << QStringLiteral("简拼键：%1")
+                     .arg(abbrevKeys.isEmpty()
+                              ? QStringLiteral("—")
+                              : abbrevKeys.join(QStringLiteral("，")));
+    }
+    if (decay != nullptr) {
+        lines << QStringLiteral("衰减：原权重 %1，factor %2，%3，%4，"
+                                "elapsed=%5s，chars=%6")
+                     .arg(QString::number(decay->weight, 'f', 4),
+                          QString::number(decayFactorOf(*decay), 'f', 4),
+                          decayRemainingText(*decay),
+                          decay->pinned ? QStringLiteral("pinned")
+                                        : QStringLiteral("未置顶"))
+                     .arg(decay->elapsedSeconds, 0, 'f', 1)
+                     .arg(decay->chars);
+    }
+    detailLabel_->setText(lines.join(QStringLiteral("\n")));
+}
+
+inline void LearningPage::refreshDecayFromEngine() {
+    const QString path = decaySocketPathUi();
+    std::string response;
+    QString reason;
+    const bool connected =
+        !path.isEmpty() &&
+        unixSocketExchange(path, "decay list", &response, &reason);
+    if (!connected) {
+        decayRows_.clear();
+        decayEngineAvailable_ = false;
+        if (decayNotice_ != nullptr) {
+            decayNotice_->setText(
+                QStringLiteral("输入法未运行，读不到会话衰减条目"));
+            decayNotice_->setVisible(true);
+        }
+        return;
+    }
+    std::vector<DecayRow> rows;
+    if (!parseDecayListReply(response, &rows, &reason)) {
+        decayRows_.clear();
+        decayEngineAvailable_ = false;
+        if (decayNotice_ != nullptr) {
+            decayNotice_->setText(
+                QStringLiteral("读不到会话衰减条目：") + reason);
+            decayNotice_->setVisible(true);
+        }
+        return;
+    }
+    decayRows_ = std::move(rows);
+    decayEngineAvailable_ = true;
+    if (decayNotice_ != nullptr) {
+        decayNotice_->clear();
+        decayNotice_->setVisible(false);
+    }
+}
+
+inline bool LearningPage::sendDecayCommand(const QString &command,
+                                           QString *reason) {
+    const QString path = decaySocketPathUi();
+    std::string response;
+    QString localReason;
+    if (path.isEmpty() ||
+        !unixSocketExchange(path, command.toUtf8().toStdString(), &response,
+                            &localReason)) {
+        if (reason) {
+            *reason = localReason;
+        }
+        refreshDecayFromEngine();
+        return false;
+    }
+    if (!parseDecayCommandReply(response, &localReason)) {
+        if (reason) {
+            *reason = localReason;
+        }
+        return false;
+    }
+    return true;
+}
+
+inline bool LearningPage::batchAdjustSelected(double delta) {
+    const auto keys = selectedWeightKeys();
+    if (keys.isEmpty()) {
+        return false;
+    }
+    struct Op {
+        QString pattern;
+        QString target;
+        bool app = false;
+        QString appName;
+        double newValue = 0.0;
+    };
+    std::vector<Op> ops;
+    for (const auto &[patternQ, targetQ] : keys) {
+        const std::string pattern = patternQ.toUtf8().toStdString();
+        const std::string target = targetQ.toUtf8().toStdString();
+        const auto aggIter = aggregates_.find(pattern + "\t" + target);
+        if (aggIter == aggregates_.end()) {
+            continue;
+        }
+        const WordAggregate &agg = aggIter->second;
+        const QString selectedApp =
+            appFilter_ ? appFilter_->currentData().toString() : QString();
+        if (!selectedApp.isEmpty() &&
+            agg.appW.find(selectedApp.toUtf8().toStdString()) !=
+                agg.appW.end()) {
+            const double oldW =
+                agg.appW.at(selectedApp.toUtf8().toStdString());
+            const double next = std::clamp(oldW + delta, 0.0001, 1.0);
+            ops.push_back(Op{patternQ, targetQ, true, selectedApp, next});
+            continue;
+        }
+        if (agg.globalW >= 0.0) {
+            const double next =
+                std::clamp(agg.globalW + delta, 0.0001, 1.0);
+            ops.push_back(Op{patternQ, targetQ, false, QString(), next});
+            continue;
+        }
+        if (!agg.appW.empty()) {
+            std::string bestApp;
+            double bestW = -1.0;
+            for (const auto &[app, value] : agg.appW) {
+                if (value > bestW) {
+                    bestW = value;
+                    bestApp = app;
+                }
+            }
+            const double next = std::clamp(bestW + delta, 0.0001, 1.0);
+            ops.push_back(Op{patternQ, targetQ, true,
+                             QString::fromStdString(bestApp), next});
+        }
+    }
+    if (ops.empty()) {
+        return false;
+    }
+    bool changed = false;
+    for (const Op &op : ops) {
+        const bool ok = op.app
+                            ? setAppWeight(op.appName, op.pattern, op.target,
+                                           op.newValue)
+                            : setGlobalWeight(op.pattern, op.target,
+                                              op.newValue);
+        if (!ok) {
+            continue;
+        }
+        const double readback =
+            op.app ? appWeightOf(op.appName, op.pattern, op.target)
+                   : globalWeightOf(op.pattern, op.target);
+        if (std::fabs(readback - op.newValue) <= 1e-4) {
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+inline bool LearningPage::resetWordToDefault(const QString &pattern,
+                                             const QString &target) {
+    const auto initialWeight = [](const std::string &source, bool app) {
+        const bool strong = source == "retype" || source == "retract" ||
+                            source == "assemble" || source == "split";
+        if (strong) {
+            return 0.3000;
+        }
+        return app ? 0.0200 : 0.0040;
+    };
+    const std::string norm =
+        stripSeparatorsUi(pattern.toUtf8().toStdString());
+    const std::string wantTarget = target.toUtf8().toStdString();
+    bool changed = false;
+    {
+        LearningFile doc;
+        if (!doc.load(weightsPath())) {
+            return false;
+        }
+        const auto rows = parseGlobalRows(doc);
+        std::set<int> erase;
+        for (const auto &row : rows) {
+            if (row.pattern != norm || row.target != wantTarget ||
+                row.line < 0 ||
+                row.line >= static_cast<int>(doc.lines.size())) {
+                continue;
+            }
+            if (row.suppress) {
+                erase.insert(row.line);
+                continue;
+            }
+            auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+            if (fields.size() < 3) {
+                continue;
+            }
+            fields[2] = formatWeight(initialWeight(row.source, false));
+            doc.lines[row.line] = joinTabFields(fields);
+            changed = true;
+        }
+        if (!erase.empty()) {
+            std::vector<std::string> kept;
+            kept.reserve(doc.lines.size() - erase.size());
+            for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+                if (erase.find(static_cast<int>(i)) == erase.end()) {
+                    kept.push_back(doc.lines[i]);
+                }
+            }
+            doc.lines = std::move(kept);
+            changed = true;
+        }
+        if (changed && !doc.save(weightsPath())) {
+            return false;
+        }
+    }
+    {
+        LearningFile doc;
+        if (!doc.load(appPath())) {
+            return false;
+        }
+        const auto rows = parseAppRows(doc);
+        bool appChanged = false;
+        for (const auto &row : rows) {
+            if (row.pattern != norm || row.target != wantTarget ||
+                row.line < 0 ||
+                row.line >= static_cast<int>(doc.lines.size())) {
+                continue;
+            }
+            auto fields = splitTabFields(cleanFieldLine(doc.lines[row.line]));
+            if (fields.size() < 4) {
+                continue;
+            }
+            fields[3] = formatWeight(initialWeight(row.source, true));
+            doc.lines[row.line] = joinTabFields(fields);
+            appChanged = true;
+        }
+        if (appChanged && !doc.save(appPath())) {
+            return false;
+        }
+        changed = changed || appChanged;
+    }
+    if (changed) {
+        reloadData();
+    }
+    return changed;
+}
+
+inline bool LearningPage::renameAbbrevKey(const QString &oldKey,
+                                          const QString &word,
+                                          const QString &newKey,
+                                          QString *reason) {
+    const std::string newKeyText =
+        newKey.trimmed().toUtf8().toStdString();
+    if (newKeyText.size() < 2 || newKeyText.size() > 6) {
+        if (reason) {
+            *reason = QStringLiteral("新简拼键必须是 2–6 个小写字母");
+        }
+        return false;
+    }
+    for (const char ch : newKeyText) {
+        if (ch < 'a' || ch > 'z') {
+            if (reason) {
+                *reason = QStringLiteral("新简拼键只能包含小写字母 a–z");
+            }
+            return false;
+        }
+    }
+    const std::string wordText = word.trimmed().toUtf8().toStdString();
+    const auto units = utf8UnitsOf(wordText);
+    if (units.size() < 2 || units.size() > 4) {
+        if (reason) {
+            *reason = QStringLiteral("词形必须是 2–4 个字");
+        }
+        return false;
+    }
+    const std::string oldKeyText =
+        oldKey.trimmed().toUtf8().toStdString();
+    if (oldKeyText == newKeyText) {
+        return true;
+    }
+    LearningFile doc;
+    if (!doc.load(weightsPath())) {
+        if (reason) {
+            *reason = QStringLiteral("打不开 weights.tsv");
+        }
+        return false;
+    }
+    const auto rows = parseGlobalRows(doc);
+    double weight = -1.0;
+    for (const AbbrevEntry &entry : abbrevEntries_) {
+        if (entry.word == wordText &&
+            (oldKeyText.empty() || entry.key == oldKeyText)) {
+            weight = entry.weight;
+            break;
+        }
+    }
+    if (weight <= 0.0) {
+        for (const auto &row : rows) {
+            if (!row.suppress && row.target == wordText) {
+                weight = std::max(weight, row.w);
+            }
+        }
+    }
+    if (weight <= 0.0) {
+        weight = 0.3000;
+    }
+    std::vector<int> oldLines;
+    std::vector<int> newLines;
+    for (const auto &row : rows) {
+        if (row.suppress || row.target != wordText) {
+            continue;
+        }
+        if (!oldKeyText.empty() && row.pattern == oldKeyText) {
+            oldLines.push_back(row.line);
+        }
+        if (row.pattern == newKeyText) {
+            newLines.push_back(row.line);
+        }
+    }
+    std::set<int> erase;
+    if (!oldLines.empty()) {
+        if (!newLines.empty()) {
+            for (const int line : oldLines) {
+                erase.insert(line);
+            }
+        } else {
+            auto fields =
+                splitTabFields(cleanFieldLine(doc.lines[oldLines.front()]));
+            if (fields.size() < 3) {
+                if (reason) {
+                    *reason = QStringLiteral("旧简拼行格式不对");
+                }
+                return false;
+            }
+            fields[0] = newKeyText;
+            doc.lines[oldLines.front()] = joinTabFields(fields);
+            for (std::size_t i = 1; i < oldLines.size(); ++i) {
+                erase.insert(oldLines[i]);
+            }
+        }
+    } else if (newLines.empty()) {
+        const std::string now = huixin::platform::formatLocalIso(
+            std::chrono::system_clock::now());
+        doc.lines.push_back(newKeyText + "\t" + wordText + "\t" +
+                            formatWeight(weight) + "\t1\t1\t" + now +
+                            "\t" + now + "\tmanual\t1");
+        doc.finalNewline = true;
+    }
+    if (!erase.empty()) {
+        std::vector<std::string> kept;
+        kept.reserve(doc.lines.size() - erase.size());
+        for (std::size_t i = 0; i < doc.lines.size(); ++i) {
+            if (erase.find(static_cast<int>(i)) == erase.end()) {
+                kept.push_back(doc.lines[i]);
+            }
+        }
+        doc.lines = std::move(kept);
+    }
+    if (!doc.save(weightsPath())) {
+        if (reason) {
+            *reason = QStringLiteral("写不进 weights.tsv");
+        }
+        return false;
+    }
+    reloadData();
+    return true;
+}
+
+inline bool LearningPage::clearDecayEntry(const QString &word,
+                                          const QString &pattern) {
+    (void)pattern;
+    if (word.isEmpty()) {
+        return false;
+    }
+    QString reason;
+    if (!sendDecayCommand(QStringLiteral("decay clear ") + word, &reason)) {
+        setStatus(QStringLiteral("清除衰减条目失败：") + reason, true);
+        return false;
+    }
+    refreshDecayFromEngine();
+    if (!decayEngineAvailable_) {
+        setStatus(QStringLiteral("清除后读回衰减条目失败"), true);
+        return false;
+    }
+    if (findDecayRow(std::string(), word.toUtf8().toStdString()) !=
+        nullptr) {
+        setStatus(QStringLiteral("清除后条目仍在"), true);
+        return false;
+    }
+    refreshWeightTable();
+    return true;
+}
+
+inline bool LearningPage::resetDecayFactor(const QString &word,
+                                           const QString &pattern) {
+    (void)pattern;
+    if (word.isEmpty()) {
+        return false;
+    }
+    QString reason;
+    if (!sendDecayCommand(QStringLiteral("decay reset ") + word, &reason)) {
+        setStatus(QStringLiteral("重置衰减 factor 失败：") + reason, true);
+        return false;
+    }
+    refreshDecayFromEngine();
+    if (!decayEngineAvailable_) {
+        setStatus(QStringLiteral("重置后读回衰减条目失败"), true);
+        return false;
+    }
+    const DecayRow *row =
+        findDecayRow(std::string(), word.toUtf8().toStdString());
+    if (row == nullptr || std::fabs(decayFactorOf(*row) - 1.0) > 1e-6) {
+        setStatus(QStringLiteral("重置后 factor 未回到 1"), true);
+        return false;
+    }
+    refreshWeightTable();
+    return true;
+}
+
+inline void LearningPage::promptEditAbbrevKey() {
+    QString app;
+    const QString key = selectedWeightKey(app);
+    if (key.isEmpty()) {
+        setStatus(QStringLiteral("先选中一行再编辑简拼键"), true);
+        return;
+    }
+    const int tab = key.indexOf(QLatin1Char('\t'));
+    const QString pattern = key.left(tab);
+    const QString target = key.mid(tab + 1);
+    QString oldKey = pattern;
+    const std::string wordText = target.toUtf8().toStdString();
+    for (const AbbrevEntry &entry : abbrevEntries_) {
+        if (entry.word != wordText) {
+            continue;
+        }
+        if (entry.key == pattern.toUtf8().toStdString()) {
+            oldKey = QString::fromStdString(entry.key);
+            break;
+        }
+        if (oldKey == pattern) {
+            oldKey = QString::fromStdString(entry.key);
+        }
+    }
     bool ok = false;
-    const double value = QInputDialog::getDouble(
-        this, QStringLiteral("修改 app 权重"),
-        QStringLiteral("%1 (%2) @ %3：")
-            .arg(QString::fromStdString(target),
-                 QString::fromStdString(pattern),
-                 QString::fromStdString(app)),
-        current, 0.0001, 1.0, 4, &ok);
+    const QString newKey = QInputDialog::getText(
+        this, QStringLiteral("编辑简拼键"),
+        QStringLiteral("词「%1」的简拼键（当前 %2）：").arg(target, oldKey),
+        QLineEdit::Normal, oldKey, &ok)
+                               .trimmed();
     if (!ok) {
         return;
     }
-    if (setAppWeight(QString::fromStdString(app),
-                     QString::fromStdString(pattern),
-                     QString::fromStdString(target), value)) {
-        maybeReload(QStringLiteral("已修改 app 权重为 %1")
-                        .arg(QString::number(value, 'f', 4)));
+    QString reason;
+    if (renameAbbrevKey(oldKey, target, newKey, &reason)) {
+        maybeReload(QStringLiteral("已把简拼键改为 %1（同步简拼表）")
+                        .arg(newKey));
     } else {
-        setStatus(QStringLiteral("写回 app-weights.tsv 失败"), true);
+        setStatus(reason.isEmpty()
+                      ? QStringLiteral("编辑简拼键失败")
+                      : reason,
+                  true);
     }
 }
+
+inline void LearningPage::resetSelectedToDefault() {
+    const auto keys = selectedWeightKeys();
+    if (keys.isEmpty()) {
+        setStatus(QStringLiteral("先选中一行再重置为默认"), true);
+        return;
+    }
+    int changed = 0;
+    for (const auto &[pattern, target] : keys) {
+        if (resetWordToDefault(pattern, target)) {
+            ++changed;
+        }
+    }
+    if (changed > 0) {
+        maybeReload(QStringLiteral("已把 %1 条权重重置为初始值")
+                        .arg(changed));
+    } else {
+        setStatus(QStringLiteral("没有可重置的选中行"), true);
+    }
+}
+
+inline void LearningPage::showWeightContextMenu(const QPoint &pos) {
+    if (weightTable_ == nullptr) {
+        return;
+    }
+    const int row = weightTable_->rowAt(pos.y());
+    if (row < 0) {
+        return;
+    }
+    weightTable_->setCurrentCell(row, 0);
+    updateDetailPanel();
+    QString app;
+    const QString key = selectedWeightKey(app);
+    if (key.isEmpty()) {
+        return;
+    }
+    const int tab = key.indexOf(QLatin1Char('\t'));
+    const QString pattern = key.left(tab);
+    const QString target = key.mid(tab + 1);
+    const std::string patternText = pattern.toUtf8().toStdString();
+    const std::string targetText = target.toUtf8().toStdString();
+    const DecayRow *decay = findDecayRow(patternText, targetText);
+    QMenu menu(this);
+    QAction *editWeightAction =
+        menu.addAction(QStringLiteral("行内编辑权重"));
+    connect(editWeightAction, &QAction::triggered, this, [this, row] {
+        QTableWidgetItem *appItem = weightTable_->item(row, 3);
+        if (appItem != nullptr &&
+            (appItem->flags() & Qt::ItemIsEditable)) {
+            editWeightCell(row, 3);
+            return;
+        }
+        QTableWidgetItem *globalItem = weightTable_->item(row, 4);
+        if (globalItem != nullptr &&
+            (globalItem->flags() & Qt::ItemIsEditable)) {
+            editWeightCell(row, 4);
+        } else {
+            setStatus(QStringLiteral("该行没有可编辑的权重"), true);
+        }
+    });
+    QAction *editAbbrevAction =
+        menu.addAction(QStringLiteral("编辑简拼键…"));
+    connect(editAbbrevAction, &QAction::triggered, this,
+            [this] { promptEditAbbrevKey(); });
+    QAction *resetAction = menu.addAction(QStringLiteral("重置为默认"));
+    connect(resetAction, &QAction::triggered, this,
+            [this] { resetSelectedToDefault(); });
+    QAction *detailAction = menu.addAction(QStringLiteral("查看详情"));
+    connect(detailAction, &QAction::triggered, this,
+            [this] { updateDetailPanel(); });
+    if (decay != nullptr) {
+        QAction *clearAction =
+            menu.addAction(QStringLiteral("立即清除该衰减条目"));
+        connect(clearAction, &QAction::triggered, this,
+                [this, pattern, target] {
+                    if (clearDecayEntry(target, pattern)) {
+                        maybeReload(QStringLiteral("已立即清除衰减条目：") +
+                                    target);
+                    } else {
+                        setStatus(QStringLiteral("清除衰减条目失败"), true);
+                    }
+                });
+        QAction *factorAction =
+            menu.addAction(QStringLiteral("衰减 factor 重置为 1"));
+        connect(factorAction, &QAction::triggered, this,
+                [this, pattern, target] {
+                    if (resetDecayFactor(target, pattern)) {
+                        maybeReload(
+                            QStringLiteral("已把衰减 factor 重置为 1：") +
+                            target);
+                    } else {
+                        setStatus(QStringLiteral("重置衰减 factor 失败"),
+                                  true);
+                    }
+                });
+    }
+    menu.addSeparator();
+    QAction *deleteAction = menu.addAction(QStringLiteral("删除该行权重"));
+    connect(deleteAction, &QAction::triggered, this,
+            [this, pattern, target] {
+                if (!confirmAction(
+                        QStringLiteral("删除词条"),
+                        QStringLiteral("删除「%1 (%2)」在全局层与应用层的"
+                                       "全部权重？")
+                            .arg(target, pattern))) {
+                    return;
+                }
+                if (removeWord(pattern, target)) {
+                    maybeReload(QStringLiteral("已删除词条：") + target);
+                } else {
+                    setStatus(QStringLiteral("删除失败，未找到可删行"), true);
+                }
+            });
+    QAction *deleteGlobalAction =
+        menu.addAction(QStringLiteral("仅删全局权重"));
+    connect(deleteGlobalAction, &QAction::triggered, this,
+            [this, pattern, target] {
+                if (!confirmAction(
+                        QStringLiteral("删除全局权重"),
+                        QStringLiteral("只删除「%1 (%2)」的全局层权重？"
+                                       "应用层保留。")
+                            .arg(target, pattern))) {
+                    return;
+                }
+                if (removeGlobalWeight(pattern, target)) {
+                    maybeReload(QStringLiteral("已删除全局权重：") + target);
+                } else {
+                    setStatus(QStringLiteral("没有可删除的全局权重"), true);
+                }
+            });
+    menu.exec(weightTable_->viewport()->mapToGlobal(pos));
+}
+
 inline void LearningPage::rebuildAppCards() {
     if (appsLayout_ == nullptr) {
         return;
@@ -5494,6 +7001,11 @@ private:
 
         connect(tabs_, &QListWidget::currentRowChanged, stack_,
                 &QStackedWidget::setCurrentIndex);
+        connect(tabs_, &QListWidget::currentRowChanged, this, [this](int row) {
+            if (row == 1 && learnPage_ != nullptr) {
+                learnPage_->reloadData();
+            }
+        });
         tabs_->setCurrentRow(0);
         learnPage_->applyThemePalette(palette_);
     }
@@ -5571,6 +7083,186 @@ struct Harness {
     }
 };
 
+/// 自检用假插件 socket：回两条 decay list 记录，并记录收到的命令。
+struct FakeDecayServer {
+    pid_t pid = -1;
+
+    int start(const QString &socketPath, const QString &logPath) {
+        const QByteArray socketBytes = socketPath.toLocal8Bit();
+        const QByteArray logBytes = logPath.toLocal8Bit();
+        if (socketBytes.isEmpty() ||
+            static_cast<std::size_t>(socketBytes.size()) >=
+                sizeof(sockaddr_un::sun_path)) {
+            return -1;
+        }
+        QDir().mkpath(QFileInfo(socketPath).absolutePath());
+        ::unlink(socketBytes.constData());
+        const int listener =
+            ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listener < 0) {
+            return -1;
+        }
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::memcpy(addr.sun_path, socketBytes.constData(),
+                    static_cast<std::size_t>(socketBytes.size()) + 1);
+        if (::bind(listener, reinterpret_cast<sockaddr *>(&addr),
+                   sizeof(addr)) != 0 ||
+            ::listen(listener, 8) != 0) {
+            ::close(listener);
+            return -1;
+        }
+        ::chmod(socketBytes.constData(), 0600);
+        pid = ::fork();
+        if (pid < 0) {
+            ::close(listener);
+            return -1;
+        }
+        if (pid == 0) {
+            const int logFd =
+                ::open(logBytes.constData(),
+                       O_WRONLY | O_CREAT | O_APPEND, 0600);
+            struct Entry {
+                std::string word;
+                std::string pattern;
+                double weight;
+                double factor;
+                double effective;
+                int pinned;
+                double elapsed;
+                long long chars;
+            };
+            std::vector<Entry> entries = {
+                {"按理", "anli", 0.8, 0.5, 0.4, 1, 1800.0, 0},
+                {"因果", "yg", 0.6, 0.75, 0.45, 0, 900.0, 100},
+            };
+            for (;;) {
+                pollfd waiter{listener, POLLIN, 0};
+                const int ready = ::poll(&waiter, 1, 100);
+                if (ready < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if (ready == 0) {
+                    continue;
+                }
+                const int client = ::accept(listener, nullptr, nullptr);
+                if (client < 0) {
+                    continue;
+                }
+                timeval timeout{};
+                timeout.tv_sec = 0;
+                timeout.tv_usec = 100 * 1000;
+                ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
+                             sizeof(timeout));
+                std::string line;
+                char buf[256];
+                while (line.size() < 1024) {
+                    const ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+                    if (n <= 0) {
+                        break;
+                    }
+                    line.append(buf, static_cast<std::size_t>(n));
+                    if (line.find('\n') != std::string::npos) {
+                        break;
+                    }
+                }
+                while (!line.empty() &&
+                       (line.back() == '\n' || line.back() == '\r' ||
+                        line.back() == ' ' || line.back() == '\t')) {
+                    line.pop_back();
+                }
+                if (logFd >= 0 && !line.empty()) {
+                    const std::string logged = line + "\n";
+                    const ssize_t ignored =
+                        ::write(logFd, logged.data(), logged.size());
+                    (void)ignored;
+                }
+                std::string reply;
+                if (line == "decay list") {
+                    for (const Entry &entry : entries) {
+                        char tail[192];
+                        std::snprintf(
+                            tail, sizeof(tail),
+                            "\t%.4f\t%.4f\t%.4f\t%d\t%.0f\t%lld\n",
+                            entry.weight, entry.factor, entry.effective,
+                            entry.pinned, entry.elapsed, entry.chars);
+                        reply += entry.word + "\t" + entry.pattern + tail;
+                    }
+                    reply += "end\n";
+                } else if (line.rfind("decay clear ", 0) == 0) {
+                    const std::string word = line.substr(12);
+                    bool erased = false;
+                    for (auto iter = entries.begin();
+                         iter != entries.end(); ++iter) {
+                        if (iter->word == word) {
+                            entries.erase(iter);
+                            erased = true;
+                            break;
+                        }
+                    }
+                    reply = erased ? "ok\n" : "err not-found\n";
+                } else if (line.rfind("decay reset ", 0) == 0) {
+                    const std::string word = line.substr(12);
+                    bool found = false;
+                    for (Entry &entry : entries) {
+                        if (entry.word == word) {
+                            entry.factor = 1.0;
+                            entry.effective = entry.weight;
+                            entry.elapsed = 0.0;
+                            entry.chars = 0;
+                            found = true;
+                            break;
+                        }
+                    }
+                    reply = found ? "ok\n" : "err not-found\n";
+                } else if (line.rfind("decay", 0) == 0) {
+                    reply = "err usage\n";
+                }
+                if (!reply.empty()) {
+                    std::size_t offset = 0;
+                    while (offset < reply.size()) {
+                        const ssize_t n =
+                            ::send(client, reply.data() + offset,
+                                   reply.size() - offset, MSG_NOSIGNAL);
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (n == 0) {
+                            break;
+                        }
+                        offset += static_cast<std::size_t>(n);
+                    }
+                }
+                ::close(client);
+            }
+            if (logFd >= 0) {
+                ::close(logFd);
+            }
+            ::close(listener);
+            ::_exit(0);
+        }
+        ::close(listener);
+        return 0;
+    }
+
+    void stop() {
+        if (pid > 0) {
+            ::kill(pid, SIGTERM);
+            int status = 0;
+            ::waitpid(pid, &status, 0);
+            pid = -1;
+        }
+    }
+
+    ~FakeDecayServer() { stop(); }
+};
+
 int runSelftest() {
     const QByteArray oldPlatform = qgetenv("QT_QPA_PLATFORM");
     qputenv("QT_QPA_PLATFORM", "offscreen");
@@ -5590,6 +7282,11 @@ int runSelftest() {
                       << " fail=" << harness.fail << '\n';
             return kExitFail;
         }
+        const QString cacheHome = dir.filePath(QStringLiteral("cache"));
+        QDir().mkpath(cacheHome + QStringLiteral("/huixin"));
+        const QByteArray oldCache = qgetenv("XDG_CACHE_HOME");
+        const bool hadCache = qEnvironmentVariableIsSet("XDG_CACHE_HOME");
+        qputenv("XDG_CACHE_HOME", cacheHome.toUtf8());
         WindowOptions options;
         options.configPath = dir.filePath(QStringLiteral("huixin.conf"));
         options.learningDir = dir.filePath(QStringLiteral("learning"));
@@ -5601,7 +7298,11 @@ int runSelftest() {
         writeFileUtf8(options.phrasesPath, "demo\t示例\n");
         writeFileUtf8(options.classicUiPath,
                       "Theme=huixin\nFont=Sans 10\n");
-        writeFileUtf8(options.configPath, "ContextWeight=1.70\n");
+        writeFileUtf8(options.configPath,
+                      "ContextWeight=1.70\n"
+                      "GreedyDecayMode=time\n"
+                      "GreedyDecayTime=3600\n"
+                      "GreedyDecayChars=1000\n");
         QDir().mkpath(options.learningDir);
         writeFileUtf8(options.learningDir + QStringLiteral("/weights.tsv"),
                       "# huixin-weights v1\n"
@@ -6424,6 +8125,30 @@ int runSelftest() {
             options.learningDir + QStringLiteral("/weights.tsv");
         const QString appWeightsPath =
             options.learningDir + QStringLiteral("/app-weights.tsv");
+        QTableWidget *weightTable =
+            learn->findChild<QTableWidget *>(QStringLiteral("learnTable"));
+        QLineEdit *learnSearch =
+            learn->findChild<QLineEdit *>(QStringLiteral("learnSearch"));
+        QPushButton *learnSearchClear =
+            learn->findChild<QPushButton *>(
+                QStringLiteral("learnSearchClear"));
+        const auto pumpEvents = [] {
+            for (int i = 0; i < 3; ++i) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+            }
+        };
+        const auto findWeightRow = [&](const QString &word) {
+            if (weightTable == nullptr) {
+                return -1;
+            }
+            for (int row = 0; row < weightTable->rowCount(); ++row) {
+                QTableWidgetItem *item = weightTable->item(row, 0);
+                if (item != nullptr && item->text() == word) {
+                    return row;
+                }
+            }
+            return -1;
+        };
         const int overviewRows = learn->weightRowCount();
         const int overviewContext = learn->contextEntryCount();
         const int overviewApp = learn->appEntryCount();
@@ -6448,6 +8173,45 @@ int runSelftest() {
                   << " global=" << overviewGlobal
                   << " backspace=" << overviewBackspace << '\n';
 
+        bool searchFilterOk = false;
+        QString searchDetail;
+        if (weightTable != nullptr && learnSearch != nullptr &&
+            learnSearchClear != nullptr) {
+            const int allRows = weightTable->rowCount();
+            learnSearch->setText(QStringLiteral("AN"));
+            const int filteredRows = weightTable->rowCount();
+            const int rowAnli = findWeightRow(QStringLiteral("按理"));
+            const QString countText = learn->resultCountText();
+            const bool caseInsensitive =
+                filteredRows < allRows && rowAnli >= 0 &&
+                countText.contains(QStringLiteral("匹配"));
+            learnSearchClear->click();
+            const int restoredRows = weightTable->rowCount();
+            learnSearch->setText(QStringLiteral("al"));
+            const bool abbrevMatch = findWeightRow(QStringLiteral("按理")) >= 0;
+            learnSearchClear->click();
+            learnSearch->setText(QStringLiteral("anli"));
+            const bool pinyinMatch = findWeightRow(QStringLiteral("按理")) >= 0;
+            learnSearchClear->click();
+            learnSearch->setText(QStringLiteral("zzzz-no-such"));
+            const bool noMatch = weightTable->rowCount() == 0 &&
+                                 learn->resultCountText().contains(
+                                     QStringLiteral("没有匹配"));
+            learnSearchClear->click();
+            searchFilterOk = caseInsensitive && restoredRows == allRows &&
+                             abbrevMatch && pinyinMatch && noMatch &&
+                             weightTable->rowCount() == allRows;
+            searchDetail = QStringLiteral("all=%1 filtered=%2 restored=%3 "
+                                          "count=%4")
+                               .arg(allRows)
+                               .arg(filteredRows)
+                               .arg(restoredRows)
+                               .arg(countText);
+        }
+        std::cout << "search-filter: " << searchDetail.toStdString() << '\n';
+        harness.check("learn-search-filter", searchFilterOk, searchDetail);
+
+
         const QString weightBefore =
             learn->globalLineOf(QStringLiteral("anli"), QStringLiteral("按理"));
         std::cout << "weight-before: " << weightBefore.toStdString() << '\n';
@@ -6470,6 +8234,46 @@ int runSelftest() {
                     std::string::npos,
             QStringLiteral("readback=%1").arg(weightReadback, 0, 'f', 4));
 
+        const QString inlineBefore =
+            learn->globalLineOf(QStringLiteral("zg"), QStringLiteral("中国"));
+        std::cout << "inline-weight-before: " << inlineBefore.toStdString()
+                  << '\n';
+        bool inlineEditOk = false;
+        if (weightTable != nullptr) {
+            const int rowZg = findWeightRow(QStringLiteral("中国"));
+            if (rowZg >= 0) {
+                QTableWidgetItem *cell = weightTable->item(rowZg, 4);
+                if (cell != nullptr) {
+                    inlineEditOk =
+                        (cell->flags() & Qt::ItemIsEditable) != 0;
+                    cell->setText(QStringLiteral("0.6500"));
+                    pumpEvents();
+                }
+            }
+        }
+        const QString inlineAfter =
+            learn->globalLineOf(QStringLiteral("zg"), QStringLiteral("中国"));
+        std::cout << "inline-weight-after: " << inlineAfter.toStdString()
+                  << '\n';
+        const double inlineReadback = learn->globalWeightOf(
+            QStringLiteral("zg"), QStringLiteral("中国"));
+        std::string weightsAfterInline;
+        readFileUtf8(weightsPath, weightsAfterInline);
+        const bool inlineOk =
+            inlineEditOk &&
+            inlineBefore.contains(QStringLiteral("\t0.5000\t")) &&
+            inlineAfter.contains(QStringLiteral("\t0.6500\t")) &&
+            std::fabs(inlineReadback - 0.6500) < 1e-4 &&
+            weightsAfterInline.find("zg\t中国\t0.6500\t") !=
+                std::string::npos &&
+            learn->toastText() == QStringLiteral("已保存");
+        harness.check(
+            "learn-inline-weight", inlineOk,
+            QStringLiteral("before=%1 after=%2 readback=%3 toast=%4")
+                .arg(inlineBefore, inlineAfter,
+                     QString::number(inlineReadback, 'f', 4),
+                     learn->toastText()));
+
         const bool appScaled =
             learn->scaleAppWeights(QStringLiteral("editor"), 0.5);
         const double appReadback = learn->appWeightOf(
@@ -6483,6 +8287,61 @@ int runSelftest() {
                 appText.find("editor\tanli\t按理\t0.2500\t") !=
                     std::string::npos,
             QStringLiteral("editor_app_weight=%1").arg(appReadback, 0, 'f', 4));
+
+        const double beforeAnli = learn->globalWeightOf(
+            QStringLiteral("anli"), QStringLiteral("按理"));
+        const double beforeZg = learn->globalWeightOf(
+            QStringLiteral("zg"), QStringLiteral("中国"));
+        bool batchSelected = false;
+        if (weightTable != nullptr &&
+            weightTable->selectionModel() != nullptr) {
+            weightTable->selectionModel()->clearSelection();
+            const int rowAnli = findWeightRow(QStringLiteral("按理"));
+            const int rowZg = findWeightRow(QStringLiteral("中国"));
+            if (rowAnli >= 0 && rowZg >= 0) {
+                for (const int row : {rowAnli, rowZg}) {
+                    weightTable->selectionModel()->select(
+                        weightTable->model()->index(row, 0),
+                        QItemSelectionModel::Select |
+                            QItemSelectionModel::Rows);
+                }
+                batchSelected = true;
+            }
+        }
+        const bool batchAdjusted =
+            batchSelected && learn->batchAdjustSelected(0.1);
+        const double afterAnli = learn->globalWeightOf(
+            QStringLiteral("anli"), QStringLiteral("按理"));
+        const double afterZg = learn->globalWeightOf(
+            QStringLiteral("zg"), QStringLiteral("中国"));
+        std::string weightsAfterBatch;
+        readFileUtf8(weightsPath, weightsAfterBatch);
+        std::cout << "batch-adjust: anli=" << beforeAnli << "->" << afterAnli
+                  << " zg=" << beforeZg << "->" << afterZg << '\n';
+        std::cout << "batch-line-anli: "
+                  << learn->globalLineOf(QStringLiteral("anli"),
+                                         QStringLiteral("按理"))
+                         .toStdString()
+                  << '\n';
+        std::cout << "batch-line-zg: "
+                  << learn->globalLineOf(QStringLiteral("zg"),
+                                         QStringLiteral("中国"))
+                         .toStdString()
+                  << '\n';
+        harness.check(
+            "learn-batch-adjust",
+            batchAdjusted && beforeAnli >= 0.0 && beforeZg >= 0.0 &&
+                std::fabs((afterAnli - beforeAnli) - 0.1) < 1e-4 &&
+                std::fabs((afterZg - beforeZg) - 0.1) < 1e-4 &&
+                weightsAfterBatch.find("anli\t按理\t0.7125\t") !=
+                    std::string::npos &&
+                weightsAfterBatch.find("zg\t中国\t0.7500\t") !=
+                    std::string::npos,
+            QStringLiteral("anli=%1->%2 zg=%3->%4")
+                .arg(QString::number(beforeAnli, 'f', 4),
+                     QString::number(afterAnli, 'f', 4),
+                     QString::number(beforeZg, 'f', 4),
+                     QString::number(afterZg, 'f', 4)));
 
         const int rowsBeforeDelete = learn->weightRowCount();
         const int linesBeforeDelete = static_cast<int>(
@@ -6599,6 +8458,233 @@ int runSelftest() {
                 .arg(abbrevBefore)
                 .arg(abbrevAfterAdd)
                 .arg(abbrevLine, QString::number(testRowCount)));
+
+        bool decayFilterOk = false;
+        bool decayClearOk = false;
+        bool decayResetOk = false;
+        bool decayOfflineOk = false;
+        int decayRemainingAfterClear = -1;
+        QString decayDetail;
+        QString decayOfflineDetail;
+        QCheckBox *scopeGlobal =
+            learn->findChild<QCheckBox *>(QStringLiteral("learnScopeGlobal"));
+        QCheckBox *scopeApp =
+            learn->findChild<QCheckBox *>(QStringLiteral("learnScopeApp"));
+        QCheckBox *scopeContext =
+            learn->findChild<QCheckBox *>(
+                QStringLiteral("learnScopeContext"));
+        QCheckBox *scopeAbbrev =
+            learn->findChild<QCheckBox *>(QStringLiteral("learnScopeAbbrev"));
+        QCheckBox *scopeDecay =
+            learn->findChild<QCheckBox *>(QStringLiteral("learnScopeDecay"));
+        QPushButton *decayClearButton =
+            learn->findChild<QPushButton *>(QStringLiteral("learnDecayClear"));
+        QPushButton *decayResetButton =
+            learn->findChild<QPushButton *>(QStringLiteral("learnDecayReset"));
+        QPushButton *learnRefresh =
+            learn->findChild<QPushButton *>(QStringLiteral("learnRefresh"));
+        QLabel *decayNotice =
+            learn->findChild<QLabel *>(QStringLiteral("learnDecayNotice"));
+        const QString decayPath =
+            options.learningDir + QStringLiteral("/decay.tsv");
+        const QString decaySocketPath =
+            cacheHome + QStringLiteral("/huixin/panel-pick.sock");
+        const QString decayLogPath =
+            dir.filePath(QStringLiteral("decay-server.log"));
+        const auto readDecayLog = [&]() {
+            std::string text;
+            readFileUtf8(decayLogPath, text);
+            return QString::fromStdString(text);
+        };
+        const bool offlineBefore =
+            decayNotice != nullptr &&
+            decayNotice->text() ==
+                QStringLiteral("输入法未运行，读不到会话衰减条目") &&
+            learn->decayEntryCount() == 0 &&
+            !learn->decayEngineAvailable() && !QFileInfo::exists(decayPath);
+        FakeDecayServer decayServer;
+        const bool serverStarted =
+            decayServer.start(decaySocketPath, decayLogPath) == 0;
+        if (learnRefresh != nullptr) {
+            learnRefresh->click();
+            pumpEvents();
+        }
+        const bool refreshQueried =
+            serverStarted && learn->decayEngineAvailable() &&
+            readDecayLog().contains(QStringLiteral("decay list\n"));
+        if (weightTable != nullptr && scopeGlobal != nullptr &&
+            scopeApp != nullptr && scopeContext != nullptr &&
+            scopeAbbrev != nullptr && scopeDecay != nullptr &&
+            decayClearButton != nullptr && decayResetButton != nullptr) {
+            scopeGlobal->setChecked(false);
+            scopeApp->setChecked(false);
+            scopeContext->setChecked(false);
+            scopeAbbrev->setChecked(false);
+            scopeDecay->setChecked(true);
+            pumpEvents();
+            const int shownRows = weightTable->rowCount();
+            const int rowAnli = findWeightRow(QStringLiteral("按理"));
+            const int rowYinguo = findWeightRow(QStringLiteral("因果"));
+            QString factorText;
+            QString remainingText;
+            if (rowAnli >= 0) {
+                QTableWidgetItem *factorItem =
+                    weightTable->item(rowAnli, 8);
+                QTableWidgetItem *remainItem =
+                    weightTable->item(rowAnli, 9);
+                if (factorItem != nullptr) {
+                    factorText = factorItem->text();
+                }
+                if (remainItem != nullptr) {
+                    remainingText = remainItem->text();
+                }
+            }
+            const QString decayCountText = learn->resultCountText();
+            decayFilterOk =
+                shownRows == learn->decayEntryCount() && shownRows == 2 &&
+                rowAnli >= 0 && rowYinguo >= 0 &&
+                factorText == QLatin1String("0.5000") &&
+                remainingText.contains(QStringLiteral("秒")) &&
+                decayCountText.contains(QStringLiteral("匹配"));
+            decayDetail = QStringLiteral("rows=%1 anli_factor=%2 remain=%3")
+                              .arg(shownRows)
+                              .arg(factorText, remainingText);
+
+            if (rowAnli >= 0) {
+                weightTable->clearSelection();
+                weightTable->selectRow(rowAnli);
+                decayResetButton->click();
+                pumpEvents();
+                const QStringList summary = learn->decaySummary();
+                bool resetFound = false;
+                QString resetLine;
+                for (const QString &line : summary) {
+                    if (line.startsWith(QStringLiteral("按理\t")) &&
+                        line.contains(QStringLiteral("\t1.0000\t"))) {
+                        resetFound = true;
+                        resetLine = line;
+                    }
+                }
+                const bool resetSent = readDecayLog().contains(
+                    QStringLiteral("decay reset 按理\n"));
+                decayResetOk =
+                    resetFound && resetSent && learn->decayEngineAvailable() &&
+                    !QFileInfo::exists(decayPath);
+                std::cout << "decay-reset-line: "
+                          << resetLine.toStdString() << '\n';
+            }
+            const int rowYinguoNow = findWeightRow(QStringLiteral("因果"));
+            if (rowYinguoNow >= 0) {
+                weightTable->clearSelection();
+                weightTable->selectRow(rowYinguoNow);
+                decayClearButton->click();
+                pumpEvents();
+                const bool clearSent = readDecayLog().contains(
+                    QStringLiteral("decay clear 因果\n"));
+                decayRemainingAfterClear = learn->decayEntryCount();
+                decayClearOk =
+                    clearSent && decayRemainingAfterClear == 1 &&
+                    findWeightRow(QStringLiteral("因果")) < 0 &&
+                    !QFileInfo::exists(decayPath);
+                std::cout << "decay-clear: entries="
+                          << decayRemainingAfterClear << " log_has_clear="
+                          << (clearSent ? 1 : 0) << " decay_tsv="
+                          << (QFileInfo::exists(decayPath) ? 1 : 0) << '\n';
+            }
+            for (QCheckBox *scope : {scopeGlobal, scopeApp, scopeContext,
+                                     scopeAbbrev, scopeDecay}) {
+                scope->setChecked(true);
+            }
+            pumpEvents();
+        }
+        decayServer.stop();
+        QFile::remove(decaySocketPath);
+        if (learnRefresh != nullptr) {
+            learnRefresh->click();
+            pumpEvents();
+        }
+        const bool offlineAfter =
+            decayNotice != nullptr &&
+            decayNotice->text() ==
+                QStringLiteral("输入法未运行，读不到会话衰减条目") &&
+            learn->decayEntryCount() == 0 &&
+            !learn->decayEngineAvailable() && !QFileInfo::exists(decayPath);
+        decayOfflineOk = serverStarted && refreshQueried && offlineBefore &&
+                         offlineAfter;
+        decayOfflineDetail =
+            QStringLiteral("before=%1 after=%2 server=%3 refresh_list=%4 "
+                           "decay_tsv=%5")
+                .arg(offlineBefore ? 1 : 0)
+                .arg(offlineAfter ? 1 : 0)
+                .arg(serverStarted ? 1 : 0)
+                .arg(refreshQueried ? 1 : 0)
+                .arg(QFileInfo::exists(decayPath) ? 1 : 0);
+        std::cout << "decay-offline: " << decayOfflineDetail.toStdString()
+                  << '\n';
+        std::cout << "decay-filter: " << decayDetail.toStdString() << '\n';
+        harness.check("learn-decay-filter", decayFilterOk, decayDetail);
+        harness.check(
+            "learn-decay-reset",
+            decayResetOk,
+            QStringLiteral("factor=1 reset_sent=%1")
+                .arg(decayResetOk ? 1 : 0));
+        harness.check(
+            "learn-decay-clear",
+            decayClearOk,
+            QStringLiteral("remaining=%1").arg(decayRemainingAfterClear));
+        harness.check("learn-decay-offline", decayOfflineOk,
+                      decayOfflineDetail);
+
+        QString abbrevKeyReason;
+        const bool abbrevKeyEdited = learn->renameAbbrevKey(
+            QStringLiteral("zg"), QStringLiteral("中国"),
+            QStringLiteral("zgx"), &abbrevKeyReason);
+        const QStringList summaryAfterKey = learn->abbrevSummary();
+        bool hasNewKey = false;
+        bool hasOldKey = false;
+        for (const QString &line : summaryAfterKey) {
+            if (line.startsWith(QStringLiteral("zgx\t中国\t"))) {
+                hasNewKey = true;
+            }
+            if (line.startsWith(QStringLiteral("zg\t中国\t"))) {
+                hasOldKey = true;
+            }
+        }
+        std::cout << "abbrev-key-edit: new=" << (hasNewKey ? 1 : 0)
+                  << " old=" << (hasOldKey ? 1 : 0) << '\n';
+        harness.check(
+            "learn-abbrev-key-edit",
+            abbrevKeyEdited && hasNewKey && !hasOldKey,
+            QStringLiteral("new=%1 old=%2 reason=%3")
+                .arg(hasNewKey ? 1 : 0)
+                .arg(hasOldKey ? 1 : 0)
+                .arg(abbrevKeyReason));
+
+        const QString resetBeforeLine = learn->globalLineOf(
+            QStringLiteral("anli"), QStringLiteral("按理"));
+        const bool resetDefault =
+            learn->resetWordToDefault(QStringLiteral("anli"),
+                                      QStringLiteral("按理"));
+        const QString resetAfterLine = learn->globalLineOf(
+            QStringLiteral("anli"), QStringLiteral("按理"));
+        const double resetGlobal = learn->globalWeightOf(
+            QStringLiteral("anli"), QStringLiteral("按理"));
+        const double resetApp = learn->appWeightOf(
+            QStringLiteral("editor"), QStringLiteral("anli"),
+            QStringLiteral("按理"));
+        std::cout << "reset-default-before: "
+                  << resetBeforeLine.toStdString() << '\n';
+        std::cout << "reset-default-after: "
+                  << resetAfterLine.toStdString() << '\n';
+        harness.check(
+            "learn-reset-default",
+            resetDefault && std::fabs(resetGlobal - 0.3000) < 1e-4 &&
+                std::fabs(resetApp - 0.0200) < 1e-4 &&
+                resetAfterLine.contains(QStringLiteral("\t0.3000\t")),
+            QStringLiteral("global=%1 app=%2")
+                .arg(QString::number(resetGlobal, 'f', 4),
+                     QString::number(resetApp, 'f', 4)));
+
         const bool abbrevCleared = learn->clearAbbrevs();
         std::cout << "abbrev-clear: count=" << learn->abbrevCount() << '\n';
         harness.check("learn-abbrev-clear",
@@ -6683,6 +8769,11 @@ int runSelftest() {
         std::cout << "total=" << harness.total << " pass=" << harness.pass
                   << " fail=" << harness.fail << '\n';
         result = harness.fail == 0 ? kExitOk : kExitFail;
+        if (hadCache) {
+            qputenv("XDG_CACHE_HOME", oldCache);
+        } else {
+            qunsetenv("XDG_CACHE_HOME");
+        }
     }
     if (oldPlatform.isEmpty()) {
         qunsetenv("QT_QPA_PLATFORM");

@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -195,6 +196,8 @@ private:
     /// 插件侧的 alt_pick / commit / key 回传监听，走事件循环，不进 keyEvent。
     void startPanelPickListener();
     void handlePanelPickLine(std::string_view line);
+    /// panel-pick.sock 上的 decay 请求；非 decay 行返回空 optional。
+    std::optional<std::string> handleDecayRequest(std::string_view line);
     /// 面板上屏文本：直接 commitString 并记进上下文尾巴；密码框不接。
     void handlePanelCommit(const std::string &text);
     /// 面板软键盘按键：构造 fcitx::Key 后走现有 keyEvent 路径。

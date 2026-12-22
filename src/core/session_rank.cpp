@@ -1164,6 +1164,42 @@ std::size_t SessionRanker::greedyDecayCount() const {
     return decay_.size();
 }
 
+bool SessionRanker::removeGreedyDecay(const std::string &word) {
+    if (word.empty()) {
+        return false;
+    }
+    pruneGreedyDecay(now());
+    for (auto iter = decay_.begin(); iter != decay_.end(); ++iter) {
+        if (iter->word == word) {
+            decay_.erase(iter);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SessionRanker::resetGreedyDecayFactor(const std::string &word) {
+    if (word.empty() || greedyDecayMode_ == GreedyDecayType::off) {
+        return false;
+    }
+    const auto current = now();
+    pruneGreedyDecay(current);
+    for (auto &entry : decay_) {
+        if (entry.word != word) {
+            continue;
+        }
+        if (greedyDecayMode_ == GreedyDecayType::time) {
+            entry.started = current;
+        } else if (greedyDecayMode_ == GreedyDecayType::chars) {
+            entry.chars = 0;
+        } else {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
 void SessionRanker::pruneDeleted(
     std::chrono::steady_clock::time_point current) const {
     if (deletedMemoryTtlSeconds_ <= 0) {

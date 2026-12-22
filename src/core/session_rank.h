@@ -394,6 +394,11 @@ public:
     double greedyDecayFactor(std::string_view word) const;
     /// 衰减中的条目数，probe 断言用。
     std::size_t greedyDecayCount() const;
+    /// 删掉某词的衰减条目；命中返回 true。
+    bool removeGreedyDecay(const std::string &word);
+    /// 把某词的衰减进度归零：time 置 started=now，chars 置 chars=0。
+    /// 返回是否命中。
+    bool resetGreedyDecayFactor(const std::string &word);
 
     /// 重打置顶有效时长（秒）。0 表示关闭，只走加权。默认 90。
     void setRetopSeconds(int seconds);

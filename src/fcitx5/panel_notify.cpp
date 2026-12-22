@@ -1,12 +1,14 @@
 #include "panel_notify.h"
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <string>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -121,7 +123,8 @@ int openPanelPickListener(const std::string &path) {
     return fd;
 }
 
-std::string acceptPanelPickLine(int listenerFd) {
+std::string acceptPanelPickLine(int listenerFd,
+                                const PanelPickResponder &responder) {
     for (;;) {
         const int client = ::accept(listenerFd, nullptr, nullptr);
         if (client < 0) {
@@ -136,9 +139,14 @@ std::string acceptPanelPickLine(int listenerFd) {
         timeout.tv_usec = 100 * 1000;
         ::setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout,
                      sizeof(timeout));
+        ::setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout,
+                     sizeof(timeout));
         std::string line;
         char buffer[128];
-        while (line.size() < 1024) {
+        const auto readDeadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        while (line.size() < 1024 &&
+               std::chrono::steady_clock::now() < readDeadline) {
             const ssize_t n = ::read(client, buffer, sizeof(buffer));
             if (n <= 0) {
                 break;
@@ -148,17 +156,69 @@ std::string acceptPanelPickLine(int listenerFd) {
                 break;
             }
         }
-        ::close(client);
         while (!line.empty() &&
                (line.back() == '\n' || line.back() == '\r' ||
                 line.back() == ' ' || line.back() == '\t')) {
             line.pop_back();
         }
+        if (!line.empty() && responder) {
+            try {
+                const auto reply = responder(line);
+                if (reply && !reply->empty()) {
+                    const auto deadline =
+                        std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(100);
+                    std::size_t offset = 0;
+                    while (offset < reply->size()) {
+                        const auto left =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(
+                                deadline -
+                                std::chrono::steady_clock::now())
+                                .count();
+                        if (left <= 0) {
+                            break;
+                        }
+                        pollfd waiter{client, POLLOUT, 0};
+                        const int ready =
+                            ::poll(&waiter, 1, static_cast<int>(left));
+                        if (ready < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (ready == 0) {
+                            break;
+                        }
+                        const ssize_t n =
+                            ::send(client, reply->data() + offset,
+                                   reply->size() - offset, MSG_NOSIGNAL);
+                        if (n < 0) {
+                            if (errno == EINTR) {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (n == 0) {
+                            break;
+                        }
+                        offset += static_cast<std::size_t>(n);
+                    }
+                }
+            } catch (...) {
+                // 回包失败不影响输入法。
+            }
+        }
+        ::close(client);
         if (!line.empty()) {
             return line;
         }
     }
     return {};
+}
+
+std::string acceptPanelPickLine(int listenerFd) {
+    return acceptPanelPickLine(listenerFd, PanelPickResponder{});
 }
 
 } // namespace huixin
