@@ -320,9 +320,9 @@ bool sanitizeConfigEntry(std::string_view key, std::string &value) {
         return true;
     }
     if (key == "GreedyDecayMode") {
-        GreedyDecayType mode = GreedyDecayType::off;
+        GreedyDecayType mode = GreedyDecayType::chars;
         if (!parseGreedyDecayModeImpl(value, mode)) {
-            mode = GreedyDecayType::off;
+            mode = GreedyDecayType::chars;
         }
         value = greedyDecayModeTextImpl(mode);
         return true;
@@ -406,7 +406,7 @@ void applyConfigEntries(CoreConfig &config,
         int number = 0;
         double real = 0.0;
         ShuangpinScheme scheme = ShuangpinScheme::none;
-        GreedyDecayType mode = GreedyDecayType::off;
+        GreedyDecayType mode = GreedyDecayType::chars;
         if (entry.key == "PageSize" && parseInt(value, number)) {
             config.PageSize.setValue(number);
         } else if (entry.key == "RetopSeconds" && parseInt(value, number)) {

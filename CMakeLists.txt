@@ -225,7 +225,8 @@ target_link_libraries(huixin-learn-report-probe PRIVATE huixin_core huixin_platf
 target_compile_options(huixin-learn-report-probe PRIVATE -Wall -Wextra)
 
 # 诊断探针：夹具只落 build/，读前读后用 SHA-256 逐文件比对。
-add_executable(huixin-doctor-probe tools/doctor_probe.cpp tools/doctor.h)
+add_executable(huixin-doctor-probe tools/doctor_probe.cpp tools/doctor.h
+               tools/repair.cpp tools/repair.h)
 target_link_libraries(huixin-doctor-probe PRIVATE huixin_core huixin_platform)
 target_compile_options(huixin-doctor-probe PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-doctor-probe PRIVATE
@@ -473,13 +474,15 @@ install(TARGETS huixin-learn-report RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 自助诊断：只读查数据根、学习表、词典、模型、引擎与配置。
 # 条数走 GlobalLearner 的列表接口，工具自己不解析权重文件。
-add_executable(huixin-doctor tools/doctor.cpp tools/doctor.h)
+add_executable(huixin-doctor tools/doctor.cpp tools/doctor.h
+               tools/repair.cpp tools/repair.h)
 target_link_libraries(huixin-doctor PRIVATE huixin_core LibIME::Pinyin)
 target_compile_options(huixin-doctor PRIVATE -Wall -Wextra)
 # 构建树里直接跑时也要能读仓库里的表，与其它工具同口径。
 target_compile_definitions(huixin-doctor PRIVATE
   HUIXIN_TYPO_DIR="${CMAKE_INSTALL_FULL_DATADIR}/huixin"
   HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  HUIXIN_LIB_PATH="${CMAKE_INSTALL_FULL_LIBDIR}/fcitx5/libhuixin.so"
   HUIXIN_VERSION="${PROJECT_VERSION}")
 
 install(TARGETS huixin-doctor RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -520,7 +523,8 @@ install(FILES data/huixin-phrases-gui.desktop
 
 # 自有设置中心：常规 / 短语 / 皮肤 / 词库导入 / 关于，独立 Qt5 Widgets 进程。
 add_executable(huixin-settings-ui tools/settings_ui/main.cpp
-               tools/config_keys.cpp tools/theme_palette.h)
+               tools/config_keys.cpp tools/theme_palette.h
+               tools/repair.cpp tools/repair.h)
 target_include_directories(huixin-settings-ui PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/tools
   ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -528,7 +532,8 @@ target_link_libraries(huixin-settings-ui PRIVATE huixin_host Qt5::Widgets Qt5::N
 target_compile_options(huixin-settings-ui PRIVATE -Wall -Wextra)
 target_compile_definitions(huixin-settings-ui PRIVATE
   HUIXIN_VERSION="${PROJECT_VERSION}"
-  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+  HUIXIN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+  HUIXIN_LIB_PATH="${CMAKE_INSTALL_FULL_LIBDIR}/fcitx5/libhuixin.so")
 
 install(TARGETS huixin-settings-ui RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 

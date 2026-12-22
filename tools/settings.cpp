@@ -268,7 +268,7 @@ bool applyValue(huixin::HuixinConfig &config, const std::string &key,
         return true;
     }
     if (key == "GreedyDecayMode") {
-        huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
+        huixin::GreedyDecayType mode = huixin::GreedyDecayType::chars;
         if (!huixin::parseGreedyDecayMode(raw, mode)) {
             reason = "GreedyDecayMode 只认 off / time / chars: " + raw;
             return false;
@@ -2540,6 +2540,8 @@ int selftest() {
         std::ostringstream out;
         const bool ok = getEquals(conf, "PageSize", "5") &&
                         getEquals(conf, "Punctuation", "true") &&
+                        getEquals(conf, "DualTrack", "true") &&
+                        getEquals(conf, "GreedyDecayMode", "chars") &&
                         getEquals(conf, "Shuangpin", "none") &&
                         listConfig(conf, out) == kExitOk;
         harness.check("文件缺失时用默认值", ok);

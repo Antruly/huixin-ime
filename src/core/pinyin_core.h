@@ -469,7 +469,7 @@ public:
     }
     const EmojiTable *emojiTable() const { return emoji_; }
 
-    /// 双轨展示：本会话最优与通用最优各占一条。默认关。
+    /// 双轨展示：本会话最优与通用最优各占一条。默认开。
     void setDualTrack(bool enabled) {
         if (dualTrack_ == enabled) {
             return;
@@ -687,7 +687,7 @@ private:
     ProfMask profmask_;
     const EmojiTable *emoji_ = nullptr;
     bool learning_ = true;
-    bool dualTrack_ = false;
+    bool dualTrack_ = true;
     /// 撤销防误触状态：本串已撤几次、上一次有效撤销的时刻。
     int unlearnUsed_ = 0;
     bool hasUnlearn_ = false;
