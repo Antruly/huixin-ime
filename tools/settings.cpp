@@ -267,6 +267,43 @@ bool applyValue(huixin::HuixinConfig &config, const std::string &key,
         config.ContextWeight.setValue(parsed);
         return true;
     }
+    if (key == "GreedyDecayMode") {
+        huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
+        if (!huixin::parseGreedyDecayMode(raw, mode)) {
+            reason = "GreedyDecayMode 只认 off / time / chars: " + raw;
+            return false;
+        }
+        config.GreedyDecayMode.setValue(mode);
+        return true;
+    }
+    if (key == "GreedyDecayTime") {
+        int value = 0;
+        if (!huixin_cli::parseInt(raw, value)) {
+            reason = "GreedyDecayTime 必须是整数: " + raw;
+            return false;
+        }
+        if (value < huixin::kGreedyDecayTimeMin ||
+            value > huixin::kGreedyDecayTimeMax) {
+            reason = "GreedyDecayTime 必须在 1–2592000 之间: " + raw;
+            return false;
+        }
+        config.GreedyDecayTime.setValue(value);
+        return true;
+    }
+    if (key == "GreedyDecayChars") {
+        int value = 0;
+        if (!huixin_cli::parseInt(raw, value)) {
+            reason = "GreedyDecayChars 必须是整数: " + raw;
+            return false;
+        }
+        if (value < huixin::kGreedyDecayCharsMin ||
+            value > huixin::kGreedyDecayCharsMax) {
+            reason = "GreedyDecayChars 必须在 1–1000000 之间: " + raw;
+            return false;
+        }
+        config.GreedyDecayChars.setValue(value);
+        return true;
+    }
     if (key == "Shuangpin") {
         if (raw == "none") {
             config.Shuangpin.setValue(huixin::ShuangpinScheme::none);

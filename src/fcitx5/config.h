@@ -76,10 +76,15 @@ using ToolTipDouble =
 /// 双拼方案：枚举本体在 core/config.h，这里只补 fcitx5 要的字符串映射。
 /// 设置页会按 dumpDescription 里的 Enum 列表列出来。
 FCITX_CONFIG_ENUM_NAME(ShuangpinScheme, "none", "flypy", "ms", "abc");
+FCITX_CONFIG_ENUM_NAME(GreedyDecayType, "off", "time", "chars");
 
 using ToolTipShuangpin =
     fcitx::Option<ShuangpinScheme, fcitx::NoConstrain<ShuangpinScheme>,
                    fcitx::DefaultMarshaller<ShuangpinScheme>,
+                   fcitx::ToolTipAnnotation>;
+using ToolTipGreedyDecayMode =
+    fcitx::Option<GreedyDecayType, fcitx::NoConstrain<GreedyDecayType>,
+                   fcitx::DefaultMarshaller<GreedyDecayType>,
                    fcitx::ToolTipAnnotation>;
 
 /// 设置页。页大小范围写进描述，越界值在 sanitizeConfigRaw 里夹取。
@@ -220,7 +225,28 @@ FCITX_CONFIGURATION(
         kCoreDefaults.ContextWeight.value(), {}, {},
         fcitx::ToolTipAnnotation(
             "上下文（贪心）打分权重，取值 0–5，默认 1.70；"
-            "越高越优先采纳最近的上下文搭配与重打置顶。")};);
+            "越高越优先采纳最近的上下文搭配与重打置顶。")};
+    ToolTipGreedyDecayMode GreedyDecayMode{
+        this, "GreedyDecayMode", "贪心长效衰减模式",
+        kCoreDefaults.GreedyDecayMode.value(), {}, {},
+        fcitx::ToolTipAnnotation(
+            "上下文贪心在换上下文、清空、切应用或会话重置后的留存方式，"
+            "取值 off / time / chars，默认 off（立即失效，与旧行为一致）。"
+            "time 按时长线性降到 0，chars 按切换后新上屏字数线性降到 0。")};
+    ToolTipInt GreedyDecayTime{
+        this, "GreedyDecayTime", "贪心衰减时长（秒）",
+        kCoreDefaults.GreedyDecayTime.value(),
+        fcitx::IntConstrain(kGreedyDecayTimeMin, kGreedyDecayTimeMax), {},
+        fcitx::ToolTipAnnotation(
+            "按时间衰减的时长（秒），预设 3600（1 小时）/ 86400（1 天）/ "
+            "604800（1 周），默认 3600；从切换时刻起线性衰减，到 0 移除。")};
+    ToolTipInt GreedyDecayChars{
+        this, "GreedyDecayChars", "贪心衰减字数",
+        kCoreDefaults.GreedyDecayChars.value(),
+        fcitx::IntConstrain(kGreedyDecayCharsMin, kGreedyDecayCharsMax), {},
+        fcitx::ToolTipAnnotation(
+            "按字数衰减的字数上限，预设 1000 / 10000，默认 1000；"
+            "切换后开始统计新上屏的字数，在线性降到 0 后移除条目。")};);
 
 /// 三个开关合成会话要的那一组。
 inline FuzzyOptions fuzzyOptionsOf(const HuixinConfig &config) {

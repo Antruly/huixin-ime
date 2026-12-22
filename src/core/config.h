@@ -24,6 +24,22 @@ constexpr double kContextWeightMax = 5.0;
 /// 宿主那边用 FCITX_CONFIG_ENUM_NAME 补字符串映射，core 只认枚举本身。
 enum class ShuangpinScheme { none, flypy, ms, abc };
 
+/// 上下文贪心（会话置顶 / 上下文加权）的长效渐进衰减模式。
+/// off 立即失效（默认，与旧行为一致）；time 按时间线性衰减；chars 按新上屏字数线性衰减。
+enum class GreedyDecayType { off, time, chars };
+
+/// 衰减时长（秒）与字数预设 / 范围。
+inline constexpr int kGreedyDecayTimeDefault = 3600;
+inline constexpr int kGreedyDecayTimeMin = 1;
+inline constexpr int kGreedyDecayTimeMax = 2592000;
+inline constexpr int kGreedyDecayCharsDefault = 1000;
+inline constexpr int kGreedyDecayCharsMin = 1;
+inline constexpr int kGreedyDecayCharsMax = 1000000;
+
+/// 模式与 conf 文本互转；非法文本解析失败，调用方回退 off。
+const char *greedyDecayModeText(GreedyDecayType mode);
+bool parseGreedyDecayMode(std::string_view text, GreedyDecayType &mode);
+
 /// 一项配置值的纯数据形态。与宿主的 fcitx::Option 同名接口：
 /// value() 取值，setValue() 改值。core 与探针只认这一份，
 /// 宿主负责读写文件与设置页。
@@ -67,6 +83,9 @@ struct CoreConfig {
     ConfigValue<bool> ProfMed{false};
     ConfigValue<bool> ProfLaw{false};
     ConfigValue<double> ContextWeight{kContextWeightDefault};
+    ConfigValue<GreedyDecayType> GreedyDecayMode{GreedyDecayType::off};
+    ConfigValue<int> GreedyDecayTime{kGreedyDecayTimeDefault};
+    ConfigValue<int> GreedyDecayChars{kGreedyDecayCharsDefault};
 };
 
 /// 配置文件里的一条 `Key=Value`。顺序就是写盘顺序。

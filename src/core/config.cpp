@@ -113,6 +113,8 @@ const IntRule kIntRules[] = {
     {"PageSize", kPageSizeMin, kPageSizeMax},
     {"RetopSeconds", kRetopSecondsMin, kRetopSecondsMax},
     {"SmartSetSeconds", kSmartSetSecondsMin, kSmartSetSecondsMax},
+    {"GreedyDecayTime", kGreedyDecayTimeMin, kGreedyDecayTimeMax},
+    {"GreedyDecayChars", kGreedyDecayCharsMin, kGreedyDecayCharsMax},
 };
 
 const IntRule *intRuleOf(std::string_view key) {
@@ -137,6 +139,34 @@ bool knownKey(std::string_view key) {
 }
 
 std::string boolText(bool value) { return value ? "True" : "False"; }
+
+const char *greedyDecayModeTextImpl(GreedyDecayType mode) {
+    switch (mode) {
+    case GreedyDecayType::time:
+        return "time";
+    case GreedyDecayType::chars:
+        return "chars";
+    case GreedyDecayType::off:
+        break;
+    }
+    return "off";
+}
+
+bool parseGreedyDecayModeImpl(std::string_view text, GreedyDecayType &mode) {
+    if (text == "off") {
+        mode = GreedyDecayType::off;
+        return true;
+    }
+    if (text == "time") {
+        mode = GreedyDecayType::time;
+        return true;
+    }
+    if (text == "chars") {
+        mode = GreedyDecayType::chars;
+        return true;
+    }
+    return false;
+}
 
 std::string shuangpinText(ShuangpinScheme scheme) {
     switch (scheme) {
@@ -193,6 +223,14 @@ void setValue(std::vector<ConfigEntry> &entries, std::string_view key,
 
 } // namespace
 
+const char *greedyDecayModeText(GreedyDecayType mode) {
+    return greedyDecayModeTextImpl(mode);
+}
+
+bool parseGreedyDecayMode(std::string_view text, GreedyDecayType &mode) {
+    return parseGreedyDecayModeImpl(text, mode);
+}
+
 const std::vector<std::string> &configKeyNames() {
     static const std::vector<std::string> keys = {
         "PageSize",      "DualTrack",        "RetopSeconds",
@@ -204,6 +242,7 @@ const std::vector<std::string> &configKeyNames() {
         "Migration",     "SmartSet",         "SmartSetSeconds",
         "ProfCode",      "ProfMed",          "ProfLaw",
         "Money",         "ContextWeight",
+        "GreedyDecayMode", "GreedyDecayTime", "GreedyDecayChars",
     };
     return keys;
 }
@@ -280,6 +319,14 @@ bool sanitizeConfigEntry(std::string_view key, std::string &value) {
         value = shuangpinText(scheme);
         return true;
     }
+    if (key == "GreedyDecayMode") {
+        GreedyDecayType mode = GreedyDecayType::off;
+        if (!parseGreedyDecayModeImpl(value, mode)) {
+            mode = GreedyDecayType::off;
+        }
+        value = greedyDecayModeTextImpl(mode);
+        return true;
+    }
     if (const IntRule *rule = intRuleOf(key)) {
         int number = 0;
         if (!parseInt(value, number)) {
@@ -339,6 +386,12 @@ std::vector<ConfigEntry> coreConfigEntries(const CoreConfig &config) {
     setValue(entries, "ProfLaw", boolText(config.ProfLaw.value()));
     setValue(entries, "ContextWeight",
              formatDouble(config.ContextWeight.value()));
+    setValue(entries, "GreedyDecayMode",
+             greedyDecayModeTextImpl(config.GreedyDecayMode.value()));
+    setValue(entries, "GreedyDecayTime",
+             std::to_string(config.GreedyDecayTime.value()));
+    setValue(entries, "GreedyDecayChars",
+             std::to_string(config.GreedyDecayChars.value()));
     return entries;
 }
 
@@ -353,15 +406,25 @@ void applyConfigEntries(CoreConfig &config,
         int number = 0;
         double real = 0.0;
         ShuangpinScheme scheme = ShuangpinScheme::none;
+        GreedyDecayType mode = GreedyDecayType::off;
         if (entry.key == "PageSize" && parseInt(value, number)) {
             config.PageSize.setValue(number);
         } else if (entry.key == "RetopSeconds" && parseInt(value, number)) {
             config.RetopSeconds.setValue(number);
         } else if (entry.key == "SmartSetSeconds" && parseInt(value, number)) {
             config.SmartSetSeconds.setValue(number);
+        } else if (entry.key == "GreedyDecayTime" &&
+                   parseInt(value, number)) {
+            config.GreedyDecayTime.setValue(number);
+        } else if (entry.key == "GreedyDecayChars" &&
+                   parseInt(value, number)) {
+            config.GreedyDecayChars.setValue(number);
         } else if (entry.key == "ContextWeight" &&
                    parseDouble(value, real)) {
             config.ContextWeight.setValue(real);
+        } else if (entry.key == "GreedyDecayMode" &&
+                   parseGreedyDecayModeImpl(value, mode)) {
+            config.GreedyDecayMode.setValue(mode);
         } else if (entry.key == "Shuangpin" &&
                    parseShuangpin(value, scheme)) {
             config.Shuangpin.setValue(scheme);

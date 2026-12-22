@@ -26,6 +26,9 @@ expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
 expect	Money=false
+expect	GreedyDecayMode=off
+expect	GreedyDecayTime=3600
+expect	GreedyDecayChars=1000
 missing
 expect	PageSize=5
 expect	RetopSeconds=90
@@ -49,6 +52,9 @@ expect	ProfCode=false
 expect	ProfMed=false
 expect	ProfLaw=false
 expect	Money=false
+expect	GreedyDecayMode=off
+expect	GreedyDecayTime=3600
+expect	GreedyDecayChars=1000
 
 case	专业词库开关
 set	ProfCode=true
@@ -244,3 +250,30 @@ set	Money=true
 expect	Money=true
 set	Money=maybe
 expect	Money=false
+
+case	贪心长效衰减配置
+expect	GreedyDecayMode=off
+expect	GreedyDecayTime=3600
+expect	GreedyDecayChars=1000
+set	GreedyDecayMode=time
+expect	GreedyDecayMode=time
+set	GreedyDecayTime=86400
+expect	GreedyDecayTime=86400
+set	GreedyDecayChars=10000
+expect	GreedyDecayChars=10000
+reload
+expect	GreedyDecayMode=time
+expect	GreedyDecayTime=86400
+expect	GreedyDecayChars=10000
+set	GreedyDecayMode=chars
+expect	GreedyDecayMode=chars
+set	GreedyDecayMode=bogus
+expect	GreedyDecayMode=off
+set	GreedyDecayTime=0
+expect	GreedyDecayTime=1
+set	GreedyDecayChars=2000000
+expect	GreedyDecayChars=1000000
+set	GreedyDecayTime=604800
+expect	GreedyDecayTime=604800
+set	GreedyDecayChars=1000
+expect	GreedyDecayChars=1000

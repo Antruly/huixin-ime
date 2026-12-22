@@ -54,6 +54,18 @@ bool readKeyValue(const Config &config, std::string_view key,
         out = buffer;
         return true;
     }
+    if (name == "GreedyDecayMode") {
+        out = huixin::greedyDecayModeText(config.GreedyDecayMode.value());
+        return true;
+    }
+    if (name == "GreedyDecayTime") {
+        out = std::to_string(config.GreedyDecayTime.value());
+        return true;
+    }
+    if (name == "GreedyDecayChars") {
+        out = std::to_string(config.GreedyDecayChars.value());
+        return true;
+    }
     if (name == "SmartSetSeconds") {
         out = std::to_string(config.SmartSetSeconds.value());
         return true;
