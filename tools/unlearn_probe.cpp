@@ -459,6 +459,100 @@ std::string listLabel(probe::ProbeInputContext &inputContext, int index) {
     return inputContext.panel.labelAt(index);
 }
 
+/// 删掉客户端 surroundingText 里光标前的一个 UTF-8 字符，模拟应用收到退格。
+void erasePrevChar(probe::ProbeInputContext &inputContext) {
+    if (!inputContext.surroundingText) {
+        return;
+    }
+    std::string &text = inputContext.surrounding;
+    std::size_t cursor = std::min(inputContext.surroundingCursor, text.size());
+    if (cursor == 0) {
+        return;
+    }
+    std::size_t start = cursor - 1;
+    while (start > 0 &&
+           (static_cast<unsigned char>(text[start]) & 0xC0) == 0x80) {
+        --start;
+    }
+    text.erase(start, cursor - start);
+    inputContext.surroundingCursor = start;
+}
+
+void eraseLastChar(probe::ProbeInputContext &inputContext) {
+    if (!inputContext.surroundingText || inputContext.surrounding.empty()) {
+        return;
+    }
+    inputContext.surroundingCursor = inputContext.surrounding.size();
+    erasePrevChar(inputContext);
+}
+
+/// 在候选面板里按文本选词；找不到返回 false。
+bool selectText(probe::ProbeEngine &engine,
+                probe::ProbeInputContext &inputContext,
+                const std::string &text) {
+    for (int i = 0; i < inputContext.panel.size() && i < 9; ++i) {
+        if (inputContext.panel.textAt(i) == text) {
+            return press(engine, inputContext,
+                         static_cast<huixin::KeySym>('1' + i));
+        }
+    }
+    return false;
+}
+
+/// 打一个词并选第一条上屏，顺便验证上屏文本。
+bool commitFirst(probe::ProbeEngine &engine,
+                 probe::ProbeInputContext &inputContext,
+                 const std::string &keys, const std::string &expected) {
+    typeWord(engine, inputContext, keys);
+    if (inputContext.panel.empty() ||
+        inputContext.panel.textAt(0) != expected) {
+        return false;
+    }
+    press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+    return true;
+}
+
+/// 光标回移删掉 `大不明白`，再打 dabumb 选 `打不明白`。
+/// 返回是否已生成并应用回溯纠正。
+bool runBacktrackSequence(probe::ProbeEngine &engine,
+                          probe::ProbeInputContext &inputContext,
+                          bool seedOldWeight) {
+    inputContext.setSurroundingText("");
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        return false;
+    }
+    if (seedOldWeight) {
+        // 让旧词先有正向权重，验证退格会把旧词学习按 Delete 降权。
+        learner->noteCorrection("dabumb", "大不明白", "", "probe");
+    }
+    if (!commitFirst(engine, inputContext, "dazi", "打字") ||
+        !commitFirst(engine, inputContext, "dou", "都") ||
+        !commitFirst(engine, inputContext, "dabumb", "大不明白")) {
+        return false;
+    }
+    if (inputContext.surrounding != "打字都大不明白") {
+        return false;
+    }
+    // 鼠标 / 左右键移到「大」后面（词内部，第 4 个字符之后）。
+    inputContext.surroundingCursor = 12;
+    // 退格删「大」：光标在刚上屏的词内部，命中 surrounding+光标路径。
+    press(engine, inputContext, probe::kKeyBackSpace);
+    erasePrevChar(inputContext);
+    // 光标挪到词尾，继续退格删掉「不明白」。
+    inputContext.surroundingCursor = inputContext.surrounding.size();
+    for (int i = 0; i < 3; ++i) {
+        press(engine, inputContext, probe::kKeyBackSpace);
+        eraseLastChar(inputContext);
+    }
+    if (inputContext.surrounding != "打字都") {
+        return false;
+    }
+    // 1 秒连续操作期内重打 dabumb，改选正确词「打不明白」。
+    typeWord(engine, inputContext, "dabumb");
+    return selectText(engine, inputContext, "打不明白");
+}
+
 /// 场景四：探针引擎的一条按键链。
 void runEngine(probe::ProbeEngine &engine,
                probe::ProbeInputContext &inputContext) {
@@ -501,6 +595,165 @@ void runEngine(probe::ProbeEngine &engine,
                std::to_string(before) + " after_retype_rank=" +
                std::to_string(retyped),
            before == 0 && retyped == 0 && retypedLabel == "1●");
+}
+
+void runBacktrackMain(probe::ProbeEngine &engine,
+                      probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: main old_weight_delta=0 new_ctx=0 new_app=0 "
+               "new_global=0 jianpin_added=0 ok=0",
+               false);
+        return;
+    }
+    // 先给旧词种一份正向权重：退格后应看到它被 Delete 降权。
+    learner->noteCorrection("dabumb", "大不明白", "", "probe");
+    const auto beforeOld = learner->find("dabumb", "大不明白");
+    const auto beforeOldApp =
+        learner->findApp("probe", "dabumb", "大不明白");
+    const double oldGlobalBefore = beforeOld ? beforeOld->w : 0.0;
+    const double oldAppBefore = beforeOldApp ? beforeOldApp->w : 0.0;
+    if (!runBacktrackSequence(engine, inputContext, false)) {
+        report("b324: main sequence_failed=1 ok=0", false);
+        return;
+    }
+    const auto record = inputContext.state.backtrack.lastCorrection;
+    const bool hasRecord = inputContext.state.backtrack.hasLastCorrection &&
+                           record.oldText == "大不明白" &&
+                           record.newText == "打不明白" &&
+                           record.keys == "dabumb" &&
+                           record.jianpin == "dbmb" &&
+                           record.app == "probe";
+    const auto afterOld = learner->find("dabumb", "大不明白");
+    const auto afterOldApp =
+        learner->findApp("probe", "dabumb", "大不明白");
+    const double oldGlobalAfter = afterOld ? afterOld->w : 0.0;
+    const double oldAppAfter = afterOldApp ? afterOldApp->w : 0.0;
+    const double oldGlobalDelta = oldGlobalAfter - oldGlobalBefore;
+    const double oldAppDelta = oldAppAfter - oldAppBefore;
+    auto *session = inputContext.state.session();
+    const std::string contextRetop = session->ranker().retopTarget("dabumb");
+    const std::string jianpinRetop = session->ranker().retopTarget("dbmb");
+    const std::size_t newContext = session->ranker().evidenceCount();
+    const auto newGlobal = learner->find("dabumb", "打不明白");
+    const auto newApp =
+        learner->findApp("probe", "dabumb", "打不明白");
+    const auto newJianpin = learner->find("dbmb", "打不明白");
+    const double newGlobalWeight = newGlobal ? newGlobal->w : 0.0;
+    const double newAppWeight = newApp ? newApp->w : 0.0;
+    const int jianpinAdded = newJianpin ? 1 : 0;
+
+    const bool mainOk =
+        hasRecord && oldGlobalDelta <= 0.0 && oldAppDelta <= 0.0 &&
+        newContext > 0 && contextRetop == "打不明白" &&
+        jianpinRetop == "打不明白" && newAppWeight > 0.0 &&
+        newGlobalWeight > 0.0 && jianpinAdded == 1 &&
+        newGlobal && newGlobal->source == "retype";
+    report("b324: main old_text=" + record.oldText + " new_text=" +
+               record.newText + " keys=" + record.keys + " jianpin=" +
+               record.jianpin + " old_weight_delta=" +
+               std::to_string(oldGlobalDelta) + " old_app_delta=" +
+               std::to_string(oldAppDelta) + " new_ctx=" +
+               std::to_string(newContext) + " new_app=" +
+               std::to_string(newAppWeight) + " new_global=" +
+               std::to_string(newGlobalWeight) + " jianpin_added=" +
+               std::to_string(jianpinAdded),
+           mainOk);
+
+    // 下次再打 dabumb：第一条必须是新词，带 1●。
+    typeWord(engine, inputContext, "dabumb");
+    const std::string firstText = inputContext.panel.textAt(0);
+    const std::string firstLabel = inputContext.panel.labelAt(0);
+    report("b324: next_first keys=dabumb first=" + firstText +
+               " label=" + firstLabel,
+           firstText == "打不明白" && firstLabel == "1●");
+    press(engine, inputContext, probe::kKeyEscape);
+}
+
+void runBacktrackVeto(probe::ProbeEngine &engine,
+                      probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: veto new_ctx_before=0 new_ctx_after=0 ok=0", false);
+        return;
+    }
+    // 全新输入框的上下文证据起点为 0。
+    const std::size_t originalContext = 0;
+    if (!runBacktrackSequence(engine, inputContext, false)) {
+        report("b324: veto sequence_failed=1 ok=0", false);
+        return;
+    }
+    auto *session = inputContext.state.session();
+    const std::size_t contextBefore = session->ranker().evidenceCount();
+    const bool hadGlobal = learner->find("dabumb", "打不明白").has_value();
+    const bool hadApp =
+        learner->findApp("probe", "dabumb", "打不明白").has_value();
+    const bool hadJianpin = learner->find("dbmb", "打不明白").has_value();
+    // 立刻再退格新词：1 秒一票否决，纠正学习整段作废。
+    press(engine, inputContext, probe::kKeyBackSpace);
+    eraseLastChar(inputContext);
+    const std::size_t contextAfter = session->ranker().evidenceCount();
+    const bool retopGone =
+        session->ranker().retopTarget("dabumb").empty() &&
+        session->ranker().retopTarget("dbmb").empty();
+    const bool globalGone =
+        !learner->find("dabumb", "打不明白").has_value() &&
+        !learner->findApp("probe", "dabumb", "打不明白").has_value() &&
+        !learner->find("dbmb", "打不明白").has_value();
+    const bool ok = originalContext == 0 && contextBefore > 0 &&
+                    contextAfter == originalContext && retopGone &&
+                    hadGlobal && hadApp && hadJianpin && globalGone;
+    report("b324: veto new_ctx_before=" +
+               std::to_string(contextBefore) + " new_ctx_after=" +
+               std::to_string(contextAfter) + " original_ctx=" +
+               std::to_string(originalContext) + " retop_gone=" +
+               std::to_string(retopGone ? 1 : 0) + " global_gone=" +
+               std::to_string(globalGone ? 1 : 0),
+           ok);
+}
+
+void runBacktrackFallback(probe::ProbeEngine &engine,
+                          probe::ProbeInputContext &inputContext) {
+    auto *learner = engine.learner();
+    if (learner == nullptr) {
+        report("b324: fallback old_text=- new_text=- new_global=0 ok=0",
+               false);
+        return;
+    }
+    // 客户端不给 surroundingText：退格删已上屏字符直接走通用回退路径。
+    if (!commitFirst(engine, inputContext, "dazi", "打字") ||
+        !commitFirst(engine, inputContext, "dou", "都") ||
+        !commitFirst(engine, inputContext, "dabumb", "大不明白")) {
+        report("b324: fallback sequence_failed=1 ok=0", false);
+        return;
+    }
+    press(engine, inputContext, probe::kKeyBackSpace);
+    typeWord(engine, inputContext, "dabumb");
+    if (!selectText(engine, inputContext, "打不明白")) {
+        report("b324: fallback select_failed=1 ok=0", false);
+        return;
+    }
+    const auto record = inputContext.state.backtrack.lastCorrection;
+    const bool hasRecord = inputContext.state.backtrack.hasLastCorrection &&
+                           record.oldText == "大不明白" &&
+                           record.newText == "打不明白" &&
+                           record.keys == "dabumb" &&
+                           record.jianpin == "dbmb";
+    const auto newGlobal = learner->find("dabumb", "打不明白");
+    const auto newApp =
+        learner->findApp("probe", "dabumb", "打不明白");
+    const auto newJianpin = learner->find("dbmb", "打不明白");
+    const double newGlobalWeight = newGlobal ? newGlobal->w : 0.0;
+    const std::size_t newContext =
+        inputContext.state.session()->ranker().evidenceCount();
+    const bool ok = hasRecord && newGlobalWeight > 0.0 && newApp &&
+                    newJianpin && newContext > 0;
+    report("b324: fallback old_text=" + record.oldText + " new_text=" +
+               record.newText + " keys=" + record.keys + " new_ctx=" +
+               std::to_string(newContext) + " new_global=" +
+               std::to_string(newGlobalWeight) + " jianpin_added=" +
+               std::to_string(newJianpin ? 1 : 0),
+           ok);
 }
 
 } // namespace
@@ -556,6 +809,36 @@ int main() {
         probe::ProbeInputContext inputContext;
         runEngine(engine, inputContext);
     }
+
+    // B324 光标回溯纠正：主流程与一票否决各用一份独立数据目录。
+    const std::filesystem::path backtrackWork =
+        std::filesystem::temp_directory_path() / "huixin-backtrack-probe";
+    std::filesystem::remove_all(backtrackWork);
+    for (const char *name : {"main", "veto", "fallback"}) {
+        const std::filesystem::path base = backtrackWork / name;
+        const std::filesystem::path configDir = base / "config";
+        const std::filesystem::path dataDir = base / "data";
+        const std::filesystem::path cacheDir = base / "cache";
+        std::filesystem::create_directories(configDir);
+        std::filesystem::create_directories(dataDir);
+        std::filesystem::create_directories(cacheDir);
+        ::setenv("XDG_CONFIG_HOME", configDir.c_str(), 1);
+        ::setenv("XDG_DATA_HOME", dataDir.c_str(), 1);
+        ::setenv("XDG_CACHE_HOME", cacheDir.c_str(), 1);
+        probe::ProbeEngine engine;
+        probe::RawConfig raw;
+        raw["PageSize"] = "9";
+        engine.setConfig(raw);
+        probe::ProbeInputContext inputContext;
+        if (std::string_view(name) == "main") {
+            runBacktrackMain(engine, inputContext);
+        } else if (std::string_view(name) == "veto") {
+            runBacktrackVeto(engine, inputContext);
+        } else {
+            runBacktrackFallback(engine, inputContext);
+        }
+    }
+    std::filesystem::remove_all(backtrackWork);
 
     std::filesystem::remove_all(work);
     std::filesystem::remove_all(root, ec);

@@ -1107,6 +1107,154 @@ bool SessionRanker::unlearn(const std::string &pattern,
     return changed;
 }
 
+void SessionRanker::noteBacktrack(const std::string &oldPattern,
+                                  const std::string &oldJianpin,
+                                  const std::string &oldText,
+                                  const std::string &newPattern,
+                                  const std::string &newJianpin,
+                                  const std::string &newText) {
+    if (newPattern.empty() || newText.empty()) {
+        return;
+    }
+    // 旧词：撤会话证据、重打门与置顶，撤销标记留给展示层。
+    if (!oldText.empty()) {
+        unlearn(oldPattern, oldText);
+        if (!oldJianpin.empty() && oldJianpin != oldPattern) {
+            unlearn(oldJianpin, oldText);
+        }
+    }
+    // 改新词侧之前先快照，1 秒内退格新词时恢复原值。
+    BacktrackUndo undo;
+    undo.valid = true;
+    undo.target = newText;
+    undo.pattern = newPattern;
+    undo.jianpin = newJianpin;
+    if (const auto iter = evidence_.find(newText); iter != evidence_.end()) {
+        undo.hadEvidence = true;
+        undo.evidence = iter->second;
+    }
+    undo.hadRetyped = retyped_.contains(newText);
+    if (const auto iter = retypedPatterns_.find(newText);
+        iter != retypedPatterns_.end()) {
+        undo.hadRetypedPatterns = true;
+        undo.retypedPatterns = iter->second;
+    }
+    auto saveRetop = [&](const std::string &pattern, bool &had,
+                         std::pair<std::string,
+                                   std::chrono::steady_clock::time_point> &slot) {
+        const auto iter = retop_.find(pattern);
+        if (iter != retop_.end()) {
+            had = true;
+            slot = iter->second;
+        }
+    };
+    saveRetop(newPattern, undo.hadRetopPattern, undo.retopPattern);
+    if (!newJianpin.empty() && newJianpin != newPattern) {
+        saveRetop(newJianpin, undo.hadRetopJianpin, undo.retopJianpin);
+    }
+    auto saveUnlearned = [&](const std::string &pattern, bool &had,
+                             std::unordered_set<std::string> &set) {
+        const auto iter = unlearned_.find(pattern);
+        if (iter != unlearned_.end()) {
+            had = true;
+            set = iter->second;
+        }
+    };
+    saveUnlearned(newPattern, undo.hadUnlearnedPattern,
+                  undo.unlearnedPattern);
+    if (!newJianpin.empty() && newJianpin != newPattern) {
+        saveUnlearned(newJianpin, undo.hadUnlearnedJianpin,
+                      undo.unlearnedJianpin);
+    }
+    backtrackUndo_ = std::move(undo);
+
+    clearUnlearned(newPattern, newText);
+    if (!newJianpin.empty() && newJianpin != newPattern) {
+        clearUnlearned(newJianpin, newText);
+    }
+    // 新词是退格纠正后的强信号：上下文证据按满置信度记，两个键都置顶。
+    // 用 Retype 类信号只记证据，不改来源占比，撤掉时上下文能回到原值。
+    SessionSignal signal;
+    signal.kind = SignalKind::Retype;
+    signal.pattern = newPattern;
+    signal.target = newText;
+    signal.confidence = 1.0;
+    signal.source = SourceKind::Full;
+    observe(signal);
+    markRetyped(newPattern, newText);
+    noteRetype(newPattern, newText);
+    if (!newJianpin.empty() && newJianpin != newPattern) {
+        markRetyped(newJianpin, newText);
+        noteRetype(newJianpin, newText);
+    }
+}
+
+bool SessionRanker::cancelBacktrack() {
+    if (!backtrackUndo_.valid) {
+        return false;
+    }
+    BacktrackUndo undo = std::move(backtrackUndo_);
+    backtrackUndo_ = BacktrackUndo{};
+    if (undo.hadEvidence) {
+        evidence_[undo.target] = std::move(undo.evidence);
+    } else {
+        evidence_.erase(undo.target);
+    }
+    if (undo.hadRetyped) {
+        retyped_.insert(undo.target);
+    } else {
+        retyped_.erase(undo.target);
+    }
+    if (undo.hadRetypedPatterns) {
+        retypedPatterns_[undo.target] = std::move(undo.retypedPatterns);
+    } else {
+        retypedPatterns_.erase(undo.target);
+    }
+    auto restoreRetop = [&](const std::string &pattern, bool had,
+                            std::pair<std::string,
+                                      std::chrono::steady_clock::time_point>
+                                &slot) {
+        if (pattern.empty()) {
+            return;
+        }
+        if (had) {
+            retop_[pattern] = slot;
+        } else {
+            retop_.erase(pattern);
+        }
+    };
+    restoreRetop(undo.pattern, undo.hadRetopPattern, undo.retopPattern);
+    if (!undo.jianpin.empty() && undo.jianpin != undo.pattern) {
+        restoreRetop(undo.jianpin, undo.hadRetopJianpin, undo.retopJianpin);
+    }
+    auto restoreUnlearned = [&](const std::string &pattern, bool had,
+                                std::unordered_set<std::string> &set) {
+        if (pattern.empty()) {
+            return;
+        }
+        if (had) {
+            unlearned_[pattern] = std::move(set);
+        } else {
+            unlearned_.erase(pattern);
+        }
+    };
+    restoreUnlearned(undo.pattern, undo.hadUnlearnedPattern,
+                     undo.unlearnedPattern);
+    if (!undo.jianpin.empty() && undo.jianpin != undo.pattern) {
+        restoreUnlearned(undo.jianpin, undo.hadUnlearnedJianpin,
+                         undo.unlearnedJianpin);
+    }
+    // 刚退格新词时 B321 短时记忆也记了一条，一票否决一并清掉。
+    for (auto iter = deleted_.begin(); iter != deleted_.end();) {
+        if (iter->text == undo.target) {
+            iter = deleted_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+    return true;
+}
+
 bool SessionRanker::suppressed(const std::string &pattern,
                                const std::string &text) const {
     if (pattern.empty() || text.empty()) {
@@ -1845,6 +1993,8 @@ void SessionTracker::noteCommit(const std::string &text,
                                 const std::string &keys, SourceKind kind,
                                 const SelectionInfo *info) {
     const auto current = now();
+    const bool skipRetract = suppressNextRetract_;
+    suppressNextRetract_ = false;
     backspaceStart_.clear();
     // 撤销后重打同一个词：它是重新选回来的，撤销标记到此为止。
     // 只看「同一串重打同一个词」这一个动作，不看 TTL。
@@ -1859,7 +2009,8 @@ void SessionTracker::noteCommit(const std::string &text,
     // 被这次纠正否掉的旧上屏文本；退格重打没有配对的旧词，留空。
     std::string rejectedText;
     // 撤回重选：上屏后 5s 内删掉并改选别的词。
-    if (retractPending_ && lastCommitValid_ &&
+    // 宿主接手光标回溯纠正时跳过，统一走 B324 的强信号写入。
+    if (!skipRetract && retractPending_ && lastCommitValid_ &&
         current - lastCommitAt_ <= kRetractWindow &&
         !lastCommitText_.empty() && text != lastCommitText_) {
         SessionSignal signal;
@@ -2092,6 +2243,7 @@ void SessionTracker::reset() {
     truncatedKeys_.clear();
     prefixTruncations_ = 0;
     retractPending_ = false;
+    suppressNextRetract_ = false;
     lastCommitValid_ = false;
     lastCommitText_.clear();
     lastCommitKeys_.clear();

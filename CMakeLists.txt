@@ -65,6 +65,7 @@ set_target_properties(huixin_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
 add_library(huixin_core STATIC
   src/core/actions.cpp
   src/core/actions.h
+  src/core/backtrack.h
   src/core/candidate.h
   src/core/config.cpp
   src/core/config.h

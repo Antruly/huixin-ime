@@ -367,6 +367,17 @@ public:
     /// 返回会话里是否确实有被清掉的东西（证据或置顶）。
     bool unlearn(const std::string &pattern, const std::string &text);
 
+    /// 光标回溯纠正：先撤旧词学习，再把新词按强信号写进上下文与置顶，
+    /// 简拼键同样置顶。返回前保存新词侧的旧状态，1 秒内退格可回滚。
+    void noteBacktrack(const std::string &oldPattern,
+                       const std::string &oldJianpin,
+                       const std::string &oldText,
+                       const std::string &newPattern,
+                       const std::string &newJianpin,
+                       const std::string &newText);
+    /// 退格删掉刚纠正的新词：把新词侧的上下文证据与置顶恢复原样。
+    bool cancelBacktrack();
+
     /// 删除 / 退格短时记忆：记下被删词的 keys、简拼、文本与时刻。
     /// armed=false 时等当前组合结束（armDeletedMemory）后才参与命中，
     /// 免得 Delete 当下立刻把刚降权的词又顶回去。表上限
@@ -439,6 +450,29 @@ private:
         Points negative;
     };
 
+    /// 回溯纠正前新词侧的会话状态快照。
+    struct BacktrackUndo {
+        bool valid = false;
+        std::string target;
+        std::string pattern;
+        std::string jianpin;
+        bool hadEvidence = false;
+        Evidence evidence;
+        bool hadRetyped = false;
+        bool hadRetypedPatterns = false;
+        std::unordered_set<std::string> retypedPatterns;
+        bool hadRetopPattern = false;
+        std::pair<std::string, std::chrono::steady_clock::time_point>
+            retopPattern;
+        bool hadRetopJianpin = false;
+        std::pair<std::string, std::chrono::steady_clock::time_point>
+            retopJianpin;
+        bool hadUnlearnedPattern = false;
+        std::unordered_set<std::string> unlearnedPattern;
+        bool hadUnlearnedJianpin = false;
+        std::unordered_set<std::string> unlearnedJianpin;
+    };
+
     std::chrono::steady_clock::time_point now() const;
     double decayed(const Points &points) const;
     void prune(Evidence &evidence) const;
@@ -486,6 +520,7 @@ private:
     /// 去掉 ●，直到用户重新上屏同一个词。
     std::unordered_map<std::string, std::unordered_set<std::string>>
         unlearned_;
+    BacktrackUndo backtrackUndo_;
     std::unordered_map<SourceKind, std::size_t> sourceCounts_;
     std::size_t sourceTotal_ = 0;
 };
@@ -571,6 +606,10 @@ public:
         correctionHook_ = std::move(hook);
     }
 
+    /// 宿主已接管这次上屏的回溯纠正，跳过旧的撤回改选全局写入。
+    void suppressNextRetract() { suppressNextRetract_ = true; }
+    void clearSuppressNextRetract() { suppressNextRetract_ = false; }
+
 private:
     struct Abandoned {
         bool valid = false;
@@ -645,6 +684,7 @@ private:
     std::chrono::steady_clock::time_point lastDeleteAt_;
 
     std::string app_;
+    bool suppressNextRetract_ = false;
     std::vector<StrongSignal> strongSignals_;
     std::vector<AssemblySignal> assemblies_;
     /// 待定选择：上屏后先挂着，没被退格打断才转正。

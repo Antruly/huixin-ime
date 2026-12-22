@@ -1,5 +1,6 @@
 #pragma once
 
+#include "backtrack.h"
 #include "candidate.h"
 #include "correction.h"
 #include "emoji_table.h"
@@ -28,6 +29,8 @@ class PinyinIME;
 } // namespace libime
 
 namespace huixin {
+
+class GlobalLearner;
 
 /// 单字读音表：字 → 带引号的拼音读法，如 `打 → da`、`的 → de, di`。
 /// 多音字各记一条。按拼音前缀匹配按键串，不再只有首字母。
@@ -315,6 +318,27 @@ public:
     /// 当前是否还能撤销：学习开、没撤满、不在冷却里。
     /// 按键层据此判断吞键后要不要刷新界面；不要直接调 unlearn 试。
     bool unlearnAllowed() const;
+    /// 已上屏文本的简拼（每字声母）：全拼键串按音节取首字母，取不到
+    /// 再按单字读音表逐字取；都取不到返回空串。回溯纠正学简拼与删除
+    /// 短时记忆共用同一推导。
+    std::string jianpinFor(std::string_view keys,
+                           std::string_view text) const;
+    /// 回溯纠正：退格删掉 oldText 后在同一连续操作期重打并上屏 text。
+    /// canLearn 为 false（密码框 / 学习关闭）时不记。生成并应用时返回 true，
+    /// 记录落在 state.lastCorrection。
+    bool finishBacktrackCommit(BacktrackState &state, GlobalLearner *learner,
+                               const std::string &app,
+                               const std::string &keys,
+                               const std::string &text,
+                               std::chrono::steady_clock::time_point now,
+                               bool canLearn);
+    /// 新词随后又被退格：1 秒内把这次纠正学习整段作废。
+    bool cancelBacktrackCorrection(BacktrackState &state,
+                                   GlobalLearner *learner,
+                                   std::chrono::steady_clock::time_point now);
+    /// 宿主接管回溯纠正时，跳过旧的撤回改选全局写入。
+    void suppressNextRetract() { tracker_.suppressNextRetract(); }
+    void clearSuppressNextRetract() { tracker_.clearSuppressNextRetract(); }
     /// 候选上按 Delete：撤销 (keys, text)。会话证据与置顶立即清掉，
     /// 全局入口由调用方接上。返回会话里是否真清掉了东西。
     /// 冷却中或已撤满时直接返回 false，不动任何状态。

@@ -5,6 +5,7 @@
 // 撤销、联想开关与全局学习钩子）在 core 上重放一份，供探针在无 fcitx5 的
 // 环境里走同一套断言。本文件只在 tools/ 内使用，不进入产物。
 
+#include "core/backtrack.h"
 #include "core/config.h"
 #include "core/event_log.h"
 #include "core/expr_eval.h"
@@ -180,6 +181,7 @@ struct ProbeState {
     huixin::PinyinSession *session() { return pinyin.get(); }
 
     void resetLogState() {
+        backtrack.clear();
         composing = false;
         hasLastCommit = false;
         retractPending = false;
@@ -218,6 +220,8 @@ struct ProbeState {
     std::vector<std::string> calcResults;
 
     huixin::VMenuState vmenu;
+
+    huixin::BacktrackState backtrack;
 
     std::string learnApp;
     std::chrono::steady_clock::time_point learnLastKey;
@@ -408,6 +412,8 @@ public:
 
     huixin::PinyinCore &core() { return core_; }
     const huixin::CoreConfig &config() const { return config_; }
+    huixin::GlobalLearner *learner() { return learner_.get(); }
+    const huixin::GlobalLearner *learner() const { return learner_.get(); }
 
 private:
     using Clock = std::chrono::steady_clock;
@@ -668,6 +674,7 @@ inline void ProbeEngine::commitMoney(ProbeInputContext &context,
     if (!state.moneyJActive || index >= state.moneyJResults.size()) {
         return;
     }
+    state.backtrack.clear();
     const std::string text = state.moneyJResults[index];
     if (!text.empty()) {
         context.commitString(commitText(text));
@@ -688,6 +695,7 @@ inline void ProbeEngine::commitCalc(ProbeInputContext &context,
         state.calcKeys.empty()) {
         return;
     }
+    state.backtrack.clear();
     const std::string result = state.calcResults[index];
     const std::string expr = state.calcKeys;
     const bool replace = index != 0;
@@ -723,6 +731,7 @@ inline void ProbeEngine::commitVMenuItem(ProbeInputContext &context,
     if (!state.vmenu.active) {
         return;
     }
+    state.backtrack.clear();
     if (!state.vmenu.entries) {
         if (index >= static_cast<std::size_t>(huixin::kVMenuCategoryCount)) {
             return;
@@ -825,6 +834,12 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
     auto *session = state.session();
     const std::string keys = session->keys();
     const std::string pinyin = session->preedit();
+    const auto commitNow = Clock::now();
+    const bool canTrack = loggable(context) && learning();
+    state.backtrack.expire(commitNow);
+    if (canTrack && state.backtrack.pendingAlive(commitNow)) {
+        session->suppressNextRetract();
+    }
     const bool loggingNow = eventLog_.enabled() && loggable(context);
     std::vector<std::string> top;
     bool corrected = false;
@@ -847,6 +862,7 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
     std::string text;
     bool complete = false;
     if (!session->select(index, text, &complete)) {
+        session->clearSuppressNextRetract();
         session->clear();
         state.composing = false;
         updateUI(context, state);
@@ -857,6 +873,7 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
         detail::appendContextTail(state, text);
     }
     if (!complete) {
+        session->clearSuppressNextRetract();
         updateUI(context, state);
         return;
     }
@@ -890,6 +907,11 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
             learner_->noteSelection(weak);
         }
         learner_->noteCommit();
+    }
+    if (canTrack && !text.empty() && !keys.empty()) {
+        session->finishBacktrackCommit(state.backtrack, learner_.get(),
+                                       context.program, keys, text,
+                                       Clock::now(), true);
     }
     state.composing = false;
     updateUI(context, state);
@@ -941,6 +963,33 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     const std::string program = context.program;
     session->noteApp(program);
     session->expireSession();
+
+    const auto backtrackNow = Clock::now();
+    const bool canTrack = canLog && learning();
+    if (!canTrack) {
+        state.backtrack.clear();
+    } else {
+        state.backtrack.expire(backtrackNow);
+        if (session->empty() && state.backtrack.hasRecentCommit &&
+            context.surroundingText) {
+            const std::size_t cursorBytes =
+                std::min(context.surroundingCursor,
+                         context.surrounding.size());
+            const std::size_t cursorChars = huixin::backtrackUtf8Chars(
+                std::string_view(context.surrounding).substr(0, cursorBytes));
+            if (huixin::backtrackCursorInside(context.surrounding,
+                                              cursorChars,
+                                              state.backtrack.recentText)) {
+                state.backtrack.startPending(
+                    state.backtrack.recentText, state.backtrack.recentKeys,
+                    state.backtrack.recentJianpin, state.backtrack.recentApp,
+                    true, backtrackNow);
+            }
+        }
+        if (state.backtrack.pending) {
+            state.backtrack.touchPending(backtrackNow);
+        }
+    }
 
     if (learner_) {
         learner_->setEnabled(learning());
@@ -1172,6 +1221,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             }
             context.commitString(commitText(fw));
             detail::appendContextTail(state, fw);
+            state.backtrack.clear();
             state.session()->tracker().noteContext(fw);
             return true;
         }
@@ -1190,6 +1240,30 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
 
     if (sym == kKeyBackSpace) {
         if (session->empty()) {
+            const auto backNow = Clock::now();
+            state.backtrack.expire(backNow);
+            bool cancelCorrection = false;
+            if (canTrack && state.backtrack.correctionActive &&
+                backNow - state.backtrack.correctionAt <=
+                    huixin::kBacktrackWindow &&
+                state.backtrack.hasRecentCommit &&
+                state.backtrack.recentText ==
+                    state.backtrack.correction.newText) {
+                bool touches = true;
+                if (context.surroundingText) {
+                    const std::size_t cursorBytes =
+                        std::min(context.surroundingCursor,
+                                 context.surrounding.size());
+                    const std::size_t cursorChars =
+                        huixin::backtrackUtf8Chars(
+                            std::string_view(context.surrounding)
+                                .substr(0, cursorBytes));
+                    touches = huixin::backtrackDeleteTouches(
+                        context.surrounding, cursorChars,
+                        state.backtrack.recentText);
+                }
+                cancelCorrection = touches;
+            }
             if (loggingNow && state.hasLastCommit &&
                 std::chrono::steady_clock::now() - state.lastCommitAt <=
                     std::chrono::seconds(5)) {
@@ -1200,6 +1274,21 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
                 state.hasLastCommit = false;
             }
             session->deleteCommitted(1);
+            if (cancelCorrection) {
+                session->cancelBacktrackCorrection(
+                    state.backtrack, learner_.get(), backNow);
+            }
+            if (canTrack && state.backtrack.hasRecentCommit) {
+                if (!state.backtrack.pendingAlive(backNow)) {
+                    state.backtrack.startPending(
+                        state.backtrack.recentText,
+                        state.backtrack.recentKeys,
+                        state.backtrack.recentJianpin,
+                        state.backtrack.recentApp, false, backNow);
+                }
+                state.backtrack.pendingLastAt = backNow;
+                ++state.backtrack.deletedChars;
+            }
             if (state.punctPending) {
                 huixin::notePunctuationDelete(
                     state.restoreMarks, state.punctScenario,
@@ -1277,6 +1366,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             if (hit) {
                 context.commitString(commitText(hit->text));
                 detail::appendContextTail(state, hit->text);
+                state.backtrack.clear();
                 state.session()->tracker().noteContext(hit->text);
                 const bool halfwidth =
                     hit->text.size() == 1 &&
@@ -1336,6 +1426,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     if (sym == 0x20) {
         if (session->empty()) {
             detail::appendContextTail(state, " ");
+            state.backtrack.clear();
             return false;
         }
         if (context.panel.empty()) {
@@ -1355,6 +1446,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     if (sym == kKeyReturn || sym == kKeyKPEnter) {
         if (session->empty()) {
             detail::appendContextTail(state, "\n");
+            state.backtrack.clear();
             return false;
         }
         if (session->keys().find(huixin::kKeySeparator) !=
@@ -1368,6 +1460,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         const std::string pinyin = session->preedit();
         context.commitString(commitText(text));
         detail::appendContextTail(state, text);
+        state.backtrack.clear();
         if (loggable(context)) {
             state.session()->tracker().noteContext(text);
         }
