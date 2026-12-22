@@ -137,6 +137,16 @@ section{padding:84px 0;border-bottom:1px solid var(--rule)}
 .card code{font:13px var(--mono);background:rgba(28,36,48,.06);padding:1px 5px;border-radius:3px}
 .more{margin-top:26px;font-size:14px;color:var(--ink2)}
 .more a{border-bottom:1px solid var(--seal);color:var(--seal)}
+.tag{display:inline-block;border:1px solid var(--seal);color:var(--seal);border-radius:999px;
+  padding:1px 10px;font:12px var(--serif);letter-spacing:.06em;line-height:1.7}
+.release-line{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:-8px 0 26px;
+  font:12.5px var(--mono);color:var(--mute)}
+.relnote{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:14px 0 0;
+  font:12.5px var(--mono);color:var(--mute)}
+.relnote a{border-bottom:1px solid var(--seal);color:var(--seal)}
+.card .one.missing{opacity:.45;pointer-events:none;border-style:dashed}
+.card .one.missing .ar{display:none}
+[data-apt-missing]{color:var(--mute)}
 
 .colophon{margin-top:56px;border:1px solid var(--ink);border-radius:10px;padding:26px 28px;display:flex;gap:20px;align-items:flex-start;background:var(--white)}
 .colophon .stamp{flex:none;width:52px;height:52px;border:2px solid var(--seal);border-radius:6px;color:var(--seal);
@@ -169,7 +179,7 @@ footer a:hover{color:var(--seal)}
       <a href="#dl">下载</a>
       <a href="https://github.com/Antruly/huixin-ime" target="_blank" rel="noopener">源码</a>
     </nav>
-    <a class="pill fill" href="#dl">下载 0.4.0</a>
+    <a class="pill fill" href="#dl">下载 <span data-ver>0.5.1</span></a>
   </div>
 </header>
 
@@ -179,16 +189,17 @@ footer a:hover{color:var(--seal)}
     <div>
       <p class="kicker">开源 · 离线 · Fcitx5 拼音输入法</p>
       <h1>打对一次，<br>就把它<span class="seal">记住</span>。</h1>
-      <p class="lead">会心输入法听得见你的<b>退格</b>：打错、删掉、重打，下次同一个串它就把你要的词放到第一位。上下文贪心、应用分桶、全局三层权重同时为你排序——<b>默认零网络，密码框永不记录</b>。</p>
+      <p class="lead">会心输入法听得见你的<b>退格</b>：打错、删掉、重打，下次同一个串它就把你要的词放到第一位。上下文、应用、全局三层学习同时为你排序——<b>默认零网络，密码框永不记录</b>。</p>
+      <p class="release-line"><span class="tag" data-first>首个正式版</span><span>v<span data-ver>0.5.1</span> · Ubuntu 22.04 / 24.04 / 26.04 · amd64</span></p>
       <div class="cta">
         <a class="btn solid" href="#dl">下载安装包</a>
         <a class="btn ghost" href="https://github.com/Antruly/huixin-ime" target="_blank" rel="noopener">查看源码</a>
       </div>
       <div class="facts">
-        <div><b>0.4.0</b>当前版本</div>
+        <div><b data-ver>0.5.1</b>当前版本</div>
         <div><b>3</b>Ubuntu 安装包</div>
         <div><b>0</b>联网请求</div>
-        <div><b>MIT</b>开源许可</div>
+        <div><b>GPL-3.0</b>开源许可</div>
       </div>
     </div>
 
@@ -210,9 +221,11 @@ footer a:hover{color:var(--seal)}
 
 <div class="strip">
   <div class="wrap">
-    <span>退格即置顶</span><span>三层学习权重</span><span>整串组装</span><span>情境标点</span>
-    <span>简拼补档</span><span>模糊音</span><span>双拼</span><span>联想下一词</span>
-    <span>表情符号</span><span>简繁切换</span><span>金额大写</span><span>专业词库</span>
+    <span>退格即置顶</span><span>三层学习权重</span><span>双轨展示</span><span>贪心按字衰减</span>
+    <span>整串组装</span><span>简拼 · 纠错 · 模糊音</span><span>双拼</span><span>情境标点</span>
+    <span>联想下一词</span><span>智能备用集</span><span>悬浮工具条</span><span>全角半角切换</span>
+    <span>皮肤主题</span><span>自定义表情符号</span><span>设置中心 · 一键修复</span>
+    <span>简繁切换</span><span>金额大写</span><span>专业词库</span>
   </div>
 </div>
 
@@ -229,49 +242,85 @@ footer a:hover{color:var(--seal)}
         <span class="ord">01</span>
         <div class="icon"><svg viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></svg></div>
         <h3>退格即置顶</h3>
-        <p>打错删掉重打，同一个串下次直接把你要的词放首位，带 <code>1●</code> 标记；重挑选只学最后上屏的那一个。</p>
+        <p>打错删掉重打，同一个串下次直接把你要的词放首位，带 <code>1●</code> 标记；重挑选只学最后上屏的那一个。上屏后马上退格的那次选择不算数；<code>Delete</code> 降权首击最重、逐次递减，<code>Ctrl+Shift+Z</code> 撤销最近一条学习。</p>
       </article>
       <article>
         <span class="ord">02</span>
         <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></div>
         <h3>三层学习权重</h3>
-        <p>上下文贪心最高优先（置顶 <code>1●</code>），应用按前台程序分桶，全局最慢。步长逐层递减，学得越多加得越少。</p>
+        <p>上下文贪心（置顶 <code>1●</code>）→ 应用按前台程序分桶 → 全局跨应用共享；贪心默认按字衰减（1000 字），也可切换时间衰减。步长逐层递减，学得越多加得越少。</p>
       </article>
       <article>
         <span class="ord">03</span>
-        <div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M5 5l3 3M16 16l3 3M3 12h4M17 12h4M5 19l3-3M16 8l3-3"/></svg></div>
-        <h3>干净才学</h3>
-        <p>上屏后马上退格的那次选择不算数；<code>Delete</code> 降权首击最重、逐次递减，<code>Ctrl+Shift+Z</code> 撤销最近一条学习。</p>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M5 7h14M5 12h14M5 17h9"/><circle cx="19" cy="17" r="2"/></svg></div>
+        <h3>双轨展示</h3>
+        <p>默认开启双轨：候选 0 是本会话最优（<code>●</code>），候选 1 是通用最优（<code>○</code>）；只有二者不同且置信度足够时才并排显示，避免候选乱跳。可在设置中心关闭。</p>
       </article>
       <article>
         <span class="ord">04</span>
         <div class="icon"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9h10M7 13h6"/></svg></div>
         <h3>整串组装</h3>
-        <p>分两次选成「我知道了」，下次整串出现在首条。最多回溯 4 个词，长者优先，中间夹标点即断链。</p>
+        <p>分次选成「我知道了」，下次整串出现在首条，整串最长 10 字、简拼同样跟着记住；最多回溯 4 个词、长者优先，中间夹标点即断链，1 秒内退格立即作废。</p>
       </article>
       <article>
         <span class="ord">05</span>
-        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 10h8M8 14h5"/></svg></div>
-        <h3>情境标点</h3>
-        <p>数字后面 <code>.</code> 出小数点，网址与代码行里自动半角，其余走中文标点——不用来回切中英模式。</p>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h6"/><circle cx="18" cy="15" r="3"/></svg></div>
+        <h3>简拼 · 纠错 · 模糊音</h3>
+        <p>全拼与简拼都支持；相邻换位（<code>jaing→jiang</code>）与常见打快错（<code>jisu→就是</code>）自动纠正；模糊音延迟触发、不抢首条。双拼可选小鹤 / 微软 / 智能 ABC（默认全拼）。</p>
       </article>
       <article>
         <span class="ord">06</span>
-        <div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3 4 7v6c0 4.4 3.4 7.4 8 8 4.6-.6 8-3.6 8-8V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div>
-        <h3>离线 · 零网络</h3>
-        <p>默认不联网、不上传任何输入；密码框永不记录。学习数据用 <code>huixin-sync</code> 在自己设备间同步。</p>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"/><path d="M8 10h8M8 14h5"/></svg></div>
+        <h3>情境标点与中文细节</h3>
+        <p>数字后面 <code>.</code> 出小数点，网址与代码行里自动半角，其余走中文标点；另支持简繁全局切换与数字金额大写，不用来回切中英模式。</p>
       </article>
       <article>
         <span class="ord">07</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3 4 7v6c0 4.4 3.4 7.4 8 8 4.6-.6 8-3.6 8-8V7l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div>
+        <h3>离线 · 零网络</h3>
+        <p>核心与插件不链接网络库，默认不联网、不上传任何输入；密码框永不记录。学习数据留在本机，可用 <code>huixin-sync</code> 打包，凭 6 位配对码在设备间导入合并。</p>
+      </article>
+      <article>
+        <span class="ord">08</span>
         <div class="icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg></div>
         <h3>词库与专业词</h3>
         <p>用户词库 <code>userdict.txt</code> + <code>huixin-dict</code> 工具；编程、医学、法律三包专业词库各 2100 条随包发。</p>
       </article>
       <article>
-        <span class="ord">08</span>
-        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h6"/><circle cx="18" cy="15" r="3"/></svg></div>
+        <span class="ord">09</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="3"/><path d="M8 12h2M16 12h.01M12 10v4"/></svg></div>
+        <h3>悬浮工具条</h3>
+        <p>独立进程 <code>huixin-panel</code>，切到会心时出现；设置、符号、表情、全角半角切换、键盘、短语、中英、标点、皮肤等按钮可自选，<code>Ctrl+Alt+H</code> 呼出。</p>
+      </article>
+      <article>
+        <span class="ord">10</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9 7 7M17 17l2.1 2.1M19.1 4.9 17 7M7 17l-2.1 2.1"/></svg></div>
+        <h3>会心设置中心</h3>
+        <p><code>huixin-settings-ui</code> 八页：常规 / 学习 / 短语 / 皮肤 / 词库导入 / 关于 / 自定义 / 修复；学习页可搜索筛选、批量改权重，「修复」页一键 <code>doctor --fix</code>。</p>
+      </article>
+      <article>
+        <span class="ord">11</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M12 3c3 2 4 5 4 8a4 4 0 0 1-8 0c0-3 1-6 4-8Z"/><path d="M5 20c1.5-2 4-3 7-3s5.5 1 7 3"/></svg></div>
+        <h3>皮肤主题</h3>
+        <p>内置六套配色：会心 / 墨 / 象牙 / 高对比 / 清新 / 霓虹；设置中心可调六种颜色生成自定义皮肤，<code>huixin-theme</code> 或悬浮条里一键切换与还原。</p>
+      </article>
+      <article>
+        <span class="ord">12</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8M9 9.5h.01M15 9.5h.01"/></svg></div>
+        <h3>自定义表情 · 符号 · 颜文字</h3>
+        <p>输入 <code>v</code> 前缀（如 <code>vweixiao</code>、<code>vsx</code>）出候选；选择器支持表情、符号、颜文字分页，右键可增删自定义条目；设置中心「自定义」页表格化管理三张用户表。</p>
+      </article>
+      <article>
+        <span class="ord">13</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 7h9a4 4 0 0 1 4 4v6"/><path d="m14 14 3 3 3-3"/><path d="M4 12h5M4 17h5"/></svg></div>
+        <h3>联想与智能备用集</h3>
+        <p>上屏后按上文给最多 3 条下一词（<code>↳</code>），不学习、不抢候选；组句时按 <code>↑</code> 切到智能备用集（<code>⌥</code>），10 秒无操作自动退出，不改变正常排序。</p>
+      </article>
+      <article>
+        <span class="ord">14</span>
+        <div class="icon"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.5 2.5-2.5-.5-.5-2.5 2.5-2.5Z"/></svg></div>
         <h3>一整套工具</h3>
-        <p><code>huixin-typos</code> 敲错表、<code>huixin-learn-report</code> 学习报告、<code>huixin-doctor</code> 自助诊断、<code>huixin-theme</code> 皮肤主题。</p>
+        <p><code>huixin-typos</code> 敲错表、<code>huixin-learn-report</code> 学习报告、<code>huixin-doctor</code> 自助诊断、<code>huixin-theme</code> 皮肤工具、<code>huixin-panel</code> 工具条与 <code>huixin-settings-ui</code> 设置中心。</p>
       </article>
     </div>
   </div>
@@ -282,13 +331,13 @@ footer a:hover{color:var(--seal)}
     <div class="head">
       <p class="no">二 · 怎么学</p>
       <h2>三层权重，各有分工。</h2>
-      <p>上下文贪心负责「优先显示」，应用与全局只调整排序顺序；Delete 首击降得最重、之后递减，全局权重只做微调。</p>
+      <p>默认开启双轨：候选 0 标 <code>●</code> 是本会话最优，候选 1 标 <code>○</code> 是通用最优。上下文贪心负责「优先显示」，应用与全局只调整排序顺序；Delete 首击降得最重、之后递减。</p>
     </div>
     <div class="layers">
       <div class="layer">
         <h3>上下文贪心</h3>
-        <span class="role">context · 置顶 1●</span>
-        <p>命中上文条件直接置顶，步长最大、变化最快；标点断链，最多匹配 4 个词，长者优先。</p>
+        <span class="role">context · 置顶 1● · 按字衰减</span>
+        <p>命中上文条件直接置顶，步长最大、变化最快；默认按字衰减（1000 字），也可切 1 小时 / 1 天 / 1 周时间衰减；标点断链，最多匹配 4 个词，长者优先。</p>
         <div class="speed"><i class="f"></i><i class="f"></i><i class="f"></i><i class="f"></i><i></i></div>
       </div>
       <div class="layer mid">
@@ -316,15 +365,15 @@ footer a:hover{color:var(--seal)}
     <div class="how">
       <div>
         <h3>装 deb 包</h3>
-        <p><code>sudo apt install ./huixin-ime_0.4.0_amd64_ubuntu-24.04.deb</code></p>
+        <p><code id="aptInstall">sudo apt install ./huixin-ime_0.5.1_amd64_ubuntu-24.04.deb</code></p>
       </div>
       <div>
         <h3>重启 Fcitx5</h3>
-        <p><code>fcitx5 -r -d</code>，再 <code>fcitx5-diagnose | grep -i huixin</code> 确认已加载。</p>
+        <p>运行 <code>fcitx5 -r -d</code>，在 Fcitx5 配置里添加「会心」，再用 <code>fcitx5-diagnose | grep -i huixin</code> 确认已加载。</p>
       </div>
       <div>
         <h3>开始打字</h3>
-        <p>打错的词退格重打一次就会置顶；学到的内容可在学习报告里逐条查看。</p>
+        <p>打错的词退格重打一次就会置顶；在「会心设置中心」可查看学习、切换皮肤或一键修复。</p>
       </div>
     </div>
   </div>
@@ -334,17 +383,18 @@ footer a:hover{color:var(--seal)}
   <div class="wrap">
     <div class="head">
       <p class="no">四 · 下载</p>
-      <h2>下载会心输入法 <span style="color:var(--seal)">0.4.0</span></h2>
-      <p>完全免费，MIT 开源。想自己编译或看发布说明，<a style="border-bottom:1px solid var(--seal);color:var(--seal)" href="https://github.com/Antruly/huixin-ime" target="_blank" rel="noopener">都在 GitHub</a>。</p>
+      <h2>下载会心输入法 <span style="color:var(--seal)" data-ver>0.5.1</span></h2>
+      <p>完全免费，GPL-3.0 开源。<span class="tag" data-first>首个正式版</span> v<span data-ver>0.5.1</span>，不再是 pre-release 预览；想自己编译或看发布说明，<a style="border-bottom:1px solid var(--seal);color:var(--seal)" href="https://github.com/Antruly/huixin-ime" target="_blank" rel="noopener">都在 GitHub</a>。</p>
+      <p class="relnote"><span class="tag" data-first>首个正式版</span><span id="releaseNote">最新版 v0.5.1</span><a id="relLink" href="https://github.com/Antruly/huixin-ime/releases/tag/v0.5.1" target="_blank" rel="noopener">发布说明 →</a></p>
     </div>
     <div class="dl">
       <div class="card">
         <span class="ver">推荐 · UBUNTU 24.04</span>
         <h3>amd64 .deb</h3>
-        <a class="one" href="https://github.com/Antruly/huixin-ime/releases/download/v0.4.0/huixin-ime_0.4.0_amd64_ubuntu-24.04.deb">
-          <span><b>下载 24.04 安装包</b><em>huixin-ime_0.4.0_amd64_ubuntu-24.04.deb</em></span><span class="ar">→</span>
+        <a class="one" data-asset="ubuntu-24.04" href="https://github.com/Antruly/huixin-ime/releases/download/v0.5.1/huixin-ime_0.5.1_amd64_ubuntu-24.04.deb">
+          <span><b>下载 24.04 安装包</b><em>huixin-ime_0.5.1_amd64_ubuntu-24.04.deb</em></span><span class="ar">→</span>
         </a>
-        <a class="one" href="https://github.com/Antruly/huixin-ime/releases/download/v0.4.0/SHA256SUMS">
+        <a class="one" data-asset="sha256sums" href="https://github.com/Antruly/huixin-ime/releases/download/v0.5.1/SHA256SUMS">
           <span><b>校验文件</b><em>SHA256SUMS</em></span><span class="ar">→</span>
         </a>
         <small>装完 <code>fcitx5 -r -d</code> 重启输入法；默认零网络。</small>
@@ -352,13 +402,13 @@ footer a:hover{color:var(--seal)}
       <div class="card">
         <span class="ver">其它 LTS</span>
         <h3>22.04 / 26.04</h3>
-        <a class="one" href="https://github.com/Antruly/huixin-ime/releases/download/v0.4.0/huixin-ime_0.4.0_amd64_ubuntu-22.04.deb">
-          <span><b>Ubuntu 22.04</b><em>huixin-ime_0.4.0_amd64_ubuntu-22.04.deb</em></span><span class="ar">→</span>
+        <a class="one" data-asset="ubuntu-22.04" href="https://github.com/Antruly/huixin-ime/releases/download/v0.5.1/huixin-ime_0.5.1_amd64_ubuntu-22.04.deb">
+          <span><b>Ubuntu 22.04</b><em>huixin-ime_0.5.1_amd64_ubuntu-22.04.deb</em></span><span class="ar">→</span>
         </a>
-        <a class="one" href="https://github.com/Antruly/huixin-ime/releases/download/v0.4.0/huixin-ime_0.4.0_amd64_ubuntu-26.04.deb">
-          <span><b>Ubuntu 26.04</b><em>huixin-ime_0.4.0_amd64_ubuntu-26.04.deb</em></span><span class="ar">→</span>
+        <a class="one" data-asset="ubuntu-26.04" href="https://github.com/Antruly/huixin-ime/releases/download/v0.5.1/huixin-ime_0.5.1_amd64_ubuntu-26.04.deb">
+          <span><b>Ubuntu 26.04</b><em>huixin-ime_0.5.1_amd64_ubuntu-26.04.deb</em></span><span class="ar">→</span>
         </a>
-        <small>三个包由 CI 在各自 Ubuntu 上构建。</small>
+        <small>三个包由 CI 在各自 Ubuntu 上构建；<span data-first>首个正式版</span>。</small>
       </div>
       <div class="card">
         <span class="ver">源码与文档</span>
@@ -391,11 +441,12 @@ footer a:hover{color:var(--seal)}
 <footer>
   <div class="wrap">
     <img src="media/logo.svg" alt="" width="20" height="20">
-    <span>会心输入法 · MIT</span>
+    <span>会心输入法 · GPL-3.0</span>
     <a href="https://github.com/Antruly/huixin-ime" target="_blank" rel="noopener">GitHub</a>
+    <a href="https://github.com/Antruly/huixin-ime/blob/main/LICENSE" target="_blank" rel="noopener">LICENSE</a>
     <a href="https://github.com/Antruly/huixin-ime/releases" target="_blank" rel="noopener">Releases</a>
     <a href="https://github.com/Antruly/huixin-ime/issues" target="_blank" rel="noopener">Issues</a>
-    <span>作者 <a href="https://github.com/Antruly" target="_blank" rel="noopener">@Antruly</a></span>
+    <span>© 2026 作者 <a href="https://github.com/Antruly" target="_blank" rel="noopener">@Antruly</a></span>
     <a href="#top">回到顶部</a>
   </div>
 </footer>
@@ -507,6 +558,165 @@ footer a:hover{color:var(--seal)}
   demo.addEventListener('mouseleave',function(){ demo.style.transform='rotateX(4deg) rotateY(-5deg)'; });
 
   cycle();
+})();
+</script>
+<script>
+(function(){
+  'use strict';
+  var API_URL = 'https://api.github.com/repos/Antruly/huixin-ime/releases/latest';
+  var OFFICIAL_VERSION = '0.5.1';
+
+  function stripTag(tag){
+    return String(tag === null || tag === undefined ? '' : tag).trim().replace(/^v/i, '');
+  }
+
+  function parseRelease(data){
+    if(!data || typeof data !== 'object') return null;
+    var version = stripTag(data.tag_name);
+    if(!version) return null;
+    var assets = [];
+    if(Array.isArray(data.assets)){
+      for(var i = 0; i < data.assets.length; i++){
+        var a = data.assets[i];
+        if(!a || typeof a.name !== 'string' || !a.name) continue;
+        var url = typeof a.browser_download_url === 'string' ? a.browser_download_url : '';
+        if(!url) continue;
+        assets.push({name: a.name, url: url});
+      }
+    }
+    var publishedAt = typeof data.published_at === 'string' ? data.published_at : '';
+    var m = publishedAt.match(/^(\d{4}-\d{2}-\d{2})/);
+    return {
+      version: version,
+      assets: assets,
+      publishedAt: publishedAt,
+      date: m ? m[1] : '',
+      htmlUrl: typeof data.html_url === 'string' ? data.html_url : ''
+    };
+  }
+
+  function assetUrl(asset){
+    if(!asset) return '';
+    if(typeof asset.url === 'string') return asset.url;
+    if(typeof asset.browser_download_url === 'string') return asset.browser_download_url;
+    return '';
+  }
+
+  function matchAsset(assets, key){
+    if(!Array.isArray(assets) || typeof key !== 'string') return null;
+    var lowKey = key.toLowerCase();
+    var wantSums = lowKey === 'sha256sums' || lowKey === 'sha256sums.txt';
+    for(var i = 0; i < assets.length; i++){
+      var a = assets[i];
+      if(!a || typeof a.name !== 'string') continue;
+      var low = a.name.toLowerCase();
+      if(wantSums){
+        if(low === 'sha256sums') return {name: a.name, url: assetUrl(a)};
+      } else if(low.indexOf(lowKey) !== -1){
+        return {name: a.name, url: assetUrl(a)};
+      }
+    }
+    return null;
+  }
+
+  function aptCommand(asset){
+    if(asset && asset.name) return 'sudo apt install ./' + asset.name;
+    return '暂无 Ubuntu 24.04 安装包';
+  }
+
+  function formatReleaseNote(version, date){
+    var note = '最新版 v' + version;
+    if(date) note += ' · 发布于 ' + date;
+    return note;
+  }
+
+  function isOfficial(version){
+    return version === OFFICIAL_VERSION;
+  }
+
+  function setAll(selector, text){
+    var els = document.querySelectorAll(selector);
+    for(var i = 0; i < els.length; i++) els[i].textContent = text;
+  }
+
+  function applyRelease(rel){
+    if(!rel || !rel.version) return;
+    var ver = rel.version;
+    setAll('[data-ver]', ver);
+    setAll('[data-first]', isOfficial(ver) ? '首个正式版' : '正式版');
+
+    var apt = document.getElementById('aptInstall');
+    if(apt){
+      var aptAsset = matchAsset(rel.assets, 'ubuntu-24.04');
+      apt.textContent = aptCommand(aptAsset && aptAsset.url ? aptAsset : null);
+      if(aptAsset && aptAsset.url) apt.removeAttribute('data-apt-missing');
+      else apt.setAttribute('data-apt-missing', 'true');
+    }
+
+    var links = document.querySelectorAll('[data-asset]');
+    for(var i = 0; i < links.length; i++){
+      var link = links[i];
+      var asset = matchAsset(rel.assets, link.getAttribute('data-asset'));
+      var em = link.querySelector('em');
+      if(asset && asset.url){
+        link.setAttribute('href', asset.url);
+        link.classList.remove('missing');
+        link.removeAttribute('aria-disabled');
+        if(em) em.textContent = asset.name;
+      } else {
+        link.removeAttribute('href');
+        link.classList.add('missing');
+        link.setAttribute('aria-disabled', 'true');
+        if(em) em.textContent = '暂无';
+      }
+    }
+
+    var note = document.getElementById('releaseNote');
+    if(note) note.textContent = formatReleaseNote(ver, rel.date);
+
+    var relLink = document.getElementById('relLink');
+    if(relLink && rel.htmlUrl){
+      relLink.setAttribute('href', rel.htmlUrl);
+      relLink.textContent = '查看 v' + ver + ' 发布说明 →';
+    }
+  }
+
+  function syncRelease(){
+    if(typeof fetch !== 'function') return;
+    fetch(API_URL, {
+      headers: {'Accept': 'application/vnd.github+json'},
+      cache: 'no-store'
+    }).then(function(res){
+      if(!res.ok) throw new Error('GitHub API ' + res.status);
+      return res.json();
+    }).then(function(data){
+      var rel = parseRelease(data);
+      if(!rel){
+        console.warn('[huixin] Release 数据缺少 tag_name，保留静态版本');
+        return;
+      }
+      applyRelease(rel);
+    }).catch(function(err){
+      console.warn('[huixin] 同步 GitHub 最新 Release 失败，保留静态版本：' + (err && err.message ? err.message : err));
+    });
+  }
+
+  if(typeof window !== 'undefined'){
+    window.HuixinRelease = {
+      stripTag: stripTag,
+      parseRelease: parseRelease,
+      matchAsset: matchAsset,
+      aptCommand: aptCommand,
+      formatReleaseNote: formatReleaseNote,
+      applyRelease: applyRelease
+    };
+  }
+  if(typeof document === 'undefined') return;
+  if(document.readyState === 'loading'){
+    document.addEventListener('DOMContentLoaded', syncRelease);
+  } else {
+    syncRelease();
+  }
 })();
 </script>
 </body>
