@@ -944,6 +944,226 @@ void SessionRanker::setContextWeight(double weight) {
     contextWeight_ = std::clamp(weight, 0.0, 5.0);
 }
 
+void SessionRanker::setGreedyDecayMode(GreedyDecayType mode) {
+    if (greedyDecayMode_ == mode) {
+        return;
+    }
+    greedyDecayMode_ = mode;
+    if (mode == GreedyDecayType::off) {
+        decay_.clear();
+        lastContextValues_.clear();
+    }
+}
+
+void SessionRanker::setGreedyDecayTime(int seconds) {
+    greedyDecayTime_ =
+        std::clamp(seconds, kGreedyDecayTimeMin, kGreedyDecayTimeMax);
+    pruneGreedyDecay(now());
+}
+
+void SessionRanker::setGreedyDecayChars(int chars) {
+    greedyDecayChars_ =
+        std::clamp(chars, kGreedyDecayCharsMin, kGreedyDecayCharsMax);
+    pruneGreedyDecay(now());
+}
+
+double SessionRanker::decayFactorOf(
+    const GreedyDecayEntry &entry,
+    std::chrono::steady_clock::time_point current) const {
+    if (greedyDecayMode_ == GreedyDecayType::off) {
+        return 0.0;
+    }
+    if (greedyDecayMode_ == GreedyDecayType::time) {
+        if (greedyDecayTime_ <= 0) {
+            return 0.0;
+        }
+        const double elapsed =
+            std::chrono::duration<double>(current - entry.started).count();
+        if (elapsed <= 0.0) {
+            return 1.0;
+        }
+        const double limit = static_cast<double>(greedyDecayTime_);
+        if (elapsed >= limit) {
+            return 0.0;
+        }
+        return 1.0 - elapsed / limit;
+    }
+    if (greedyDecayChars_ <= 0) {
+        return 0.0;
+    }
+    const std::size_t limit =
+        static_cast<std::size_t>(greedyDecayChars_);
+    if (entry.chars >= limit) {
+        return 0.0;
+    }
+    return 1.0 - static_cast<double>(entry.chars) /
+                    static_cast<double>(limit);
+}
+
+void SessionRanker::pruneGreedyDecay(
+    std::chrono::steady_clock::time_point current) const {
+    if (greedyDecayMode_ == GreedyDecayType::off) {
+        decay_.clear();
+        return;
+    }
+    for (auto iter = decay_.begin(); iter != decay_.end();) {
+        if (decayFactorOf(*iter, current) <= 0.0) {
+            iter = decay_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
+void SessionRanker::mergeGreedyDecay(
+    const std::string &word, double weight, bool pinned,
+    const std::string &pattern,
+    std::chrono::steady_clock::time_point current) {
+    if (greedyDecayMode_ == GreedyDecayType::off || word.empty()) {
+        return;
+    }
+    const double clamped = std::clamp(weight, 0.0, 1.0);
+    if (clamped <= 0.0 && !pinned) {
+        return;
+    }
+    pruneGreedyDecay(current);
+    for (auto &entry : decay_) {
+        if (entry.word != word) {
+            continue;
+        }
+        // 只允许原权重取较大者，不重置衰减进度，因子不会回升。
+        entry.weight = std::max(entry.weight, clamped);
+        entry.lastUsed = current;
+        if (pinned) {
+            entry.pinned = true;
+            if (!pattern.empty()) {
+                entry.patterns.insert(pattern);
+            }
+        }
+        return;
+    }
+    GreedyDecayEntry entry;
+    entry.word = word;
+    entry.weight = clamped;
+    entry.pinned = pinned;
+    if (pinned && !pattern.empty()) {
+        entry.patterns.insert(pattern);
+    }
+    entry.started = current;
+    entry.lastUsed = current;
+    decay_.push_back(std::move(entry));
+}
+
+void SessionRanker::migrateGreedyDecay(
+    std::chrono::steady_clock::time_point current) {
+    pruneGreedyDecay(current);
+    if (greedyDecayMode_ == GreedyDecayType::off) {
+        return;
+    }
+    // 未过期的会话置顶迁入；置顶强度按 1.0 计。
+    if (retopSeconds_ > 0) {
+        for (const auto &[pattern, slot] : retop_) {
+            if (pattern.empty() || slot.first.empty()) {
+                continue;
+            }
+            const double age =
+                std::chrono::duration<double>(current - slot.second).count();
+            if (age < 0.0 || age > static_cast<double>(retopSeconds_)) {
+                continue;
+            }
+            mergeGreedyDecay(slot.first, 1.0, true, pattern, current);
+        }
+    }
+    // 被重打门放行的正向会话证据，按当前会话分记原权重。
+    for (const auto &[word, entry] : evidence_) {
+        if (!wasRetyped(word)) {
+            continue;
+        }
+        const double positive = decayed(entry.positive);
+        if (positive <= 0.0) {
+            continue;
+        }
+        const double score = 1.0 - std::exp(-kLambda * positive);
+        if (score > 0.0) {
+            mergeGreedyDecay(word, score, false, {}, current);
+        }
+    }
+    // 最后一次上下文 bigram 给出的逐词加成也按词留存。
+    for (const auto &[word, score] : lastContextValues_) {
+        if (score > 0.0) {
+            mergeGreedyDecay(word, score, false, {}, current);
+        }
+    }
+    lastContextValues_.clear();
+}
+
+void SessionRanker::noteGreedyChars(std::size_t count) {
+    if (greedyDecayMode_ != GreedyDecayType::chars || count == 0 ||
+        decay_.empty()) {
+        return;
+    }
+    for (auto &entry : decay_) {
+        entry.chars += count;
+    }
+    pruneGreedyDecay(now());
+}
+
+std::vector<GreedyDecayInfo> SessionRanker::greedyDecayEntries() const {
+    const auto current = now();
+    pruneGreedyDecay(current);
+    std::vector<GreedyDecayInfo> out;
+    out.reserve(decay_.size());
+    for (const auto &entry : decay_) {
+        const double factor = decayFactorOf(entry, current);
+        if (factor <= 0.0) {
+            continue;
+        }
+        GreedyDecayInfo info;
+        info.word = entry.word;
+        if (!entry.patterns.empty()) {
+            info.pattern = *std::min_element(entry.patterns.begin(),
+                                             entry.patterns.end());
+        }
+        info.weight = entry.weight;
+        info.factor = factor;
+        info.effective = std::clamp(entry.weight * factor, 0.0, 1.0);
+        info.pinned = entry.pinned;
+        info.chars = entry.chars;
+        info.elapsedSeconds =
+            std::max(0.0, std::chrono::duration<double>(current -
+                                                        entry.started)
+                              .count());
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const GreedyDecayInfo &a, const GreedyDecayInfo &b) {
+                  if (a.weight != b.weight) {
+                      return a.weight > b.weight;
+                  }
+                  if (a.word != b.word) {
+                      return a.word < b.word;
+                  }
+                  return a.factor > b.factor;
+              });
+    return out;
+}
+
+double SessionRanker::greedyDecayFactor(std::string_view word) const {
+    const auto current = now();
+    pruneGreedyDecay(current);
+    for (const auto &entry : decay_) {
+        if (entry.word == word) {
+            return decayFactorOf(entry, current);
+        }
+    }
+    return 0.0;
+}
+
+std::size_t SessionRanker::greedyDecayCount() const {
+    pruneGreedyDecay(now());
+    return decay_.size();
+}
+
 void SessionRanker::pruneDeleted(
     std::chrono::steady_clock::time_point current) const {
     if (deletedMemoryTtlSeconds_ <= 0) {
@@ -1112,16 +1332,30 @@ std::string SessionRanker::retopTarget(const std::string &pattern) const {
     if (pattern.empty() || retopSeconds_ <= 0) {
         return {};
     }
+    const auto current = now();
     const auto iter = retop_.find(pattern);
-    if (iter == retop_.end()) {
+    if (iter != retop_.end()) {
+        const double age =
+            std::chrono::duration<double>(current - iter->second.second)
+                .count();
+        if (age >= 0.0 && age <= static_cast<double>(retopSeconds_)) {
+            return iter->second.first;
+        }
+    }
+    if (greedyDecayMode_ == GreedyDecayType::off) {
         return {};
     }
-    const double age =
-        std::chrono::duration<double>(now() - iter->second.second).count();
-    if (age < 0.0 || age > static_cast<double>(retopSeconds_)) {
-        return {};
+    pruneGreedyDecay(current);
+    for (const auto &entry : decay_) {
+        if (!entry.pinned || !entry.patterns.contains(pattern)) {
+            continue;
+        }
+        const double factor = decayFactorOf(entry, current);
+        if (factor + 1e-9 >= kGreedyDecayPinFloor) {
+            return entry.word;
+        }
     }
-    return iter->second.first;
+    return {};
 }
 
 bool SessionRanker::unlearn(const std::string &pattern,
@@ -1134,6 +1368,16 @@ bool SessionRanker::unlearn(const std::string &pattern,
     if (evidence_.erase(text) > 0) {
         changed = true;
     }
+    // 衰减中的同词条目一并撤掉，避免撤销后仍被残留加成顶回来。
+    for (auto iter = decay_.begin(); iter != decay_.end();) {
+        if (iter->word == text) {
+            iter = decay_.erase(iter);
+            changed = true;
+        } else {
+            ++iter;
+        }
+    }
+    lastContextValues_.erase(text);
     if (retyped_.erase(text) > 0) {
         changed = true;
     }
@@ -1339,11 +1583,28 @@ std::size_t SessionRanker::retopCount() const {
     }
     const auto current = now();
     std::size_t count = 0;
+    std::unordered_set<std::string> activePatterns;
     for (const auto &[pattern, slot] : retop_) {
         const double age =
             std::chrono::duration<double>(current - slot.second).count();
         if (age >= 0.0 && age <= static_cast<double>(retopSeconds_)) {
             ++count;
+            activePatterns.insert(pattern);
+        }
+    }
+    if (greedyDecayMode_ != GreedyDecayType::off) {
+        pruneGreedyDecay(current);
+        for (const auto &entry : decay_) {
+            if (!entry.pinned ||
+                decayFactorOf(entry, current) + 1e-9 <
+                    kGreedyDecayPinFloor) {
+                continue;
+            }
+            for (const auto &pattern : entry.patterns) {
+                if (!activePatterns.contains(pattern)) {
+                    ++count;
+                }
+            }
         }
     }
     return count;
@@ -1474,6 +1735,9 @@ std::vector<RankedIndex> SessionRanker::rank(
     const bool hasEligible = eligible.size() == items.size();
     std::vector<double> contexts(items.size(), 0.0);
     bool anyContext = false;
+    if (greedyDecayMode_ != GreedyDecayType::off) {
+        lastContextValues_.clear();
+    }
     if (contextLookup_ && !previous.empty()) {
         for (std::size_t i = 0; i < items.size(); ++i) {
             if (hasEligible && !eligible[i]) {
@@ -1484,7 +1748,42 @@ std::vector<RankedIndex> SessionRanker::rank(
             contexts[i] = value;
             if (value > 0.0) {
                 anyContext = true;
+                if (greedyDecayMode_ != GreedyDecayType::off) {
+                    const std::string word(items[i].text);
+                    auto &slot = lastContextValues_[word];
+                    slot = std::max(slot, value);
+                }
             }
+        }
+    }
+    // 长效衰减条目：原权重 × factor 注入上下文（贪心）项。
+    // off 模式 decay_ 恒空，这段完全不参与，排序与旧行为逐字节一致。
+    std::vector<double> decays(items.size(), 0.0);
+    if (greedyDecayMode_ != GreedyDecayType::off && !decay_.empty()) {
+        pruneGreedyDecay(currentDeleted);
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            const auto found = std::find_if(
+                decay_.begin(), decay_.end(),
+                [&](const GreedyDecayEntry &entry) {
+                    return entry.word == items[i].text;
+                });
+            if (found == decay_.end()) {
+                continue;
+            }
+            const double factor = decayFactorOf(*found, currentDeleted);
+            if (factor <= 0.0) {
+                continue;
+            }
+            const double effective =
+                std::clamp(found->weight * factor, 0.0, 1.0);
+            if (effective <= 0.0) {
+                continue;
+            }
+            decays[i] = effective;
+            if (effective > contexts[i]) {
+                contexts[i] = effective;
+            }
+            anyContext = true;
         }
     }
     const bool anySignal = anyEvidence || anyApp || anyGlobal ||
@@ -1537,6 +1836,7 @@ std::vector<RankedIndex> SessionRanker::rank(
         ranked.app = apps[i];
         ranked.global = globals[i];
         ranked.context = contexts[i];
+        ranked.decay = decays[i];
         ranked.suppress = suppresses[i];
         // 学习表有这条目标、本轮没撤销也没刚撤回：基础分往补词落位靠，
         // 靠多少按学习权重线性折算，权重弱的只垫一点。
@@ -1741,6 +2041,14 @@ std::size_t SessionRanker::evidenceCount() const {
 }
 
 void SessionRanker::reset() {
+    const auto current = now();
+    if (greedyDecayMode_ != GreedyDecayType::off) {
+        migrateGreedyDecay(current);
+        pruneGreedyDecay(current);
+    } else {
+        decay_.clear();
+        lastContextValues_.clear();
+    }
     evidence_.clear();
     retyped_.clear();
     retypedPatterns_.clear();
@@ -2295,6 +2603,7 @@ void SessionTracker::noteContext(std::string_view text) {
     // 标点、空格、联想等拼音之外的输出是自然断点：草稿立即清空。
     clearDraft();
     lastActivity_ = now();
+    ranker_.noteGreedyChars(unitCount(text));
     contextText_.append(text);
     if (unitCount(contextText_) > kContextTailUnits) {
         contextText_ = lastUnits(contextText_, kContextTailUnits);
@@ -2409,6 +2718,8 @@ void SessionTracker::noteCommit(const std::string &text,
         }
     }
     const std::string committed = assembled ? partialText + text : text;
+    // 长效衰减按新上屏字数推进（只对 chars 模式有效）。
+    ranker_.noteGreedyChars(unitCount(committed));
     // 上下文累积到会话尾巴里，标点截断在读的时候做。
     contextText_.append(committed);
     if (unitCount(contextText_) > kContextTailUnits) {

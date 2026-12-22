@@ -1119,6 +1119,37 @@ bool applyConfigValue(huixin::HuixinConfig &config, const QString &key,
         config.SmartSetSeconds.setValue(value);
         return true;
     }
+    if (canonical == "GreedyDecayMode") {
+        huixin::GreedyDecayType mode = huixin::GreedyDecayType::off;
+        if (!huixin::parseGreedyDecayMode(text, mode)) {
+            reason = QStringLiteral("GreedyDecayMode 只认 off / time / chars");
+            return false;
+        }
+        config.GreedyDecayMode.setValue(mode);
+        return true;
+    }
+    if (canonical == "GreedyDecayTime") {
+        int value = 0;
+        if (!huixin_cli::parseInt(text, value) ||
+            value < huixin::kGreedyDecayTimeMin ||
+            value > huixin::kGreedyDecayTimeMax) {
+            reason = QStringLiteral("GreedyDecayTime 必须在 1–2592000 之间");
+            return false;
+        }
+        config.GreedyDecayTime.setValue(value);
+        return true;
+    }
+    if (canonical == "GreedyDecayChars") {
+        int value = 0;
+        if (!huixin_cli::parseInt(text, value) ||
+            value < huixin::kGreedyDecayCharsMin ||
+            value > huixin::kGreedyDecayCharsMax) {
+            reason = QStringLiteral("GreedyDecayChars 必须在 1–1000000 之间");
+            return false;
+        }
+        config.GreedyDecayChars.setValue(value);
+        return true;
+    }
     if (canonical == "Shuangpin") {
         if (text == "none") {
             config.Shuangpin.setValue(huixin::ShuangpinScheme::none);
@@ -1223,6 +1254,15 @@ const std::vector<KeyMeta> &keyMetas() {
         {"RetopSeconds", "重打置顶时长（秒）",
          "退格重打或撤回改选后的置顶时长，0 关闭。", KnobKind::Int,
          huixin::kRetopSecondsMin, huixin::kRetopSecondsMax},
+        {"GreedyDecayMode", "贪心长效衰减模式",
+         "off 立即失效；time 按时间、chars 按新上屏字数线性衰减。",
+         KnobKind::Enum, 0, 0},
+        {"GreedyDecayTime", "贪心衰减时长（秒）",
+         "按时间衰减的时长，预设 1 小时 / 1 天 / 1 周。",
+         KnobKind::Enum, 0, 0},
+        {"GreedyDecayChars", "贪心衰减字数",
+         "按字数衰减的上限，预设 1000 / 10000 字。",
+         KnobKind::Enum, 0, 0},
         {"Learning", "全局学习", "按退格、重选与撤回调整候选顺序。",
          KnobKind::Bool, 0, 0},
         {"Migration", "从现用输入法迁移",
@@ -1367,14 +1407,35 @@ private:
                 auto *combo = new QComboBox(formHost);
                 combo->setObjectName(QStringLiteral("config_") + key);
                 combo->setToolTip(tip);
-                combo->addItem(QStringLiteral("全拼 (none)"),
-                               QStringLiteral("none"));
-                combo->addItem(QStringLiteral("小鹤双拼 (flypy)"),
-                               QStringLiteral("flypy"));
-                combo->addItem(QStringLiteral("微软双拼 (ms)"),
-                               QStringLiteral("ms"));
-                combo->addItem(QStringLiteral("智能 ABC (abc)"),
-                               QStringLiteral("abc"));
+                if (key == QLatin1String("GreedyDecayMode")) {
+                    combo->addItem(QStringLiteral("关闭（立即失效） (off)"),
+                                   QStringLiteral("off"));
+                    combo->addItem(QStringLiteral("按时间衰减 (time)"),
+                                   QStringLiteral("time"));
+                    combo->addItem(QStringLiteral("按字数衰减 (chars)"),
+                                   QStringLiteral("chars"));
+                } else if (key == QLatin1String("GreedyDecayTime")) {
+                    combo->addItem(QStringLiteral("1 小时 (3600)"),
+                                   QStringLiteral("3600"));
+                    combo->addItem(QStringLiteral("1 天 (86400)"),
+                                   QStringLiteral("86400"));
+                    combo->addItem(QStringLiteral("1 周 (604800)"),
+                                   QStringLiteral("604800"));
+                } else if (key == QLatin1String("GreedyDecayChars")) {
+                    combo->addItem(QStringLiteral("1000 字"),
+                                   QStringLiteral("1000"));
+                    combo->addItem(QStringLiteral("10000 字"),
+                                   QStringLiteral("10000"));
+                } else {
+                    combo->addItem(QStringLiteral("全拼 (none)"),
+                                   QStringLiteral("none"));
+                    combo->addItem(QStringLiteral("小鹤双拼 (flypy)"),
+                                   QStringLiteral("flypy"));
+                    combo->addItem(QStringLiteral("微软双拼 (ms)"),
+                                   QStringLiteral("ms"));
+                    combo->addItem(QStringLiteral("智能 ABC (abc)"),
+                                   QStringLiteral("abc"));
+                }
                 connect(combo,
                         QOverload<int>::of(&QComboBox::currentIndexChanged),
                         this, [this, key, combo](int) {
@@ -1425,7 +1486,11 @@ private:
                 spin->setValue(number);
             }
         } else if (auto *combo = qobject_cast<QComboBox *>(widget)) {
-            const int index = combo->findData(value);
+            int index = combo->findData(value);
+            if (index < 0 && !value.isEmpty()) {
+                combo->addItem(value, value);
+                index = combo->findData(value);
+            }
             if (index >= 0) {
                 combo->setCurrentIndex(index);
             }
@@ -5589,6 +5654,15 @@ int runSelftest() {
             QStringLiteral("Learning"), QStringLiteral("true"));
         const bool writeShuangpin = general->setConfigValue(
             QStringLiteral("Shuangpin"), QStringLiteral("flypy"));
+        const bool writeDecay = general->setConfigValue(
+                                    QStringLiteral("GreedyDecayMode"),
+                                    QStringLiteral("time")) &&
+                                general->setConfigValue(
+                                    QStringLiteral("GreedyDecayTime"),
+                                    QStringLiteral("86400")) &&
+                                general->setConfigValue(
+                                    QStringLiteral("GreedyDecayChars"),
+                                    QStringLiteral("10000"));
         std::string confText;
         readFileUtf8(options.configPath, confText);
         QStringList fileLines;
@@ -5606,10 +5680,21 @@ int runSelftest() {
                 QLatin1String("true") &&
             general->diskValue(QStringLiteral("Shuangpin")) ==
                 QLatin1String("flypy") &&
+            general->diskValue(QStringLiteral("GreedyDecayMode")) ==
+                QLatin1String("time") &&
+            general->diskValue(QStringLiteral("GreedyDecayTime")) ==
+                QLatin1String("86400") &&
+            general->diskValue(QStringLiteral("GreedyDecayChars")) ==
+                QLatin1String("10000") &&
             general->widgetValue(QStringLiteral("PageSize")) ==
                 QLatin1String("8") &&
+            general->widgetValue(QStringLiteral("GreedyDecayMode")) ==
+                QLatin1String("time") &&
             confText.find("PageSize=8\n") != std::string::npos &&
-            confText.find("Learning=True\n") != std::string::npos;
+            confText.find("Learning=True\n") != std::string::npos &&
+            confText.find("GreedyDecayMode=time\n") != std::string::npos &&
+            confText.find("GreedyDecayTime=86400\n") != std::string::npos &&
+            confText.find("GreedyDecayChars=10000\n") != std::string::npos;
         if (fileLines.size() >= 2) {
             for (const QString &line : fileLines) {
                 std::cout << "config-line: " << line.toStdString() << '\n';
@@ -5617,13 +5702,44 @@ int runSelftest() {
         }
         harness.check("config-write",
                       controlsOk && writePageSize && writeLearning &&
-                          writeShuangpin && fileLines.size() >= 2,
+                          writeShuangpin && writeDecay &&
+                          fileLines.size() >= 2,
                       fileLines.join(QStringLiteral(" | ")));
         harness.check("config-readback", diskOk,
                       QStringLiteral("PageSize=") +
                           general->diskValue(QStringLiteral("PageSize")) +
                           QStringLiteral(" Learning=") +
                           general->diskValue(QStringLiteral("Learning")));
+        const bool greedyOk =
+            writeDecay &&
+            general->diskValue(QStringLiteral("GreedyDecayMode")) ==
+                QLatin1String("time") &&
+            general->diskValue(QStringLiteral("GreedyDecayTime")) ==
+                QLatin1String("86400") &&
+            general->diskValue(QStringLiteral("GreedyDecayChars")) ==
+                QLatin1String("10000") &&
+            general->widgetValue(QStringLiteral("GreedyDecayMode")) ==
+                QLatin1String("time") &&
+            confText.find("GreedyDecayMode=time\n") != std::string::npos;
+        std::cout << "greedy-decay-config: mode="
+                  << general
+                         ->diskValue(QStringLiteral("GreedyDecayMode"))
+                         .toStdString()
+                  << " time="
+                  << general->diskValue(QStringLiteral("GreedyDecayTime"))
+                         .toStdString()
+                  << " chars="
+                  << general->diskValue(QStringLiteral("GreedyDecayChars"))
+                         .toStdString()
+                  << '\n';
+        harness.check("config-greedy-decay", greedyOk,
+                      QStringLiteral("mode=%1 time=%2 chars=%3")
+                          .arg(general->diskValue(
+                              QStringLiteral("GreedyDecayMode")),
+                              general->diskValue(
+                                  QStringLiteral("GreedyDecayTime")),
+                              general->diskValue(
+                                  QStringLiteral("GreedyDecayChars"))));
 
         bool phraseOk = window.phrasePage()->entryCount() == 1;
         QString phraseReason;

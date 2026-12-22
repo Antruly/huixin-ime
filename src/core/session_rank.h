@@ -1,5 +1,7 @@
 #pragma once
 
+#include "config.h"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +18,27 @@ namespace huixin {
 /// 注入时钟；为空时用 steady_clock。probe 用它推进虚拟时间。
 using SessionClock =
     std::function<std::chrono::steady_clock::time_point()>;
+
+/// 长效衰减的置顶门槛：factor ≥ 0.5 时仍强制置顶；
+/// 低于 0.5 只保留按 factor 缩放的贪心加分，到 0 后条目移除。
+inline constexpr double kGreedyDecayPinFloor = 0.5;
+
+/// 一条衰减中的贪心条目快照，给探针与展示层读取。
+struct GreedyDecayInfo {
+    std::string word;
+    std::string pattern;
+    /// 原权重（迁入衰减时的贪心权重）。
+    double weight = 0.0;
+    /// 当前衰减因子 [0,1]。
+    double factor = 0.0;
+    /// 有效权重 = weight × factor。
+    double effective = 0.0;
+    bool pinned = false;
+    /// 按字数模式累计的新上屏字数。
+    std::size_t chars = 0;
+    /// 时间模式累计经过秒数。
+    double elapsedSeconds = 0.0;
+};
 
 /// 候选来源分类，B_src 用。
 enum class SourceKind {
@@ -139,6 +162,8 @@ struct RankedIndex {
     double global = 0.0;
     /// 上下文 bigram 给出的加成，已归一化到 [0,1]。
     double context = 0.0;
+    /// 长生衰减条目的有效权重（原权重 × factor），已归一化到 [0,1]。
+    double decay = 0.0;
     /// 全局抑制强度 [0,1]，来自候选上按 Delete 的撤销。
     double suppress = 0.0;
     /// 本次重打置顶命中，展示层据此给第一条带 ●。
@@ -353,6 +378,23 @@ public:
     void setContextWeight(double weight);
     double contextWeight() const { return contextWeight_; }
 
+    /// 长效渐进衰减：默认 off（切上下文立即失效，与旧行为一致）。
+    /// time 按经过秒数、chars 按切换后新上屏字数线性降到 0。
+    void setGreedyDecayMode(GreedyDecayType mode);
+    GreedyDecayType greedyDecayMode() const { return greedyDecayMode_; }
+    void setGreedyDecayTime(int seconds);
+    int greedyDecayTime() const { return greedyDecayTime_; }
+    void setGreedyDecayChars(int chars);
+    int greedyDecayChars() const { return greedyDecayChars_; }
+    /// 新上屏字数推进（只影响 chars 模式下的衰减条目）。
+    void noteGreedyChars(std::size_t count);
+    /// 衰减中的条目快照；过期条目先移除。按原权重从大到小排。
+    std::vector<GreedyDecayInfo> greedyDecayEntries() const;
+    /// 某词当前衰减因子；没有条目或已过期为 0，未过期在 (0,1]。
+    double greedyDecayFactor(std::string_view word) const;
+    /// 衰减中的条目数，probe 断言用。
+    std::size_t greedyDecayCount() const;
+
     /// 重打置顶有效时长（秒）。0 表示关闭，只走加权。默认 90。
     void setRetopSeconds(int seconds);
     int retopSeconds() const { return retopSeconds_; }
@@ -498,6 +540,29 @@ private:
     /// 清掉短时记忆里的过期项；rank 是 const，表本身 mutable。
     void pruneDeleted(std::chrono::steady_clock::time_point current) const;
 
+    /// 衰减条目：按词保存。时间模式看 started，字数模式看 chars。
+    struct GreedyDecayEntry {
+        std::string word;
+        /// 原权重 [0,1]：迁入时的贪心权重（置顶按 1 计）。
+        double weight = 0.0;
+        /// 置顶过的输入串；命中任一串且因子够高时仍置顶。
+        std::unordered_set<std::string> patterns;
+        bool pinned = false;
+        /// 衰减起点与上次被使用/合并的时刻。
+        std::chrono::steady_clock::time_point started{};
+        std::chrono::steady_clock::time_point lastUsed{};
+        /// chars 模式下切换后新上屏的字数。
+        std::size_t chars = 0;
+    };
+    double decayFactorOf(const GreedyDecayEntry &entry,
+                         std::chrono::steady_clock::time_point current) const;
+    void pruneGreedyDecay(std::chrono::steady_clock::time_point current) const;
+    /// 把会话里的活跃贪心态（置顶、证据、上一次上下文加权）迁入衰减表。
+    void migrateGreedyDecay(std::chrono::steady_clock::time_point current);
+    void mergeGreedyDecay(const std::string &word, double weight, bool pinned,
+                          const std::string &pattern,
+                          std::chrono::steady_clock::time_point current);
+
     struct DeletedMemory {
         std::string keys;
         std::string abbrev;
@@ -518,6 +583,13 @@ private:
     double contextWeight_ = kContextWeight;
     int retopSeconds_ = kRetopSecondsDefault;
     int deletedMemoryTtlSeconds_ = kDeletedMemoryTtlSeconds;
+    GreedyDecayType greedyDecayMode_ = GreedyDecayType::off;
+    int greedyDecayTime_ = kGreedyDecayTimeDefault;
+    int greedyDecayChars_ = kGreedyDecayCharsDefault;
+    /// 最后一次 rank() 里 bigram 上下文给出的逐词加成；换上下文时迁入衰减。
+    mutable std::unordered_map<std::string, double> lastContextValues_;
+    /// 衰减条目表。跨 reset / 切应用保留；只活进程内存，不落盘。
+    mutable std::vector<GreedyDecayEntry> decay_;
     /// 删除 / 退格短时记忆。rank() 命中时消费一条，只活会话内存。
     mutable std::vector<DeletedMemory> deleted_;
     std::unordered_map<std::string, Evidence> evidence_;

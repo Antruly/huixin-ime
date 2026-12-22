@@ -1886,6 +1886,9 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     session->setPageSize(config_.PageSize.value());
     session->setRetopSeconds(config_.RetopSeconds.value());
     session->setContextWeight(config_.ContextWeight.value());
+    session->setGreedyDecayMode(config_.GreedyDecayMode.value());
+    session->setGreedyDecayTime(config_.GreedyDecayTime.value());
+    session->setGreedyDecayChars(config_.GreedyDecayChars.value());
     session->setFuzzy(fuzzyOptionsOf(config_));
     session->setFuzzyDelay(config_.FuzzyDelay.value());
     session->setTypoFixEnabled(config_.TypoFix.value());
