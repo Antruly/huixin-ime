@@ -7,10 +7,10 @@
 ## 已核实事实
 
 - 当前 `origin/main` = `17bda0f`，`VERSION` = 0.4.60（开工时 `cat VERSION` 现读，第三位 +1）。
-- 表加载入口：`src/core/emoji_table.cpp:118-120` 的 `defaultEmojiPath()` / `defaultSymbolsPath()` 只走 `findDataFile()`（安装目录 → 开发树 → 源码树）；文件名含 `symbols` 时按符号表解析（`src/core/emoji_table.h` 注释）。
-- 引擎加载点：`src/core/pinyin_core.cpp:1500-1501` 两次 `emoji_.load(...)`，`:1507` `kaomoji_.load(defaultKaomojiPath())`；`defaultKaomojiPath()` 在 `src/core/vmenu.cpp:80`，`KaomojiTable::load` 在 `:82`，格式 `分类<TAB>文本`（`data/kaomoji.tsv` 首行 `开心\t(*^▽^*)`）。
+- 表加载入口：`src/core/emoji_table.cpp:118` / `:120` 的 `defaultEmojiPath()` / `defaultSymbolsPath()` 只走 `findDataFile()`（安装目录 → 开发树 → 源码树）；`EmojiTable::load`（`:122`）按文件名含 `symbols` 决定符号表，`loadContent`（`:145` 起）对两种表都要求 **3 列**：表情 `别名[,别名…]<TAB>表情<TAB>说明`（如 `data/emoji.tsv` 的 `weixiao,xiao\t😊\t微笑`）、符号 `别名<TAB>空格分隔的符号列表<TAB>说明`（如 `data/symbols.tsv` 的 `vbd\t， 。 ？ …\t中文标点`）；列数不对或必填列为空计入 `badLines_`，空行与 `#` 注释跳过不计坏行。
+- 引擎加载点：`src/core/pinyin_core.cpp:1500-1501` 两次 `emoji_.load(...)`，`:1507` `kaomoji_.load(defaultKaomojiPath())`；`defaultKaomojiPath()` 在 `src/core/vmenu.cpp:80`，`KaomojiTable::load` 在 `:82`，格式 2 列 `分类<TAB>文本`（`data/kaomoji.tsv` 首行 `开心\t(*^▽^*)`）。
 - 核心取配置目录只许用 `src/core/platform.h` 的 `configDir()`（`$XDG_CONFIG_HOME/huixin`，与 `panelConfigPath()` 同口径），不许在 core 里 `getenv("HOME")`。
-- 面板：`tools/panel/panel.cpp:1193-1197` `PickerOverlay` 用 `findDataFile("emoji.tsv"/"kaomoji.tsv"/"symbols.tsv")` 再交给 `loadEmojiItems` / `loadKaomojiItems` / `loadSymbolItems`（`:205`/`:221`/`:241`）；`:1490` 另有一次 `loadSymbolItems`。`configBaseDir()` 在 `:145`。
+- 面板：`tools/panel/panel.cpp:962-969` `PickerOverlay` 构造里用 `findDataFile("emoji.tsv"/"kaomoji.tsv"/"symbols.tsv")` 再交给 `loadEmojiItems` / `loadKaomojiItems` / `loadSymbolItems`（定义在 `:201` / `:237` / `:217`）；`:1261-1262`（`VirtualKeyboardOverlay`）另有一次 `loadSymbolItems`。`configBaseDir()` 在 `:141`。
 - 探针：`tools/emoji_probe.cpp:76-77` 直接 `table.load(defaultEmojiPath())` 与 `table.load(defaultSymbolsPath())`；`tools/key_probe.cpp:405-406` 建 `KaomojiTable` 测 `v/` 菜单。
 - `scripts/check-cli-selftest.sh` 第 171 行的 `huixin-panel --selftest` 正则逐项列字段（含 `emoji_grid=ok`、`kaomoji=ok`），新加字段必须同步进这条正则，否则 `check-cli-selftest.sh` 直接红。
 - 按键路径不许读盘：`EmojiTable` / `KaomojiTable` 只在启动读一次，按键只查内存；B330 在飞会改 `tools/panel/panel.cpp`，本单开工时先 `git status -sb` 确认主工作区已回到 main 再动手。
@@ -18,12 +18,12 @@
 ## 要做
 
 1. **用户表路径与合并（核心）**
-   - 用户文件：`<configDir()>/emoji-user.tsv`、`<configDir()>/symbols-user.tsv`、`<configDir()>/kaomoji-user.tsv`，格式与对应系统表完全一致（`别名<TAB>文本` / `分类<TAB>文本`）。
-   - `EmojiTable` 新增 `loadUser(const std::string &path)`（或等价接口，文件名含 `symbols` 走符号表）：用户条目**排在系统条目之前**，同文本去重（保留先出现的那条），空行/缺 TAB/空文本计入 `badLines` 且不影响其余行；文件不存在返回 false 且表内容与现状逐条相同。
+   - 用户文件：`<configDir()>/emoji-user.tsv`、`<configDir()>/symbols-user.tsv`、`<configDir()>/kaomoji-user.tsv`，格式与对应系统表完全一致：表情 3 列 `别名[,别名…]<TAB>表情<TAB>说明`、符号 3 列 `别名<TAB>空格分隔的符号列表<TAB>说明`、颜文字 2 列 `分类<TAB>文本`。
+   - `EmojiTable` 新增 `loadUser(const std::string &path)`（或等价接口，文件名含 `symbols` 走符号表）：用户条目**排在系统条目之前**，同文本去重（保留先出现的那条），坏行（列数不对/必填列为空）计入 `badLines` 且不影响其余行，空行与 `#` 注释跳过不计坏行；文件不存在返回 false 且表内容与现状逐条相同。
    - `KaomojiTable` 同样支持用户表（`分类<TAB>文本`），用户文本排在 `texts()` 最前、去重。
-   - `defaultEmojiPath()`/`defaultSymbolsPath()`/`defaultKaomojiPath()` 行为不变（仍是系统表路径）；用户路径另给函数（如 `userEmojiPath()` / `userSymbolsPath()` / `userKaomojiPath()`），由 `PinyinCore` 在现有加载处紧接着调用户表加载。不许把用户表读到按键路径上。
+   - `defaultEmojiPath()`/`defaultSymbolsPath()`/`defaultKaomojiPath()` 行为不变（仍是系统表路径）；用户路径另给函数（如 `userEmojiPath()` / `userSymbolsPath()` / `userKaomojiPath()`），由 `PinyinCore` 在现有加载处先调用户表加载、再调系统表加载，保证用户条目在前。不许把用户表读到按键路径上。
 2. **面板选择器与 v/ 菜单**
-   - `PickerOverlay`（emoji / 符号 / 颜文字三页）与 `:1490` 那处符号列表都先装用户文件条目再装系统条目，结果去重；用户文件缺失时列表与现状逐项相同。
+   - `PickerOverlay`（`:962-969`，emoji / 符号 / 颜文字三页）与 `:1261-1262`（`VirtualKeyboardOverlay`）那处符号列表都先装用户文件条目再装系统条目，结果去重；用户文件缺失时列表与现状逐项相同。
    - `v/` 菜单「表情 / 特殊符号 / 颜文字」分类同样用户条目在前（`vmenu.cpp` 的条目层候选直接取表内容，确认不需要另改就可以只测不改）。
    - 别名输入 `v...` 命中用户条目（`EmojiTable::lookup` 查同一张表即可，补断言证明）。
 3. **`--selftest` 断言（都要真跑）**
