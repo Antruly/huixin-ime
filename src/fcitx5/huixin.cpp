@@ -784,13 +784,16 @@ void Engine::applyConfig() {
 
 void Engine::settleLearning(State *state) {
     if (!learner_) {
+        state->session()->tracker().settlePendingAssemblies(true);
         state->session()->tracker().takeAssemblies();
         return;
     }
-    // 分次选词的整串：正常路径在每次上屏时已经入表，这里兜底清空。
+    // 会话收尾：还在 1 秒窗口里的整串按干净处理，发布出来再入表。
+    state->session()->tracker().settlePendingAssemblies(true);
+    // 整串（含简拼同传）：正常路径在上屏时已经入表，这里兜底。
     for (const auto &assembly : state->session()->tracker().takeAssemblies()) {
         learner_->noteAssembly(assembly.pattern, assembly.target,
-                               state->learnApp);
+                               state->learnApp, assembly.jianpin);
     }
     auto signals = state->session()->tracker().takeStrongSignals();
     if (!signals.empty()) {
@@ -961,7 +964,9 @@ void Engine::reset(const fcitx::InputMethodEntry &,
                    fcitx::InputContextEvent &event) {
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
-    // 失焦、切换输入法都算会话结束：信号先交给学习，再清证据。
+    // 失焦、切换输入法都算会话结束：进行中的分段草稿直接丢弃，不学。
+    state->session()->tracker().discardDraft();
+    // 信号先交给学习，再清证据。
     if (loggable(inputContext)) {
         settleLearning(state);
     } else {
@@ -1189,7 +1194,8 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         for (const auto &assembly :
              state->session()->tracker().takeAssemblies()) {
             learner_->noteAssembly(assembly.pattern, assembly.target,
-                                   inputContext->program());
+                                   inputContext->program(),
+                                   assembly.jianpin);
         }
         // 上一次上屏的待定选择在这次上屏时已转正：取走记入权重。
         // 强信号仍等到会话结束再结算，这里只动弱信号。
@@ -1718,9 +1724,15 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 重开之前把上一段会话的强信号交给学习。
     const auto now = std::chrono::steady_clock::now();
     const std::string program = inputContext->program();
+    const bool appChanged =
+        state->learnSeen && program != state->learnApp;
     const bool newSession =
         state->learnSeen &&
-        (program != state->learnApp || now - state->learnLastKey >= kLearnIdle);
+        (appChanged || now - state->learnLastKey >= kLearnIdle);
+    if (appChanged) {
+        // 切应用是上下文中断：分段草稿清空，不学。
+        state->session()->tracker().discardDraft();
+    }
     if (learner_ && loggable(inputContext) && newSession) {
         settleLearning(state);
     }
@@ -1886,10 +1898,27 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         learner_->noteCorrection(std::string(pattern), std::string(target),
                                  std::string(rejected), state->learnApp);
     });
+    session->setLearningInvalidateHook([this]() {
+        if (learner_ && learner_->enabled()) {
+            learner_->cancelLastCorrection();
+        }
+    });
 
     const auto &key = keyEvent.key();
     if (key.isModifier()) {
         return;
+    }
+    // 每个有效按键都算一次操作：连续操作期从这里往前推。
+    if (loggable(inputContext)) {
+        session->noteOperation();
+    }
+    // 光标移动也是上下文边界：分段组装草稿立即清空，不学。
+    if (session->empty() &&
+        (key.check(FcitxKey_Left) || key.check(FcitxKey_Right) ||
+         key.check(FcitxKey_Home) || key.check(FcitxKey_End) ||
+         key.check(FcitxKey_Up) || key.check(FcitxKey_Down) ||
+         key.check(FcitxKey_Tab))) {
+        session->noteBoundary();
     }
 
     // Ctrl+Shift+Z：回滚最近一条学习。缓冲非空一律不拦，组句中的撤销
@@ -1978,6 +2007,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             }
         }
         state->smart.noteAction(now);
+        session->noteOperation();
         updateUI(inputContext);
         keyEvent.filterAndAccept();
         return;
@@ -2240,6 +2270,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             updateUI(inputContext);
         }
         if (session->empty()) {
+            session->noteBoundary();
             return;
         }
         // 放弃缓冲：退格到空的串记为拆字证据，run 也断开。
@@ -2454,6 +2485,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                     // 翻页位置自己记：列表对象随面板重建，下一页就没了。
                     const int page = pageable->currentPage();
                     state->smartMainPage = page > 0 ? page : 0;
+                    session->noteOperation();
                     keyEvent.filterAndAccept();
                     return;
                 }
@@ -2495,12 +2527,14 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (state->assocActive) {
             state->assocActive = false;
             state->assocWords.clear();
+            session->noteBoundary();
             updateUI(inputContext);
             appendContextTail(state, " ");
             return;
         }
         if (session->empty()) {
-            // 空白也上屏了：URL 判定到空白为止。
+            // 空白也上屏了：URL 判定到空白为止；分段草稿到此断开。
+            session->noteBoundary();
             appendContextTail(state, " ");
             return;
         }
@@ -2522,11 +2556,13 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         if (state->assocActive) {
             state->assocActive = false;
             state->assocWords.clear();
+            session->noteBoundary();
             updateUI(inputContext);
             appendContextTail(state, "\n");
             return;
         }
         if (session->empty()) {
+            session->noteBoundary();
             appendContextTail(state, "\n");
             return; // 空缓冲不吞回车
         }

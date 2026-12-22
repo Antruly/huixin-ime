@@ -794,72 +794,85 @@ void GlobalLearner::noteSelection(const WeakSelection &selection) {
 
 void GlobalLearner::noteAssembly(const std::string &pattern,
                                  const std::string &target,
-                                 const std::string &app) {
+                                 const std::string &app,
+                                 const std::string &jianpin) {
     if (!enabled_ || pattern.empty() || target.empty()) {
         return;
     }
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
-    const std::string key = entryKey(pattern, target);
-    pushSnapshotLocked(key, pattern, target);
-    // 撤销后重新选择、重新拼装：抑制到此为止。
-    // 否则用户刚改回来，第一条仍被压下去。
-    suppress_.erase(key);
-    auto [iter, fresh] = entries_.try_emplace(key);
-    Entry &entry = iter->second;
-    if (fresh) {
-        entry.pattern = stripKeySeparators(pattern);
-        entry.target = target;
-        entry.first = now;
-        entry.decayedAt = now;
-    } else {
-        // 先补上次结算以来的衰减，再累计本次。
-        const double days =
-            std::chrono::duration<double>(now - entry.decayedAt).count() /
-            86400.0;
-        if (entry.w > 0.0 && days > 0.0) {
-            entry.w *= std::pow(0.5, days / config_.halfLifeDays);
+    std::vector<std::string> patterns;
+    patterns.push_back(stripKeySeparators(pattern));
+    const std::string plainJianpin = stripKeySeparators(jianpin);
+    if (!plainJianpin.empty() && plainJianpin != patterns.front()) {
+        patterns.push_back(plainJianpin);
+    }
+    for (const auto &one : patterns) {
+        if (one.empty()) {
+            continue;
         }
-        entry.decayedAt = now;
-    }
-    // 整串拼装是强信号：与重打同档，覆盖此前的弱选择来源。
-    entry.source = "assemble";
-    ++entry.nEff;
-    ++entry.sessions;
-    entry.last = now;
-    const double delta =
-        config_.etaStrong * (1.0 - entry.w / config_.wMax);
-    if (delta > 0.0) {
-        entry.w = std::min(config_.wMax, entry.w + delta);
-    }
-    if (!app.empty()) {
-        const std::string appKey = app + "\t" + entryKey(pattern, target);
-        appDeleteStreak_.erase(appKey);
-        auto [appIter, appFresh] = appEntries_.try_emplace(appKey);
-        Entry &appEntry = appIter->second;
-        if (appFresh) {
-            appEntry.pattern = stripKeySeparators(pattern);
-            appEntry.target = target;
-            appEntry.app = app;
-            appEntry.first = now;
-            appEntry.decayedAt = now;
+        const std::string key = entryKey(one, target);
+        pushSnapshotLocked(key, one, target);
+        // 撤销后重新选择、重新拼装：抑制到此为止。
+        // 否则用户刚改回来，第一条仍被压下去。
+        suppress_.erase(key);
+        auto [iter, fresh] = entries_.try_emplace(key);
+        Entry &entry = iter->second;
+        if (fresh) {
+            entry.pattern = one;
+            entry.target = target;
+            entry.first = now;
+            entry.decayedAt = now;
         } else {
+            // 先补上次结算以来的衰减，再累计本次。
             const double days =
-                std::chrono::duration<double>(now - appEntry.decayedAt)
-                    .count() / 86400.0;
-            if (appEntry.w > 0.0 && days > 0.0) {
-                appEntry.w *= std::pow(0.5, days / config_.halfLifeDays);
+                std::chrono::duration<double>(now - entry.decayedAt).count() /
+                86400.0;
+            if (entry.w > 0.0 && days > 0.0) {
+                entry.w *= std::pow(0.5, days / config_.halfLifeDays);
             }
-            appEntry.decayedAt = now;
+            entry.decayedAt = now;
         }
-        appEntry.source = "assemble";
-        ++appEntry.nEff;
-        ++appEntry.sessions;
-        appEntry.last = now;
-        const double appDelta =
-            config_.etaStrong * (1.0 - appEntry.w / config_.wMaxApp);
-        if (appDelta > 0.0) {
-            appEntry.w = std::min(config_.wMaxApp, appEntry.w + appDelta);
+        // 整串拼装是强信号：与重打同档，覆盖此前的弱选择来源。
+        entry.source = "assemble";
+        ++entry.nEff;
+        ++entry.sessions;
+        entry.last = now;
+        const double delta =
+            config_.etaStrong * (1.0 - entry.w / config_.wMax);
+        if (delta > 0.0) {
+            entry.w = std::min(config_.wMax, entry.w + delta);
+        }
+        if (!app.empty()) {
+            const std::string appKey = app + "\t" + entryKey(one, target);
+            appDeleteStreak_.erase(appKey);
+            auto [appIter, appFresh] = appEntries_.try_emplace(appKey);
+            Entry &appEntry = appIter->second;
+            if (appFresh) {
+                appEntry.pattern = one;
+                appEntry.target = target;
+                appEntry.app = app;
+                appEntry.first = now;
+                appEntry.decayedAt = now;
+            } else {
+                const double days =
+                    std::chrono::duration<double>(now - appEntry.decayedAt)
+                        .count() / 86400.0;
+                if (appEntry.w > 0.0 && days > 0.0) {
+                    appEntry.w *=
+                        std::pow(0.5, days / config_.halfLifeDays);
+                }
+                appEntry.decayedAt = now;
+            }
+            appEntry.source = "assemble";
+            ++appEntry.nEff;
+            ++appEntry.sessions;
+            appEntry.last = now;
+            const double appDelta =
+                config_.etaStrong * (1.0 - appEntry.w / config_.wMaxApp);
+            if (appDelta > 0.0) {
+                appEntry.w = std::min(config_.wMaxApp, appEntry.w + appDelta);
+            }
         }
     }
     applyPatternCapLocked();
@@ -880,6 +893,31 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
     const auto now = currentTime();
     std::lock_guard<std::mutex> lock(mutex_);
     const std::string key = entryKey(pattern, target);
+    // 记下改前状态：退格作废时恢复到这一刻。
+    CorrectionBackup backup;
+    backup.valid = true;
+    backup.key = key;
+    backup.at = now;
+    if (const auto previous = entries_.find(key);
+        previous != entries_.end()) {
+        backup.hadEntry = true;
+        backup.entry = previous->second;
+    }
+    if (const auto previous = suppress_.find(key);
+        previous != suppress_.end()) {
+        backup.hadSuppress = true;
+        backup.suppress = previous->second;
+    }
+    if (!app.empty()) {
+        backup.app = app;
+        backup.appKey = app + "\t" + key;
+        if (const auto previous = appEntries_.find(backup.appKey);
+            previous != appEntries_.end()) {
+            backup.hadApp = true;
+            backup.appEntry = previous->second;
+        }
+    }
+    lastCorrection_ = std::move(backup);
     pushSnapshotLocked(key, pattern, target);
     // 纠正后重新选回这个词：该键下对它的抑制到此为止。
     suppress_.erase(key);
@@ -965,6 +1003,47 @@ void GlobalLearner::noteCorrection(const std::string &pattern,
     // 记下这次当场纠正：同一会话结束结算时不再算一遍。
     corrected_.insert(key);
     applyAppCapsLocked();
+    rebuildAppIndexLocked();
+    requestWriteLocked();
+}
+
+void GlobalLearner::cancelLastCorrection() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    CorrectionBackup backup = std::move(lastCorrection_);
+    lastCorrection_ = CorrectionBackup{};
+    if (!backup.valid) {
+        return;
+    }
+    const auto now = currentTime();
+    if (now - backup.at > std::chrono::seconds(1)) {
+        return;
+    }
+    // 之后又发生了别的写入就不回滚，免得盖掉更新的学习。
+    if (history_.empty() || history_.back().key != backup.key) {
+        return;
+    }
+    history_.pop_back();
+    if (backup.hadEntry) {
+        entries_[backup.key] = std::move(backup.entry);
+    } else {
+        entries_.erase(backup.key);
+    }
+    if (backup.hadSuppress) {
+        suppress_[backup.key] = std::move(backup.suppress);
+    } else {
+        suppress_.erase(backup.key);
+    }
+    if (!backup.app.empty()) {
+        if (backup.hadApp) {
+            appEntries_[backup.appKey] = std::move(backup.appEntry);
+        } else {
+            appEntries_.erase(backup.appKey);
+        }
+    }
+    applyPatternCapLocked();
+    applyCapLocked();
+    applyAppCapsLocked();
+    rebuildIndexLocked();
     rebuildAppIndexLocked();
     requestWriteLocked();
 }

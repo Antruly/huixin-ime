@@ -202,10 +202,12 @@ public:
     /// sibling 非空时（全拼键的首字母串），同一次选择也记到那个键，
     /// 增量乘 kSiblingRatio。
     void noteSelection(const WeakSelection &selection);
-    /// 同一次输入分多次选词拼出的整串。权重按强信号记，
-    /// 下次同 keys 直接提位；立即落盘，重开应用也还在。
+    /// 同一次输入分多次选词、或连续分段单选拼出的整串。
+    /// 权重按强信号记，下次同 keys 直接提位；立即落盘，重开应用也还在。
+    /// jianpin 非空时同一次把「简拼 → 整串」也写成强信号。
     void noteAssembly(const std::string &pattern, const std::string &target,
-                      const std::string &app = {});
+                      const std::string &app = {},
+                      const std::string &jianpin = {});
     /// 用户当场纠正（退格重打 / 撤回改选）的目标。按强信号记，
     /// 立即入表并请求落盘：一次纠正重开应用后也要还在，不等会话结算。
     /// rejected 非空且不同于 target 时，给旧目标记一条抑制（source=suppress）：
@@ -213,6 +215,8 @@ public:
     void noteCorrection(const std::string &pattern, const std::string &target,
                         const std::string &rejected = {},
                         const std::string &app = {});
+    /// 退格作废：1 秒内且之后没有别的写入时，撤掉上一次当场纠正。
+    void cancelLastCorrection();
     /// 上屏计数，50 次置脏由后台线程刷盘。
     void noteCommit();
     /// 等后台线程把脏数据写完。
@@ -360,6 +364,21 @@ private:
         std::size_t streak = 0;
     };
 
+    /// 上一次当场纠正前的状态，供退格作废恢复。
+    struct CorrectionBackup {
+        bool valid = false;
+        std::string key;
+        std::string app;
+        std::string appKey;
+        bool hadEntry = false;
+        Entry entry;
+        bool hadSuppress = false;
+        Entry suppress;
+        bool hadApp = false;
+        Entry appEntry;
+        std::chrono::system_clock::time_point at{};
+    };
+
     /// 一次修改前该 key 的旧状态。正向表与抑制表各存一份原值。
     /// 落盘到 learning/undo.tsv，跨实例可接着回滚。
     struct Snapshot {
@@ -471,6 +490,8 @@ private:
     /// 最近若干次改表的旧状态，undoLast 从尾部弹。
     /// 随 weights.tsv 一起写到 undo.tsv，读盘时载回。
     std::deque<Snapshot> history_;
+    /// 最近一次当场纠正前的状态，退格 1 秒内作废用。
+    CorrectionBackup lastCorrection_;
     std::size_t commits_ = 0;
     bool dirty_ = false;
     bool writing_ = false;

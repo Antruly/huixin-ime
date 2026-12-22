@@ -338,6 +338,8 @@ constexpr std::size_t kMaxAbbrevSupplements = 128;
 /// 简拼补档只处理 2–6 个键的串：1 键是单字首字母，7 键以上翻页也找不到。
 constexpr std::size_t kMinAbbrevKeys = 2;
 constexpr std::size_t kMaxAbbrevKeys = 6;
+/// 学习简拼表收的键长上限：与分段组装 10 字上限对齐。
+constexpr std::size_t kMaxLearnedAbbrevKeys = 10;
 
 /// 学习词形在候选表尾部最多补几条，与学习键下其它补档同档位。
 /// 前置每键最多 1 条，名额由 AbbrevForm::promote 显式标记，单独算。
@@ -373,8 +375,8 @@ constexpr std::size_t kMissingKeyGoalPosition = 5;
 /// 挤掉解码器已经排在第 3 名的正解（`shanc` 的 `上传`）。
 constexpr std::size_t kMissingKeyGoalDeepPosition = 9;
 
-/// 学习词形的全拼锚点最多几个音节：与简拼表收词的长度上限对齐。
-constexpr std::size_t kMaxLearnedSyllables = 4;
+/// 学习词形的全拼锚点最多几个音节：与分段组装 10 字上限对齐。
+constexpr std::size_t kMaxLearnedSyllables = 10;
 
 /// 学习词形要前置的最低权重。低于它只进尾部补档，不占第 1 条。
 /// 按来源档分开给：选择信号的权重是 0.004 一档累加的，导入是 1.0 一档。
@@ -900,7 +902,8 @@ LearnedSplit resolveLearnedSplit(const std::string &target,
     // 取能放进补档窗口的第一个读法：多条读法都放不下才算超长。
     for (auto &split : splits) {
         const std::string key = abbrevKeyOf(split);
-        if (key.size() < kMinAbbrevKeys || key.size() > kMaxAbbrevKeys) {
+        if (key.size() < kMinAbbrevKeys ||
+            key.size() > kMaxLearnedAbbrevKeys) {
             continue;
         }
         out.split = std::move(split);
@@ -927,7 +930,7 @@ std::vector<std::string> learnedKeysFor(
             continue;
         }
         if (pattern.size() < kMinAbbrevKeys ||
-            pattern.size() > kMaxAbbrevKeys) {
+            pattern.size() > kMaxLearnedAbbrevKeys) {
             continue;
         }
         if (std::find(keys.begin(), keys.end(), pattern) == keys.end()) {
@@ -1610,6 +1613,10 @@ PinyinSession::PinyinSession(std::shared_ptr<libime::PinyinIME> ime,
                              SessionClock clock)
     : ime_(std::move(ime)), corrector_(corrector), clock_(std::move(clock)),
       ranker_(clock_), tracker_(ranker_, clock_) {
+    tracker_.setJianpinBuilder(
+        [this](std::string_view keys, std::string_view target) {
+            return assemblyJianpin(keys, target);
+        });
     if (!ime_) {
         return;
     }
@@ -3179,7 +3186,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 键窗口与尾部补档同一口径。
         if (abbrevIndex_ != nullptr &&
             keys_.size() >= kMinAbbrevKeys &&
-            keys_.size() <= kMaxAbbrevKeys &&
+            keys_.size() <= kMaxLearnedAbbrevKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
             !Corrector::isValidPinyin(keys_)) {
             const auto forms = abbrevIndex_->find(keys_);
@@ -3782,7 +3789,7 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 往第 1 条插，免得绕过重打置顶与撤销抑制。
         if (abbrevIndex_ != nullptr &&
             keys_.size() >= kMinAbbrevKeys &&
-            keys_.size() <= kMaxAbbrevKeys &&
+            keys_.size() <= kMaxLearnedAbbrevKeys &&
             keys_.find(kKeySeparator) == std::string::npos &&
             !Corrector::isValidPinyin(keys_)) {
             const auto forms = abbrevIndex_->find(keys_);
@@ -4616,6 +4623,9 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     if (!context_ || idx >= candidates().size()) {
         return false;
     }
+    if (learning_) {
+        tracker_.noteOperation();
+    }
     const std::size_t origin = originIndex_[idx];
     // 学习要判断「候选数 ≥2 且不是第 1 条」，上屏前先取下来。
     SelectionInfo selectionInfo;
@@ -4727,14 +4737,21 @@ void PinyinSession::deleteCommitted(std::size_t count) {
     if (!learning_) {
         return;
     }
-    // 退格删掉刚上屏的字/词：记一条短时记忆，紧接着重打同键或简拼时大幅加权。
-    // 放在 noteDelete 之前：删除计数超限会 reset 清空整张表。
-    if (count > 0 && tracker_.lastCommitWithinRetractWindow()) {
-        const std::string text = tracker_.lastCommittedText();
-        const std::string keys = tracker_.lastCommittedKeys();
-        ranker_.noteDeleted(keys, text, jianpinOfDeleted(keys, text), true);
+    // 删刚上屏的字先统一作废本次学习，再记删除短时记忆：
+    // noteDelete 里的作废会清掉 1 秒内刚记下的旧记忆，新的一条放在后面。
+    const bool recent = count > 0 && tracker_.lastCommitWithinRetractWindow();
+    std::string text;
+    std::string keys;
+    std::string jinpin;
+    if (recent) {
+        text = tracker_.lastCommittedText();
+        keys = tracker_.lastCommittedKeys();
+        jinpin = jianpinOfDeleted(keys, text);
     }
-    tracker_.noteDelete(count);
+    const bool reset = tracker_.noteDelete(count);
+    if (recent && !reset) {
+        ranker_.noteDeleted(keys, text, jinpin, true);
+    }
     cacheValid_ = false;
 }
 
@@ -4843,6 +4860,59 @@ std::string PinyinSession::jianpinOfDeleted(std::string_view keys,
     }
     if (isAbbreviatedKeys(plain)) {
         return plain;
+    }
+    return {};
+}
+
+std::string PinyinSession::assemblyJianpin(std::string_view keys,
+                                            std::string_view text) const {
+    const auto units = utf8Units(text);
+    if (units.size() < 2 || units.size() > kAssemblyMaxChars) {
+        return {};
+    }
+    const auto valid = [&units](const std::string &out) {
+        if (out.size() != units.size()) {
+            return false;
+        }
+        for (const char c : out) {
+            if (c < 'a' || c > 'z') {
+                return false;
+            }
+        }
+        return true;
+    };
+    // 按键音节与字数一致时按键就是准绳：wo hui tui ge xue xi → whtgxx。
+    const std::string plain = stripKeySeparators(keys);
+    const auto syllables = parseSyllables(plain);
+    if (syllables.size() == units.size()) {
+        std::string out;
+        out.reserve(syllables.size());
+        for (const auto &syllable : syllables) {
+            if (!syllable.empty()) {
+                out.push_back(syllable.front());
+            }
+        }
+        if (valid(out)) {
+            return out;
+        }
+    }
+    // 按键是简拼或切不开时，按文本逐字查读音表取声母。
+    if (charPinyin_ != nullptr) {
+        std::string out;
+        out.reserve(units.size());
+        bool ok = true;
+        for (const auto unit : units) {
+            const auto iter = charPinyin_->find(std::string(unit));
+            if (iter == charPinyin_->end() || iter->second.empty() ||
+                iter->second.front().empty()) {
+                ok = false;
+                break;
+            }
+            out.push_back(iter->second.front().front());
+        }
+        if (ok && valid(out)) {
+            return out;
+        }
     }
     return {};
 }

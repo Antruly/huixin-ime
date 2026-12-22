@@ -76,6 +76,8 @@ struct StrongSignal {
     std::string target;
     /// retract / split / retype；未定性的信号不放进来。
     std::string source;
+    /// 产生时刻：1 秒内退格作废时按它筛。
+    std::chrono::steady_clock::time_point at{};
 };
 
 /// 一条已经转正的选择。弱信号，进全局权重。
@@ -94,12 +96,21 @@ struct CleanSelection {
     bool primary = true;
 };
 
-/// 同一次输入分多次选词、拼出的完整文本。全局权重按整串记，
-/// 不走会话强信号的批量结算，每次拼完立即入表。
+/// 同一次输入分多次选词、或连续分段单选拼出的完整文本。
+/// 全局权重按整串记，走 1 秒干净窗口，退格即作废。
 struct AssemblySignal {
     std::string pattern;
     std::string target;
+    /// 由整串文本生成的简拼键串；空表示跳过。
+    std::string jianpin;
 };
+
+/// 学习干净窗口：上屏后这么久内退格，该次学习作废；
+/// 连续操作间隔超过它，分段组装草稿收尾并清空。
+inline constexpr int kLearningCleanSeconds = 1;
+
+/// 分段组装整串的字数上限。超过时只保留最近 10 字的窗口。
+inline constexpr std::size_t kAssemblyMaxChars = 10;
 
 /// 重打置顶默认有效时长与可配置范围（秒）。0 关闭置顶，只走加权。
 inline constexpr int kRetopSecondsDefault = 90;
@@ -377,6 +388,8 @@ public:
     void armDeletedMemory();
     /// 清空短时记忆（会话重开、密码框、删空整段时用）。
     void clearDeletedMemory();
+    /// 退格作废：清掉干净窗口内刚记下的删除短时记忆、置顶与会话证据。
+    void cancelRecentLearning(std::chrono::steady_clock::time_point now);
     /// TTL 秒数，默认 kDeletedMemoryTtlSeconds；0 表示关闭。
     void setDeletedMemoryTtlSeconds(int seconds);
     int deletedMemoryTtlSeconds() const { return deletedMemoryTtlSeconds_; }
@@ -501,19 +514,26 @@ public:
     void noteAbandon();
     /// 上屏时调用。keys 是本次解码用的串，用来拼 run 的拼音。
     /// info 非空且候选数 ≥2、选中的不是第 1 条时挂一条待定选择；
-    /// 到下一次上屏或空闲 5 秒才转正，中途退格 / 删除就作废。
+    /// 1 秒内没被退格才转正，中途退格 / 删除就作废。
     void noteCommit(const std::string &text, const std::string &keys,
                     SourceKind kind, const SelectionInfo *info = nullptr);
     /// 只上屏了前缀、缓冲里还有拼音。和 commit 共用同一个 run：
     /// 同一段 run 里分几次拼出的完整文本最后按整串记一次。
     void notePartial(const std::string &text, const std::string &keys);
-    /// 拼音之外的已上屏文本（标点、联想、回车原样）。只并进上下文尾巴，
-    /// 不产学习信号；标点在查表时断链。
+    /// 拼音之外的已上屏文本（标点、联想、回车原样）。并进上下文尾巴，
+    /// 不产学习信号；标点在查表时断链。同时清空分段组装草稿。
     void noteContext(std::string_view text);
     /// 删掉 n 个已上屏字符。连续累计 > 8 就结束会话并清零证据。
-    void noteDelete(std::size_t count);
-    /// 有按键动作，刷新空闲计时；到点把待定选择转正。
+    /// 返回是否触发了整段重置。
+    bool noteDelete(std::size_t count);
+    /// 有按键动作，刷新空闲计时；到点把待定选择 / 整串转正。
     void noteActivity();
+    /// 一次操作（选词、翻页、切候选）刷新连续操作期，不清分次选词 run。
+    void noteOperation();
+    /// 输入边界（空格、回车、光标移动等）：草稿立即清空，不学。
+    void noteBoundary();
+    /// 失焦 / 切应用 / 换输入框：丢弃进行中的分段草稿，不学。
+    void discardDraft() { clearDraft(); }
     /// 重打信号：打错了再改的串上屏。pattern 是最终解码用的串，
     /// target 是上屏文本。replay 从日志的 retype 事件重建。
     void noteRetype(std::string_view pattern, std::string_view target,
@@ -524,9 +544,28 @@ public:
     void endRun();
     /// 会话空闲超时则重置；到点时先把待定选择转正。
     void expireIfIdle();
-    /// 结算待定选择；force 为 false 时不足 5 秒不转。
+    /// 结算待定选择；force 为 false 时不足 1 秒不转。
     void settlePendingSelections(bool force = true);
+    /// 结算待定整串（含同一次输入分次选词与分段组装）。
+    /// force 为 false 时不足 1 秒不发布。
+    void settlePendingAssemblies(bool force = true);
+    /// 退格 / 删除的统一作废入口：待定选择、待定整串、草稿、
+    /// 最近的会话置顶/证据与删除短时记忆一起清掉。
+    void invalidatePendingLearning();
+    /// 分段组装的简拼生成回调（键串 → 文本 → 简拼键串）。
+    void setJianpinBuilder(
+        std::function<std::string(std::string_view, std::string_view)>
+            builder) {
+        jianpinBuilder_ = std::move(builder);
+    }
     void reset();
+
+    /// 分段组装草稿的段数 / 已转正段数 / 待定整串条数，probe 断言用。
+    std::size_t draftSegmentCount() const { return draft_.size(); }
+    std::size_t draftConfirmedCount() const;
+    std::size_t pendingAssemblyCount() const {
+        return pendingAssemblies_.size();
+    }
 
     std::size_t evidenceCount() const { return ranker_.evidenceCount(); }
     std::size_t prefixTruncations() const { return prefixTruncations_; }
@@ -570,6 +609,10 @@ public:
                                std::string_view)> hook) {
         correctionHook_ = std::move(hook);
     }
+    /// 退格作废时通知宿主（用于撤掉刚写出的当场纠正）。
+    void setInvalidateHook(std::function<void()> hook) {
+        invalidateHook_ = std::move(hook);
+    }
 
 private:
     struct Abandoned {
@@ -594,8 +637,35 @@ private:
         std::size_t parts = 0;
     };
 
+    /// 分段单打草稿里的一段（一次完整上屏）。
+    struct DraftSegment {
+        std::string keys;
+        std::string text;
+        std::chrono::steady_clock::time_point at{};
+        bool confirmed = false;
+    };
+
+    /// 已提交、仍在 1 秒干净窗口里的整串信号。
+    struct PendingAssembly {
+        AssemblySignal signal;
+        std::chrono::steady_clock::time_point at{};
+    };
+
     std::chrono::steady_clock::time_point now() const;
     bool emitSplit();
+    /// 推进 1 秒窗口：段转正、到期的待定选择 / 整串转正、
+    /// 连续操作期结束的草稿收尾。
+    void expireLearning(std::chrono::steady_clock::time_point current);
+    /// 把草稿收尾成整串信号并清空；不足两段或未全部转正时不发。
+    void finalizeDraft(std::chrono::steady_clock::time_point current);
+    /// 分段草稿追加一段；超过字数上限按最近窗口裁剪。
+    void appendDraftSegment(const std::string &keys, const std::string &text,
+                            std::chrono::steady_clock::time_point current);
+    /// 发布一条整串信号：会话层置顶 + 证据，并放进 assemblies_。
+    void publishAssembly(const AssemblySignal &signal);
+    void settlePendingAssembliesAt(std::chrono::steady_clock::time_point current,
+                                   bool force);
+    void clearDraft();
     /// 攒一条待结算信号；没有 pattern 或 target 就不收。
     void queueStrong(SignalKind kind, std::string_view pattern,
                      std::string_view target);
@@ -616,6 +686,11 @@ private:
     /// 当场纠正的全局学习钩子；空时不记。
     std::function<void(std::string_view, std::string_view, std::string_view)>
         correctionHook_;
+    /// 分段组装简拼生成回调；空时不并简拼。
+    std::function<std::string(std::string_view, std::string_view)>
+        jianpinBuilder_;
+    /// 作废时通知宿主清理已经写出的当场纠正；空时不调。
+    std::function<void()> invalidateHook_;
     /// 本会话的序号，全局学习按它区分重复选择。
     std::uint64_t sessionId_ = 0;
     Run run_;
@@ -647,6 +722,12 @@ private:
     std::string app_;
     std::vector<StrongSignal> strongSignals_;
     std::vector<AssemblySignal> assemblies_;
+    /// 分段单打的草稿：连续操作期里累积的已上屏段。
+    std::vector<DraftSegment> draft_;
+    std::string draftKeys_;
+    std::string draftText_;
+    /// 已提交但还在 1 秒干净窗口里的整串信号。
+    std::vector<PendingAssembly> pendingAssemblies_;
     /// 待定选择：上屏后先挂着，没被退格打断才转正。
     std::vector<CleanSelection> pendingSelections_;
     std::chrono::steady_clock::time_point pendingSince_{};

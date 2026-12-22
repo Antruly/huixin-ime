@@ -340,6 +340,20 @@ public:
     void noteApp(std::string_view app);
     /// 放弃当前缓冲（Esc）。退格到空的串记为拼装证据。
     void cancelCompose();
+    /// 一次操作（选词、翻页）刷新连续操作期，不清分次选词 run。
+    void noteOperation() {
+        tracker_.noteOperation();
+        cacheValid_ = false;
+    }
+    /// 输入边界（空格、回车、光标移动等）：草稿立即清空，不学。
+    void noteBoundary() {
+        tracker_.noteBoundary();
+        cacheValid_ = false;
+    }
+    /// 退格作废时通知宿主（撤掉刚写出的当场纠正）。
+    void setLearningInvalidateHook(std::function<void()> hook) {
+        tracker_.setInvalidateHook(std::move(hook));
+    }
     /// 密码框等场景关掉学习，行为与没有会话证据时一致。
     void setLearningEnabled(bool enabled) {
         if (!enabled) {
@@ -521,6 +535,10 @@ private:
     /// 都取不到返回空串，调用方跳过简拼部分。
     std::string jianpinOfDeleted(std::string_view keys,
                                  std::string_view text) const;
+    /// 整串的简拼键串：优先按按键音节取声母，对不上再按文本逐字查读音表。
+    /// 2–10 字且每个字都能取到声母才返回，否则空串。
+    std::string assemblyJianpin(std::string_view keys,
+                                std::string_view text) const;
 
     std::shared_ptr<libime::PinyinIME> ime_;
     const Corrector *corrector_ = nullptr;
