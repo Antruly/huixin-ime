@@ -84,8 +84,5 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          args=(--title "$tag" --generate-notes)
-          case "$tag" in
-            v0.*) args+=(--prerelease);;
-          esac
+          args=(--title "$tag" --generate-notes --latest)
           gh release create "$tag" dist/*.deb dist/SHA256SUMS "${args[@]}"

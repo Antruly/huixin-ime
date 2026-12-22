@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://github.com/Antruly/huixin-ime/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Antruly/huixin-ime/actions/workflows/ci.yml/badge.svg"></a>
-  <a href="https://github.com/Antruly/huixin-ime/releases"><img alt="release" src="https://img.shields.io/github/v/release/Antruly/huixin-ime?include_prereleases&label=release"></a>
+  <a href="https://github.com/Antruly/huixin-ime/releases"><img alt="release" src="https://img.shields.io/github/v/release/Antruly/huixin-ime?label=release"></a>
   <img alt="license" src="https://img.shields.io/badge/license-GPL--3.0-C9492F">
   <img alt="platform" src="https://img.shields.io/badge/Ubuntu-22.04%2B-2B3442">
 </p>
@@ -36,26 +36,34 @@
 
 ## 现在到哪了
 
-**v0.1.0 · M0 完成**：Fcitx5 插件骨架可编译、可打包，按键 → 缓冲 → 上屏链路已通。
-真正的拼音候选从 M1（接入 libime）开始。
-**v0.1.41 · B8**：独立进程的悬浮工具条 `huixin-panel`，切到会心时出现、切走隐藏，可拖动，`Ctrl+Alt+H` 呼出。
+**v0.5.1 · 首个正式版本**：Fcitx5 拼音输入法，已可日常使用。
+
+- 退格重打即置顶（`1●`）、上下文贪心 / 应用分桶 / 全局三层权重；
+- 按字衰减的贪心长效衰减（`GreedyDecayMode=chars`）与双轨展示默认开启；
+- 简拼、纠错（含相邻换位）、模糊音、整串组装、联想下一词、智能备用集、情境标点、金额大写、简繁切换；
+- 悬浮工具条 `huixin-panel`、会心设置中心 `huixin-settings-ui`（含一键修复页）、主题皮肤、自定义表情/符号/颜文字；
+- 专业词库（编程 / 医学 / 法律）与 `huixin-doctor` 自助诊断（`--fix` 一键修复）；
+- 默认零网络、密码框永不记录，学习数据可撤销。
+
+完整清单见 [官网](https://antruly.github.io/huixin-ime/) 与 [`docs/PLAN.md`](docs/PLAN.md)。
 
 ## 安装
 
-只支持 **Ubuntu 22.04 及以上**，暂时只出 `.deb`（amd64）。
+支持 **Ubuntu 22.04 / 24.04 / 26.04**（amd64，`.deb`）。
 
 ```bash
-sudo apt install ./huixin-ime_0.1.0_amd64_ubuntu-24.04.deb
-fcitx5 -rd
+# 到官网取最新安装包，或直接到 Releases 下载
+# https://antruly.github.io/huixin-ime/  ·  https://github.com/Antruly/huixin-ime/releases
+sudo apt install ./huixin-ime_0.5.1_amd64_ubuntu-24.04.deb
+fcitx5 -r -d
 # 然后在 fcitx5 配置里添加「会心」
 ```
 
-当前版本是开发骨架：输入字母会原样上屏，还没有拼音候选。别拿它日常打字。
+装完如果悬浮栏 / 插件状态不对，打开「会心设置中心 → 修复」点「一键修复」，或 `huixin-doctor --fix`。
 
 ## 版本
 
-`0.1.0`：第三位是开发版本号（每次改动 +1），第二位是阶段发布号（里程碑完成 +1），第一位人工拍板。
-`0.x` 全部是 pre-release；正式可用了才会到 `1.0.0`。细则见 [`docs/VERSIONING.md`](docs/VERSIONING.md)。
+`0.5.1` 是首个正式发布版本（GitHub Release 不再标 pre-release）。版本号三段：第三位是开发版本号（每次改动 +1），第二位是阶段发布号（里程碑完成 +1），第一位人工拍板。细则见 [`docs/VERSIONING.md`](docs/VERSIONING.md)。
 
 ## 文档
 
@@ -82,11 +90,11 @@ fcitx5 -rd
 ## 目录
 
 ```
-src/             引擎（M0：按键 → 缓冲 → 上屏）
-data/            fcitx5 addon / inputmethod 配置
+src/             引擎（C++20 核心 + fcitx5 宿主适配）
+data/            fcitx5 addon / inputmethod 配置与词表
+tools/           设置中心、悬浮条、诊断、探针与命令行工具
 assets/icons/    标志（SVG + 全套 PNG + 预览页）
-docs/            计划、数据、品牌、版本规则
-tools/           日志分析、图标渲染、预览生成
+docs/            计划、数据、品牌、版本规则与验收记录
 ```
 
 ## 许可
