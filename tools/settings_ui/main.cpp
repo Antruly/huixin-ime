@@ -2276,11 +2276,80 @@ public:
         KaomojiTable = 2,
     };
 
-    explicit CustomPage(const QString &tableDir, QWidget *parent = nullptr)
-        : QWidget(parent), tableDir_(tableDir) {
+    explicit CustomPage(const QString &tableDir, bool liveTools = false,
+                        QWidget *parent = nullptr)
+        : QWidget(parent), tableDir_(tableDir), liveTools_(liveTools) {
         setObjectName(QStringLiteral("customPage"));
         buildUi();
         reloadFromDisk();
+    }
+
+    QPushButton *exportButton() const { return exportButton_; }
+
+    QPushButton *importButton() const { return importButton_; }
+
+    bool exportTo(const QString &outDir, QString *reason = nullptr) {
+        QString why;
+        if (outDir.trimmed().isEmpty()) {
+            why = QStringLiteral("未选择导出目录");
+        } else if (runCustomTool(
+                       {QStringLiteral("export"), QStringLiteral("--out"),
+                        outDir, QStringLiteral("--tables-dir"), tableDir_},
+                       &why)) {
+            setHint(QStringLiteral("已导出三张用户表到: ") +
+                        displayHomePath(outDir),
+                    false);
+            return true;
+        }
+        if (reason) {
+            *reason = why;
+        }
+        setHint(QStringLiteral("导出失败: ") + why, true);
+        return false;
+    }
+
+    bool importFrom(const QString &pkgDir, const QString &prefer = QStringLiteral("new"),
+                    QString *reason = nullptr) {
+        if (prefer != QLatin1String("local") &&
+            prefer != QLatin1String("new")) {
+            if (reason) {
+                *reason = QStringLiteral("冲突策略只认 local 或 new");
+            }
+            setHint(QStringLiteral("导入失败: 冲突策略只认 local 或 new"), true);
+            return false;
+        }
+        if (pkgDir.trimmed().isEmpty()) {
+            if (reason) {
+                *reason = QStringLiteral("未选择导入包");
+            }
+            setHint(QStringLiteral("导入失败: 未选择导入包"), true);
+            return false;
+        }
+        QString why;
+        if (!runCustomTool(
+                {QStringLiteral("import"), QStringLiteral("--prefer"), prefer,
+                 QStringLiteral("--tables-dir"), tableDir_,
+                 QStringLiteral("--no-reload"), pkgDir},
+                &why)) {
+            if (reason) {
+                *reason = why;
+            }
+            setHint(QStringLiteral("导入失败: ") + why, true);
+            return false;
+        }
+        reloadFromDisk();
+        if (liveTools_) {
+            QString reloadError;
+            if (!requestSettingsReload(&reloadError)) {
+                setHint(QStringLiteral("已导入用户表，但重载失败（请重启输入法）"),
+                        true);
+                return true;
+            }
+            setHint(QStringLiteral("已导入用户表并请求输入法重载"), false);
+            return true;
+        }
+        setHint(QStringLiteral("已导入用户表"), false);
+        return true;
     }
 
     int tableIndex() const { return tableIndex_; }
@@ -2556,10 +2625,16 @@ private:
         saveButton_->setObjectName(QStringLiteral("customSave"));
         auto *reloadButton = new QPushButton(QStringLiteral("刷新"), this);
         reloadButton->setObjectName(QStringLiteral("customReload"));
+        exportButton_ = new QPushButton(QStringLiteral("导出…"), this);
+        exportButton_->setObjectName(QStringLiteral("customExport"));
+        importButton_ = new QPushButton(QStringLiteral("导入…"), this);
+        importButton_->setObjectName(QStringLiteral("customImport"));
         buttons->addWidget(addButton);
         buttons->addWidget(delButton);
         buttons->addWidget(saveButton_);
         buttons->addWidget(reloadButton);
+        buttons->addWidget(exportButton_);
+        buttons->addWidget(importButton_);
         buttons->addStretch();
         layout->addLayout(buttons);
 
@@ -2597,6 +2672,78 @@ private:
                 [this] { saveToDisk(); });
         connect(reloadButton, &QPushButton::clicked, this,
                 [this] { reloadFromDisk(); });
+        connect(exportButton_, &QPushButton::clicked, this, [this] {
+            if (!liveTools_) {
+                setHint(QStringLiteral("自检模式不弹出导出对话框"), false);
+                return;
+            }
+            const QString dir = QFileDialog::getSaveFileName(
+                this, QStringLiteral("导出用户表"),
+                QStringLiteral("huixin-custom-export"), QString());
+            if (dir.isEmpty()) {
+                return;
+            }
+            exportTo(dir);
+        });
+        connect(importButton_, &QPushButton::clicked, this, [this] {
+            if (!liveTools_) {
+                setHint(QStringLiteral("自检模式不弹出导入对话框"), false);
+                return;
+            }
+            const QString pkg = QFileDialog::getExistingDirectory(
+                this, QStringLiteral("选择用户表包目录"));
+            if (pkg.isEmpty()) {
+                return;
+            }
+            importFrom(pkg, QStringLiteral("new"));
+        });
+    }
+
+    bool runCustomTool(const QStringList &args, QString *reason) {
+        const QString exe = toolExecutable(QStringLiteral("huixin-custom"));
+        if (exe.isEmpty()) {
+            if (reason) {
+                *reason = QStringLiteral("未找到 huixin-custom");
+            }
+            return false;
+        }
+        QProcess process;
+        process.start(exe, args);
+        if (!process.waitForStarted(1500)) {
+            if (reason) {
+                *reason = QStringLiteral("无法启动 huixin-custom");
+            }
+            return false;
+        }
+        if (!process.waitForFinished(5000)) {
+            process.kill();
+            process.waitForFinished(500);
+            if (reason) {
+                *reason = QStringLiteral("huixin-custom 超时");
+            }
+            return false;
+        }
+        if (process.exitStatus() != QProcess::NormalExit ||
+            process.exitCode() != 0) {
+            QString detail =
+                QString::fromUtf8(process.readAllStandardError()).trimmed();
+            if (detail.isEmpty()) {
+                detail =
+                    QString::fromUtf8(process.readAllStandardOutput()).trimmed();
+            }
+            detail = detail.section(QLatin1Char('\n'), 0, 0).trimmed();
+            if (detail.startsWith(QLatin1String("error="))) {
+                detail = detail.mid(6);
+            }
+            if (detail.isEmpty()) {
+                detail = QStringLiteral("退出码 %1").arg(process.exitCode());
+            }
+            if (reason) {
+                *reason = detail;
+            }
+            return false;
+        }
+        return true;
     }
 
     void setHint(const QString &text, bool error) {
@@ -2605,6 +2752,7 @@ private:
     }
 
     QString tableDir_;
+    bool liveTools_ = false;
     int tableIndex_ = EmojiTable;
     int skippedBadLines_ = 0;
     QComboBox *selector_ = nullptr;
@@ -2612,6 +2760,8 @@ private:
     QLabel *hint_ = nullptr;
     QLabel *pathLabel_ = nullptr;
     QPushButton *saveButton_ = nullptr;
+    QPushButton *exportButton_ = nullptr;
+    QPushButton *importButton_ = nullptr;
 };
 
 // ---- 自定义皮肤生成 ----
@@ -7583,7 +7733,7 @@ private:
         skinPage_->setThemeChangedHandler([this] { applyConfiguredTheme(); });
         dictPage_ = new DictPage(opts.userDictPath, this);
         aboutPage_ = new AboutPage(this);
-        customPage_ = new CustomPage(opts.userTableDir, this);
+        customPage_ = new CustomPage(opts.userTableDir, opts.liveTools, this);
         huixin::repair::Environment repairEnv =
             opts.hasRepairEnv ? opts.repairEnv
                               : huixin::repair::defaultEnvironment();
@@ -9679,6 +9829,111 @@ int runSelftest() {
                     .arg(created ? 1 : 0)
                     .arg(dirExists ? 1 : 0)
                     .arg(readBack ? 1 : 0));
+        }
+
+        // 自定义页：导出→清空→导入往返一致，sha256 不匹配时拒绝并给出明确提示。
+        {
+            const QString shareDir =
+                dir.filePath(QStringLiteral("custom-share-tables"));
+            const QString pkgDir =
+                dir.filePath(QStringLiteral("custom-share-package"));
+            const QString emojiText =
+                QStringLiteral("# 表情用户表\nwx\t😊\t微笑\nxy\t😄\t大笑\n");
+            const QString symbolsText = QStringLiteral("s1\t， 。 ？\t标点\n");
+            const QString kaomojiText =
+                QStringLiteral("开心\t(＾▽＾)\n生气\t(╯°□°）╯\n");
+            const bool wrote =
+                writeFileUtf8(shareDir + QStringLiteral("/emoji-user.tsv"),
+                              emojiText.toStdString()) &&
+                writeFileUtf8(shareDir + QStringLiteral("/symbols-user.tsv"),
+                              symbolsText.toStdString()) &&
+                writeFileUtf8(shareDir + QStringLiteral("/kaomoji-user.tsv"),
+                              kaomojiText.toStdString());
+            CustomPage sharePage(shareDir, false);
+            QString exportReason;
+            const bool exported = sharePage.exportTo(pkgDir, &exportReason);
+            std::string manifestText;
+            readFileUtf8(pkgDir + QStringLiteral("/manifest.tsv"),
+                         manifestText);
+            const bool pkgOk = exported &&
+                manifestText.find("# huixin-custom-manifest v1") == 0 &&
+                manifestText.find("emoji-user.tsv\t2\t") !=
+                    std::string::npos &&
+                manifestText.find("symbols-user.tsv\t1\t") !=
+                    std::string::npos &&
+                manifestText.find("kaomoji-user.tsv\t2\t") !=
+                    std::string::npos;
+            QDir(shareDir).removeRecursively();
+            sharePage.reloadFromDisk();
+            const bool cleared =
+                !QFileInfo::exists(shareDir +
+                                   QStringLiteral("/emoji-user.tsv")) &&
+                sharePage.rowCount() == 0;
+            QString importReason;
+            const bool imported =
+                sharePage.importFrom(pkgDir, QStringLiteral("new"),
+                                     &importReason);
+            const bool importHint =
+                sharePage.hintText().contains(QStringLiteral("已导入"));
+            sharePage.selectTable(0);
+            const int emojiRows = sharePage.rowCount();
+            sharePage.selectTable(1);
+            const int symbolRows = sharePage.rowCount();
+            sharePage.selectTable(2);
+            const int kaomojiRows = sharePage.rowCount();
+            std::string emojiBack;
+            std::string symbolsBack;
+            std::string kaomojiBack;
+            readFileUtf8(shareDir + QStringLiteral("/emoji-user.tsv"),
+                         emojiBack);
+            readFileUtf8(shareDir + QStringLiteral("/symbols-user.tsv"),
+                         symbolsBack);
+            readFileUtf8(shareDir + QStringLiteral("/kaomoji-user.tsv"),
+                         kaomojiBack);
+            const bool roundtrip =
+                emojiBack == emojiText.toStdString() &&
+                symbolsBack == symbolsText.toStdString() &&
+                kaomojiBack == kaomojiText.toStdString() &&
+                emojiRows == 2 && symbolRows == 1 && kaomojiRows == 2 &&
+                importHint;
+            const QString tamperedPath =
+                pkgDir + QStringLiteral("/emoji-user.tsv");
+            std::string tampered = emojiText.toStdString();
+            tampered += "evil\t😈\t篡改\n";
+            writeFileUtf8(tamperedPath, tampered);
+            QString rejectReason;
+            const bool rejected =
+                !sharePage.importFrom(pkgDir, QStringLiteral("new"),
+                                      &rejectReason);
+            std::string emojiStill;
+            readFileUtf8(shareDir + QStringLiteral("/emoji-user.tsv"),
+                         emojiStill);
+            const bool rejectOk =
+                rejected && rejectReason.contains(QStringLiteral("sha256")) &&
+                sharePage.hintText().contains(QStringLiteral("导入失败")) &&
+                emojiStill == emojiText.toStdString();
+            const bool buttonsOk =
+                window.customPage() != nullptr &&
+                window.customPage()->exportButton() != nullptr &&
+                window.customPage()->importButton() != nullptr &&
+                window.customPage()->exportButton()->objectName() ==
+                    QStringLiteral("customExport") &&
+                window.customPage()->importButton()->objectName() ==
+                    QStringLiteral("customImport");
+            harness.check(
+                "custom-export-import",
+                wrote && pkgOk && cleared && imported && roundtrip && rejectOk &&
+                    buttonsOk,
+                QStringLiteral("rows=%1/%2/%3 same=%4 reject=%5 reason=%6")
+                    .arg(emojiRows)
+                    .arg(symbolRows)
+                    .arg(kaomojiRows)
+                    .arg(roundtrip ? QStringLiteral("1")
+                                   : QStringLiteral("0"))
+                    .arg(rejectOk ? QStringLiteral("1")
+                                  : QStringLiteral("0"))
+                    .arg(exportReason + QStringLiteral("|") + importReason +
+                         QStringLiteral("|") + rejectReason));
         }
 
         const bool customIndexOk =

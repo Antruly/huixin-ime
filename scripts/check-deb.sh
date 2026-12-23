@@ -170,13 +170,30 @@ if "$root_dir/usr/bin/huixin-settings-ui" --selftest > "$theme_out" 2>&1; then
     if [[ "$settings_last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]] \
         && [ "${BASH_REMATCH[1]}" -ge 1 ] \
         && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ] \
-        && grep -Fq $'PASS\tpalette\t' "$theme_out"; then
+        && grep -Fq $'PASS\tpalette\t' "$theme_out" \
+        && grep -Fq $'PASS\tcustom-export-import\t' "$theme_out"; then
         pass "huixin-settings-ui --selftest ($settings_last)"
     else
-        fail "huixin-settings-ui --selftest" "汇总行不符或缺 palette 断言: ${settings_last:-<空>}"
+        fail "huixin-settings-ui --selftest" "汇总行不符或缺 palette/custom-export-import 断言: ${settings_last:-<空>}"
     fi
 else
     fail "huixin-settings-ui --selftest" "退出码非零或无法运行"
+fi
+
+# 自定义用户表工具自检：导出清空导入往返与 sha256 拒绝。
+if "$root_dir/usr/bin/huixin-custom" --selftest > "$theme_out" 2>&1; then
+    custom_last=$(awk 'NF { line = $0 } END { print line }' "$theme_out")
+    if [[ "$custom_last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]] \
+        && [ "${BASH_REMATCH[1]}" -ge 1 ] \
+        && [ "${BASH_REMATCH[1]}" -eq "${BASH_REMATCH[2]}" ] \
+        && grep -Fq $'PASS\t导出清空导入往返一致\t' "$theme_out" \
+        && grep -Fq $'PASS\tsha256 不匹配时拒绝\t' "$theme_out"; then
+        pass "huixin-custom --selftest ($custom_last)"
+    else
+        fail "huixin-custom --selftest" "汇总行不符或缺往返/sha256 断言: ${custom_last:-<空>}"
+    fi
+else
+    fail "huixin-custom --selftest" "退出码非零或无法运行"
 fi
 
 # 3. 用户态可执行
@@ -184,7 +201,7 @@ for f in huixin-replay huixin-probe huixin-session-probe \
          huixin-retop-probe huixin-unlearn-probe huixin-learn-probe \
          huixin-jianpin-probe huixin-xrep-probe \
          huixin-config-probe huixin-settings huixin-panel \
-         huixin-phrases-gui huixin-settings-ui huixin-sync huixin-typos \
+         huixin-phrases-gui huixin-settings-ui huixin-custom huixin-sync huixin-typos \
          huixin-dict huixin-import huixin-learn-report huixin-doctor; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
@@ -212,6 +229,13 @@ if [ -x "$root_dir/usr/bin/huixin-settings-ui" ]; then
     pass "usr/bin/huixin-settings-ui 可执行"
 else
     fail "usr/bin/huixin-settings-ui 可执行" "没有该文件或没有执行位"
+fi
+
+# 自定义用户表导出导入工具要可执行，设置中心按钮直接调它。
+if [ -x "$root_dir/usr/bin/huixin-custom" ]; then
+    pass "usr/bin/huixin-custom 可执行"
+else
+    fail "usr/bin/huixin-custom 可执行" "没有该文件或没有执行位"
 fi
 
 # 短语编辑器桌面入口，缺了应用菜单里找不到。

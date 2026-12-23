@@ -463,6 +463,15 @@ target_compile_definitions(huixin-sync PRIVATE
 
 install(TARGETS huixin-sync RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
+# 自定义用户表导出导入：三张表打成目录包，校验 manifest/sha256 后合并。
+add_executable(huixin-custom tools/custom.cpp)
+target_link_libraries(huixin-custom PRIVATE huixin_core huixin_platform)
+target_compile_options(huixin-custom PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-custom PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+install(TARGETS huixin-custom RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
 # 学习报告：只读列出被提权的词，条目走 GlobalLearner 的列表接口。
 add_executable(huixin-learn-report tools/learn_report.cpp)
 target_link_libraries(huixin-learn-report PRIVATE huixin_core huixin_platform)
