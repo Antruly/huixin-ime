@@ -69,6 +69,7 @@ tools=(
     huixin-doctor
     huixin-replay
     huixin-probe
+    huixin-custom
     huixin-sync
     huixin-phrases-gui
     huixin-settings-ui
@@ -179,6 +180,27 @@ for tool in "${tools[@]}"; do
                 record_pass "huixin-settings-ui 新断言（palette 六套主题 QSS 与 theme.conf 一致）"
             else
                 record_fail "huixin-settings-ui 新断言（palette 六套主题 QSS 与 theme.conf 一致）" "缺少 PASS palette"
+            fi
+            if grep -Fq $'PASS\tcustom-export-import\t' "$out_file"; then
+                record_pass "huixin-settings-ui 新断言（自定义表导出清空导入往返与 sha256 拒绝）"
+            else
+                record_fail "huixin-settings-ui 新断言（自定义表导出清空导入往返与 sha256 拒绝）" "缺少 PASS custom-export-import"
+            fi
+        fi
+        if [ "$tool" = "huixin-custom" ]; then
+            if grep -Fq $'PASS\t导出清空导入往返一致\t' "$out_file" \
+                && grep -Fq $'PASS\tsha256 不匹配时拒绝\t' "$out_file"; then
+                record_pass "huixin-custom 新断言（导出清空导入往返与 sha256 拒绝）"
+            else
+                record_fail "huixin-custom 新断言（导出清空导入往返与 sha256 拒绝）" "缺少往返或 sha256 断言"
+            fi
+        fi
+        if [ "$tool" = "huixin-sync" ]; then
+            if grep -Fq $'PASS\tcustom 三表导出清空导入往返一致' "$out_file" \
+                && grep -Fq $'PASS\tcustom 三表 pull 与 sha256 不匹配拒绝' "$out_file"; then
+                record_pass "huixin-sync 新断言（自定义三表往返与 sha256 拒绝）"
+            else
+                record_fail "huixin-sync 新断言（自定义三表往返与 sha256 拒绝）" "缺少 custom 往返或 sha256 断言"
             fi
         fi
         if [ "$tool" = "huixin-phrases-gui" ]; then

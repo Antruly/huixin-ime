@@ -46,6 +46,11 @@ constexpr const char *kBundleHeader = "# huixin-bundle v1";
 constexpr const char *kWeightsSection = "## weights";
 constexpr const char *kUserdictSection = "## userdict";
 constexpr const char *kTyposSection = "## typos";
+constexpr const char *kEmojiUserSection = "## emoji_user";
+constexpr const char *kSymbolsUserSection = "## symbols_user";
+constexpr const char *kKaomojiUserSection = "## kaomoji_user";
+constexpr const char *kCustomTableNames[] = {
+    "emoji-user.tsv", "symbols-user.tsv", "kaomoji-user.tsv"};
 
 void usage(std::ostream &out) {
     out << "用法: huixin-sync <子命令> [参数]\n"
@@ -55,12 +60,12 @@ void usage(std::ostream &out) {
            "  code <导出文件> [--json]   算整份文件原始字节的配对码与 SHA-256；--json 输出单行 JSON\n"
            "  pack <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
            "                             从数据根导出权重并给出配对码与摘要；--from-backup 从指定快照或修改时间最新一份的 weights.tsv 导出权重；--verify 仅快照模式：写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
-           "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--verify]\n"
-           "                             从数据根导出权重、用户词库与敲错表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
-           "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--keep <N>] [--quiet] [--verify]\n"
+           "  bundle <导出文件> [--from-backup <配对码>|latest] [--json] [--data-dir <根>] [--tables-dir <目录>] [--verify]\n"
+           "                             从数据根导出权重、用户词库、敲错表与三张自定义用户表；--from-backup 从指定快照导出而不是当前学习表；latest 取修改时间最新一份快照；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--json 输出单行 JSON\n"
+           "  pull <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--tables-dir <目录>] [--backup] [--keep <N>] [--quiet] [--verify]\n"
            "                             验配对码后把权重合并进数据根；--from-backup 直接从指定快照或修改时间最新一份合并权重，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--keep 仅与 --backup 同用：打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON；--quiet 配合 --backup：文本只输出一行汇总（added=… merged=… bad=… backup=… …）\n"
-           "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--backup] [--keep <N>] [--quiet] [--verify]\n"
-           "                             验配对码后合并权重并追加用户词库与敲错表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--keep 仅与 --backup 同用：打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON；--quiet 配合 --backup：文本只输出一行汇总（weights_added=… weights_merged=… weights_bad=… userdict_added=… typos_added=… backup=… …）\n"
+           "  unbundle <导出文件> --code <6位> | --from-backup <配对码>|latest [--json] [--data-dir <根>] [--tables-dir <目录>] [--backup] [--keep <N>] [--quiet] [--verify]\n"
+           "                             验配对码后合并权重并追加用户词库、敲错表与三张自定义用户表；--from-backup 直接从指定快照或修改时间最新一份整份导入，不读导出文件、默认不校验快照码；--verify 仅快照模式：导入前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--backup 导入前先给当前学习表打一份快照（新码取当前表，不写源快照），输出 backup= 行/键；--keep 仅与 --backup 同用：打完备份后只留最近 N 份（含新备份）；--json 输出单行 JSON；--quiet 配合 --backup：文本只输出一行汇总（weights_added=… weights_merged=… weights_bad=… userdict_added=… typos_added=… backup=… …）\n"
            "  diff [<导出文件> --code <6位> | --from-backup <配对码>|latest] [--json] [--data-dir <根>] [--list] [--quiet] [--verify]\n"
            "                             验配对码后预览会新增/变化多少条，只读不写盘；--from-backup 直接对照指定快照或修改时间最新一份，不读导出文件、不校验快照码；--verify 仅快照模式：输出/写文件前按快照内三份表重算配对码并与目录名比较，不一致退 3、不写盘；--list 逐条列出明细；--json 输出单行 JSON；--list 与 --json 可同用：JSON 在六个计数键后追加 items 数组（逐条明细，顺序与文本 --list 一致）；--quiet 配合 --list：文本只保留计数行、JSON 省略 items 数组\n"
            "  backup [--json] [--dry-run] [--keep <N>] [--quiet] [--data-dir <根>]\n"
@@ -476,10 +481,56 @@ int pruneBackups(const std::filesystem::path &backupsDir, int keep,
                  bool dryRun, std::size_t &kept,
                  std::vector<std::string> &removed, std::ostream &err);
 
+std::vector<std::string> splitLines(std::string_view text);
+
+struct CustomTableSections {
+    std::string bodies[3];
+    std::size_t counts[3] = {0, 0, 0};
+
+    bool any() const { return counts[0] + counts[1] + counts[2] > 0; }
+};
+
+struct BundleSections {
+    std::string weights;
+    std::string userdict;
+    std::string typos;
+    std::string emojiUser;
+    std::string symbolsUser;
+    std::string kaomojiUser;
+
+    CustomTableSections custom() const {
+        CustomTableSections out;
+        const std::string *bodies[3] = {&emojiUser, &symbolsUser,
+                                        &kaomojiUser};
+        for (std::size_t i = 0; i < 3; ++i) {
+            std::size_t count = 0;
+            for (const auto &line : splitLines(*bodies[i])) {
+                if (!line.empty() && line.front() != '#') {
+                    ++count;
+                }
+            }
+            out.counts[i] = count;
+            out.bodies[i] = *bodies[i];
+        }
+        return out;
+    }
+};
+
+bool isBundleRaw(const std::string &raw);
+BundleSections parseBundleBody(std::string_view body);
+int appendUniqueLines(const std::string &path, std::string_view segment,
+                      std::size_t &added, std::ostream &err);
+std::string resolveTablesDir(const std::string &root, bool hasDataDir,
+                             const std::string &overrideDir);
+int appendCustomTables(const std::string &tablesDir,
+                       const CustomTableSections &custom,
+                       std::size_t added[3], std::ostream &err);
+
 int runPull(const std::string &file, const std::string &code,
             const std::string &dataDir, bool hasDataDir, bool backup,
             bool json, std::ostream &out, std::ostream &err,
-            int keep = 0, bool quiet = false) {
+            int keep = 0, bool quiet = false,
+            const std::string &tablesDirOverride = {}) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -487,7 +538,8 @@ int runPull(const std::string &file, const std::string &code,
     std::string raw;
     std::string body;
     std::string reason;
-    switch (loadExport(file, raw, body, reason, {kWeightsHeader})) {
+    switch (loadExport(file, raw, body, reason,
+                       {kWeightsHeader, kBundleHeader})) {
         case LoadStatus::IoError:
             err << reason << '\n';
             return kExitFail;
@@ -509,9 +561,42 @@ int runPull(const std::string &file, const std::string &code,
     if (backup && backupLearningTables(root, code, err) != kExitOk) {
         return kExitFail;
     }
+    const bool bundle = isBundleRaw(raw);
+    BundleSections sections;
+    std::string weightsBody = body;
+    if (bundle) {
+        sections = parseBundleBody(body);
+        weightsBody = sections.weights;
+    }
     huixin::GlobalLearner::ImportStats stats;
-    if (importWeights(root, body, stats, err) != kExitOk) {
+    if (importWeights(root, weightsBody, stats, err) != kExitOk) {
         return kExitFail;
+    }
+    std::size_t userdictAdded = 0;
+    std::size_t typosAdded = 0;
+    std::size_t customAdded[3] = {0, 0, 0};
+    bool hasCustom = false;
+    if (bundle) {
+        const CustomTableSections custom = sections.custom();
+        hasCustom = custom.any();
+        if (appendUniqueLines(
+                (std::filesystem::path(root) / "userdict.txt").string(),
+                sections.userdict, userdictAdded, err) != kExitOk) {
+            return kExitFail;
+        }
+        if (appendUniqueLines(
+                (std::filesystem::path(root) / "learning" / "typos.tsv")
+                    .string(),
+                sections.typos, typosAdded, err) != kExitOk) {
+            return kExitFail;
+        }
+        const std::string tablesDir =
+            resolveTablesDir(root, hasDataDir, tablesDirOverride);
+        if (custom.any() &&
+            appendCustomTables(tablesDir, custom, customAdded, err) !=
+                kExitOk) {
+            return kExitFail;
+        }
     }
     std::size_t kept = 0;
     std::vector<std::string> pruned;
@@ -526,6 +611,11 @@ int runPull(const std::string &file, const std::string &code,
     if (json) {
         out << "{\"added\":" << stats.added << ",\"merged\":" << stats.merged
             << ",\"bad\":" << stats.bad;
+        if (hasCustom) {
+            out << ",\"emoji_user_added\":" << customAdded[0]
+                << ",\"symbols_user_added\":" << customAdded[1]
+                << ",\"kaomoji_user_added\":" << customAdded[2];
+        }
         if (backup) {
             out << ",\"backup\":\"learning/backups/" << code << "\"";
         }
@@ -536,14 +626,26 @@ int runPull(const std::string &file, const std::string &code,
         out << "}\n";
     } else if (backup && quiet) {
         out << "added=" << stats.added << " merged=" << stats.merged
-            << " bad=" << stats.bad << " backup=learning/backups/" << code;
+            << " bad=" << stats.bad;
+        if (hasCustom) {
+            out << " emoji_user_added=" << customAdded[0]
+                << " symbols_user_added=" << customAdded[1]
+                << " kaomoji_user_added=" << customAdded[2];
+        }
+        out << " backup=learning/backups/" << code;
         if (keep > 0) {
             out << " kept=" << kept << " pruned=" << pruned.size();
         }
         out << '\n';
     } else {
         out << "added=" << stats.added << " merged=" << stats.merged
-            << " bad=" << stats.bad << '\n';
+            << " bad=" << stats.bad;
+        if (hasCustom) {
+            out << " emoji_user_added=" << customAdded[0]
+                << " symbols_user_added=" << customAdded[1]
+                << " kaomoji_user_added=" << customAdded[2];
+        }
+        out << '\n';
         if (backup) {
             out << "backup=learning/backups/" << code;
             if (keep > 0) {
@@ -552,6 +654,8 @@ int runPull(const std::string &file, const std::string &code,
             out << '\n';
         }
     }
+    (void)userdictAdded;
+    (void)typosAdded;
     return kExitOk;
 }
 
@@ -672,6 +776,83 @@ bool readOptionalFile(const std::string &path, std::string &out,
     return true;
 }
 
+int appendUniqueLines(const std::string &path, std::string_view segment,
+                      std::size_t &added, std::ostream &err);
+
+/// 三张自定义用户表的同步目录：显式 --tables-dir 优先；
+/// 给了 --data-dir 时用该根，便于自检与隔离同步包；缺省走 <configDir()>/huixin。
+std::string resolveTablesDir(const std::string &root, bool hasDataDir,
+                             const std::string &overrideDir) {
+    if (!overrideDir.empty()) {
+        return overrideDir;
+    }
+    if (hasDataDir) {
+        return root;
+    }
+    return huixin::platform::configDir();
+}
+
+bool loadCustomTableSections(const std::string &tablesDir,
+                             CustomTableSections &out,
+                             std::string &reason) {
+    out = CustomTableSections{};
+    if (tablesDir.empty()) {
+        return true;
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+        std::string raw;
+        const std::string path =
+            (std::filesystem::path(tablesDir) / kCustomTableNames[i]).string();
+        if (!readOptionalFile(path, raw, reason)) {
+            return false;
+        }
+        out.bodies[i] = filterSectionLines(raw, out.counts[i]);
+    }
+    return true;
+}
+
+void appendCustomSections(std::string &content,
+                          const CustomTableSections &custom) {
+    static const char *const kHeaders[] = {
+        kEmojiUserSection, kSymbolsUserSection, kKaomojiUserSection};
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (custom.counts[i] == 0) {
+            continue;
+        }
+        content += kHeaders[i];
+        content += '\n';
+        content += custom.bodies[i];
+    }
+}
+
+/// 把三张自定义表按整行去重追加进目标目录；返回每张表新增行数。
+int appendCustomTables(const std::string &tablesDir,
+                       const CustomTableSections &custom,
+                       std::size_t added[3], std::ostream &err) {
+    added[0] = 0;
+    added[1] = 0;
+    added[2] = 0;
+    if (!custom.any()) {
+        return kExitOk;
+    }
+    if (tablesDir.empty()) {
+        err << "找不到用户表目录：给 --tables-dir\n";
+        return kExitFail;
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (custom.counts[i] == 0) {
+            continue;
+        }
+        const std::string path =
+            (std::filesystem::path(tablesDir) / kCustomTableNames[i]).string();
+        if (appendUniqueLines(path, custom.bodies[i], added[i], err) !=
+            kExitOk) {
+            return kExitFail;
+        }
+    }
+    return kExitOk;
+}
+
 int runPack(const std::string &file, const std::string &dataDir,
             bool hasDataDir, bool json, std::ostream &out,
             std::ostream &err) {
@@ -720,7 +901,7 @@ int runPack(const std::string &file, const std::string &dataDir,
 
 int runBundle(const std::string &file, const std::string &dataDir,
               bool hasDataDir, bool json, std::ostream &out,
-              std::ostream &err) {
+              std::ostream &err, const std::string &tablesDirOverride = {}) {
     const std::string root = resolveRoot(dataDir, hasDataDir, err);
     if (root.empty()) {
         return kExitFail;
@@ -754,6 +935,13 @@ int runBundle(const std::string &file, const std::string &dataDir,
     const std::string userdictBody =
         filterSectionLines(userdictRaw, userdictCount);
     const std::string typosBody = filterSectionLines(typosRaw, typosCount);
+    const std::string tablesDir =
+        resolveTablesDir(root, hasDataDir, tablesDirOverride);
+    CustomTableSections custom;
+    if (!loadCustomTableSections(tablesDir, custom, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
     std::string content;
     content += kBundleHeader;
     content += '\n';
@@ -766,6 +954,7 @@ int runBundle(const std::string &file, const std::string &dataDir,
     content += kTyposSection;
     content += '\n';
     content += typosBody;
+    appendCustomSections(content, custom);
     if (!writeFileAtomic(file, content, err)) {
         return kExitFail;
     }
@@ -782,19 +971,35 @@ int runBundle(const std::string &file, const std::string &dataDir,
             break;
     }
     const PackageDigest digest = digestOf(raw);
+    const std::size_t customTotal =
+        custom.counts[0] + custom.counts[1] + custom.counts[2];
     if (json) {
         out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
             << digest.sha256 << "\",\"bytes\":" << raw.size()
-            << ",\"entries\":" << (weightsCount + userdictCount + typosCount)
+            << ",\"entries\":"
+            << (weightsCount + userdictCount + typosCount + customTotal)
             << ",\"weights\":" << weightsCount
             << ",\"userdict\":" << userdictCount
-            << ",\"typos\":" << typosCount << "}\n";
+            << ",\"typos\":" << typosCount;
+        if (custom.any()) {
+            out << ",\"emoji_user\":" << custom.counts[0]
+                << ",\"symbols_user\":" << custom.counts[1]
+                << ",\"kaomoji_user\":" << custom.counts[2];
+        }
+        out << "}\n";
     } else {
         out << "code=" << digest.code << " sha256=" << digest.sha256
             << " bytes=" << raw.size()
-            << " entries=" << (weightsCount + userdictCount + typosCount)
+            << " entries="
+            << (weightsCount + userdictCount + typosCount + customTotal)
             << " weights=" << weightsCount << " userdict=" << userdictCount
-            << " typos=" << typosCount << '\n';
+            << " typos=" << typosCount;
+        if (custom.any()) {
+            out << " emoji_user=" << custom.counts[0]
+                << " symbols_user=" << custom.counts[1]
+                << " kaomoji_user=" << custom.counts[2];
+        }
+        out << '\n';
     }
     return kExitOk;
 }
@@ -933,6 +1138,7 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
     int keep = 0;
     bool haveFromBackup = false;
     std::string fromBackup;
+    std::string tablesDir;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
         bool isKeep = false;
@@ -967,6 +1173,14 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
         } else if (arg.rfind("--data-dir=", 0) == 0) {
             dataDir = arg.substr(11);
             haveDataDir = true;
+        } else if (arg == "--tables-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            tablesDir = args[++i];
+        } else if (arg.rfind("--tables-dir=", 0) == 0) {
+            tablesDir = arg.substr(13);
         } else if (arg == "--keep") {
             if (i + 1 >= args.size()) {
                 usage(err);
@@ -1045,7 +1259,7 @@ int runPullCommand(const std::vector<std::string> &args, std::ostream &out,
         return kExitUsage;
     }
     return runPull(file, code, dataDir, haveDataDir, backup, json, out, err,
-                   keep, quiet);
+                   keep, quiet, tablesDir);
 }
 
 /// 从 learning/backups/<码>/ 或最新快照读 weights.tsv 导出权重文件。
@@ -1208,7 +1422,8 @@ int runBundleFromBackup(const std::string &file,
                         const std::string &backupCode,
                         const std::string &dataDir, bool hasDataDir, bool json,
                         bool latest, bool verify, std::ostream &out,
-                        std::ostream &err) {
+                        std::ostream &err,
+                        const std::string &tablesDirOverride = {}) {
     if (!latest && !isSixDigits(backupCode)) {
         usage(err);
         return kExitUsage;
@@ -1282,6 +1497,13 @@ int runBundleFromBackup(const std::string &file,
     const std::string userdictBody =
         filterSectionLines(userdictRaw, userdictCount);
     const std::string typosBody = filterSectionLines(typosRaw, typosCount);
+    const std::string tablesDir =
+        resolveTablesDir(root, hasDataDir, tablesDirOverride);
+    CustomTableSections custom;
+    if (!loadCustomTableSections(tablesDir, custom, reason)) {
+        err << reason << '\n';
+        return kExitFail;
+    }
     std::string content;
     content += kBundleHeader;
     content += '\n';
@@ -1294,6 +1516,7 @@ int runBundleFromBackup(const std::string &file,
     content += kTyposSection;
     content += '\n';
     content += typosBody;
+    appendCustomSections(content, custom);
     if (!writeFileAtomic(file, content, err)) {
         return kExitFail;
     }
@@ -1310,21 +1533,35 @@ int runBundleFromBackup(const std::string &file,
             break;
     }
     const PackageDigest digest = digestOf(raw);
+    const std::size_t customTotal =
+        custom.counts[0] + custom.counts[1] + custom.counts[2];
     if (json) {
         out << "{\"code\":\"" << digest.code << "\",\"sha256\":\""
             << digest.sha256 << "\",\"bytes\":" << raw.size()
-            << ",\"entries\":" << (weightsCount + userdictCount + typosCount)
+            << ",\"entries\":"
+            << (weightsCount + userdictCount + typosCount + customTotal)
             << ",\"weights\":" << weightsCount
             << ",\"userdict\":" << userdictCount
-            << ",\"typos\":" << typosCount << ",\"from_backup\":\""
-            << code << "\"}\n";
+            << ",\"typos\":" << typosCount;
+        if (custom.any()) {
+            out << ",\"emoji_user\":" << custom.counts[0]
+                << ",\"symbols_user\":" << custom.counts[1]
+                << ",\"kaomoji_user\":" << custom.counts[2];
+        }
+        out << ",\"from_backup\":\"" << code << "\"}\n";
     } else {
         out << "code=" << digest.code << " sha256=" << digest.sha256
             << " bytes=" << raw.size()
-            << " entries=" << (weightsCount + userdictCount + typosCount)
+            << " entries="
+            << (weightsCount + userdictCount + typosCount + customTotal)
             << " weights=" << weightsCount << " userdict=" << userdictCount
-            << " typos=" << typosCount << " from_backup=" << code
-            << '\n';
+            << " typos=" << typosCount;
+        if (custom.any()) {
+            out << " emoji_user=" << custom.counts[0]
+                << " symbols_user=" << custom.counts[1]
+                << " kaomoji_user=" << custom.counts[2];
+        }
+        out << " from_backup=" << code << '\n';
     }
     return kExitOk;
 }
@@ -1336,6 +1573,7 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
     bool haveFile = false;
     bool haveDataDir = false;
     std::string dataDir;
+    std::string tablesDir;
     bool json = false;
     bool verify = false;
     bool haveFromBackup = false;
@@ -1352,6 +1590,14 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
         } else if (arg.rfind("--data-dir=", 0) == 0) {
             dataDir = arg.substr(11);
             haveDataDir = true;
+        } else if (arg == "--tables-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            tablesDir = args[++i];
+        } else if (arg.rfind("--tables-dir=", 0) == 0) {
+            tablesDir = arg.substr(13);
         } else if (arg == "--from-backup") {
             if (i + 1 >= args.size()) {
                 usage(err);
@@ -1388,20 +1634,15 @@ int runBundleCommand(const std::vector<std::string> &args, std::ostream &out,
     }
     if (haveFromBackup) {
         return runBundleFromBackup(file, fromBackup, dataDir, haveDataDir, json,
-                                   fromBackup == "latest", verify, out, err);
+                                   fromBackup == "latest", verify, out, err,
+                                   tablesDir);
     }
     if (verify) {
         usage(err);
         return kExitUsage;
     }
-    return runBundle(file, dataDir, haveDataDir, json, out, err);
+    return runBundle(file, dataDir, haveDataDir, json, out, err, tablesDir);
 }
-
-struct BundleSections {
-    std::string weights;
-    std::string userdict;
-    std::string typos;
-};
 
 BundleSections parseBundleBody(std::string_view body) {
     BundleSections sections;
@@ -1419,6 +1660,18 @@ BundleSections parseBundleBody(std::string_view body) {
             current = 2;
             continue;
         }
+        if (line == kEmojiUserSection) {
+            current = 3;
+            continue;
+        }
+        if (line == kSymbolsUserSection) {
+            current = 4;
+            continue;
+        }
+        if (line == kKaomojiUserSection) {
+            current = 5;
+            continue;
+        }
         std::string *target = nullptr;
         if (current == 0) {
             target = &sections.weights;
@@ -1426,6 +1679,12 @@ BundleSections parseBundleBody(std::string_view body) {
             target = &sections.userdict;
         } else if (current == 2) {
             target = &sections.typos;
+        } else if (current == 3) {
+            target = &sections.emojiUser;
+        } else if (current == 4) {
+            target = &sections.symbolsUser;
+        } else if (current == 5) {
+            target = &sections.kaomojiUser;
         }
         if (target == nullptr || line.empty()) {
             continue;
@@ -1496,7 +1755,8 @@ int appendUniqueLines(const std::string &path, std::string_view segment,
 int runUnbundle(const std::string &file, const std::string &code,
                 const std::string &dataDir, bool hasDataDir, bool backup,
                 bool json, std::ostream &out, std::ostream &err,
-                int keep = 0, bool quiet = false) {
+                int keep = 0, bool quiet = false,
+                const std::string &tablesDirOverride = {}) {
     if (!isSixDigits(code)) {
         usage(err);
         return kExitUsage;
@@ -1543,6 +1803,15 @@ int runUnbundle(const std::string &file, const std::string &code,
             sections.typos, typosAdded, err) != kExitOk) {
         return kExitFail;
     }
+    const std::string tablesDir =
+        resolveTablesDir(root, hasDataDir, tablesDirOverride);
+    const CustomTableSections custom = sections.custom();
+    std::size_t customAdded[3] = {0, 0, 0};
+    if (custom.any() &&
+        appendCustomTables(tablesDir, custom, customAdded, err) !=
+            kExitOk) {
+        return kExitFail;
+    }
     std::size_t kept = 0;
     std::vector<std::string> pruned;
     if (backup && keep > 0) {
@@ -1553,12 +1822,18 @@ int runUnbundle(const std::string &file, const std::string &code,
             return kExitFail;
         }
     }
+    const bool hasCustom = custom.any();
     if (json) {
         out << "{\"weights_added\":" << stats.added
             << ",\"weights_merged\":" << stats.merged
             << ",\"weights_bad\":" << stats.bad
             << ",\"userdict_added\":" << userdictAdded
             << ",\"typos_added\":" << typosAdded;
+        if (hasCustom) {
+            out << ",\"emoji_user_added\":" << customAdded[0]
+                << ",\"symbols_user_added\":" << customAdded[1]
+                << ",\"kaomoji_user_added\":" << customAdded[2];
+        }
         if (backup) {
             out << ",\"backup\":\"learning/backups/" << code << "\"";
         }
@@ -1574,6 +1849,11 @@ int runUnbundle(const std::string &file, const std::string &code,
         << " weights_bad=" << stats.bad
         << " userdict_added=" << userdictAdded
         << " typos_added=" << typosAdded;
+    if (hasCustom) {
+        out << " emoji_user_added=" << customAdded[0]
+            << " symbols_user_added=" << customAdded[1]
+            << " kaomoji_user_added=" << customAdded[2];
+    }
     if (backup && quiet) {
         out << " backup=learning/backups/" << code;
         if (keep > 0) {
@@ -1760,6 +2040,7 @@ int runUnbundleCommand(const std::vector<std::string> &args,
     int keep = 0;
     bool haveFromBackup = false;
     std::string fromBackup;
+    std::string tablesDir;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string &arg = args[i];
         bool isKeep = false;
@@ -1794,6 +2075,14 @@ int runUnbundleCommand(const std::vector<std::string> &args,
         } else if (arg.rfind("--data-dir=", 0) == 0) {
             dataDir = arg.substr(11);
             haveDataDir = true;
+        } else if (arg == "--tables-dir") {
+            if (i + 1 >= args.size()) {
+                usage(err);
+                return kExitUsage;
+            }
+            tablesDir = args[++i];
+        } else if (arg.rfind("--tables-dir=", 0) == 0) {
+            tablesDir = arg.substr(13);
         } else if (arg == "--keep") {
             if (i + 1 >= args.size()) {
                 usage(err);
@@ -1872,7 +2161,7 @@ int runUnbundleCommand(const std::vector<std::string> &args,
         return kExitUsage;
     }
     return runUnbundle(file, code, dataDir, haveDataDir, backup, json, out,
-                       err, keep, quiet);
+                       err, keep, quiet, tablesDir);
 }
 
 /// 权重行按 tab 切列，保留空列。
@@ -14386,6 +14675,125 @@ int selftest() {
         const bool ok = selftestVersionJson(work, detail);
         harness.check("--version --json 输出裸版本号单行 JSON 且不建目录",
                       ok, detail);
+    }
+
+    // 190. 三张自定义用户表 bundle → 清空 → unbundle 往返一致（行数与逐字节内容）
+    {
+        const std::string root = work + "/custom-roundtrip-root";
+        const std::string bundleFile2 = work + "/custom-roundtrip-bundle.txt";
+        const std::string customEmoji =
+            "# 表情用户表\nwx\t😊\t微笑\nxy\t😄\t大笑\n";
+        const std::string customSymbols = "s1\t， 。 ？\t标点\n";
+        const std::string customKaomoji = "开心\t(＾▽＾)\n生气\t(╯°□°）╯\n";
+        const std::string fixtureWeights =
+            std::string(kWeightsHeader) + "\n" + fixtureBody;
+        const bool fixtureOk =
+            writeAll(root + "/learning/weights.tsv", fixtureWeights) &&
+            writeAll(root + "/userdict.txt", "会心\thuixin\n") &&
+            writeAll(root + "/learning/typos.tsv", "huixn\t会心\n") &&
+            writeAll(root + "/emoji-user.tsv", customEmoji) &&
+            writeAll(root + "/symbols-user.tsv", customSymbols) &&
+            writeAll(root + "/kaomoji-user.tsv", customKaomoji);
+        const std::size_t rowsBefore[3] = {2, 1, 2};
+        const std::string emojiData = "wx\t😊\t微笑\nxy\t😄\t大笑\n";
+        std::ostringstream bundleOut;
+        std::ostringstream bundleErr;
+        const int bundleRc = runBundle(bundleFile2, root, true, false,
+                                       bundleOut, bundleErr);
+        const std::string bundleLine = bundleOut.str();
+        const std::string bundleRaw = readAll(bundleFile2);
+        const auto emojiPos = bundleRaw.find(kEmojiUserSection);
+        const auto symbolsPos = bundleRaw.find(kSymbolsUserSection);
+        const auto kaomojiPos = bundleRaw.find(kKaomojiUserSection);
+        const bool bundleShapeOk =
+            bundleRc == kExitOk && bundleErr.str().empty() &&
+            emojiPos != std::string::npos && symbolsPos != std::string::npos &&
+            kaomojiPos != std::string::npos && emojiPos < symbolsPos &&
+            symbolsPos < kaomojiPos &&
+            bundleRaw.find("wx\t😊\t微笑") != std::string::npos &&
+            bundleRaw.find("s1\t， 。 ？\t标点") != std::string::npos &&
+            bundleRaw.find("开心\t(＾▽＾)") != std::string::npos &&
+            bundleLine.find(" emoji_user=2 symbols_user=1 kaomoji_user=2") !=
+                std::string::npos;
+        std::string code = "000000";
+        if (bundleLine.size() > 5) {
+            code = bundleLine.substr(5, 6);
+        }
+        std::error_code clearEc;
+        std::filesystem::remove_all(root, clearEc);
+        std::ostringstream unbundleOut;
+        std::ostringstream unbundleErr;
+        const int unbundleRc =
+            runUnbundle(bundleFile2, code, root, true, false, false,
+                        unbundleOut, unbundleErr);
+        const std::string out = unbundleOut.str();
+        const bool restored =
+            readAll(root + "/emoji-user.tsv") == emojiData &&
+            readAll(root + "/symbols-user.tsv") == customSymbols &&
+            readAll(root + "/kaomoji-user.tsv") == customKaomoji &&
+            countDataLines(readAll(root + "/emoji-user.tsv")) ==
+                rowsBefore[0] &&
+            countDataLines(readAll(root + "/symbols-user.tsv")) ==
+                rowsBefore[1] &&
+            countDataLines(readAll(root + "/kaomoji-user.tsv")) ==
+                rowsBefore[2];
+        const bool countsOk =
+            out.find("emoji_user_added=2 symbols_user_added=1 "
+                     "kaomoji_user_added=2") != std::string::npos;
+        harness.check(
+            "custom 三表导出清空导入往返一致",
+            fixtureOk && !clearEc && bundleShapeOk &&
+                unbundleRc == kExitOk && unbundleErr.str().empty() &&
+                restored && countsOk,
+            "bundleRc=" + std::to_string(bundleRc) + " unbundleRc=" +
+                std::to_string(unbundleRc) + " rows=" +
+                std::to_string(rowsBefore[0]) + "/" +
+                std::to_string(rowsBefore[1]) + "/" +
+                std::to_string(rowsBefore[2]) + " out=" + out + " err=" +
+                unbundleErr.str());
+    }
+
+    // 191. pull 也接纳 bundle 并导入三张自定义表；sha256 派生配对码不匹配时拒绝
+    {
+        const std::string bundleFile2 = work + "/custom-roundtrip-bundle.txt";
+        const std::string bundleRaw = readAll(bundleFile2);
+        const std::string code = digestOf(bundleRaw).code;
+        const std::string pullRoot = work + "/custom-pull-root";
+        std::ostringstream pullOut;
+        std::ostringstream pullErr;
+        const int pullRc = runPull(bundleFile2, code, pullRoot, true, false,
+                                   false, pullOut, pullErr);
+        const bool pullOk = pullRc == kExitOk && pullErr.str().empty() &&
+            readAll(pullRoot + "/emoji-user.tsv").find("wx\t😊\t微笑") !=
+                std::string::npos &&
+            readAll(pullRoot + "/symbols-user.tsv").find("s1\t") !=
+                std::string::npos &&
+            readAll(pullRoot + "/kaomoji-user.tsv").find("开心\t(＾▽＾)") !=
+                std::string::npos;
+        const std::string tamperedFile = work + "/custom-tampered.txt";
+        std::string tampered = bundleRaw;
+        const auto pos = tampered.find("wx\t😊\t微笑");
+        if (pos != std::string::npos) {
+            const std::string oldLine = "wx\t😊\t微笑";
+            tampered.replace(pos, oldLine.size(), "wx\t😈\t篡改");
+        }
+        const bool wroteTampered = writeAll(tamperedFile, tampered);
+        const std::string rejectRoot = work + "/custom-reject-root";
+        std::ostringstream rejectOut;
+        std::ostringstream rejectErr;
+        const int rejectRc = runUnbundle(tamperedFile, code, rejectRoot, true,
+                                         false, false, rejectOut, rejectErr);
+        const bool rejected = rejectRc == kExitMismatch &&
+            rejectOut.str().empty() &&
+            rejectErr.str().find("配对码不匹配") != std::string::npos &&
+            !std::filesystem::exists(rejectRoot + "/emoji-user.tsv") &&
+            digestOf(tampered).code != code;
+        harness.check("custom 三表 pull 与 sha256 不匹配拒绝",
+                      pullOk && wroteTampered && rejected,
+                      "pullRc=" + std::to_string(pullRc) + " pullOut=" +
+                          pullOut.str() + " rejectRc=" +
+                          std::to_string(rejectRc) + " rejectErr=" +
+                          rejectErr.str());
     }
 
     std::filesystem::remove_all(work, ec);
