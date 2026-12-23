@@ -197,14 +197,14 @@ FCITX_CONFIGURATION(
         this, "FuzzyDelay", "模糊音延迟优选",
         kCoreDefaults.FuzzyDelay.value(), {}, {},
         fcitx::ToolTipAnnotation(
-            "打开后模糊候选只在犹豫 1 秒、翻页或重复尝试后才出现，并附"
+            "打开后模糊候选只在犹豫 2 秒、翻页或重复尝试后才出现，每次一条，并附"
             "正确拼音标注；关掉按模糊音各开关立即给出。默认开。")};
     ToolTipBool TypoFix{
         this, "TypoFix", "高频打快错纠正",
         kCoreDefaults.TypoFix.value(), {}, {},
         fcitx::ToolTipAnnotation(
-            "打开后内置与学到的打快错纠正对作为附加候选给出，简拼必须"
-            "一致才生效，不抢原首条；默认开。")};
+            "打开后内置与学到的打快错纠正对停顿 2 秒后作为附加候选给出，每次"
+            "一条，简拼必须一致才生效，不抢原首条；默认开。")};
     ToolTipBool ProfCode{
         this, "ProfCode", "专业词库包（编程）",
         kCoreDefaults.ProfCode.value(), {}, {},

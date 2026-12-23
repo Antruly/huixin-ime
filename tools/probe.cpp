@@ -36,13 +36,22 @@ constexpr int kExitFail = 1;
 constexpr int kExitUnavailable = 3;
 constexpr int kExitUsage = 2;
 
-void printCandidates(const std::vector<huixin::Candidate> &candidates) {
+void printCandidates(const std::vector<huixin::Candidate> &candidates,
+                     std::string_view keys,
+                     const huixin::PinyinOfChar *chars) {
     for (std::size_t i = 0; i < candidates.size(); ++i) {
         const auto &candidate = candidates[i];
+        const std::string_view shown =
+            candidate.plainText.empty() ? std::string_view(candidate.text)
+                                        : std::string_view(candidate.plainText);
+        const bool full =
+            chars != nullptr && !keys.empty() &&
+            huixin::textConsumesKeys(shown, keys, *chars);
         std::cout << i << '\t' << candidate.text
                   << "\tcorrection=" << (candidate.correction ? "true" : "false")
                   << "\trule=" << (candidate.rule.empty() ? "-" : candidate.rule)
-                  << "\tsource=" << candidate.source << '\n';
+                  << "\tsource=" << candidate.source
+                  << "\tfull_consume=" << (full ? "1" : "0") << '\n';
     }
 }
 
@@ -117,9 +126,47 @@ bool checkBaseline(const std::vector<huixin::Candidate> &list,
     return true;
 }
 
+bool selectFuzzy(const std::string &spec, huixin::FuzzyOptions &options) {
+    options = {};
+    if (spec.empty()) {
+        return true;
+    }
+    std::string token;
+    const auto apply = [&options](const std::string &name) {
+        if (name == "zcs" || name == "zhichi" || name == "zhichishi") {
+            options.zhiChiShi = true;
+        } else if (name == "nl") {
+            options.nl = true;
+        } else if (name == "nasal") {
+            options.nasal = true;
+        } else if (name == "all") {
+            options.zhiChiShi = true;
+            options.nl = true;
+            options.nasal = true;
+        } else {
+            return false;
+        }
+        return true;
+    };
+    for (std::size_t i = 0; i <= spec.size(); ++i) {
+        if (i == spec.size() || spec[i] == ',' || spec[i] == '+') {
+            if (!token.empty()) {
+                if (!apply(token)) {
+                    return false;
+                }
+                token.clear();
+            }
+        } else {
+            token.push_back(spec[i]);
+        }
+    }
+    return true;
+}
+
 int runKeys(huixin::PinyinCore &core, const std::string &keys,
             bool globalLookup, const std::string &weightsDir,
-            const std::string &prof) {
+            const std::string &prof, const std::string &fuzzy,
+            bool fuzzyDelay) {
     // --prof 只给验收用：把专业词库按名字挂上，缺省三包全关。
     huixin::ProfMask mask;
     for (const char ch : prof) {
@@ -155,11 +202,15 @@ int runKeys(huixin::PinyinCore &core, const std::string &keys,
     if (!session->available()) {
         return kExitUnavailable;
     }
+    // 与插件一致：挂字音表与词形表，完整匹配优先才判得了消费长度。
+    session->setLearningEnabled(true);
+    session->setCharPinyin(&core.charPinyin());
+    session->setWordIndex(&core.wordIndex());
+    huixin::FuzzyOptions fuzzyOptions;
+    selectFuzzy(fuzzy, fuzzyOptions);
+    session->setFuzzy(fuzzyOptions);
+    session->setFuzzyDelay(fuzzyDelay);
     if (learner) {
-        // 真机会话还会挂字音表和词形表，这里一并接上。
-        session->setLearningEnabled(true);
-        session->setCharPinyin(&core.charPinyin());
-        session->setWordIndex(&core.wordIndex());
         session->setGlobalLookup([&learner](std::string_view pattern,
                                            std::string_view target) {
             const auto record = learner->find(std::string(pattern),
@@ -188,7 +239,13 @@ int runKeys(huixin::PinyinCore &core, const std::string &keys,
         std::cerr << "无法输入: " << keys << '\n';
         return kExitFail;
     }
-    printCandidates(session->candidates());
+    // --fuzzy 走延迟模式时用翻页信号触发，与真机犹豫后出现的口径一致。
+    if (!fuzzyOptions.any()) {
+        // 无模糊规则，不动延迟状态。
+    } else if (fuzzyDelay) {
+        session->noteFuzzyPageTurn();
+    }
+    printCandidates(session->candidates(), keys, &core.charPinyin());
     return kExitOk;
 }
 
@@ -389,6 +446,8 @@ struct Options {
     std::string weightsDir;
     std::string dataDir;
     std::string prof;
+    std::string fuzzy;
+    bool fuzzyDelay = true;
 };
 
 struct Harness {
@@ -456,6 +515,9 @@ void printUsage(std::ostream &out) {
            "  --data-dir <dir> 用 <dir> 作 PinyinCore 的数据根（缺省用默认数据目录）\n"
            "  --prof <cml>     挂专业词库包：c 编程、m 医学、l 法律，"
            "可组合（只对 --keys 生效）\n"
+           "  --fuzzy <规格>   打开模糊音：zcs / nl / nasal / all，"
+           "可用逗号组合（只对 --keys 生效）\n"
+           "  --fuzzy-delay <on|off>  模糊候选延迟模式，默认 on（只对 --keys 生效）\n"
            "  --version          打版本号（配合 --json 输出单行 JSON {\"version\":\"…\"}）\n"
            "  --selftest         在临时目录里跑内置自检\n"
            "  退出码: 0 成功，1 参数值不合法或探测失败，2 用法错误，3 词库或语言模型不可用\n";
@@ -538,6 +600,26 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
             opts.prof = argv[++i];
             continue;
         }
+        if (arg == "--fuzzy" && i + 1 < argc) {
+            opts.fuzzy = argv[++i];
+            continue;
+        }
+        if (arg.rfind("--fuzzy=", 0) == 0) {
+            opts.fuzzy = arg.substr(8);
+            continue;
+        }
+        if (arg == "--fuzzy-delay" && i + 1 < argc) {
+            const std::string value = argv[++i];
+            if (value == "on" || value == "1" || value == "true") {
+                opts.fuzzyDelay = true;
+            } else if (value == "off" || value == "0" || value == "false") {
+                opts.fuzzyDelay = false;
+            } else {
+                err << "--fuzzy-delay 只接受 on|off: " << value << '\n';
+                return kExitUsage;
+            }
+            continue;
+        }
         args.push_back(arg);
     }
     if (args.size() == 1 && args[0] == "--calc") {
@@ -600,6 +682,10 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
             err << "--prof 只对 --keys 生效\n";
             return kExitUsage;
         }
+        if (!opts.fuzzy.empty()) {
+            err << "--fuzzy 只对 --keys 生效\n";
+            return kExitUsage;
+        }
         if (!opts.weightsDir.empty()) {
             err << "--weights-table 只对 --keys 生效\n";
             return kExitUsage;
@@ -616,6 +702,12 @@ int runCli(int argc, char **argv, std::ostream &out, std::ostream &err,
                 err << "--prof 只接受 c/m/l 组合: " << opts.prof << '\n';
                 return kExitUsage;
             }
+        }
+        huixin::FuzzyOptions parsed;
+        if (!selectFuzzy(opts.fuzzy, parsed)) {
+            err << "--fuzzy 只接受 zcs/nl/nasal/all 组合: " << opts.fuzzy
+                << '\n';
+            return kExitUsage;
         }
     }
 
@@ -1035,6 +1127,36 @@ int selftest(std::ostream &out) {
         harness.check("--prof 未知字符且非 --keys 仍报只对 --keys 生效",
                       code == kExitUsage &&
                           contains(errText, "--prof 只对 --keys 生效"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--fuzzy", "zcs", "--segments", "ab"}, outText, errText);
+        harness.check("--fuzzy 仅对 --keys 生效退 2",
+                      code == kExitUsage &&
+                          contains(errText, "--fuzzy 只对 --keys 生效"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code =
+            run({"--fuzzy", "bogus", "--keys", "nihao"}, outText, errText);
+        harness.check("--fuzzy 拒绝未知规格",
+                      code == kExitUsage &&
+                          contains(errText, "--fuzzy 只接受"),
+                      outText + errText);
+    }
+    {
+        std::string outText;
+        std::string errText;
+        const int code = run({"--fuzzy-delay", "maybe", "--keys", "nihao"},
+                             outText, errText);
+        harness.check("--fuzzy-delay 拒绝未知取值",
+                      code == kExitUsage &&
+                          contains(errText, "--fuzzy-delay 只接受 on|off"),
                       outText + errText);
     }
 
@@ -1750,7 +1872,7 @@ int main(int argc, char **argv) {
 
     if (opts.mode == "--keys") {
         return runKeys(core, opts.arg, opts.globalLookup, opts.weightsDir,
-                       opts.prof);
+                       opts.prof, opts.fuzzy, opts.fuzzyDelay);
     }
     if (opts.mode == "--segments") {
         return runSegments(core, opts.segmentKeys, opts.segmentLimit);
