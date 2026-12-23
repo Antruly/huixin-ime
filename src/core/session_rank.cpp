@@ -662,8 +662,9 @@ std::string_view compactBadge(std::string_view badge) {
     if (badge == "联想") {
         return kAssocBadge;
     }
+    // 模糊标记只在内部识别，标签列不占字，只留序号。
     if (badge == "模糊") {
-        return "模";
+        return {};
     }
     if (badge == "常错") {
         return "错";

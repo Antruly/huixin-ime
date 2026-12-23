@@ -301,11 +301,12 @@ inline constexpr std::size_t kCandidateKeyCount = 9;
 /// 学过不等于默认，只保证落在前 2。累计够次数的目标由全局提位再往前挪。
 inline constexpr std::size_t kLearnedInsertPosition = 1;
 
-/// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1模`。
+/// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1错`。
+/// 模糊候选只显示序号，内部 badge 仍是「模糊」。
 /// index 是页内位置（从 0 起），超出数字选词范围时只留标记。
 std::string candidateLabel(std::size_t index, std::string_view badge);
 
-/// 标记收成一个字，序号列才放得下；未知标记原样保留。
+/// 标记收成一个字，序号列才放得下；模糊标记不显示（空串），未知标记原样保留。
 std::string_view compactBadge(std::string_view badge);
 
 /// 上屏后按上文给下一词。先查最后一个字，命中不足再退到两个字；

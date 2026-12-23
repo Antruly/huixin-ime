@@ -509,19 +509,19 @@ public:
     /// 常错提示阈值；0 关闭提示，默认 kTypoFixThreshold。
     void setTypoFixThreshold(std::size_t threshold);
     std::size_t typoFixThreshold() const { return typoFixThreshold_; }
-    /// 当前串仍在等常错提示的 0.5 秒停顿；宿主据此挂定时器。
+    /// 当前串仍在等常错提示的 2 秒停顿；宿主据此挂定时器。
     bool typoFixDelayPending() const;
-    /// 0.5 秒到点：把当前串的常错提示放出来。返回是否新触发。
+    /// 2 秒到点：把当前串的常错提示放出来。返回是否新触发。
     bool revealTypoFixDelayed();
     /// 候选里是否已出现延迟常错候选（探针断言用）。
     bool typoFixDelayedRevealed() const;
-    /// 当前串是否还挂着任一延迟候选（模糊 1 s 或常错 0.5 s）。
+    /// 当前串是否还挂着任一延迟候选（模糊与常错各 2 s）。
     bool delayPending() const {
         return fuzzyDelayPending() || typoFixDelayPending();
     }
     /// 离最早到期的延迟候选还有多久；没有待触发时返回 0。
     std::chrono::milliseconds delayPendingWait() const;
-    /// 到点后按各自阈值放行（模糊 1 s / 常错 0.5 s）；返回是否新触发。
+    /// 到点后按各自阈值放行（模糊 / 常错各 2 s）；返回是否新触发。
     bool revealDelayedDue();
 
     /// 每页候选数，3–9。只影响展示，下一键起生效。
@@ -568,9 +568,10 @@ private:
     /// 按 raw 重新灌 context_：双拼时灌还原串，否则灌原始键。
     /// 返回 false 表示灌不进去，调用方需要回退。
     bool refillContext(const std::string &raw);
-    /// 解码一个模糊写法，结果追加到 out。textSeen 是已有候选文本，
-    /// keySeen 是「文本 + 音节位置」，两处命中都跳过。
-    void decodeFuzzy(const std::string &variant,
+    /// 在展开的模糊写法里选最合适的一条追加到 out（最多一条）。
+    /// textSeen 是已有候选文本，keySeen 是「文本 + 音节位置」，两处命中都跳过。
+    /// 返回是否追加了一条。
+    bool decodeFuzzy(const std::vector<std::string> &variants,
                      const std::string &decodeKeys,
                      std::unordered_set<std::string> &textSeen,
                      std::unordered_set<std::string> &keySeen,
@@ -581,9 +582,9 @@ private:
     bool maybeRevealFuzzyOnPause() const;
     /// 按键串变了就重置当前串的延迟信号与停顿计时。
     void syncFuzzyDelayKeys();
-    /// 常错延迟的键串同步；与模糊共用按键路径，另记 0.5 s 计时。
+    /// 常错延迟的键串同步；与模糊共用按键路径，另记 2 s 计时。
     void syncTypoFixKeys() const;
-    /// 停顿满 0.5 秒就触发常错提示候选；candidates() 每次进来先查一次。
+    /// 停顿满 2 秒就触发常错提示候选；candidates() 每次进来先查一次。
     bool maybeRevealTypoFixOnPause() const;
     /// 把常错表命中的纠正对作为附加候选插进列表。
     void injectTypoFix() const;

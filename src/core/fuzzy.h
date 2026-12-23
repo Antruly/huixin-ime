@@ -20,11 +20,12 @@ struct FuzzyOptions {
 /// 延迟模糊候选的信号阈值。
 /// 停顿：候选窗保持打开且无按键达到这么久；翻页：按过几次翻页键；
 /// 多次尝试：同一串被放弃后重打累计达到几次。
-inline constexpr std::chrono::milliseconds kFuzzyDelayPause{1000};
+inline constexpr std::chrono::milliseconds kFuzzyDelayPause{2000};
 inline constexpr int kFuzzyDelayPageTurns = 1;
 inline constexpr int kFuzzyDelayRepeatAttempts = 2;
 /// 延迟触发的模糊候选默认落在前几条精确候选之后（0 起）。
 /// 权重更高时最多挪到第 2 位，绝不顶掉已有的第 1 条精确候选。
+/// 每次只追加一条最合适的模糊候选，不连出多个变体。
 inline constexpr std::size_t kFuzzyDelayExactLead = 2;
 
 /// 把 keys 展开成等价写法，含自身。
