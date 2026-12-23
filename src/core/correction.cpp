@@ -5,6 +5,7 @@
 #include <libime/pinyin/pinyindata.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -632,9 +633,14 @@ int alignCost(std::string_view syllable, std::string_view text,
     if (n > m + kMaxSyllableCost || m > n + kMaxSyllableCost) {
         return -1;
     }
-    std::vector<int> prevprev(m + 1, 0);
-    std::vector<int> prev(m + 1);
-    std::vector<int> cur(m + 1);
+    // 音节最多 6 键、片段最多 8 键，栈上数组够用。
+    constexpr std::size_t kMaxAlignLen = 16;
+    if (m >= kMaxAlignLen) {
+        return -1;
+    }
+    std::array<int, kMaxAlignLen> prevprev{};
+    std::array<int, kMaxAlignLen> prev{};
+    std::array<int, kMaxAlignLen> cur{};
     for (std::size_t j = 0; j <= m; ++j) {
         prev[j] = static_cast<int>(j);
     }
@@ -656,8 +662,8 @@ int alignCost(std::string_view syllable, std::string_view text,
             }
             cur[j] = best;
         }
-        prevprev.swap(prev);
-        prev.swap(cur);
+        prevprev = prev;
+        prev = cur;
     }
     const int cost = prev[m];
     return cost <= kMaxSyllableCost ? cost : -1;
@@ -1361,8 +1367,25 @@ bool Corrector::isValidPinyin(std::string_view keys) {
 }
 
 bool Corrector::splitValid(std::string_view keys) {
-    const auto &dict = syllables();
+    const auto &dict = syllableViews();
     const std::size_t n = keys.size();
+    // 常见按键串都在 128 以内，栈上标记省掉每次查找的堆分配。
+    if (n < 128) {
+        std::array<bool, 128> reachable{};
+        reachable[0] = true;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (!reachable[i]) {
+                continue;
+            }
+            const std::size_t maxLen = std::min<std::size_t>(6, n - i);
+            for (std::size_t len = 1; len <= maxLen; ++len) {
+                if (dict.contains(keys.substr(i, len))) {
+                    reachable[i + len] = true;
+                }
+            }
+        }
+        return reachable[n];
+    }
     std::vector<bool> reachable(n + 1, false);
     reachable[0] = true;
     for (std::size_t i = 0; i < n; ++i) {
@@ -1371,7 +1394,7 @@ bool Corrector::splitValid(std::string_view keys) {
         }
         const std::size_t maxLen = std::min<std::size_t>(6, n - i);
         for (std::size_t len = 1; len <= maxLen; ++len) {
-            if (dict.contains(std::string(keys.substr(i, len)))) {
+            if (dict.contains(keys.substr(i, len))) {
                 reachable[i + len] = true;
             }
         }
@@ -1383,7 +1406,7 @@ bool Corrector::isPinyinSyllable(std::string_view syllable) {
     if (syllable.empty() || syllable.size() > 6) {
         return false;
     }
-    return syllables().contains(std::string(syllable));
+    return syllableViews().contains(syllable);
 }
 
 bool Corrector::completesTruncatedSyllable(std::string_view keys) {

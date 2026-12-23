@@ -3,6 +3,8 @@
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
 //   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
+//   --long          内置 20/24/30 键长串场景（只统计第 17 键起），输出
+//                   long_p95/long_p99 与 gate
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
@@ -39,12 +41,19 @@ struct Options {
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
     std::string prof; // c/m/l 任意组合；空表示三包全关。
+    /// 内置长串场景：不看 --log，直接跑 20/24/30 键合成串。
+    bool longMode = false;
+    /// 长串判定基线：与 main 同一口径（第 17 键起逐键样本），门槛是 60%。
+    double longMainP95 = 3.71;
+    double longMainP99 = 4.34;
     bool help = false;
 };
 
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS] [--prof <cml>]\n";
+                 "[--gate-ms MS] [--prof <cml>]\n"
+                 "      huixin-perf-probe --long [--repeat N] "
+                 "[--long-main-p95 MS] [--long-main-p99 MS]\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -294,6 +303,134 @@ RoundResult runRound(const std::vector<std::string> &commits,
     return result;
 }
 
+
+/// 长串场景只统计超过阈值后的逐键样本：第 17 键起（1 起算）。
+constexpr std::size_t kLongSampleStart = 17;
+
+/// 长串场景的内置词表：全是小写拼音，拼出来仍是合法音节串。
+const char *const kLongWords[] = {
+    "women",   "jintian", "yiqi",    "qu",       "gongyuan", "wanba",
+    "zheshi",  "yige",    "henchang","de",       "juzi",     "zhiyou",
+    "jianpan", "shuru",   "ceshi",   "tianqi",   "zhen",     "bucuo",
+    "chuqu",   "zou",     "yizou",   "ba",       "nihao",    "shijian",
+    "zhongguo","panduan", "huixin",  "shurufa",  "beijing",  "tongxue",
+    "kaifa",   "wancheng","xiangmu", "diaoshi",  "ruanjian", "wangluo",
+    "xitong",  "anquan",  "sudu",    "tishi",    "wenzhang", "mingtian",
+    "kan",     "dianying","ranhou",  "chi",      "fan",      "yizhi",
+};
+
+/// 固定种子的线性同余，只用来挑词；同参数每次生成的串一致。
+struct LongRng {
+    std::uint64_t state = 0;
+    explicit LongRng(std::uint64_t seed) : state(seed) {}
+    std::uint64_t next() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 33;
+    }
+};
+
+/// 拼一条刚好 target 键的长串：按词表随机取词，凑够就截断。
+std::string composeLong(LongRng &rng, std::size_t target) {
+    constexpr std::size_t wordCount =
+        sizeof(kLongWords) / sizeof(kLongWords[0]);
+    std::string out;
+    out.reserve(target + 8);
+    while (out.size() < target) {
+        out += kLongWords[rng.next() % wordCount];
+    }
+    out.resize(target);
+    return out;
+}
+
+/// 20/24/30 键各 12 条，共 36 条；同种子逐次生成一致。
+std::vector<std::string> longCorpus() {
+    std::vector<std::string> commits;
+    constexpr std::size_t lengths[] = {20, 24, 30};
+    for (const std::size_t length : lengths) {
+        LongRng rng(20261215ULL + length);
+        for (int i = 0; i < 12; ++i) {
+            commits.push_back(composeLong(rng, length));
+        }
+    }
+    return commits;
+}
+
+struct LongBucket {
+    std::vector<double> samples;
+    double p50 = 0;
+    double p95 = 0;
+    double p99 = 0;
+};
+
+struct LongResult {
+    /// 第 17 键起（越过 16 键阈值）的逐键样本；判定线只看这一组。
+    LongBucket tail;
+    /// 全部键样本，诊断记录用。
+    LongBucket all;
+    LongBucket byLength[3];
+    LongBucket tailByLength[3];
+};
+
+/// 逐键计时跑一轮长串：新建会话，type + candidates 一起计时。
+LongResult runLongRound(const std::vector<std::string> &commits,
+                        huixin::PinyinCore &core) {
+    LongResult result;
+    for (std::size_t ci = 0; ci < commits.size(); ++ci) {
+        const auto &keys = commits[ci];
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core.ime(), &core.corrector());
+        if (!session->available()) {
+            return result;
+        }
+        LongBucket &bucket = result.byLength[ci / 12];
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const std::string_view one(&keys[i], 1);
+            const auto start = std::chrono::steady_clock::now();
+            bool typedOk = false;
+            try {
+                typedOk = session->type(one);
+                if (typedOk) {
+                    (void)session->candidates();
+                }
+            } catch (...) {
+                typedOk = false;
+            }
+            const auto end = std::chrono::steady_clock::now();
+            if (!typedOk) {
+                break;
+            }
+            const double ms =
+                static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        end - start)
+                        .count()) /
+                1e6;
+            result.all.samples.push_back(ms);
+            bucket.samples.push_back(ms);
+            if (i + 1 >= kLongSampleStart) {
+                result.tail.samples.push_back(ms);
+                result.tailByLength[ci / 12].samples.push_back(ms);
+            }
+        }
+        session->clear();
+    }
+    const auto finish = [](LongBucket &bucket) {
+        bucket.p50 = percentile(bucket.samples, 50);
+        bucket.p95 = percentile(bucket.samples, 95);
+        bucket.p99 = percentile(bucket.samples, 99);
+        std::sort(bucket.samples.begin(), bucket.samples.end());
+    };
+    finish(result.all);
+    finish(result.tail);
+    for (auto &bucket : result.byLength) {
+        finish(bucket);
+    }
+    for (auto &bucket : result.tailByLength) {
+        finish(bucket);
+    }
+    return result;
+}
+
 bool parseArgs(int argc, char **argv, Options &options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -347,6 +484,26 @@ bool parseArgs(int argc, char **argv, Options &options) {
             }
         } else if (arg.rfind("--prof=", 0) == 0) {
             options.prof = arg.substr(7);
+        } else if (arg == "--long") {
+            options.longMode = true;
+        } else if (arg == "--long-main-p95") {
+            std::string text;
+            if (!value(text) || !parseGateMs(text, options.longMainP95)) {
+                return false;
+            }
+        } else if (arg.rfind("--long-main-p95=", 0) == 0) {
+            if (!parseGateMs(arg.substr(16), options.longMainP95)) {
+                return false;
+            }
+        } else if (arg == "--long-main-p99") {
+            std::string text;
+            if (!value(text) || !parseGateMs(text, options.longMainP99)) {
+                return false;
+            }
+        } else if (arg.rfind("--long-main-p99=", 0) == 0) {
+            if (!parseGateMs(arg.substr(16), options.longMainP99)) {
+                return false;
+            }
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -355,7 +512,7 @@ bool parseArgs(int argc, char **argv, Options &options) {
             return false;
         }
     }
-    return !options.logPath.empty();
+    return options.longMode || !options.logPath.empty();
 }
 
 void printRound(std::uint64_t round, std::uint64_t total,
@@ -366,6 +523,17 @@ void printRound(std::uint64_t round, std::uint64_t total,
               << "ms first_p50=" << static_cast<long long>(result.firstP50)
               << " first_p95=" << static_cast<long long>(result.firstP95)
               << " none=" << result.none << '\n';
+}
+
+
+void printLongRound(std::uint64_t round, std::uint64_t total,
+                    const LongResult &result) {
+    std::cerr << "long_round=" << round << '/' << total << std::fixed
+              << std::setprecision(2) << " p50=" << result.tail.p50
+              << "ms p95=" << result.tail.p95 << "ms p99=" << result.tail.p99
+              << "ms samples=" << result.tail.samples.size()
+              << " all_p95=" << result.all.p95
+              << "ms all_p99=" << result.all.p99 << "ms\n";
 }
 
 } // namespace
@@ -386,18 +554,78 @@ int main(int argc, char **argv) {
         return kExitOk;
     }
 
-    bool loaded = false;
-    const auto commits = loadCommits(options.logPath, options.limit, loaded);
-    if (!loaded) {
-        return kExitArg;
-    }
-
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return kExitUnavailable;
     }
     core.setupCorrection();
+
+    if (options.longMode) {
+        const auto commits = longCorpus();
+        std::vector<LongResult> rounds;
+        rounds.reserve(static_cast<std::size_t>(options.repeat));
+        for (std::uint64_t r = 1; r <= options.repeat; ++r) {
+            LongResult result = runLongRound(commits, core);
+            if (result.tail.samples.empty()) {
+                std::cerr << "会话不可用\n";
+                return kExitUnavailable;
+            }
+            printLongRound(r, options.repeat, result);
+            rounds.push_back(std::move(result));
+        }
+        std::vector<double> p50s, p95s, p99s, all95s, all99s;
+        for (const auto &round : rounds) {
+            p50s.push_back(round.tail.p50);
+            p95s.push_back(round.tail.p95);
+            p99s.push_back(round.tail.p99);
+            all95s.push_back(round.all.p95);
+            all99s.push_back(round.all.p99);
+        }
+        const double longP50 = median(p50s);
+        const double longP95 = median(p95s);
+        const double longP99 = median(p99s);
+        std::size_t worstIndex = 0;
+        for (std::size_t i = 0; i < rounds.size(); ++i) {
+            if (rounds[i].tail.p99 > rounds[worstIndex].tail.p99) {
+                worstIndex = i;
+            }
+        }
+        const auto &worst = rounds[worstIndex];
+        std::cout << "long_samples=" << worst.tail.samples.size()
+                  << " long_sample_start=17"
+                  << " long_all_samples=" << worst.all.samples.size()
+                  << std::fixed << std::setprecision(2)
+                  << " long_p50=" << longP50 << "ms long_p95=" << longP95
+                  << "ms long_p99=" << longP99 << "ms"
+                  << " long_all_p95=" << median(all95s)
+                  << "ms long_all_p99=" << median(all99s) << "ms\n";
+        constexpr const char *names[] = {"20", "24", "30"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            std::cout << "long_n" << names[i]
+                      << " samples=" << worst.tailByLength[i].samples.size()
+                      << std::fixed << std::setprecision(2)
+                      << " p50=" << worst.tailByLength[i].p50
+                      << "ms p95=" << worst.tailByLength[i].p95
+                      << "ms p99=" << worst.tailByLength[i].p99 << "ms\n";
+        }
+        const double limitP95 = options.longMainP95 * 0.60;
+        const double limitP99 = options.longMainP99 * 0.60;
+        const bool passed =
+            longP95 <= limitP95 && longP99 <= limitP99;
+        std::cout << "long_main_p95=" << options.longMainP95
+                  << "ms long_main_p99=" << options.longMainP99
+                  << "ms limit_p95=" << limitP95
+                  << "ms limit_p99=" << limitP99
+                  << "ms gate=" << (passed ? 1 : 0) << '\n';
+        return passed ? kExitOk : kExitGate;
+    }
+
+    bool loaded = false;
+    const auto commits = loadCommits(options.logPath, options.limit, loaded);
+    if (!loaded) {
+        return kExitArg;
+    }
 
     huixin::ProfMask profMask;
     const huixin::ProfDict *prof = nullptr;

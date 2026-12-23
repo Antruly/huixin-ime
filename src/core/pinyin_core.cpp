@@ -139,6 +139,17 @@ constexpr std::size_t kLiteralPosition = 3;
 /// 规则修键只处理这么长的串。再长基本是乱敲，逐位试没有意义。
 constexpr std::size_t kMaxRepairableKeys = 16;
 
+/// 长句增量解码阈值：键数超过它不再整串复算，只解尾部窗口。
+constexpr std::size_t kLongIncrementKeys = 16;
+/// 尾部窗口目标键数：切点取离「末 N 键」最近的词边界，只解最后 N 键附近。
+constexpr std::size_t kLongIncrementWindow = 6;
+/// 长句前缀缓存条数上限；超了丢最旧的一项。
+constexpr std::size_t kLongPrefixCacheCap = 64;
+/// 尾部解码带上文时最多带前几个词。
+constexpr std::size_t kLongTailContextWords = 4;
+/// 单条前缀路径最多记几个词，防异常长串把缓存撑大。
+constexpr std::size_t kLongPathWordsCap = 256;
+
 /// 双读串（整串也是合法单音节）的切法解码最多取几条候选。
 /// 这类串的切法不参与学习召回，条目再多也不压原串读音；
 /// 取 10 是为了让词频靠后的整词（`图案` 在 `tu'an` 里第 0 条，
@@ -1929,6 +1940,38 @@ bool PinyinSession::typeLower(std::string_view text) {
         }
         return false;
     }
+    // 长句路径不灌 context_：超过阈值后按前缀缓存 + 尾部窗口解，
+    // 避免每键整串复算。离开长句路径时再补灌 context_。
+    bool lettersOnly = true;
+    for (const char c : text) {
+        if (c < 'a' || c > 'z') {
+            lettersOnly = false;
+            break;
+        }
+    }
+    const bool longNext =
+        lettersOnly && longIncrementEligible(keys_) &&
+        keys_.size() + text.size() > kLongIncrementKeys;
+    if (contextStale_ && !longNext) {
+        resyncContext();
+    }
+    if (longNext) {
+        if (keys_.empty()) {
+            resetUnlearnGuard();
+            ranker_.armDeletedMemory();
+        }
+        keys_.append(text);
+        if (!rawKeys_.empty()) {
+            rawKeys_.append(text);
+        }
+        if (learning_) {
+            tracker_.noteActivity();
+        }
+        contextStale_ = true;
+        cacheValid_ = false;
+        noteFuzzyTyped();
+        return true;
+    }
     if (!context_->type(text)) {
         return false;
     }
@@ -1969,6 +2012,9 @@ bool PinyinSession::backspace() {
         ++fuzzyAbandonedKeys_[before];
         fuzzyBackspaceRun_ = true;
     }
+    if (contextStale_ && shuangpin_ == Scheme::None) {
+        resyncContext();
+    }
     if (shuangpin_ != Scheme::None && !keys_.empty()) {
         const std::string next = keys_.substr(0, keys_.size() - 1);
         if (!refillContext(next)) {
@@ -1992,6 +2038,7 @@ bool PinyinSession::backspace() {
     if (keys_.empty()) {
         ranker_.armDeletedMemory();
     }
+    pruneLongCache();
     cacheValid_ = false;
     syncFuzzyDelayKeys();
     syncTypoFixKeys();
@@ -2110,6 +2157,10 @@ void PinyinSession::setFuzzy(const FuzzyOptions &options) {
     fuzzy_ = options;
     fuzzyRevealed_ = false;
     fuzzyPageTurns_ = 0;
+    clearLongCache();
+    if (contextStale_) {
+        resyncContext();
+    }
     cacheValid_ = false;
 }
 
@@ -2360,6 +2411,8 @@ void PinyinSession::clear() {
     assemblyKeys_.clear();
     assemblyText_.clear();
     decodeCache_.clear();
+    clearLongCache();
+    contextStale_ = false;
     fuzzyDelayKeys_.clear();
     fuzzyRevealed_ = false;
     fuzzyPageTurns_ = 0;
@@ -2460,6 +2513,416 @@ void PinyinSession::decodeInto(const std::string &keys, bool correction,
             scores->push_back(hit.score);
         }
     }
+}
+
+/// 长句增量：纯小写全拼、未开模糊音、没有分隔符，且键数超过阈值。
+bool PinyinSession::longIncrementEligible(std::string_view keys) const {
+    if (!ime_ || keys.empty() || shuangpin_ != Scheme::None ||
+        fuzzy_.any()) {
+        return false;
+    }
+    for (const char c : keys) {
+        if (c < 'a' || c > 'z') {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PinyinSession::longIncrementActive() const {
+    return keys_.size() > kLongIncrementKeys &&
+           longIncrementEligible(keys_);
+}
+
+libime::PinyinContext *PinyinSession::longTailContext() const {
+    if (!ime_) {
+        return nullptr;
+    }
+    if (!longTailContext_) {
+        longTailContext_ = std::make_unique<libime::PinyinContext>(ime_.get());
+        longTailContext_->setMaxSentenceLength(35);
+    }
+    return longTailContext_.get();
+}
+
+void PinyinSession::storeLongEntry(LongPrefixEntry entry) const {
+    if (entry.keys.empty()) {
+        return;
+    }
+    for (auto iter = longPrefixCache_.begin();
+         iter != longPrefixCache_.end(); ++iter) {
+        if (iter->keys == entry.keys) {
+            longPrefixCache_.erase(iter);
+            break;
+        }
+    }
+    if (longPrefixCache_.size() >= kLongPrefixCacheCap) {
+        longPrefixCache_.erase(longPrefixCache_.begin());
+    }
+    longPrefixCache_.push_back(std::move(entry));
+}
+
+void PinyinSession::recordLongEntry(const std::string &keys,
+                                    const libime::SentenceResult &top) const {
+    if (!longIncrementEligible(keys)) {
+        return;
+    }
+    LongPrefixEntry entry;
+    entry.keys = keys;
+    entry.text = top.toString();
+    entry.score = static_cast<double>(top.score());
+    entry.correction = hasCorrection(top);
+    entry.words.reserve(std::min<std::size_t>(top.size(), kLongPathWordsCap));
+    for (const auto *node : top.sentence()) {
+        if (node == nullptr || entry.words.size() >= kLongPathWordsCap) {
+            break;
+        }
+        const std::string &word = node->word();
+        if (word.empty()) {
+            continue;
+        }
+        const std::size_t end =
+            node->to() != nullptr ? node->to()->index() : 0;
+        entry.words.push_back({end, word});
+    }
+    storeLongEntry(std::move(entry));
+}
+
+const PinyinSession::LongPrefixEntry *
+PinyinSession::ensureLongEntry(const std::string &keys) const {
+    for (auto iter = longPrefixCache_.rbegin();
+         iter != longPrefixCache_.rend(); ++iter) {
+        if (iter->keys == keys) {
+            return &*iter;
+        }
+    }
+    if (!longIncrementEligible(keys)) {
+        return nullptr;
+    }
+    libime::PinyinContext *ctx = longTailContext();
+    if (ctx == nullptr) {
+        return nullptr;
+    }
+    ctx->clear();
+    ctx->clearContextWords();
+    if (!ctx->type(keys)) {
+        return nullptr;
+    }
+    const auto &results = ctx->candidates();
+    if (results.empty()) {
+        return nullptr;
+    }
+    recordLongEntry(keys, results.front());
+    for (auto iter = longPrefixCache_.rbegin();
+         iter != longPrefixCache_.rend(); ++iter) {
+        if (iter->keys == keys) {
+            return &*iter;
+        }
+    }
+    return nullptr;
+}
+
+void PinyinSession::clearLongCache() const {
+    longPrefixCache_.clear();
+    if (longTailContext_) {
+        longTailContext_->clear();
+        longTailContext_->clearContextWords();
+    }
+}
+
+void PinyinSession::pruneLongCache() const {
+    longPrefixCache_.erase(
+        std::remove_if(longPrefixCache_.begin(), longPrefixCache_.end(),
+                       [this](const LongPrefixEntry &entry) {
+                           return entry.keys.size() > keys_.size() ||
+                                  keys_.compare(0, entry.keys.size(),
+                                                entry.keys) != 0;
+                       }),
+        longPrefixCache_.end());
+    if (longTailContext_) {
+        longTailContext_->clear();
+        longTailContext_->clearContextWords();
+    }
+}
+
+void PinyinSession::resyncContext() {
+    contextStale_ = false;
+    if (!context_) {
+        return;
+    }
+    context_->clear();
+    if (!keys_.empty()) {
+        context_->clearContextWords();
+        if (!context_->type(keys_)) {
+            context_->clear();
+        }
+    }
+}
+
+/// 长句增量重建：超过阈值时只解尾部窗口，前缀路径从上一键缓存里截取。
+bool PinyinSession::longIncrementRebuild() const {
+    const std::size_t total = keys_.size();
+    LongPrefixEntry prev;
+    bool havePrev = false;
+    if (total > 1) {
+        if (const auto *found = ensureLongEntry(keys_.substr(0, total - 1))) {
+            prev = *found;
+            havePrev = !prev.words.empty();
+        }
+    }
+    cache_.clear();
+    base_.clear();
+    originIndex_.clear();
+    ranked_.clear();
+    variants_.clear();
+    recall_.clear();
+    recallScore_.clear();
+    recallRoute_.clear();
+    contextEligible_.clear();
+    phraseCount_ = 0;
+
+    std::vector<Candidate> decodedCandidates;
+    LongPrefixEntry current;
+    bool built = false;
+    if (havePrev) {
+        const std::size_t target =
+            total > kLongIncrementWindow ? total - kLongIncrementWindow : 0;
+        std::size_t cut = 0;
+        std::size_t bestDist = static_cast<std::size_t>(-1);
+        const std::size_t prevLimit =
+            std::min(total - 1, prev.keys.size());
+        for (const auto &word : prev.words) {
+            if (word.end == 0 || word.end >= total || word.end > prevLimit) {
+                continue;
+            }
+            const std::size_t dist =
+                word.end > target ? word.end - target : target - word.end;
+            if (dist < bestDist || (dist == bestDist && word.end > cut)) {
+                bestDist = dist;
+                cut = word.end;
+            }
+        }
+        libime::PinyinContext *ctx = longTailContext();
+        if (cut > 0 && cut < total && ctx != nullptr) {
+            std::string prefixText;
+            std::vector<std::string> ctxWords;
+            std::vector<LongPathWord> prefixWords;
+            for (const auto &word : prev.words) {
+                if (word.end > cut) {
+                    break;
+                }
+                prefixText += word.word;
+                prefixWords.push_back(word);
+            }
+            const std::size_t firstWord =
+                prefixWords.size() > kLongTailContextWords
+                    ? prefixWords.size() - kLongTailContextWords
+                    : 0;
+            ctxWords.reserve(prefixWords.size() - firstWord);
+            for (std::size_t i = firstWord; i < prefixWords.size(); ++i) {
+                ctxWords.push_back(prefixWords[i].word);
+            }
+            const std::string prefixKeys = keys_.substr(0, cut);
+            bool havePrefix = false;
+            for (const auto &entry : longPrefixCache_) {
+                if (entry.keys == prefixKeys) {
+                    havePrefix = true;
+                    break;
+                }
+            }
+            if (!havePrefix) {
+                LongPrefixEntry prefixEntry;
+                prefixEntry.keys = prefixKeys;
+                prefixEntry.text = prefixText;
+                prefixEntry.score = prev.score;
+                prefixEntry.correction = prev.correction;
+                prefixEntry.words = prefixWords;
+                storeLongEntry(std::move(prefixEntry));
+            }
+            const std::string tailKeys = keys_.substr(cut);
+            // 尾段末尾可能是没打完的半音节（`yiqiq` 的 q）。libime 对
+            // 非法半音节整段解码要 2ms 上下，这里剥掉未成音节的尾巴，
+            // 只解已经成音节的部分，命中提交前的最后几键也不拖慢。
+            std::string decodeTail = tailKeys;
+            if (!Corrector::isValidPinyin(decodeTail)) {
+                std::size_t validLen = 0;
+                for (std::size_t len = decodeTail.size() - 1; len >= 1;
+                     --len) {
+                    if (Corrector::isValidPinyin(
+                            std::string_view(decodeTail).substr(0, len))) {
+                        validLen = len;
+                        break;
+                    }
+                }
+                if (validLen > 0) {
+                    decodeTail.resize(validLen);
+                }
+            }
+            ctx->clear();
+            ctx->clearContextWords();
+            if (!ctxWords.empty()) {
+                ctx->setContextWords(ctxWords);
+            }
+            if (ctx->type(decodeTail)) {
+                const auto &tail = ctx->candidates();
+                if (!tail.empty()) {
+                    std::unordered_set<std::string> seen;
+                    seen.reserve(kMaxCandidates + 8);
+                    for (std::size_t i = 0;
+                         i < tail.size() &&
+                         decodedCandidates.size() < kMaxCandidates;
+                         ++i) {
+                        std::string text = prefixText;
+                        text += tail[i].toString();
+                        if (!seen.insert(text).second) {
+                            continue;
+                        }
+                        decodedCandidates.push_back(Candidate{
+                            std::move(text),
+                            prev.correction || hasCorrection(tail[i]),
+                            prefixWords.size() + tail[i].size() > 1, "",
+                            keys_, {}});
+                    }
+                    if (!decodedCandidates.empty()) {
+                        current.keys = keys_;
+                        current.text = prefixText + tail[0].toString();
+                        current.score = 0.0;
+                        current.correction =
+                            prev.correction || hasCorrection(tail[0]);
+                        current.words = prefixWords;
+                        for (const auto *node : tail[0].sentence()) {
+                            if (node == nullptr ||
+                                current.words.size() >= kLongPathWordsCap) {
+                                break;
+                            }
+                            const std::string &word = node->word();
+                            if (word.empty()) {
+                                continue;
+                            }
+                            const std::size_t end =
+                                cut + (node->to() != nullptr
+                                           ? node->to()->index()
+                                           : 0);
+                            current.words.push_back({end, word});
+                        }
+                        built = true;
+                    }
+                }
+            }
+            ctx->clearContextWords();
+        }
+    }
+    if (!built) {
+        // 缓存不可用（退格/清空后第一键）时整串解一次，随后仍按增量走。
+        libime::PinyinContext *ctx = longTailContext();
+        if (ctx == nullptr) {
+            return false;
+        }
+        ctx->clear();
+        ctx->clearContextWords();
+        if (!ctx->type(keys_)) {
+            return false;
+        }
+        const auto &tail = ctx->candidates();
+        if (tail.empty()) {
+            return false;
+        }
+        current.keys = keys_;
+        current.text = tail[0].toString();
+        current.score = static_cast<double>(tail[0].score());
+        current.correction = hasCorrection(tail[0]);
+        for (const auto *node : tail[0].sentence()) {
+            if (node == nullptr || current.words.size() >= kLongPathWordsCap) {
+                break;
+            }
+            const std::string &word = node->word();
+            if (word.empty()) {
+                continue;
+            }
+            const std::size_t end =
+                node->to() != nullptr ? node->to()->index() : 0;
+            current.words.push_back({end, word});
+        }
+        std::unordered_set<std::string> seen;
+        seen.reserve(kMaxCandidates + 8);
+        for (std::size_t i = 0;
+             i < tail.size() && decodedCandidates.size() < kMaxCandidates;
+             ++i) {
+            std::string text = tail[i].toString();
+            if (!seen.insert(text).second) {
+                continue;
+            }
+            decodedCandidates.push_back(
+                Candidate{std::move(text), hasCorrection(tail[i]),
+                          tail[i].size() > 1, "", keys_, {}});
+        }
+        ctx->clearContextWords();
+    }
+    if (!current.text.empty()) {
+        storeLongEntry(std::move(current));
+    }
+    for (auto &candidate : decodedCandidates) {
+        cache_.push_back(std::move(candidate));
+        originIndex_.push_back(kCorrectionItem);
+    }
+    if (cache_.empty()) {
+        cacheValid_ = true;
+        return true;
+    }
+    std::unordered_set<std::string> seen;
+    seen.reserve(cache_.size() + 8);
+    for (const auto &candidate : cache_) {
+        seen.insert(candidate.text);
+    }
+    if (globalTargets_ && !keys_.empty()) {
+        std::vector<Candidate> learned;
+        std::vector<std::size_t> learnedOrigin;
+        for (const auto &target : globalTargets_(keys_)) {
+            if (target.empty() || !seen.insert(target).second) {
+                continue;
+            }
+            learned.push_back(Candidate{target, false, false, "", keys_, {}});
+            learnedOrigin.push_back(kCorrectionItem);
+        }
+        if (!learned.empty()) {
+            const std::size_t at = learnedInsertPosition(cache_.size());
+            cache_.insert(cache_.begin() + static_cast<std::ptrdiff_t>(at),
+                          learned.begin(), learned.end());
+            originIndex_.insert(
+                originIndex_.begin() + static_cast<std::ptrdiff_t>(at),
+                learnedOrigin.begin(), learnedOrigin.end());
+        }
+    }
+    if (learning_) {
+        const auto assembled = assembledTargets_.find(keys_);
+        if (assembled != assembledTargets_.end() &&
+            !assembled->second.empty() &&
+            seen.insert(assembled->second).second) {
+            cache_.insert(cache_.begin(),
+                          Candidate{assembled->second, false, false, "",
+                                    keys_, {}});
+            originIndex_.insert(originIndex_.begin(), kCorrectionItem);
+        }
+    }
+    contextEligible_.clear();
+    if (charPinyin_ != nullptr) {
+        contextEligible_.assign(cache_.size(), false);
+        for (std::size_t i = 0; i < cache_.size(); ++i) {
+            const Candidate &candidate = cache_[i];
+            const std::string_view shown =
+                candidate.plainText.empty()
+                    ? std::string_view(candidate.text)
+                    : std::string_view(candidate.plainText);
+            contextEligible_[i] =
+                consumesKeysImpl(shown, keys_, *charPinyin_);
+        }
+    }
+    base_ = cache_;
+    rerank();
+    injectTypoCorrections();
+    injectTypoFix();
+    cacheValid_ = true;
+    return true;
 }
 
 /// 音节开头的辅音部分。零声母返回空。
@@ -2994,6 +3457,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         return cache_;
     }
     if (!cacheValid_) {
+        if (longIncrementActive() && longIncrementRebuild()) {
+            return cache_;
+        }
         cache_.clear();
         base_.clear();
         originIndex_.clear();
@@ -3085,6 +3551,9 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
 
         // 原始串候选接在后面，按文本去重。
         const auto &results = context_->candidates();
+        if (!results.empty()) {
+            recordLongEntry(keys_, results.front());
+        }
         // 换位补读：整个键串只差相邻两位的顺序（jiek→jike、
         // jdie→jide、laingji→liangji），换位后正好整串切得成音节。
         // 只认两种触发：原串不是合法全拼、且首条读音比按键多两个字母以上
@@ -5616,6 +6085,10 @@ void PinyinSession::expireSession() {
 
 void PinyinSession::resetSession() {
     tracker_.reset();
+    clearLongCache();
+    if (contextStale_) {
+        resyncContext();
+    }
     assemblyKeys_.clear();
     assemblyText_.clear();
     assembledTargets_.clear();
