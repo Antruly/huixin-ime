@@ -3,6 +3,10 @@
 //   --repeat N      整轮重复 N 次，输出各次分位数的中位数
 //   --limit N       只取前 N 条 commit
 //   --gate-ms MS    p99 门槛（毫秒），默认 8.00；超门槛轮数决定退出码
+//   --long          内置 20/24/30 键长串场景；判定看每长度桶全部逐键样本
+//                   的 p95/p99 是否 ≤ 同窗口 main 基线的 60%（tail 窗口字段
+//                   仍保留作参考）。基线可用 --long-main-* 或 --long-baseline
+//                   显式覆盖。
 // 只读日志，不写盘。测的是 libime 解码与会心重排，不含 UI 绘制。
 // 退出码：0 正常，1 p99 未达标（有轮次超门槛），2 参数错或文件不可读，
 //         3 词库/语言模型不可用。
@@ -39,12 +43,27 @@ struct Options {
     std::uint64_t limit = 0; // 0 表示全部。
     double gateMs = 8.00;
     std::string prof; // c/m/l 任意组合；空表示三包全关。
+    /// 内置长串场景：不看 --log，直接跑 20/24/30 键合成串。
+    bool longMode = false;
+    /// 同窗口 main 实测的全局基线（all-key 全量样本，门槛 60%）。
+    double longMainP95 = 18.63;
+    double longMainP99 = 25.95;
+    bool longMainP95Set = false;
+    bool longMainP99Set = false;
+    /// 每长度桶 main 基线；缺省为同窗口实测的 20/24/30 桶值。
+    double longBucketMainP95[3] = {19.98, 18.27, 19.11};
+    double longBucketMainP99[3] = {26.31, 23.42, 28.66};
+    bool longBucketP95Set[3] = {false, false, false};
+    bool longBucketP99Set[3] = {false, false, false};
     bool help = false;
 };
 
 void printUsage() {
     std::cerr << "用法: huixin-perf-probe --log <path> [--repeat N] [--limit N] "
-                 "[--gate-ms MS] [--prof <cml>]\n";
+                 "[--gate-ms MS] [--prof <cml>]\n"
+                 "      huixin-perf-probe --long [--repeat N] "
+                 "[--long-main-p95 MS] [--long-main-p99 MS] "
+                 "[--long-baseline LEN:P95:P99]...\n";
 }
 
 bool parseUnsigned(const std::string &text, std::uint64_t &value) {
@@ -294,6 +313,175 @@ RoundResult runRound(const std::vector<std::string> &commits,
     return result;
 }
 
+
+/// 长串场景只统计超过阈值后的逐键样本：第 17 键起（1 起算）。
+constexpr std::size_t kLongSampleStart = 17;
+
+/// 长串场景的内置词表：全是小写拼音，拼出来仍是合法音节串。
+const char *const kLongWords[] = {
+    "women",   "jintian", "yiqi",    "qu",       "gongyuan", "wanba",
+    "zheshi",  "yige",    "henchang","de",       "juzi",     "zhiyou",
+    "jianpan", "shuru",   "ceshi",   "tianqi",   "zhen",     "bucuo",
+    "chuqu",   "zou",     "yizou",   "ba",       "nihao",    "shijian",
+    "zhongguo","panduan", "huixin",  "shurufa",  "beijing",  "tongxue",
+    "kaifa",   "wancheng","xiangmu", "diaoshi",  "ruanjian", "wangluo",
+    "xitong",  "anquan",  "sudu",    "tishi",    "wenzhang", "mingtian",
+    "kan",     "dianying","ranhou",  "chi",      "fan",      "yizhi",
+};
+
+/// 固定种子的线性同余，只用来挑词；同参数每次生成的串一致。
+struct LongRng {
+    std::uint64_t state = 0;
+    explicit LongRng(std::uint64_t seed) : state(seed) {}
+    std::uint64_t next() {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return state >> 33;
+    }
+};
+
+/// 拼一条刚好 target 键的长串：按词表随机取词，凑够就截断。
+std::string composeLong(LongRng &rng, std::size_t target) {
+    constexpr std::size_t wordCount =
+        sizeof(kLongWords) / sizeof(kLongWords[0]);
+    std::string out;
+    out.reserve(target + 8);
+    while (out.size() < target) {
+        out += kLongWords[rng.next() % wordCount];
+    }
+    out.resize(target);
+    return out;
+}
+
+/// 20/24/30 键各 12 条，共 36 条；同种子逐次生成一致。
+std::vector<std::string> longCorpus() {
+    std::vector<std::string> commits;
+    constexpr std::size_t lengths[] = {20, 24, 30};
+    for (const std::size_t length : lengths) {
+        LongRng rng(20261215ULL + length);
+        for (int i = 0; i < 12; ++i) {
+            commits.push_back(composeLong(rng, length));
+        }
+    }
+    return commits;
+}
+
+struct LongBucket {
+    std::vector<double> samples;
+    double p50 = 0;
+    double p95 = 0;
+    double p99 = 0;
+};
+
+struct LongResult {
+    /// 第 17 键起的逐键样本（旧 tail 口径，保留作参考）。
+    LongBucket tail;
+    /// 全部键样本。
+    LongBucket all;
+    /// 按整串长度分的全部逐键样本（20/24/30 三桶）。
+    LongBucket byLength[3];
+    /// 旧 tail 口径按整串长度分的样本（保留作参考）。
+    LongBucket tailByLength[3];
+};
+
+/// 逐键计时跑一轮长串：新建会话，type + candidates 一起计时。
+LongResult runLongRound(const std::vector<std::string> &commits,
+                        huixin::PinyinCore &core) {
+    LongResult result;
+    for (std::size_t ci = 0; ci < commits.size(); ++ci) {
+        const auto &keys = commits[ci];
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core.ime(), &core.corrector());
+        if (!session->available()) {
+            return result;
+        }
+        LongBucket &bucket = result.byLength[ci / 12];
+        for (std::size_t i = 0; i < keys.size(); ++i) {
+            const std::string_view one(&keys[i], 1);
+            const auto start = std::chrono::steady_clock::now();
+            bool typedOk = false;
+            try {
+                typedOk = session->type(one);
+                if (typedOk) {
+                    (void)session->candidates();
+                }
+            } catch (...) {
+                typedOk = false;
+            }
+            const auto end = std::chrono::steady_clock::now();
+            if (!typedOk) {
+                break;
+            }
+            const double ms =
+                static_cast<double>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        end - start)
+                        .count()) /
+                1e6;
+            result.all.samples.push_back(ms);
+            bucket.samples.push_back(ms);
+            if (i + 1 >= kLongSampleStart) {
+                result.tail.samples.push_back(ms);
+                result.tailByLength[ci / 12].samples.push_back(ms);
+            }
+        }
+        session->clear();
+    }
+    const auto finish = [](LongBucket &bucket) {
+        bucket.p50 = percentile(bucket.samples, 50);
+        bucket.p95 = percentile(bucket.samples, 95);
+        bucket.p99 = percentile(bucket.samples, 99);
+        std::sort(bucket.samples.begin(), bucket.samples.end());
+    };
+    finish(result.all);
+    finish(result.tail);
+    for (auto &bucket : result.byLength) {
+        finish(bucket);
+    }
+    for (auto &bucket : result.tailByLength) {
+        finish(bucket);
+    }
+    return result;
+}
+
+/// 解析 --long-baseline LEN:P95:P99，只认 20/24/30 三桶。
+bool parseBucketBaseline(const std::string &text, Options &options) {
+    const auto first = text.find(':');
+    const auto second =
+        first == std::string::npos ? std::string::npos
+                                   : text.find(':', first + 1);
+    if (first == std::string::npos || second == std::string::npos ||
+        text.find(':', second + 1) != std::string::npos) {
+        return false;
+    }
+    std::size_t length = 0;
+    if (!parseUnsigned(text.substr(0, first), length)) {
+        return false;
+    }
+    double p95 = 0.0;
+    double p99 = 0.0;
+    if (!parseGateMs(text.substr(first + 1, second - first - 1), p95) ||
+        !parseGateMs(text.substr(second + 1), p99)) {
+        return false;
+    }
+    int slot = -1;
+    if (length == 20) {
+        slot = 0;
+    } else if (length == 24) {
+        slot = 1;
+    } else if (length == 30) {
+        slot = 2;
+    }
+    if (slot < 0) {
+        std::cerr << "--long-baseline 只认 20/24/30 键桶\n";
+        return false;
+    }
+    options.longBucketMainP95[slot] = p95;
+    options.longBucketMainP99[slot] = p99;
+    options.longBucketP95Set[slot] = true;
+    options.longBucketP99Set[slot] = true;
+    return true;
+}
+
 bool parseArgs(int argc, char **argv, Options &options) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -347,6 +535,39 @@ bool parseArgs(int argc, char **argv, Options &options) {
             }
         } else if (arg.rfind("--prof=", 0) == 0) {
             options.prof = arg.substr(7);
+        } else if (arg == "--long") {
+            options.longMode = true;
+        } else if (arg == "--long-main-p95") {
+            std::string text;
+            if (!value(text) || !parseGateMs(text, options.longMainP95)) {
+                return false;
+            }
+            options.longMainP95Set = true;
+        } else if (arg.rfind("--long-main-p95=", 0) == 0) {
+            if (!parseGateMs(arg.substr(16), options.longMainP95)) {
+                return false;
+            }
+            options.longMainP95Set = true;
+        } else if (arg == "--long-main-p99") {
+            std::string text;
+            if (!value(text) || !parseGateMs(text, options.longMainP99)) {
+                return false;
+            }
+            options.longMainP99Set = true;
+        } else if (arg.rfind("--long-main-p99=", 0) == 0) {
+            if (!parseGateMs(arg.substr(16), options.longMainP99)) {
+                return false;
+            }
+            options.longMainP99Set = true;
+        } else if (arg == "--long-baseline") {
+            std::string text;
+            if (!value(text) || !parseBucketBaseline(text, options)) {
+                return false;
+            }
+        } else if (arg.rfind("--long-baseline=", 0) == 0) {
+            if (!parseBucketBaseline(arg.substr(16), options)) {
+                return false;
+            }
         } else if (arg == "--help" || arg == "-h") {
             options.help = true;
             return true;
@@ -355,7 +576,7 @@ bool parseArgs(int argc, char **argv, Options &options) {
             return false;
         }
     }
-    return !options.logPath.empty();
+    return options.longMode || !options.logPath.empty();
 }
 
 void printRound(std::uint64_t round, std::uint64_t total,
@@ -366,6 +587,17 @@ void printRound(std::uint64_t round, std::uint64_t total,
               << "ms first_p50=" << static_cast<long long>(result.firstP50)
               << " first_p95=" << static_cast<long long>(result.firstP95)
               << " none=" << result.none << '\n';
+}
+
+
+void printLongRound(std::uint64_t round, std::uint64_t total,
+                    const LongResult &result) {
+    std::cerr << "long_round=" << round << '/' << total << std::fixed
+              << std::setprecision(2) << " p50=" << result.tail.p50
+              << "ms p95=" << result.tail.p95 << "ms p99=" << result.tail.p99
+              << "ms samples=" << result.tail.samples.size()
+              << " all_p95=" << result.all.p95
+              << "ms all_p99=" << result.all.p99 << "ms\n";
 }
 
 } // namespace
@@ -386,18 +618,130 @@ int main(int argc, char **argv) {
         return kExitOk;
     }
 
-    bool loaded = false;
-    const auto commits = loadCommits(options.logPath, options.limit, loaded);
-    if (!loaded) {
-        return kExitArg;
-    }
-
     huixin::PinyinCore core;
     if (!core.available()) {
         std::cerr << "词库或语言模型不可用\n";
         return kExitUnavailable;
     }
     core.setupCorrection();
+
+    if (options.longMode) {
+        const auto commits = longCorpus();
+        std::vector<LongResult> rounds;
+        rounds.reserve(static_cast<std::size_t>(options.repeat));
+        for (std::uint64_t r = 1; r <= options.repeat; ++r) {
+            LongResult result = runLongRound(commits, core);
+            if (result.tail.samples.empty()) {
+                std::cerr << "会话不可用\n";
+                return kExitUnavailable;
+            }
+            printLongRound(r, options.repeat, result);
+            rounds.push_back(std::move(result));
+        }
+        std::vector<double> p50s, p95s, p99s, all95s, all99s;
+        std::vector<double> bucketP50s[3], bucketP95s[3], bucketP99s[3];
+        for (const auto &round : rounds) {
+            p50s.push_back(round.tail.p50);
+            p95s.push_back(round.tail.p95);
+            p99s.push_back(round.tail.p99);
+            all95s.push_back(round.all.p95);
+            all99s.push_back(round.all.p99);
+            for (std::size_t i = 0; i < 3; ++i) {
+                bucketP50s[i].push_back(round.byLength[i].p50);
+                bucketP95s[i].push_back(round.byLength[i].p95);
+                bucketP99s[i].push_back(round.byLength[i].p99);
+            }
+        }
+        const double longP50 = median(p50s);
+        const double longP95 = median(p95s);
+        const double longP99 = median(p99s);
+        const double allP95 = median(all95s);
+        const double allP99 = median(all99s);
+        double bucketP95[3] = {0.0, 0.0, 0.0};
+        double bucketP99[3] = {0.0, 0.0, 0.0};
+        double bucketP50[3] = {0.0, 0.0, 0.0};
+        for (std::size_t i = 0; i < 3; ++i) {
+            bucketP50[i] = median(bucketP50s[i]);
+            bucketP95[i] = median(bucketP95s[i]);
+            bucketP99[i] = median(bucketP99s[i]);
+        }
+        std::size_t worstIndex = 0;
+        for (std::size_t i = 0; i < rounds.size(); ++i) {
+            if (rounds[i].tail.p99 > rounds[worstIndex].tail.p99) {
+                worstIndex = i;
+            }
+        }
+        const auto &worst = rounds[worstIndex];
+        std::cout << "long_samples=" << worst.tail.samples.size()
+                  << " long_sample_start=17"
+                  << " long_all_samples=" << worst.all.samples.size()
+                  << std::fixed << std::setprecision(2)
+                  << " long_p50=" << longP50 << "ms long_p95=" << longP95
+                  << "ms long_p99=" << longP99 << "ms"
+                  << " long_all_p95=" << allP95
+                  << "ms long_all_p99=" << allP99 << "ms\n";
+        constexpr const char *names[] = {"20", "24", "30"};
+        for (std::size_t i = 0; i < 3; ++i) {
+            std::cout << "long_n" << names[i]
+                      << " samples=" << worst.tailByLength[i].samples.size()
+                      << std::fixed << std::setprecision(2)
+                      << " p50=" << worst.tailByLength[i].p50
+                      << "ms p95=" << worst.tailByLength[i].p95
+                      << "ms p99=" << worst.tailByLength[i].p99 << "ms\n";
+        }
+        // 长度桶全键样本：判定只看这三桶。
+        double bucketP95Max = 0.0;
+        double bucketP99Max = 0.0;
+        bool passed = true;
+        for (std::size_t i = 0; i < 3; ++i) {
+            const double mainP95 =
+                options.longBucketP95Set[i]
+                    ? options.longBucketMainP95[i]
+                    : (options.longMainP95Set
+                           ? options.longMainP95
+                           : options.longBucketMainP95[i]);
+            const double mainP99 =
+                options.longBucketP99Set[i]
+                    ? options.longBucketMainP99[i]
+                    : (options.longMainP99Set
+                           ? options.longMainP99
+                           : options.longBucketMainP99[i]);
+            const double limitP95 = mainP95 * 0.60;
+            const double limitP99 = mainP99 * 0.60;
+            const bool bucketPass =
+                bucketP95[i] <= limitP95 && bucketP99[i] <= limitP99;
+            passed = passed && bucketPass;
+            bucketP95Max = std::max(bucketP95Max, bucketP95[i]);
+            bucketP99Max = std::max(bucketP99Max, bucketP99[i]);
+            std::cout << "long_bucket_n" << names[i]
+                      << " samples=" << worst.byLength[i].samples.size()
+                      << std::fixed << std::setprecision(2)
+                      << " p50=" << bucketP50[i]
+                      << "ms p95=" << bucketP95[i]
+                      << "ms p99=" << bucketP99[i]
+                      << "ms main_p95=" << mainP95
+                      << "ms main_p99=" << mainP99
+                      << "ms limit_p95=" << limitP95
+                      << "ms limit_p99=" << limitP99
+                      << " pass=" << (bucketPass ? 1 : 0) << '\n';
+        }
+        const double globalLimitP95 = options.longMainP95 * 0.60;
+        const double globalLimitP99 = options.longMainP99 * 0.60;
+        std::cout << "long_bucket_p95=" << bucketP95Max
+                  << "ms long_bucket_p99=" << bucketP99Max
+                  << "ms long_main_p95=" << options.longMainP95
+                  << "ms long_main_p99=" << options.longMainP99
+                  << "ms limit_p95=" << globalLimitP95
+                  << "ms limit_p99=" << globalLimitP99
+                  << " gate=" << (passed ? 1 : 0) << '\n';
+        return passed ? kExitOk : kExitGate;
+    }
+
+    bool loaded = false;
+    const auto commits = loadCommits(options.logPath, options.limit, loaded);
+    if (!loaded) {
+        return kExitArg;
+    }
 
     huixin::ProfMask profMask;
     const huixin::ProfDict *prof = nullptr;
