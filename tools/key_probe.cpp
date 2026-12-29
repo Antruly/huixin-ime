@@ -17,7 +17,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -122,6 +124,45 @@ std::string commitWord(probe::ProbeEngine &engine,
     typeWord(engine, inputContext, letters);
     press(engine, inputContext, static_cast<huixin::KeySym>('1'));
     return inputContext.take();
+}
+
+std::string readWholeFile(const std::filesystem::path &path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return {};
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::vector<std::filesystem::path>
+feedbackFiles(const std::filesystem::path &dir) {
+    std::vector<std::filesystem::path> files;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) {
+        return files;
+    }
+    for (const auto &entry :
+         std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) {
+            break;
+        }
+        std::error_code entryEc;
+        if (!entry.is_regular_file(entryEc)) {
+            continue;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("feedback-", 0) == 0 &&
+            name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".json") == 0) {
+            files.push_back(entry.path());
+        }
+    }
+    return files;
+}
+
+bool containsText(const std::string &text, const std::string &needle) {
+    return text.find(needle) != std::string::npos;
 }
 
 } // namespace
@@ -712,6 +753,157 @@ int main() {
                   "/" + date2 + "/" + date3 +
                   " paging=" + flag(datePaging) +
                   " committed=" + dateCommitted + "/" + dateCommitted2);
+
+        // ---- B345 h/ 帮助菜单与反馈标记 ----
+        const std::filesystem::path feedbackDir =
+            dataHome / "huixin" / "feedback";
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->helpMenu.reset();
+        inputContext.setSurroundingText("甲乙丙丁", 6);
+
+        // 单打 h：不进帮助菜单，仍是拼音缓冲与候选。
+        typeWord(engine, inputContext, "h");
+        const bool helpAloneInactive = !state->helpMenu.active;
+        const std::string helpH = inputContext.panel.preedit();
+        check("helpmenu single h stays pinyin",
+              helpAloneInactive && helpH == "h" &&
+                  state->session()->keys() == "h" &&
+                  !inputContext.panel.empty() &&
+                  candidateText(inputContext, 0) != "标记上下文",
+              "active=" + flag(state->helpMenu.active) +
+                  " preedit=" + helpH);
+
+        // 再按 /：吞键、进菜单、preedit=h/、候选只有一条「标记上下文」。
+        const std::string tailBeforeHelp = state->contextTail;
+        const bool helpSlashFiltered =
+            press(engine, inputContext, probe::kKeySlash);
+        const std::string helpSlashLeak = inputContext.takeClient();
+        const std::string helpPreedit = inputContext.panel.preedit();
+        check("helpmenu h/ opens",
+              helpSlashFiltered && state->helpMenu.active &&
+                  helpPreedit == "h/" &&
+                  inputContext.panel.size() == 1 &&
+                  candidateText(inputContext, 0) == "标记上下文" &&
+                  helpSlashLeak.empty() &&
+                  state->contextTail == tailBeforeHelp &&
+                  state->session()->keys().empty(),
+              "filtered=" + flag(helpSlashFiltered) +
+                  " active=" + flag(state->helpMenu.active) +
+                  " preedit=" + helpPreedit +
+                  " size=" + std::to_string(inputContext.panel.size()) +
+                  " first=" + candidateText(inputContext, 0) +
+                  " leak=" + helpSlashLeak);
+
+        // 菜单里其它键一律吞掉，不动缓冲。
+        const bool helpOtherFiltered =
+            press(engine, inputContext, static_cast<huixin::KeySym>('a'));
+        const std::string helpOtherLeak = inputContext.takeClient();
+        check("helpmenu other key swallowed",
+              helpOtherFiltered && state->helpMenu.active &&
+                  inputContext.panel.preedit() == "h/" &&
+                  helpOtherLeak.empty() &&
+                  state->session()->keys().empty(),
+              "filtered=" + flag(helpOtherFiltered) +
+                  " leak=" + helpOtherLeak);
+
+        // 选 1：执行标记，菜单关闭，不上屏、不动尾巴、不写学习。
+        const bool helpMarkFiltered =
+            press(engine, inputContext, static_cast<huixin::KeySym>('1'));
+        const std::string helpMarkLeak = inputContext.takeClient();
+        const auto filesAfterMark = feedbackFiles(feedbackDir);
+        const std::string markJson =
+            filesAfterMark.empty() ? std::string()
+                                   : readWholeFile(filesAfterMark.front());
+        check("helpmenu mark closes without commit",
+              helpMarkFiltered && !state->helpMenu.active &&
+                  inputContext.panel.empty() && helpMarkLeak.empty() &&
+                  state->contextTail == tailBeforeHelp &&
+                  state->session()->keys().empty(),
+              "filtered=" + flag(helpMarkFiltered) +
+                  " active=" + flag(state->helpMenu.active) +
+                  " leak=" + helpMarkLeak +
+                  " tail=" + state->contextTail);
+        check("helpmenu mark writes feedback json",
+              filesAfterMark.size() == 1 &&
+                  containsText(markJson, "\"schema\":1") &&
+                  containsText(markJson, "\"status\":\"collecting\"") &&
+                  containsText(markJson, "\"followup_target\":10") &&
+                  containsText(markJson, "\"app\":\"probe\"") &&
+                  containsText(markJson,
+                               "\"context\":{\"before\":\"甲乙\",\"after\":\"丙丁\"}") &&
+                  containsText(markJson, "\"recent\":["),
+              "files=" + std::to_string(filesAfterMark.size()) +
+                  " path=" +
+                  (filesAfterMark.empty()
+                       ? std::string()
+                       : filesAfterMark.front().string()));
+
+        // 后续上屏 5 次「中文」= 10 个汉字，状态收尾为 complete。
+        inputContext.surroundingText = false;
+        inputContext.surrounding.clear();
+        std::string followOutput;
+        for (int i = 0; i < 5; ++i) {
+            resetLine(engine, inputContext);
+            state = stateOf(inputContext);
+            followOutput += commitWord(engine, inputContext, "zhongwen");
+        }
+        const std::string completeJson =
+            filesAfterMark.empty() ? std::string()
+                                   : readWholeFile(filesAfterMark.front());
+        check("helpmenu followup 10 chars complete",
+              followOutput == "中文中文中文中文中文" &&
+                  containsText(completeJson, "\"status\":\"complete\"") &&
+                  containsText(completeJson, "\"followup_chars\":10") &&
+                  !containsText(completeJson, "\"completed_at\":\"\"") &&
+                  containsText(completeJson, "\"followup\":[{") &&
+                  containsText(completeJson, "\"text\":\"中文\""),
+              "out=" + followOutput +
+                  " path=" +
+                  (filesAfterMark.empty()
+                       ? std::string()
+                       : filesAfterMark.front().string()));
+
+        // Esc：关闭菜单并清空。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->helpMenu.reset();
+        typeWord(engine, inputContext, "h");
+        press(engine, inputContext, probe::kKeySlash);
+        const bool helpEscFiltered =
+            press(engine, inputContext, probe::kKeyEscape);
+        check("helpmenu esc clears",
+              helpEscFiltered && !state->helpMenu.active &&
+                  inputContext.panel.empty() &&
+                  inputContext.panel.preedit().empty() &&
+                  state->session()->keys().empty(),
+              "filtered=" + flag(helpEscFiltered) +
+                  " active=" + flag(state->helpMenu.active) +
+                  " preedit=" + inputContext.panel.preedit());
+
+        // Backspace：删掉 /，回到拼音缓冲 h，菜单关闭。
+        resetLine(engine, inputContext);
+        state = stateOf(inputContext);
+        state->helpMenu.reset();
+        typeWord(engine, inputContext, "h");
+        press(engine, inputContext, probe::kKeySlash);
+        const bool helpBsFiltered =
+            press(engine, inputContext, probe::kKeyBackSpace);
+        const std::string helpBsPreedit = inputContext.panel.preedit();
+        check("helpmenu backspace returns to h",
+              helpBsFiltered && !state->helpMenu.active &&
+                  helpBsPreedit == "h" &&
+                  state->session()->keys() == "h" &&
+                  !inputContext.panel.empty(),
+              "filtered=" + flag(helpBsFiltered) +
+                  " active=" + flag(state->helpMenu.active) +
+                  " preedit=" + helpBsPreedit +
+                  " keys=" + state->session()->keys());
+        check("helpmenu esc/backspace add no mark",
+              feedbackFiles(feedbackDir).size() == 1,
+              "files=" +
+                  std::to_string(feedbackFiles(feedbackDir).size()));
+        resetLine(engine, inputContext);
 
         // B318 全角模式：toggle 后 abc/123/标点直接上全角，切回恢复拼音。
         resetLine(engine, inputContext);
