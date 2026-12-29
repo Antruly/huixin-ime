@@ -937,6 +937,68 @@ int main() {
                   huixin::toFullwidth("中文") == "中文",
               "out=" + huixin::toFullwidth("a1 !"));
         resetLine(engine, inputContext);
+
+        // B343：Delete 撤销学习后候选带 ´，翻页找到它再按数字键仍能上屏。
+        {
+            probe::ProbeEngine undoEngine;
+            probe::RawConfig undoConfig;
+            undoConfig["PageSize"] = "5";
+            undoConfig["Learning"] = "True";
+            undoEngine.setConfig(undoConfig);
+            probe::ProbeInputContext undoContext;
+            auto undoCase = [&](const std::string &keys) {
+                undoContext = probe::ProbeInputContext{};
+                typeWord(undoEngine, undoContext, keys);
+                const std::string deleted =
+                    candidateText(undoContext, 0);
+                const bool deleteFiltered = press(
+                    undoEngine, undoContext, probe::kKeyDelete);
+                bool found = false;
+                int local = -1;
+                std::string foundLabel;
+                std::string foundText;
+                int guard = 0;
+                while (!undoContext.panel.empty() && guard++ < 100) {
+                    for (int i = 0; i < undoContext.panel.size(); ++i) {
+                        if (undoContext.panel.labelAt(i).find(
+                                "\xC2\xB4") != std::string::npos) {
+                            found = true;
+                            local = i;
+                            foundLabel =
+                                undoContext.panel.labelAt(i);
+                            foundText =
+                                undoContext.panel.textAt(i);
+                            break;
+                        }
+                    }
+                    if (found || !undoContext.panel.hasNext()) {
+                        break;
+                    }
+                    press(undoEngine, undoContext, probe::kKeyEqual);
+                }
+                std::string committed;
+                if (found) {
+                    press(undoEngine, undoContext,
+                          static_cast<huixin::KeySym>('1' + local));
+                    committed = undoContext.take();
+                }
+                resetLine(undoEngine, undoContext);
+                return deleteFiltered && !deleted.empty() && found &&
+                       foundText == deleted && committed == deleted &&
+                       undoContext.panel.empty() &&
+                       undoContext.state.session()->keys().empty()
+                           ? std::string("ok")
+                           : std::string("fail") + " deleted=" + deleted +
+                                 " found=" + flag(found) +
+                                 " label=" + foundLabel +
+                                 " got=" + committed;
+            };
+            const std::string shiResult = undoCase("shi");
+            const std::string zgResult = undoCase("zg");
+            check("undo mark candidate pages and selects by digit",
+                  shiResult == "ok" && zgResult == "ok",
+                  "shi=" + shiResult + " zg=" + zgResult);
+        }
     }
     // Engine 已析构：日志线程刷完并停掉。
 
