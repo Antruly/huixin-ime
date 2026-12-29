@@ -202,7 +202,8 @@ for f in huixin-replay huixin-probe huixin-session-probe \
          huixin-jianpin-probe huixin-xrep-probe \
          huixin-config-probe huixin-settings huixin-panel \
          huixin-phrases-gui huixin-settings-ui huixin-custom huixin-sync huixin-typos \
-         huixin-dict huixin-import huixin-learn-report huixin-doctor; do
+         huixin-dict huixin-import huixin-learn-report huixin-doctor \
+         huixin-feedback; do
     if list_has "./usr/bin/$f"; then
         pass "包含 usr/bin/$f"
     else

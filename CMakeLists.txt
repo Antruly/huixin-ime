@@ -75,6 +75,8 @@ add_library(huixin_core STATIC
   src/core/emoji_table.h
   src/core/event_log.cpp
   src/core/event_log.h
+  src/core/feedback.cpp
+  src/core/feedback.h
   src/core/expr_eval.cpp
   src/core/expr_eval.h
   src/core/fuzzy.cpp
@@ -324,6 +326,17 @@ target_compile_options(huixin-t2s-probe PRIVATE -Wall -Wextra)
 add_executable(huixin-key-probe tools/key_probe.cpp)
 target_link_libraries(huixin-key-probe PRIVATE huixin_core huixin_platform)
 target_compile_options(huixin-key-probe PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-key-probe PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+# 反馈标记命令行：list / latest / export / selftest。
+add_executable(huixin-feedback tools/feedback.cpp)
+target_link_libraries(huixin-feedback PRIVATE huixin_core huixin_platform)
+target_compile_options(huixin-feedback PRIVATE -Wall -Wextra)
+target_compile_definitions(huixin-feedback PRIVATE
+  HUIXIN_VERSION="${PROJECT_VERSION}")
+
+install(TARGETS huixin-feedback RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 # 撇号分词与跨形态复用探针：学过 ji'an 后 jian 也能补上目标。
 add_executable(huixin-split-probe tools/split_probe.cpp)

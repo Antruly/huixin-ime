@@ -450,6 +450,88 @@ void runSegmented(huixin::PinyinCore &core,
            ok);
 }
 
+/// 慢速分段单打：两段间隔 4 秒（超过 1 秒干净窗口）也要学成整串。
+void runSlowSegmented(huixin::PinyinCore &core,
+                      const std::filesystem::path &root) {
+    // xian 选「显」→ 等 4 秒 → shi 选「式」→ 等 4 秒。
+    {
+        const std::filesystem::path dir = root / "b344-xianshi";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slow: keys=xianshi target=显式 gap_ms=4000 "
+                   "assemble_learned=0 learned=0 first=(不可用)",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "xian", "显");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "shi", "式");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.pattern == "xianshi" && assembly.target == "显式") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("xianshi", "显式").has_value();
+        auto replay = makeSession(core, clock, core.bigram(), learner.get());
+        const bool typed = replay->available() && replay->type("xianshi");
+        const std::string first =
+            typed ? firstOf(*replay) : std::string("(无法输入)");
+        const bool ok = picked && assemblies.size() == 1 && emitted &&
+                        learned && first == "显式";
+        report("slow: keys=xianshi target=显式 gap_ms=4000 assemble_learned=" +
+                   std::to_string(emitted ? 1 : 0) + " learned=" +
+                   std::to_string(learned ? 1 : 0) + " first=" + first,
+               ok);
+    }
+    // wai 选「外」→ 等 4 秒 → jian 选「检」→ 等 4 秒。
+    {
+        const std::filesystem::path dir = root / "b344-waijian";
+        auto learner = freshLearner(dir);
+        seedJian(*learner);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slow: keys=waijian target=外检 gap_ms=4000 "
+                   "assemble_learned=0 learned=0 jianpin=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "wai", "外");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "jian", "检");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        bool jianpinOk = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.pattern == "waijian" && assembly.target == "外检") {
+                jianpinOk = assembly.jianpin == "wj";
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("waijian", "外检").has_value();
+        const bool jpLearned = learner->find("wj", "外检").has_value();
+        const bool ok = picked && assemblies.size() == 1 && emitted &&
+                        jianpinOk && learned && jpLearned;
+        report("slow: keys=waijian target=外检 gap_ms=4000 assemble_learned=" +
+                   std::to_string(emitted ? 1 : 0) + " learned=" +
+                   std::to_string(learned ? 1 : 0) + " jianpin=" +
+                   std::to_string(jpLearned ? 1 : 0),
+               ok);
+    }
+}
+
 /// 分段单打 wo / hui / tuige / xuexi → 我会退格学习 + whtgxx。
 void runSegmentedLong(huixin::PinyinCore &core,
                       const std::filesystem::path &root) {
@@ -690,6 +772,7 @@ int main() {
     runAssemble(core, root);
     runContext(core);
     runSegmented(core, root);
+    runSlowSegmented(core, root);
     runSegmentedLong(core, root);
     runVeto(core, root);
     runBreak(core, root);

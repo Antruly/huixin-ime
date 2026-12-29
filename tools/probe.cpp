@@ -1160,6 +1160,54 @@ int selftest(std::ostream &out) {
                       outText + errText);
     }
 
+    {
+        // B342：单音节合法全拼放宽原始串候选上限，璟 / 轲不再被 20 条截断；
+        // 常见字仍排在前列，首条顺序不变。
+        huixin::PinyinCore core(tempRoot);
+        const bool available = core.available();
+        std::string detail;
+        bool jingOk = false;
+        bool keOk = false;
+        bool frontOk = false;
+        if (available) {
+            auto session = makeSession(core, true);
+            session->setLearningEnabled(true);
+            session->setCharPinyin(&core.charPinyin());
+            session->setWordIndex(&core.wordIndex());
+            auto rankOf = [](const huixin::PinyinSession &target,
+                             const std::string &text) -> long {
+                const auto &candidates = target.candidates();
+                for (std::size_t i = 0; i < candidates.size(); ++i) {
+                    if (candidates[i].text == text) {
+                        return static_cast<long>(i);
+                    }
+                }
+                return -1;
+            };
+            if (session->type("jing")) {
+                const long jing = rankOf(*session, "京");
+                const long jingJade = rankOf(*session, "璟");
+                jingOk = jing >= 0 && jing < 20 && jingJade >= 0;
+                detail += "jing 京=" + std::to_string(jing) +
+                          " 璟=" + std::to_string(jingJade);
+            }
+            session->clear();
+            if (session->type("ke")) {
+                const long ke = rankOf(*session, "科");
+                const long keChe = rankOf(*session, "轲");
+                keOk = ke >= 0 && ke < 20 && keChe >= 0;
+                detail += " ke 科=" + std::to_string(ke) +
+                          " 轲=" + std::to_string(keChe);
+            }
+            session->clear();
+            session->type("jing");
+            const auto &candidates = session->candidates();
+            frontOk = !candidates.empty() && candidates.front().text == "经";
+        }
+        harness.check("B342 单音节候选放宽 jing/ke",
+                      available && jingOk && keOk && frontOk, detail);
+    }
+
     std::error_code cleanupEc;
     std::filesystem::remove_all(tempRoot, cleanupEc);
     restoreEnv("HOME", oldHome);

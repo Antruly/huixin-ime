@@ -2182,6 +2182,14 @@ void SessionTracker::clearDraft() {
     draft_.clear();
     draftKeys_.clear();
     draftText_.clear();
+    // 草稿边界（标点、放弃、退格否决等）同时丢掉未发布的草稿快照，
+    // 分次选词产生的非 draft 待定项不动。
+    pendingAssemblies_.erase(
+        std::remove_if(pendingAssemblies_.begin(), pendingAssemblies_.end(),
+                       [](const PendingAssembly &pending) {
+                           return pending.draft;
+                       }),
+        pendingAssemblies_.end());
 }
 
 std::size_t SessionTracker::draftConfirmedCount() const {
@@ -2326,6 +2334,14 @@ void SessionTracker::settlePendingAssembliesAt(
     for (auto &pending : pendingAssemblies_) {
         if (force || current - pending.at >= kLearningCleanWindow) {
             publishAssembly(pending.signal);
+            // 草稿快照已发布：草稿还在且内容没变就清掉，避免 finalizeDraft
+            // 再发一次。这里直接清内部数组，不碰正在遍历的待定队列。
+            if (pending.draft && pending.signal.pattern == draftKeys_ &&
+                pending.signal.target == draftText_) {
+                draft_.clear();
+                draftKeys_.clear();
+                draftText_.clear();
+            }
         } else {
             keep.push_back(std::move(pending));
         }
@@ -2362,12 +2378,32 @@ void SessionTracker::appendDraftSegment(
         draftKeys_ += segment.keys;
         draftText_ += segment.text;
     }
+    if (draft_.size() < 2) {
+        return;
+    }
+    // 满两段就留一份草稿快照在待定队列里：慢速分打超过 1 秒空闲时，
+    // 下一段上屏前草稿仍在；新快照替换旧快照，不堆多个前缀。
+    AssemblySignal signal;
+    signal.pattern = draftKeys_;
+    signal.target = draftText_;
+    if (jianpinBuilder_) {
+        signal.jianpin = jianpinBuilder_(signal.pattern, signal.target);
+    }
+    pendingAssemblies_.erase(
+        std::remove_if(pendingAssemblies_.begin(), pendingAssemblies_.end(),
+                       [](const PendingAssembly &pending) {
+                           return pending.draft;
+                       }),
+        pendingAssemblies_.end());
+    pendingAssemblies_.push_back(
+        PendingAssembly{std::move(signal), current, true});
 }
 
 void SessionTracker::finalizeDraft(
     std::chrono::steady_clock::time_point current) {
     if (draft_.size() < 2) {
-        clearDraft();
+        // 只有一段时保留草稿：慢速分打间隔超过 1 秒也要能接上下一段。
+        // 真正的边界（标点、放弃、切应用、会话结束）会走 clearDraft。
         return;
     }
     for (const auto &segment : draft_) {
@@ -2784,8 +2820,8 @@ void SessionTracker::noteCommit(const std::string &text,
         if (jianpinBuilder_) {
             signal.jianpin = jianpinBuilder_(signal.pattern, signal.target);
         }
-        pendingAssemblies_.push_back(PendingAssembly{std::move(signal),
-                                                     current});
+        pendingAssemblies_.push_back(
+            PendingAssembly{std::move(signal), current, false});
         run_.parts = 0;
         run_.keys.clear();
         run_.splitUsed = true;

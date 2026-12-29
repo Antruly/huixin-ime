@@ -59,6 +59,10 @@ std::string candidateFullPinyinAt(const libime::PinyinContext &context,
 /// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
 
+/// 单音节合法全拼的原始串候选上限。单字候选远多于 20 条，
+/// 截在 20 会丢掉璟、轲这类生僻字；只放宽单音节，多音节与简拼不动。
+constexpr std::size_t kMaxSingleSyllableCandidates = 160;
+
 /// 修正串候选之外另给原始串 n-best 的名额。
 /// 修正串先占位；若总共只给 20 条，修键会把原始串的候选挤掉一半，
 /// 像 yongbul 这种本来能解出正确句子的串反而丢了目标。
@@ -2934,10 +2938,19 @@ bool PinyinSession::decodeFuzzy(
     if (!scratch_) {
         return false;
     }
+    // 单音节精确候选放宽到 160 条后，模糊组也要能接在后面，
+    // 上限与总上限同口径取较大者；其余串仍按 kMaxFuzzyCandidates。
+    const bool singleSyllable =
+        decodeKeys.find(kKeySeparator) == std::string::npos &&
+        syllableCount(decodeKeys) == 1;
+    const std::size_t fuzzyCap =
+        singleSyllable
+            ? std::max(kMaxSingleSyllableCandidates, kMaxFuzzyCandidates)
+            : kMaxFuzzyCandidates;
     // 写法按展开顺序（改动最少的最前），每个写法按 libime 排序取第一条
     // 不与精确候选重复的；跨写法只留最先命中的这一条。
     for (const auto &variant : variants) {
-        if (variant == decodeKeys || out.size() >= kMaxFuzzyCandidates ||
+        if (variant == decodeKeys || out.size() >= fuzzyCap ||
             !Corrector::isValidPinyin(variant)) {
             continue;
         }
@@ -3265,10 +3278,16 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             appendLooseCandidates(decodeKeys, true);
             ranked_.clear();
         }
-        // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
-        // 前置时已经占掉的位置算在同一份名额里，总量仍是 kMaxCandidates。
+        // 单音节合法全拼放宽原始串上限，其余串照旧。
+        const bool singleSyllable =
+            decodeKeys.find(kKeySeparator) == std::string::npos &&
+            syllableCount(decodeKeys) == 1;
+        const std::size_t originLimit =
+            singleSyllable ? kMaxSingleSyllableCandidates : kMaxCandidates;
+        // 原始串照旧占满 originLimit；修正串的名额是额外加的。
+        // 前置时已经占掉的位置算在同一份名额里，总量仍是 originLimit。
         const std::size_t room =
-            cache_.size() < kMaxCandidates ? kMaxCandidates - cache_.size() : 0;
+            cache_.size() < originLimit ? originLimit - cache_.size() : 0;
         std::size_t added = 0;
         const std::size_t originBegin = cache_.size();
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
@@ -3428,9 +3447,13 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
         }
         // 修正候选加上原始串可能超过总上限，截断。模糊候选真的进来时
-        // 上限放宽 1.5 倍。
-        const std::size_t limit =
+        // 上限放宽 1.5 倍；单音节取放宽后的 160 与模糊上限的较大者。
+        const std::size_t baseLimit =
             fuzzyNow ? kMaxFuzzyCandidates : kMaxTotalCandidates;
+        const std::size_t limit =
+            singleSyllable
+                ? std::max(kMaxSingleSyllableCandidates, baseLimit)
+                : baseLimit;
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);

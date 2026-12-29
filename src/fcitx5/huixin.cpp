@@ -65,6 +65,16 @@ constexpr auto kRetypeWindow = std::chrono::seconds(3);
 /// 上屏后多久内退格算「可能撤回」。
 constexpr auto kRetractWindow = std::chrono::seconds(5);
 
+/// 本次组句已用时（毫秒），不在组句时为 0。
+std::int64_t composeMs(const State *state) {
+    if (state == nullptr || !state->composing) {
+        return 0;
+    }
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - state->composeStart)
+        .count();
+}
+
 /// 与会话层同一个空闲上限；超了就算换会话。
 constexpr auto kLearnIdle = std::chrono::minutes(5);
 
@@ -250,11 +260,11 @@ public:
                         const std::string &badge, std::size_t pageSize,
                         bool assoc = false, bool smart = false,
                         bool money = false, bool vmenu = false,
-                        bool calc = false)
+                        bool calc = false, bool helpMenu = false)
         : fcitx::CandidateWord(std::move(text)), engine_(engine),
           state_(state), index_(index), correction_(correction),
           assoc_(assoc), smart_(smart), money_(money), vmenu_(vmenu),
-          calc_(calc) {
+          calc_(calc), helpMenu_(helpMenu) {
         // 标记只拼在序号后（`1↳`），不替换序号，也不并入候选文本。
         // 前 9 个位置统一设标签，没有标记时就是 `1`、`2`，与 fcitx5 默认的
         // `1. ` 不一致，但和带标记的候选同一套样式；数字键到 9，
@@ -274,6 +284,10 @@ public:
     }
 
     void select(fcitx::InputContext *inputContext) const override {
+        if (helpMenu_) {
+            engine_->commitHelpMenuItem(inputContext, state_);
+            return;
+        }
         if (vmenu_) {
             engine_->commitVMenuItem(inputContext, state_, index_);
             return;
@@ -310,6 +324,7 @@ private:
     bool money_;
     bool vmenu_;
     bool calc_;
+    bool helpMenu_;
 };
 
 } // namespace
@@ -656,6 +671,7 @@ void Engine::handlePanelCommit(const std::string &text) {
         appendContextTail(state, text);
         state->session()->tracker().noteContext(text);
     }
+    recordFeedback(inputContext, text, "panel");
 }
 
 void Engine::handlePanelKey(const std::string &sym) {
@@ -1075,6 +1091,7 @@ void Engine::reset(const fcitx::InputMethodEntry &,
     state->calcActive = false;
     state->calcResults.clear();
     state->vmenu.reset();
+    state->helpMenu.reset();
     state->session()->clear();
     state->session()->resetSession();
     state->resetLogState();
@@ -1125,6 +1142,9 @@ void Engine::commitMoney(fcitx::InputContext *inputContext, State *state,
     if (!text.empty()) {
         inputContext->commitString(commitText(text));
         appendContextTail(state, text);
+        recordFeedback(inputContext, text, "money",
+                       std::string(), state->moneyJDigits,
+                       static_cast<std::int64_t>(index));
     }
     // j/ 金额候选不写学习权重，也不挂撤回 / 联想。
     state->moneyJActive = false;
@@ -1174,6 +1194,8 @@ void Engine::commitCalc(fcitx::InputContext *inputContext, State *state,
         inputContext->commitString(commitText(result));
         appendContextTail(state, result);
     }
+    recordFeedback(inputContext, result, "calc", std::string(), expr,
+                   static_cast<std::int64_t>(index));
     updateUI(inputContext);
 }
 
@@ -1203,12 +1225,48 @@ void Engine::commitVMenuItem(fcitx::InputContext *inputContext, State *state,
     if (!text.empty()) {
         inputContext->commitString(commitText(text));
         appendContextTail(state, text);
+        recordFeedback(inputContext, text, "vmenu", std::string(),
+                       std::string(), static_cast<std::int64_t>(index));
     }
     // 快捷菜单上屏不是选词学习信号：不记权重、不写日志、不挂撤回。
     state->vmenu.reset();
     state->composing = false;
     state->hasLastCommit = false;
     state->retractPending = false;
+    updateUI(inputContext);
+}
+
+void Engine::commitHelpMenuItem(fcitx::InputContext *inputContext,
+                                State *state) {
+    state->helpMenu.reset();
+    state->session()->clear();
+    state->composing = false;
+    state->hasLastCommit = false;
+    state->retractPending = false;
+    if (loggable(inputContext)) {
+        std::string before;
+        std::string after;
+        if (inputContext->capabilityFlags().test(
+                fcitx::CapabilityFlag::SurroundingText)) {
+            const fcitx::SurroundingText &surrounding =
+                inputContext->surroundingText();
+            if (surrounding.isValid()) {
+                const std::string &text = surrounding.text();
+                const unsigned int cursor = surrounding.cursor();
+                const char *begin = text.c_str();
+                if (cursor <= fcitx_utf8_strnlen(begin, text.size())) {
+                    const char *mid = fcitx_utf8_get_nth_char(begin, cursor);
+                    const std::string_view all(text);
+                    const std::size_t split =
+                        static_cast<std::size_t>(mid - begin);
+                    before = utf8Tail(all.substr(0, split), 40);
+                    after = utf8Head(all.substr(split), 20);
+                }
+            }
+        }
+        feedback_.startMark(inputContext->program(), HUIXIN_VERSION, before,
+                            after, platform::systemNow());
+    }
     updateUI(inputContext);
 }
 
@@ -1219,6 +1277,7 @@ void Engine::flushCalcRaw(fcitx::InputContext *inputContext, State *state) {
     // 候选收起时 `=` 按字面交给应用。
     inputContext->commitString("=");
     appendContextTail(state, "=");
+    recordFeedback(inputContext, "=", "calc", std::string(), state->calcKeys);
     state->calcKeys.clear();
     state->calcActive = false;
     state->calcResults.clear();
@@ -1241,12 +1300,14 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
         session->suppressNextRetract();
     }
     const bool logging = eventLog_.enabled() && loggable(inputContext);
+    const bool canLog = loggable(inputContext);
     std::vector<std::string> top;
     bool corrected = false;
     bool sentence = false;
     bool phrase = false;
     bool emoji = false;
-    if (logging) {
+    // 反馈记录独立于 EventLog 开关：候选信息始终在清空前取下来。
+    if (canLog) {
         const auto &candidates = session->candidates();
         for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
             top.push_back(candidates[i].text);
@@ -1281,14 +1342,23 @@ void Engine::commitCandidate(fcitx::InputContext *inputContext, State *state,
     }
     session->clear();
 
+    std::string_view origin;
+    if (phrase) {
+        origin = "phrase";
+    } else if (emoji) {
+        origin = "emoji";
+    }
+    if (canLog && !text.empty()) {
+        const std::string source =
+            origin.empty()
+                ? std::string(sentence ? "sentence" : "word")
+                : std::string(origin);
+        recordFeedback(inputContext, text, source, keys, pinyin,
+                       static_cast<std::int64_t>(index), corrected,
+                       composeMs(state), top);
+    }
     if (logging && !text.empty()) {
         // 表情/符号走另一套候选通道，日志记 emoji，回放按 other 单列。
-        std::string_view origin;
-        if (phrase) {
-            origin = "phrase";
-        } else if (emoji) {
-            origin = "emoji";
-        }
         logCommit(inputContext, state, index, text, keys, pinyin, top,
                   corrected, sentence, origin);
     }
@@ -1352,6 +1422,8 @@ void Engine::commitAssoc(fcitx::InputContext *inputContext, State *state,
         if (loggable(inputContext)) {
             state->session()->tracker().noteContext(word);
         }
+        recordFeedback(inputContext, word, "assoc", std::string(), ctx,
+                       static_cast<std::int64_t>(index));
     }
     if (logging && !word.empty()) {
         // 联想选择只记日志，不产学习信号。
@@ -1402,8 +1474,9 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
     const std::string keys = session->keys();
     const std::string pinyin = session->preedit();
     const bool logging = eventLog_.enabled() && loggable(inputContext);
+    const bool canLog = loggable(inputContext);
     std::vector<std::string> top;
-    if (logging) {
+    if (canLog) {
         for (const auto &candidate : session->candidates()) {
             if (top.size() >= 9) {
                 break;
@@ -1440,6 +1513,11 @@ void Engine::commitSmartCandidate(fcitx::InputContext *inputContext,
         info.count = main.size() + index + 1;
         info.index = index + 1;
         session->tracker().noteCommit(text, keys, SourceKind::Full, &info);
+    }
+    if (canLog && !text.empty()) {
+        recordFeedback(inputContext, text, "smart", keys, pinyin,
+                       static_cast<std::int64_t>(index), false,
+                       composeMs(state), top);
     }
     if (logging && !text.empty()) {
         // 多词候选的整串也按一次上屏记：index 用备用集里的位置。
@@ -1551,6 +1629,12 @@ void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
             retract.text = state->retractText;
             retract.chosen = text;
             eventLog_.push(std::move(retract));
+            FeedbackEvent fb;
+            fb.kind = "retract";
+            fb.app = app;
+            fb.text = state->retractText;
+            fb.chosen = text;
+            feedback_.recordRecent(fb);
         }
         if (now - state->retractAt <= kRetypeWindow) {
             LogEvent retype;
@@ -1560,6 +1644,12 @@ void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
             retype.after = text;
             retype.of = state->retractOf;
             eventLog_.push(std::move(retype));
+            FeedbackEvent fb;
+            fb.kind = "retype";
+            fb.app = app;
+            fb.before = state->retractText;
+            fb.after = text;
+            feedback_.recordRecent(fb);
         }
     }
     state->retractPending = false;
@@ -1570,12 +1660,57 @@ void Engine::logCommit(fcitx::InputContext *inputContext, State *state,
     state->lastCommitAt = now;
 }
 
+void Engine::recordFeedback(fcitx::InputContext *inputContext,
+                            const std::string &text,
+                            const std::string &source,
+                            const std::string &keys,
+                            const std::string &pinyin, std::int64_t index,
+                            bool corrected, std::int64_t ms,
+                            const std::vector<std::string> &top) {
+    if (!inputContext || !loggable(inputContext) || text.empty()) {
+        return;
+    }
+    FeedbackEvent event;
+    event.ts = platform::formatLocalIso(platform::systemNow());
+    event.kind = "commit";
+    event.app = inputContext->program();
+    event.keys = keys;
+    event.pinyin = pinyin;
+    event.text = text;
+    event.index = index;
+    event.corrected = corrected;
+    event.source = source;
+    event.ms = ms;
+    event.top = top;
+    feedback_.recordOutput(std::move(event));
+}
+
 void Engine::updateUI(fcitx::InputContext *inputContext) {
     auto *state = inputContext->propertyFor(&factory_);
     auto *session = state->session();
     auto &panel = inputContext->inputPanel();
     panel.reset();
     syncFuzzyTimer(inputContext, state);
+
+    // h/ 帮助菜单：只有一层，preedit 固定 h/，一条「标记上下文」。
+    if (state->helpMenu.active) {
+        const fcitx::Text preedit("h/");
+        panel.setPreedit(preedit);
+        panel.setClientPreedit(preedit);
+        auto list = std::make_unique<fcitx::CommonCandidateList>();
+        list->setPageSize(1);
+        list->setSelectionKey(selectionKeys());
+        list->append<HuixinCandidateWord>(
+            this, state, 0, fcitx::Text("标记上下文"), false,
+            std::string(), 1, false, false, false, false, false, true);
+        list->setGlobalCursorIndex(0);
+        panel.setCandidateList(std::move(list));
+        notifyAltPanel(inputContext, state, false);
+        inputContext->updatePreedit();
+        inputContext->updateUserInterface(
+            fcitx::UserInterfaceComponent::InputPanel);
+        return;
+    }
 
     // v/ 快捷菜单：preedit 固定显示 v/，分类层 5 项常驻一页，
     // 条目层按 PageSize 分页；两份都走同一套候选组件。
@@ -1840,8 +1975,9 @@ void Engine::syncFuzzyTimer(fcitx::InputContext *inputContext, State *state) {
     auto *session = state->session();
     const bool pending =
         !session->empty() && session->delayPending() &&
-        !state->vmenu.active && !state->calcActive &&
-        !state->moneyJActive && !state->assocActive && !state->smart.active();
+        !state->helpMenu.active && !state->vmenu.active &&
+        !state->calcActive && !state->moneyJActive &&
+        !state->assocActive && !state->smart.active();
     if (!pending) {
         cancelFuzzyTimer(state);
         return;
@@ -1895,6 +2031,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     if (!session->available()) {
         return;
     }
+    // 标记收集的超时保护：到点或块数满就收尾，不阻塞按键。
+    feedback_.tick(platform::systemNow());
 
     // 会话键 = (app, InputContext, 空闲 < 5 min)。换应用、空闲超时都重开。
     // 重开之前把上一段会话的强信号交给学习。
@@ -1928,6 +2066,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         state->calcResults.clear();
         // 快捷菜单同理，不跨会话残留。
         state->vmenu.reset();
+        state->helpMenu.reset();
         state->backtrack.clear();
         // 面板若还挂着上一会话的联想，立刻收掉。
         updateUI(inputContext);
@@ -2217,6 +2356,56 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
 
     const bool logging = eventLog_.enabled() && loggable(inputContext);
 
+    // ---- h/ 帮助菜单 ----
+    // 单打 h 照常走拼音；缓冲恰好是 h 时再按 / 才进菜单。
+    // 菜单独立于拼音缓冲，不写日志、不写学习权重、不动上下文尾巴。
+    if (state->helpMenu.active) {
+        if (key.check(FcitxKey_Escape)) {
+            state->helpMenu.reset();
+            session->clear();
+            state->composing = false;
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (key.check(FcitxKey_BackSpace)) {
+            state->helpMenu.reset();
+            session->clear();
+            state->composing = false;
+            session->type("h");
+            updateUI(inputContext);
+            keyEvent.filterAndAccept();
+            return;
+        }
+        const int helpIndex = selectionIndex(key);
+        if (helpIndex == 0) {
+            auto candidateList =
+                inputContext->inputPanel().candidateList();
+            if (candidateList && !candidateList->empty()) {
+                candidateList->candidate(0).select(inputContext);
+            } else {
+                commitHelpMenuItem(inputContext, state);
+            }
+        }
+        // 其余键一律吞掉，不落进应用，也不污染拼音缓冲。
+        keyEvent.filterAndAccept();
+        return;
+    }
+    const bool helpPlain =
+        !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+        !keyStates.testAny(fcitx::KeyState::Alt) &&
+        !keyStates.testAny(fcitx::KeyState::Super);
+    if (helpPlain && !session->empty() && session->keys() == "h" &&
+        (key.check(FcitxKey_slash) || key.check(FcitxKey_KP_Divide))) {
+        state->helpMenu.reset();
+        state->helpMenu.active = true;
+        session->clear();
+        state->composing = false;
+        updateUI(inputContext);
+        keyEvent.filterAndAccept();
+        return;
+    }
+
     // ---- v/ 快捷菜单 ----
     // 单打 v 照常走拼音；缓冲恰好是 v 时再按 / 才进菜单。
     // 菜单是独立状态，不进拼音缓冲，也不写日志与学习权重。
@@ -2454,6 +2643,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             appendContextTail(state, fw);
             state->backtrack.clear();
             state->session()->tracker().noteContext(fw);
+            recordFeedback(inputContext, fw, "fullwidth");
             updateUI(inputContext);
             keyEvent.filterAndAccept();
             return;
@@ -2653,6 +2843,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
                 // 上屏的标点一律进尾巴：客户端确实多了这个字符，退格时
                 // 按一个字符弹掉，下一键才判得准。
                 appendContextTail(state, hit->text);
+                recordFeedback(inputContext, hit->text, "punct");
                 state->backtrack.clear();
                 // 标点进上下文尾巴：后面的词只在断点之后取上文。
                 state->session()->tracker().noteContext(hit->text);
@@ -2750,6 +2941,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             // 没候选可选的数字直接交给应用上屏，尾巴记下来。
             if (const char digit = digitOf(key); digit != 0) {
                 appendContextTail(state, std::string_view(&digit, 1));
+                recordFeedback(inputContext, std::string(1, digit),
+                               "passthrough");
             }
             return; // 没候选就别吞数字键
         }
@@ -2777,6 +2970,7 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             session->noteBoundary();
             updateUI(inputContext);
             appendContextTail(state, " ");
+            recordFeedback(inputContext, " ", "space");
             return;
         }
         if (session->empty()) {
@@ -2784,10 +2978,12 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             session->noteBoundary();
             appendContextTail(state, " ");
             state->backtrack.clear();
+            recordFeedback(inputContext, " ", "space");
             return;
         }
         auto candidateList = inputContext->inputPanel().candidateList();
         if (!candidateList || candidateList->empty()) {
+            recordFeedback(inputContext, " ", "space");
             return;
         }
         int cursor = candidateList->cursorIndex();
@@ -2807,12 +3003,14 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
             session->noteBoundary();
             updateUI(inputContext);
             appendContextTail(state, "\n");
+            recordFeedback(inputContext, "\n", "enter");
             return;
         }
         if (session->empty()) {
             session->noteBoundary();
             appendContextTail(state, "\n");
             state->backtrack.clear();
+            recordFeedback(inputContext, "\n", "enter");
             return; // 空缓冲不吞回车
         }
         // 带音节分隔符的串：回车按当前 1 号候选上屏，别把拼音原样写进应用。
@@ -2836,6 +3034,10 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         session->clear();
         updateUI(inputContext);
         // 先记日志再结束组句，ms 才按这次输入的起点算。
+        if (!text.empty()) {
+            recordFeedback(inputContext, text, "raw", raw, pinyin, -1, false,
+                           composeMs(state));
+        }
         if (logging && !text.empty()) {
             logCommit(inputContext, state, -1, text, raw, pinyin, {}, false,
                       false, "raw");
@@ -2856,6 +3058,8 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
         const char upper = letterOf(key);
         if (upper != 0) {
             appendContextTail(state, std::string_view(&upper, 1));
+            recordFeedback(inputContext, std::string(1, upper),
+                           "passthrough");
         }
         return;
     }
@@ -2884,8 +3088,17 @@ void Engine::keyEvent(const fcitx::InputMethodEntry &,
     // 其余没接住的可见 ASCII（`/` `&` `=` 等）同样记进去，URL 才拼得全。
     if (const char digit = digitOf(key); digit != 0) {
         appendContextTail(state, std::string_view(&digit, 1));
+        recordFeedback(inputContext, std::string(1, digit), "passthrough");
     } else {
         appendTailKey(state->contextTail, toCoreKey(key));
+        const FcitxKeySym sym = key.sym();
+        if (sym >= 0x20 && sym <= 0x7e &&
+            !keyStates.testAny(fcitx::KeyState::Ctrl) &&
+            !keyStates.testAny(fcitx::KeyState::Alt) &&
+            !keyStates.testAny(fcitx::KeyState::Super)) {
+            recordFeedback(inputContext, std::string(1, static_cast<char>(sym)),
+                           "passthrough");
+        }
     }
 
     // 没接住的键原样交给客户端。只在上屏缓冲非空时记，免得把日常按键记满。
