@@ -785,9 +785,11 @@ private:
     };
 
     /// 已提交、仍在 1 秒干净窗口里的整串信号。
+    /// draft 为真表示这条来自分段草稿快照，不是分次选词。
     struct PendingAssembly {
         AssemblySignal signal;
         std::chrono::steady_clock::time_point at{};
+        bool draft = false;
     };
 
     /// 已提交、仍在 1 秒干净窗口里的常错纠正对。
@@ -803,9 +805,10 @@ private:
     /// 推进 1 秒窗口：段转正、到期的待定选择 / 整串转正、
     /// 连续操作期结束的草稿收尾。
     void expireLearning(std::chrono::steady_clock::time_point current);
-    /// 把草稿收尾成整串信号并清空；不足两段或未全部转正时不发。
+    /// 把草稿收尾成整串信号并清空；不足两段时保留草稿，未全部转正时不发。
     void finalizeDraft(std::chrono::steady_clock::time_point current);
     /// 分段草稿追加一段；超过字数上限按最近窗口裁剪。
+    /// 满两段后把草稿快照挂进待定整串，供慢速分打跨 1 秒空闲保留。
     void appendDraftSegment(const std::string &keys, const std::string &text,
                             std::chrono::steady_clock::time_point current);
     /// 发布一条整串信号：会话层置顶 + 证据，并放进 assemblies_。
@@ -818,6 +821,7 @@ private:
                       std::chrono::steady_clock::time_point current);
     void settlePendingTypoFixesAt(std::chrono::steady_clock::time_point current,
                                   bool force);
+    /// 清空草稿，同时丢掉尚未发布的草稿快照。
     void clearDraft();
     /// 攒一条待结算信号；没有 pattern 或 target 就不收。
     void queueStrong(SignalKind kind, std::string_view pattern,
