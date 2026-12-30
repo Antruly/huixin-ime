@@ -2753,7 +2753,8 @@ void SessionTracker::noteContext(std::string_view text) {
 
 void SessionTracker::noteCommit(const std::string &text,
                                 const std::string &keys, SourceKind kind,
-                                const SelectionInfo *info) {
+                                const SelectionInfo *info,
+                                bool continuingAssembly) {
     const auto current = now();
     const bool skipRetract = suppressNextRetract_;
     suppressNextRetract_ = false;
@@ -2835,7 +2836,13 @@ void SessionTracker::noteCommit(const std::string &text,
     }
 
     // run：相邻上屏间隔 < 3s 算同一段，否则另起一段。
-    if (!run_.active || current - run_.lastCommit >= kRunGap) {
+    // 分次选词收尾时，用户可能在候选里翻很久，不能按时间切开；
+    // 只要 run 里已有本串的前缀就接着拼。
+    const bool continuing =
+        continuingAssembly && run_.active && run_.parts > 0 &&
+        !run_.keys.empty();
+    if (!continuing &&
+        (!run_.active || current - run_.lastCommit >= kRunGap)) {
         run_ = Run{};
         run_.active = true;
         run_.id = nextRunId_++;

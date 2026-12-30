@@ -400,6 +400,79 @@ void runCorrectedDefaultChecks(const std::filesystem::path &dataHome) {
     }
 }
 
+/// B349：模糊候选优先已学整串；没挂钩子时保持 libime 原序。
+void runFuzzyLearnedChecks() {
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        check("fuzzy learned zhongjian index2", false, "core unavailable");
+        check("fuzzy unlearned zhongjian index2 unchanged", false,
+              "core unavailable");
+        return;
+    }
+    core.setupCorrection();
+    huixin::FuzzyOptions zcs;
+    zcs.zhiChiShi = true;
+    const auto makeSession = [&core, &zcs]() {
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core.ime(), &core.corrector());
+        session->setFuzzy(zcs);
+        session->setFuzzyDelay(true);
+        return session;
+    };
+    // 挂上 zongjian -> 综检 的学习目标：zhongjian 第 3 位是带标注的模糊候选。
+    {
+        auto session = makeSession();
+        session->setGlobalTargets([](std::string_view pattern) {
+            if (pattern == "zongjian") {
+                return std::vector<std::string>{"综检"};
+            }
+            return std::vector<std::string>();
+        });
+        const bool typed = session->type("zhongjian");
+        session->noteFuzzyPageTurn();
+        const auto &list = session->candidates();
+        const bool hasThird = typed && list.size() > 2;
+        const huixin::Candidate *third = hasThird ? &list[2] : nullptr;
+        const std::string plain =
+            third ? (third->plainText.empty() ? third->text : third->plainText)
+                  : std::string("-");
+        std::string picked;
+        bool complete = false;
+        const bool pickedOk =
+            hasThird &&
+            session->select(2, picked, &complete) && complete &&
+            picked == "综检";
+        const bool ok =
+            hasThird && third->fuzzy && third->rule == "fuzzy" &&
+            third->badge == "模糊" && plain == "综检" &&
+            third->text.find("(zong)") != std::string::npos && pickedOk;
+        check("fuzzy learned zhongjian index2", ok,
+              "plain=" + plain + " text=" +
+                  (third ? third->text : std::string("-")) + " fuzzy=" +
+                  flag(third && third->fuzzy) + " rule=" +
+                  (third ? third->rule : std::string("-")) + " picked=" +
+                  picked);
+    }
+    // 不挂钩子：第 3 位仍是 libime 原序的 总(zong)监。
+    {
+        auto session = makeSession();
+        const bool typed = session->type("zhongjian");
+        session->noteFuzzyPageTurn();
+        const auto &list = session->candidates();
+        const bool hasThird = typed && list.size() > 2;
+        const huixin::Candidate *third = hasThird ? &list[2] : nullptr;
+        const bool ok =
+            hasThird && third->fuzzy && third->text == "总(zong)监" &&
+            third->plainText == "总监";
+        check("fuzzy unlearned zhongjian index2 unchanged", ok,
+              "text=" + (third ? third->text : std::string("-")) +
+                  " plain=" +
+                  (third ? third->plainText : std::string("-")) +
+                  " fuzzy=" + flag(third && third->fuzzy));
+    }
+}
+
 } // namespace
 
 int main() {
@@ -580,6 +653,7 @@ int main() {
     runRankSpanChecks();
     runSuppressClearCheck(dataHome);
     runCorrectedDefaultChecks(dataHome);
+    runFuzzyLearnedChecks();
 
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;
