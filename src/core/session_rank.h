@@ -301,6 +301,11 @@ inline constexpr std::size_t kCandidateKeyCount = 9;
 /// 学过不等于默认，只保证落在前 2。累计够次数的目标由全局提位再往前挪。
 inline constexpr std::size_t kLearnedInsertPosition = 1;
 
+/// 基础名次跨度上限：与经典 20 条候选的间距一致（19 段）。
+/// 单音节 160 候选时，前 20 名仍保留原来的分差，后面的基础分为 0；
+/// 避免一条 0.1 的抑制把首条直接推到十几名之后。
+inline constexpr std::size_t kMaxRankSpan = 19;
+
 /// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1错`。
 /// 模糊候选只显示序号，内部 badge 仍是「模糊」。
 /// index 是页内位置（从 0 起），超出数字选词范围时只留标记。
@@ -336,6 +341,9 @@ struct SelectionInfo {
     std::string sibling;
     /// 信号来源：空表示普通选择，模糊候选传 fuzzy。
     std::string source;
+    /// 选中的是拼写纠错 / 缩写补全候选。默认首选也记一条弱正向，
+    /// 普通全拼与句子的 index 0 仍然不学。
+    bool corrected = false;
 };
 
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
@@ -782,6 +790,8 @@ private:
         std::string text;
         std::chrono::steady_clock::time_point at{};
         bool confirmed = false;
+        /// 选的是非首选（index > 0），才算用户明确选过这一段。
+        bool explicitChoice = false;
     };
 
     /// 已提交、仍在 1 秒干净窗口里的整串信号。
@@ -808,9 +818,11 @@ private:
     /// 把草稿收尾成整串信号并清空；不足两段时保留草稿，未全部转正时不发。
     void finalizeDraft(std::chrono::steady_clock::time_point current);
     /// 分段草稿追加一段；超过字数上限按最近窗口裁剪。
-    /// 满两段后把草稿快照挂进待定整串，供慢速分打跨 1 秒空闲保留。
+    /// 慢间隔只接单汉字；满足条件时把草稿快照挂进待定整串，
+    /// 供慢速分打跨 1 秒空闲保留。
     void appendDraftSegment(const std::string &keys, const std::string &text,
-                            std::chrono::steady_clock::time_point current);
+                            std::chrono::steady_clock::time_point current,
+                            bool explicitChoice);
     /// 发布一条整串信号：会话层置顶 + 证据，并放进 assemblies_。
     void publishAssembly(const AssemblySignal &signal);
     void settlePendingAssembliesAt(std::chrono::steady_clock::time_point current,
@@ -831,7 +843,8 @@ private:
     void queueSelection(std::string_view pattern, std::string_view target,
                         std::size_t count, std::size_t index,
                         std::string_view leading,
-                        std::string_view source = {});
+                        std::string_view source = {},
+                        bool corrected = false);
     /// 退格、删除、放弃缓冲都会让待定选择作废。
     void dirtySelections();
 public:
@@ -891,6 +904,8 @@ private:
     std::vector<AssemblySignal> assemblies_;
     /// 分段单打的草稿：连续操作期里累积的已上屏段。
     std::vector<DraftSegment> draft_;
+    /// 草稿是否跨过 1 秒慢间隔接起来的。
+    bool draftSlowGap_ = false;
     std::string draftKeys_;
     std::string draftText_;
     /// 已提交但还在 1 秒干净窗口里的整串信号。

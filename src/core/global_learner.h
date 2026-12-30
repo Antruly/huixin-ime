@@ -415,6 +415,9 @@ private:
                                const std::string &rejected,
                                const std::string &app,
                                std::chrono::system_clock::time_point now);
+    /// 重新选中 / 纠正某个目标时，清掉所有 pattern 下同一目标的抑制，
+    /// 避免旧简拼键（sjk）下的抑制残留继续把它压后。
+    void clearSuppressForTargetLocked(std::string_view target);
     void startThread();
     void stopThread();
     void run();

@@ -10,6 +10,7 @@
 
 #include "probe_engine.h"
 
+#include "core/feedback.h"
 #include "core/fullwidth.h"
 #include "core/vmenu.h"
 
@@ -904,6 +905,44 @@ int main() {
               "files=" +
                   std::to_string(feedbackFiles(feedbackDir).size()));
         resetLine(engine, inputContext);
+
+        // B348：客户端不提供 surroundingText 时，用本会话最近上屏的尾巴兜底。
+        {
+            resetLine(engine, inputContext);
+            state = stateOf(inputContext);
+            state->helpMenu.reset();
+            inputContext.surroundingText = false;
+            inputContext.surrounding.clear();
+            std::string longTail;
+            for (int i = 0; i < 45; ++i) {
+                longTail += "甲";
+            }
+            state->contextTail = longTail;
+            const std::string expectedBefore =
+                huixin::utf8Tail(longTail, 40);
+            typeWord(engine, inputContext, "h");
+            const bool slashOk =
+                press(engine, inputContext, probe::kKeySlash);
+            const bool markOk = press(
+                engine, inputContext, static_cast<huixin::KeySym>('1'));
+            inputContext.takeClient();
+            const auto files = feedbackFiles(feedbackDir);
+            bool fallbackOk = false;
+            for (const auto &file : files) {
+                const std::string json = readWholeFile(file);
+                if (containsText(json,
+                                 "\"before\":\"" + expectedBefore + "\"") &&
+                    containsText(json, "\"after\":\"\"")) {
+                    fallbackOk = true;
+                }
+            }
+            check("helpmenu fallback context from tail",
+                  slashOk && markOk && files.size() == 2 && fallbackOk,
+                  "files=" + std::to_string(files.size()) +
+                      " before_bytes=" +
+                      std::to_string(expectedBefore.size()));
+            resetLine(engine, inputContext);
+        }
 
         // B318 全角模式：toggle 后 abc/123/标点直接上全角，切回恢复拼音。
         resetLine(engine, inputContext);

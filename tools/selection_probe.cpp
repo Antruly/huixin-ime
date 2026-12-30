@@ -10,12 +10,21 @@
 
 #include "probe_engine.h"
 
+#include "core/global_learner.h"
+#include "core/pinyin_core.h"
+#include "core/platform.h"
+#include "core/session_rank.h"
+
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -58,6 +67,337 @@ bool endsWith(const std::string &text, char tail) {
 
 std::string candidateText(probe::ProbeInputContext &inputContext, int index) {
     return inputContext.panel.textAt(index);
+}
+
+struct VirtualSessionClock {
+    std::chrono::steady_clock::time_point now{};
+
+    void advance(std::chrono::milliseconds ms) { now += ms; }
+};
+
+/// B347：单音节 160 候选时基础名次跨度封顶 19，抑制不再把首位推远。
+void runRankSpanChecks() {
+    auto clock = std::make_shared<VirtualSessionClock>();
+    const auto clockFn = [clock]() { return clock->now; };
+
+    std::vector<std::string> texts;
+    texts.reserve(160);
+    for (int i = 0; i < 160; ++i) {
+        texts.push_back("候选" + std::to_string(i));
+    }
+    std::vector<huixin::RankItem> items;
+    items.reserve(texts.size());
+    for (const auto &text : texts) {
+        huixin::RankItem item;
+        item.text = text;
+        item.source = huixin::SourceKind::Full;
+        items.push_back(item);
+    }
+    const auto positionOf = [](const std::vector<huixin::RankedIndex> &rows,
+                               std::size_t baseIndex) {
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            if (rows[i].baseIndex == baseIndex) {
+                return static_cast<long>(i);
+            }
+        }
+        return -1L;
+    };
+
+    // 1. 160 条：index 0 抑制 0.3、index 1 全局 0.3，index 0 仍在第 4 名内。
+    {
+        huixin::SessionRanker ranker(clockFn);
+        ranker.setGlobalSuppress(
+            [&texts](std::string_view, std::string_view target) {
+                return target == texts[0] ? 0.3 : 0.0;
+            });
+        ranker.setGlobalLookup(
+            [&texts](std::string_view, std::string_view target) {
+                return target == texts[1] ? 0.3 : 0.0;
+            });
+        const auto ranked = ranker.rank(items, "wei");
+        const long pos0 = positionOf(ranked, 0);
+        check("rank span 160 suppress keeps #1 in top 4",
+              ranked.size() == 160 && pos0 >= 0 && pos0 < 4 &&
+                  ranked[0].baseIndex == 1,
+              "pos0=" + std::to_string(pos0) +
+                  " first=" +
+                  std::to_string(ranked.empty() ? -1
+                                                : static_cast<long>(
+                                                      ranked[0].baseIndex)));
+    }
+
+    // 2. 无信号时 160 条顺序原样。
+    {
+        huixin::SessionRanker ranker(clockFn);
+        const auto ranked = ranker.rank(items, "wei");
+        bool same = ranked.size() == items.size();
+        for (std::size_t i = 0; same && i < ranked.size(); ++i) {
+            same = ranked[i].baseIndex == i;
+        }
+        check("rank span 160 without signals keeps order", same,
+              "size=" + std::to_string(ranked.size()) +
+                  " first=" +
+                  std::to_string(ranked.empty() ? -1
+                                                : static_cast<long>(
+                                                      ranked[0].baseIndex)));
+    }
+
+    // 3. 20 条候选沿用旧间距 (19 - i) / 19。
+    {
+        std::vector<huixin::RankItem> shortItems(items.begin(),
+                                                 items.begin() + 20);
+        huixin::SessionRanker ranker(clockFn);
+        const auto ranked = ranker.rank(shortItems, "wei");
+        bool ok = ranked.size() == 20;
+        for (std::size_t i = 0; ok && i < ranked.size(); ++i) {
+            const double expected =
+                static_cast<double>(19 - i) / 19.0;
+            ok = ranked[i].baseIndex == i &&
+                 std::abs(ranked[i].base - expected) < 1e-12;
+        }
+        check("rank span 20 keeps classic spacing", ok,
+              "size=" + std::to_string(ranked.size()) +
+                  " base0=" +
+                  std::to_string(ranked.empty() ? 0.0 : ranked[0].base) +
+                  " base19=" +
+                  std::to_string(ranked.size() < 20 ? 0.0
+                                                    : ranked[19].base));
+    }
+
+    // 4. 20 条有信号时的相对名次与旧版一致：0.3 抑制让 index 0 退到第 2。
+    {
+        std::vector<huixin::RankItem> shortItems(items.begin(),
+                                                 items.begin() + 20);
+        huixin::SessionRanker ranker(clockFn);
+        ranker.setGlobalSuppress(
+            [&texts](std::string_view, std::string_view target) {
+                return target == texts[0] ? 0.3 : 0.0;
+            });
+        const auto ranked = ranker.rank(shortItems, "wei");
+        const long pos0 = positionOf(ranked, 0);
+        check("rank span 20 suppress order unchanged",
+              pos0 == 1 && ranked[0].baseIndex == 1,
+              "pos0=" + std::to_string(pos0) +
+                  " first=" +
+                  std::to_string(ranked.empty() ? -1
+                                                : static_cast<long>(
+                                                      ranked[0].baseIndex)));
+    }
+}
+
+/// B347：重新选中目标清掉所有 pattern 下的同名抑制。
+void runSuppressClearCheck(const std::filesystem::path &dataHome) {
+    const auto dir = dataHome / "learn-suppress-clear";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    huixin::LearnConfig config;
+    config.enabled = true;
+    config.dir = dir.string();
+    const auto sysNow = std::chrono::system_clock::time_point(
+        std::chrono::seconds(1799280000));
+    huixin::GlobalLearner learner(config, [&sysNow] { return sysNow; });
+    const auto unlearned = learner.unlearn("sjk", "数据库");
+    const double before = learner.suppression("sjk", "数据库");
+    huixin::WeakSelection selection;
+    selection.pattern = "shujk";
+    selection.target = "数据库";
+    selection.session = 1;
+    learner.noteSelection(selection);
+    const double after = learner.suppression("sjk", "数据库");
+    const bool positive = learner.find("shujk", "数据库").has_value();
+    check("suppress cleared across patterns on reselect",
+          unlearned.suppressed && before > 0.0 && after == 0.0 && positive,
+          "before=" + std::to_string(before) +
+              " after=" + std::to_string(after) +
+              " positive=" + std::to_string(positive ? 1 : 0));
+}
+
+/// B347：纠错/缩写串的默认首选记弱正向；普通全拼默认不记 primary。
+void runCorrectedDefaultChecks(const std::filesystem::path &dataHome) {
+    huixin::platform::setLogLevel(huixin::platform::LogLevel::Error);
+    huixin::PinyinCore core;
+    if (!core.available()) {
+        check("corrected default learner available", false, "core unavailable");
+        return;
+    }
+    core.setupCorrection();
+    auto clock = std::make_shared<VirtualSessionClock>();
+    const auto clockFn = [clock]() { return clock->now; };
+
+    // shujk 默认首选「数据库」重复选择：弱正向写入学习表。
+    {
+        const auto dir = dataHome / "learn-corrected-default";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = dir.string();
+        const auto sysNow = std::chrono::system_clock::time_point(
+            std::chrono::seconds(1799280000));
+        huixin::GlobalLearner learner(config, [&sysNow] { return sysNow; });
+        bool pickedAll = true;
+        bool pendingOk = true;
+        std::string source;
+        for (int round = 0; round < 3 && pickedAll; ++round) {
+            huixin::PinyinSession session(core.ime(), &core.corrector(),
+                                          clockFn);
+            session.setLearningEnabled(true);
+            if (!session.available() || !session.type("shujk") ||
+                session.candidates().empty() ||
+                session.candidates().front().text != "数据库") {
+                pickedAll = false;
+                break;
+            }
+            std::string text;
+            bool complete = false;
+            if (!session.select(0, text, &complete) || !complete ||
+                text != "数据库") {
+                pickedAll = false;
+                break;
+            }
+            session.clear();
+            pendingOk = pendingOk && session.tracker().pendingSelectionCount() == 1;
+            clock->advance(std::chrono::milliseconds(1100));
+            const auto clean = session.tracker().takeCleanSelections();
+            if (clean.size() != 1 || clean.front().pattern != "shujk" ||
+                clean.front().target != "数据库" || !clean.front().primary) {
+                pendingOk = false;
+                break;
+            }
+            source = clean.front().source;
+            huixin::WeakSelection weak;
+            weak.pattern = clean.front().pattern;
+            weak.target = clean.front().target;
+            weak.session = clean.front().session;
+            weak.leading = clean.front().leading;
+            weak.sibling = clean.front().sibling;
+            weak.source = clean.front().source;
+            weak.primary = clean.front().primary;
+            learner.noteSelection(weak);
+        }
+        const auto record = learner.find("shujk", "数据库");
+        const bool ok = pickedAll && pendingOk && record.has_value() &&
+                        record->source == "select" && record->picks == 3 &&
+                        (source.empty() || source == "select" ||
+                         source == "fuzzy" || source == "typo");
+        check("corrected default shujk learns weak positive", ok,
+              "picked=" + flag(pickedAll) + " pending=" + flag(pendingOk) +
+                  " found=" + flag(record.has_value()) +
+                  " source=" + (record ? record->source : std::string("-")) +
+                  " picks=" + std::to_string(record ? record->picks : 0));
+    }
+
+    // sjk 默认首选「数据库」（简拼缩写）：弱正向同样入库。
+    {
+        const auto dir = dataHome / "learn-abbrev-default";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = dir.string();
+        const auto sysNow = std::chrono::system_clock::time_point(
+            std::chrono::seconds(1799280000));
+        huixin::GlobalLearner learner(config, [&sysNow] { return sysNow; });
+        huixin::PinyinSession session(core.ime(), &core.corrector(), clockFn);
+        session.setLearningEnabled(true);
+        bool picked = session.available() && session.type("sjk") &&
+                      !session.candidates().empty() &&
+                      session.candidates().front().text == "数据库";
+        std::string text;
+        bool complete = false;
+        if (picked) {
+            picked = session.select(0, text, &complete) && complete &&
+                     text == "数据库";
+        }
+        if (picked) {
+            session.clear();
+            clock->advance(std::chrono::milliseconds(1100));
+        }
+        const auto clean =
+            picked ? session.tracker().takeCleanSelections()
+                   : std::vector<huixin::CleanSelection>{};
+        bool recorded = false;
+        if (clean.size() == 1 && clean.front().primary &&
+            clean.front().pattern == "sjk" &&
+            clean.front().target == "数据库") {
+            huixin::WeakSelection weak;
+            weak.pattern = clean.front().pattern;
+            weak.target = clean.front().target;
+            weak.session = clean.front().session;
+            weak.leading = clean.front().leading;
+            weak.sibling = clean.front().sibling;
+            weak.source = clean.front().source;
+            weak.primary = clean.front().primary;
+            learner.noteSelection(weak);
+            recorded = learner.find("sjk", "数据库").has_value();
+        }
+        check("abbrev default sjk learns weak positive",
+              picked && clean.size() == 1 && recorded,
+              "picked=" + flag(picked) +
+                  " clean=" + std::to_string(clean.size()) +
+                  " recorded=" + flag(recorded));
+    }
+
+    // nihao 默认首选「你好」：普通全拼 index 0 仍不记 primary。
+    {
+        const auto dir = dataHome / "learn-plain-default";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = dir.string();
+        const auto sysNow = std::chrono::system_clock::time_point(
+            std::chrono::seconds(1799280000));
+        huixin::GlobalLearner learner(config, [&sysNow] { return sysNow; });
+        huixin::PinyinSession session(core.ime(), &core.corrector(), clockFn);
+        session.setLearningEnabled(true);
+        bool picked = session.available() && session.type("nihao") &&
+                      !session.candidates().empty() &&
+                      session.candidates().front().text == "你好";
+        std::string text;
+        bool complete = false;
+        if (picked) {
+            picked = session.select(0, text, &complete) && complete &&
+                     text == "你好";
+        }
+        if (picked) {
+            session.clear();
+            clock->advance(std::chrono::milliseconds(1100));
+        }
+        const auto clean =
+            picked ? session.tracker().takeCleanSelections()
+                   : std::vector<huixin::CleanSelection>{};
+        bool cleanOk = clean.size() == 1 &&
+                       clean.front().pattern == "nihao" &&
+                       clean.front().target == "你好" &&
+                       !clean.front().primary &&
+                       clean.front().sibling == "nh";
+        bool recordedPrimary = false;
+        if (cleanOk) {
+            huixin::WeakSelection weak;
+            weak.pattern = clean.front().pattern;
+            weak.target = clean.front().target;
+            weak.session = clean.front().session;
+            weak.leading = clean.front().leading;
+            weak.sibling = clean.front().sibling;
+            weak.source = clean.front().source;
+            weak.primary = clean.front().primary;
+            learner.noteSelection(weak);
+            recordedPrimary = learner.find("nihao", "你好").has_value();
+        }
+        check("plain pinyin default stays unlearned", picked && cleanOk &&
+                                                          !recordedPrimary,
+              "clean=" + std::to_string(clean.size()) +
+                  " primary=" +
+                  std::to_string(clean.empty() ? -1
+                                               : (clean.front().primary ? 1
+                                                                        : 0)) +
+                  " recorded=" + std::to_string(recordedPrimary ? 1 : 0));
+    }
 }
 
 } // namespace
@@ -236,6 +576,10 @@ int main() {
               }
               return joined;
           }());
+
+    runRankSpanChecks();
+    runSuppressClearCheck(dataHome);
+    runCorrectedDefaultChecks(dataHome);
 
     std::filesystem::remove_all(work);
     const int passed = gTotal - gFailures;

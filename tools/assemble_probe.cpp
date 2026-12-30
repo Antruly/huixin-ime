@@ -9,6 +9,7 @@
 //   nocontam: prev=<无上文> keys=ba first=<词> ok=<0|1>
 //   seg: keys=waijian target=外检 jianpin=wj assemble=<0|1> jianpin_learned=<0|1> same_first=<词> jp_first=<词> replay_full=<词> replay_jp=<词> ok=<0|1>
 //   seg: keys=wohuituigexuexi target=我会退格学习 jianpin=whtgxx ...
+//   slowreject: case=<名> keys=<串> target=<词> assemblies=<n> learned=<0|1> ok=<0|1>
 //   veto: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
 //   break: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
 //   over10: segments=10 chars=10 pattern_len=20 jianpin=yyyyyyyyyy learned=<0|1> ok=<0|1>
@@ -532,6 +533,81 @@ void runSlowSegmented(huixin::PinyinCore &core,
     }
 }
 
+/// B346：慢速多字词与慢速全默认单字都不该学成整串。
+void runSlowReject(huixin::PinyinCore &core,
+                   const std::filesystem::path &root) {
+    // 慢速多字词：xieru 选「写入」→ 4 秒 → bxiao 选「报销」→ 4 秒。
+    {
+        const std::filesystem::path dir = root / "b346-xieru";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slowreject: case=multiword keys=xierubxiao target=写入报销 "
+                   "assemblies=0 learned=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "xieru", "写入");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "bxiao", "报销");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.target == "写入报销") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned =
+            learner->find("xierubxiao", "写入报销").has_value() ||
+            learner->find("xierubaoxiao", "写入报销").has_value();
+        const bool ok = picked && assemblies.empty() && !emitted && !learned;
+        report("slowreject: case=multiword keys=xierubxiao target=写入报销 "
+               "assemblies=" +
+                   std::to_string(assemblies.size()) + " learned=" +
+                   std::to_string(learned ? 1 : 0),
+               ok);
+    }
+    // 慢速全默认单字：yi 选「一」→ 4 秒 → de 选「的」→ 4 秒。
+    {
+        const std::filesystem::path dir = root / "b346-yide";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slowreject: case=default_single keys=yide target=一的 "
+                   "assemblies=0 learned=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "yi", "一");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "de", "的");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.target == "一的") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("yide", "一的").has_value();
+        const bool ok = picked && assemblies.empty() && !emitted && !learned;
+        report("slowreject: case=default_single keys=yide target=一的 "
+               "assemblies=" +
+                   std::to_string(assemblies.size()) + " learned=" +
+                   std::to_string(learned ? 1 : 0),
+               ok);
+    }
+}
+
 /// 分段单打 wo / hui / tuige / xuexi → 我会退格学习 + whtgxx。
 void runSegmentedLong(huixin::PinyinCore &core,
                       const std::filesystem::path &root) {
@@ -773,6 +849,7 @@ int main() {
     runContext(core);
     runSegmented(core, root);
     runSlowSegmented(core, root);
+    runSlowReject(core, root);
     runSegmentedLong(core, root);
     runVeto(core, root);
     runBreak(core, root);
