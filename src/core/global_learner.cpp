@@ -656,6 +656,19 @@ double GlobalLearner::selectionDelta(
     return step * amplify / (1.0 + static_cast<double>(n) / k);
 }
 
+void GlobalLearner::clearSuppressForTargetLocked(std::string_view target) {
+    if (target.empty()) {
+        return;
+    }
+    for (auto iter = suppress_.begin(); iter != suppress_.end();) {
+        if (iter->second.target == target) {
+            iter = suppress_.erase(iter);
+        } else {
+            ++iter;
+        }
+    }
+}
+
 void GlobalLearner::recordSelectionLocked(std::string_view pattern,
                                           std::string_view target,
                                           std::uint64_t session,
@@ -671,8 +684,8 @@ void GlobalLearner::recordSelectionLocked(std::string_view pattern,
     if (app.empty()) {
         // 改表前先记旧状态，Ctrl+Shift+Z 一次回滚这一条。
         pushSnapshotLocked(key, std::string(pattern), std::string(target));
-        // 撤销后重新选择、重新拼装：抑制到此为止。
-        suppress_.erase(key);
+        // 撤销后重新选择、重新拼装：该目标在所有键下的抑制到此为止。
+        clearSuppressForTargetLocked(target);
     } else {
         // 重新选择同一个应用层的词，连续 Delete 的连击链到此为止。
         appDeleteStreak_.erase(key);
@@ -819,9 +832,9 @@ void GlobalLearner::noteAssembly(const std::string &pattern,
         }
         const std::string key = entryKey(one, target);
         pushSnapshotLocked(key, one, target);
-        // 撤销后重新选择、重新拼装：抑制到此为止。
+        // 撤销后重新选择、重新拼装：该目标在所有键下的抑制到此为止。
         // 否则用户刚改回来，第一条仍被压下去。
-        suppress_.erase(key);
+        clearSuppressForTargetLocked(target);
         auto [iter, fresh] = entries_.try_emplace(key);
         Entry &entry = iter->second;
         if (fresh) {
@@ -896,8 +909,8 @@ void GlobalLearner::applyCorrectionLocked(const std::string &pattern,
                                           std::chrono::system_clock::time_point now) {
     const std::string key = entryKey(pattern, target);
     pushSnapshotLocked(key, pattern, target);
-    // 纠正后重新选回这个词：该键下对它的抑制到此为止。
-    suppress_.erase(key);
+    // 纠正后重新选回这个词：该目标在所有键下的抑制到此为止。
+    clearSuppressForTargetLocked(target);
     auto [iter, fresh] = entries_.try_emplace(key);
     Entry &entry = iter->second;
     if (fresh) {

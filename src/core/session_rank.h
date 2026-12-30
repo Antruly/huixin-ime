@@ -301,6 +301,11 @@ inline constexpr std::size_t kCandidateKeyCount = 9;
 /// 学过不等于默认，只保证落在前 2。累计够次数的目标由全局提位再往前挪。
 inline constexpr std::size_t kLearnedInsertPosition = 1;
 
+/// 基础名次跨度上限：与经典 20 条候选的间距一致（19 段）。
+/// 单音节 160 候选时，前 20 名仍保留原来的分差，后面的基础分为 0；
+/// 避免一条 0.1 的抑制把首条直接推到十几名之后。
+inline constexpr std::size_t kMaxRankSpan = 19;
+
 /// 候选标签：序号始终保留，标记拼在序号后面，如 `1↳`、`1●`、`1错`。
 /// 模糊候选只显示序号，内部 badge 仍是「模糊」。
 /// index 是页内位置（从 0 起），超出数字选词范围时只留标记。
@@ -336,6 +341,9 @@ struct SelectionInfo {
     std::string sibling;
     /// 信号来源：空表示普通选择，模糊候选传 fuzzy。
     std::string source;
+    /// 选中的是拼写纠错 / 缩写补全候选。默认首选也记一条弱正向，
+    /// 普通全拼与句子的 index 0 仍然不学。
+    bool corrected = false;
 };
 
 /// 会话证据表与候选重排。只影响顺序，不改解码结果。
@@ -835,7 +843,8 @@ private:
     void queueSelection(std::string_view pattern, std::string_view target,
                         std::size_t count, std::size_t index,
                         std::string_view leading,
-                        std::string_view source = {});
+                        std::string_view source = {},
+                        bool corrected = false);
     /// 退格、删除、放弃缓冲都会让待定选择作废。
     void dirtySelections();
 public:

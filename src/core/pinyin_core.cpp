@@ -5338,6 +5338,7 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     // 分次选词要把原始整串留到拼完，后面的 keys_ 会被截掉。
     const std::string fullKeys = keys_;
     const bool corrected = cache_[idx].correction;
+    selectionInfo.corrected = corrected;
     const bool sentence = cache_[idx].sentence;
     const bool phrase = cache_[idx].phrase;
     const bool emoji = cache_[idx].emoji;

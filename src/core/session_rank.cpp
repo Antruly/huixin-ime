@@ -1839,8 +1839,12 @@ std::vector<RankedIndex> SessionRanker::rank(
         }
     }
 
-    const double denominator =
-        items.size() > 1 ? static_cast<double>(items.size() - 1) : 1.0;
+    // 基础名次跨度封顶 19：20 条以内与旧版逐字节一致；单音节长列表
+    // 前 20 名保留原间距，20 名之后 base=0，不再把抑制放大成十几名。
+    const std::size_t spanCount =
+        items.size() > 1 ? std::min<std::size_t>(items.size() - 1, kMaxRankSpan)
+                         : 1;
+    const double span = static_cast<double>(spanCount);
     // 补词落位对应的基础分：学习表认识的目标若被解码器排到了这个位置
     // 之后，基础分按落位计，不按实际序号计。同一条目标由 libime 给出
     // 还是由补词插入，名次起点一致，不因解码器排序得更深而吃亏。
@@ -1848,13 +1852,12 @@ std::vector<RankedIndex> SessionRanker::rank(
     const std::size_t learnedPos =
         std::min(learnedInsertPosition(items.size()), items.size() - 1);
     const double learnedBase =
-        (denominator - static_cast<double>(learnedPos)) / denominator;
+        (span - static_cast<double>(std::min(learnedPos, spanCount))) / span;
     for (std::size_t i = 0; i < items.size(); ++i) {
         RankedIndex ranked;
         ranked.baseIndex = i;
-        ranked.base = items.size() > 1
-                          ? (denominator - static_cast<double>(i)) / denominator
-                          : 1.0;
+        ranked.base =
+            i < spanCount ? (span - static_cast<double>(i)) / span : 0.0;
         if (sourceTotal_ > 0) {
             const auto iter = sourceCounts_.find(items[i].source);
             if (iter != sourceCounts_.end()) {
@@ -2542,14 +2545,18 @@ void SessionTracker::queueSelection(std::string_view pattern,
                                     std::string_view target,
                                     std::size_t count, std::size_t index,
                                     std::string_view leading,
-                                    std::string_view source) {
+                                    std::string_view source,
+                                    bool corrected) {
     if (pattern.empty() || target.empty()) {
         return;
     }
     const bool fuzzyChosen = source == "fuzzy";
     const std::string sibling =
         isAbbreviatedKeys(pattern) ? std::string() : abbreviationKey(pattern);
-    if (index == 0 && !fuzzyChosen) {
+    // 纠错 / 缩写补全候选的默认首选也记一条弱正向，且要求候选数 ≥2；
+    // 普通全拼与句子的 index 0 仍保持「默认选择不学」。
+    const bool correctedDefault = index == 0 && corrected && count >= 2;
+    if (index == 0 && !fuzzyChosen && !correctedDefault) {
         // 选第一条是默认，本键不记正向权重（老口径）；但全拼键的选择
         // 仍要传给它的首字母串：打 yigu 选「一股」，yg 也跟着加权。
         if (sibling.empty()) {
@@ -2869,7 +2876,7 @@ void SessionTracker::noteCommit(const std::string &text,
     // 干净的选择先挂成待定，不当场进全局权重。
     if (info && !assembled) {
         queueSelection(keys, text, info->count, info->index, info->leading,
-                       info->source);
+                       info->source, info->corrected);
     }
     if (assembled) {
         // 同一次输入分次选完的整串也进 1 秒干净窗口，退格即作废。
