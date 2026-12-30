@@ -289,6 +289,58 @@ void runCorrectedDefaultChecks(const std::filesystem::path &dataHome) {
                   " picks=" + std::to_string(record ? record->picks : 0));
     }
 
+    // sjk 默认首选「数据库」（简拼缩写）：弱正向同样入库。
+    {
+        const auto dir = dataHome / "learn-abbrev-default";
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        huixin::LearnConfig config;
+        config.enabled = true;
+        config.dir = dir.string();
+        const auto sysNow = std::chrono::system_clock::time_point(
+            std::chrono::seconds(1799280000));
+        huixin::GlobalLearner learner(config, [&sysNow] { return sysNow; });
+        huixin::PinyinSession session(core.ime(), &core.corrector(), clockFn);
+        session.setLearningEnabled(true);
+        bool picked = session.available() && session.type("sjk") &&
+                      !session.candidates().empty() &&
+                      session.candidates().front().text == "数据库";
+        std::string text;
+        bool complete = false;
+        if (picked) {
+            picked = session.select(0, text, &complete) && complete &&
+                     text == "数据库";
+        }
+        if (picked) {
+            session.clear();
+            clock->advance(std::chrono::milliseconds(1100));
+        }
+        const auto clean =
+            picked ? session.tracker().takeCleanSelections()
+                   : std::vector<huixin::CleanSelection>{};
+        bool recorded = false;
+        if (clean.size() == 1 && clean.front().primary &&
+            clean.front().pattern == "sjk" &&
+            clean.front().target == "数据库") {
+            huixin::WeakSelection weak;
+            weak.pattern = clean.front().pattern;
+            weak.target = clean.front().target;
+            weak.session = clean.front().session;
+            weak.leading = clean.front().leading;
+            weak.sibling = clean.front().sibling;
+            weak.source = clean.front().source;
+            weak.primary = clean.front().primary;
+            learner.noteSelection(weak);
+            recorded = learner.find("sjk", "数据库").has_value();
+        }
+        check("abbrev default sjk learns weak positive",
+              picked && clean.size() == 1 && recorded,
+              "picked=" + flag(picked) +
+                  " clean=" + std::to_string(clean.size()) +
+                  " recorded=" + flag(recorded));
+    }
+
     // nihao 默认首选「你好」：普通全拼 index 0 仍不记 primary。
     {
         const auto dir = dataHome / "learn-plain-default";

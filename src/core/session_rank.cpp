@@ -2551,12 +2551,14 @@ void SessionTracker::queueSelection(std::string_view pattern,
         return;
     }
     const bool fuzzyChosen = source == "fuzzy";
+    const bool abbreviated = isAbbreviatedKeys(pattern);
     const std::string sibling =
-        isAbbreviatedKeys(pattern) ? std::string() : abbreviationKey(pattern);
-    // 纠错 / 缩写补全候选的默认首选也记一条弱正向，且要求候选数 ≥2；
+        abbreviated ? std::string() : abbreviationKey(pattern);
+    // 纠错 / 缩写（含简拼）候选的默认首选也记一条弱正向，且要求候选数 ≥2；
     // 普通全拼与句子的 index 0 仍保持「默认选择不学」。
-    const bool correctedDefault = index == 0 && corrected && count >= 2;
-    if (index == 0 && !fuzzyChosen && !correctedDefault) {
+    const bool weakDefault =
+        index == 0 && count >= 2 && (corrected || abbreviated);
+    if (index == 0 && !fuzzyChosen && !weakDefault) {
         // 选第一条是默认，本键不记正向权重（老口径）；但全拼键的选择
         // 仍要传给它的首字母串：打 yigu 选「一股」，yg 也跟着加权。
         if (sibling.empty()) {
