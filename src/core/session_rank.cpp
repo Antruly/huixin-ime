@@ -50,6 +50,8 @@ constexpr auto kLearningCleanWindow =
     std::chrono::seconds(kLearningCleanSeconds);
 /// 连续操作期：任意两次操作间隔达到它就结束草稿。
 constexpr auto kDraftIdle = kLearningCleanWindow;
+/// 单段草稿在慢间隔下保留多久：允许 4 秒慢速分打接上下一段。
+constexpr auto kDraftSingleHold = std::chrono::seconds(8);
 /// 会话空闲上限。
 constexpr auto kSessionIdle = std::chrono::minutes(5);
 /// 连续删除超过这么多字就结束会话。
@@ -2180,6 +2182,7 @@ void SessionTracker::noteBoundary() {
 
 void SessionTracker::clearDraft() {
     draft_.clear();
+    draftSlowGap_ = false;
     draftKeys_.clear();
     draftText_.clear();
     // 草稿边界（标点、放弃、退格否决等）同时丢掉未发布的草稿快照，
@@ -2355,7 +2358,7 @@ void SessionTracker::settlePendingAssemblies(bool force) {
 
 void SessionTracker::appendDraftSegment(
     const std::string &keys, const std::string &text,
-    std::chrono::steady_clock::time_point current) {
+    std::chrono::steady_clock::time_point current, bool explicitChoice) {
     const std::string cleanKeys = stripKeySeparators(keys);
     if (cleanKeys.empty() || text.empty()) {
         return;
@@ -2366,22 +2369,66 @@ void SessionTracker::appendDraftSegment(
         clearDraft();
         return;
     }
+    // 慢间隔不接多字词：跨过 1 秒干净窗口后，只允许单汉字接单汉字。
+    if (!draft_.empty()) {
+        const bool slowGap =
+            current - lastActivity_ >= kLearningCleanWindow ||
+            current - draft_.back().at >= kLearningCleanWindow;
+        if (slowGap) {
+            bool allSingle = true;
+            for (const auto &segment : draft_) {
+                if (utf8CharCount(segment.text) != 1) {
+                    allSingle = false;
+                    break;
+                }
+            }
+            if (!allSingle || added != 1) {
+                clearDraft();
+            } else {
+                draftSlowGap_ = true;
+            }
+        }
+    }
     std::size_t total = utf8CharCount(draftText_);
     while (!draft_.empty() && total + added > kAssemblyMaxChars) {
         total -= utf8CharCount(draft_.front().text);
         draft_.erase(draft_.begin());
     }
-    draft_.push_back(DraftSegment{cleanKeys, text, current, false});
+    draft_.push_back(
+        DraftSegment{cleanKeys, text, current, false, explicitChoice});
     draftKeys_.clear();
     draftText_.clear();
     for (const auto &segment : draft_) {
         draftKeys_ += segment.keys;
         draftText_ += segment.text;
     }
-    if (draft_.size() < 2) {
+    const auto dropDraftPending = [this]() {
+        pendingAssemblies_.erase(
+            std::remove_if(pendingAssemblies_.begin(),
+                           pendingAssemblies_.end(),
+                           [](const PendingAssembly &pending) {
+                               return pending.draft;
+                           }),
+            pendingAssemblies_.end());
+    };
+    bool allSingle = true;
+    bool anyExplicit = false;
+    for (const auto &segment : draft_) {
+        if (utf8CharCount(segment.text) != 1) {
+            allSingle = false;
+        }
+        if (segment.explicitChoice) {
+            anyExplicit = true;
+        }
+    }
+    if (draft_.size() < 2 || !allSingle ||
+        utf8CharCount(draftText_) > 4 || !anyExplicit) {
+        // 条件不满足：移除旧的草稿快照，不入队。
+        // 快速连打留给 finalizeDraft 收尾；同一次输入分次选词走 run 路径。
+        dropDraftPending();
         return;
     }
-    // 满两段就留一份草稿快照在待定队列里：慢速分打超过 1 秒空闲时，
+    // 满足条件时留一份草稿快照在待定队列里：慢速分打超过 1 秒空闲时，
     // 下一段上屏前草稿仍在；新快照替换旧快照，不堆多个前缀。
     AssemblySignal signal;
     signal.pattern = draftKeys_;
@@ -2389,12 +2436,7 @@ void SessionTracker::appendDraftSegment(
     if (jianpinBuilder_) {
         signal.jianpin = jianpinBuilder_(signal.pattern, signal.target);
     }
-    pendingAssemblies_.erase(
-        std::remove_if(pendingAssemblies_.begin(), pendingAssemblies_.end(),
-                       [](const PendingAssembly &pending) {
-                           return pending.draft;
-                       }),
-        pendingAssemblies_.end());
+    dropDraftPending();
     pendingAssemblies_.push_back(
         PendingAssembly{std::move(signal), current, true});
 }
@@ -2402,8 +2444,14 @@ void SessionTracker::appendDraftSegment(
 void SessionTracker::finalizeDraft(
     std::chrono::steady_clock::time_point current) {
     if (draft_.size() < 2) {
-        // 只有一段时保留草稿：慢速分打间隔超过 1 秒也要能接上下一段。
-        // 真正的边界（标点、放弃、切应用、会话结束）会走 clearDraft。
+        // 只有一段时仅在单汉字且还在保留期内才留着：
+        // 允许 4 秒慢速分打「显」→「式」，多字词或超时直接清掉。
+        if (draft_.size() == 1) {
+            const bool single = utf8CharCount(draft_.back().text) == 1;
+            if (!single || current - draft_.back().at > kDraftSingleHold) {
+                clearDraft();
+            }
+        }
         return;
     }
     for (const auto &segment : draft_) {
@@ -2412,6 +2460,17 @@ void SessionTracker::finalizeDraft(
             // 还有段没转正：等下一次操作再收尾。
             return;
         }
+    }
+    bool anyExplicit = false;
+    for (const auto &segment : draft_) {
+        if (segment.explicitChoice) {
+            anyExplicit = true;
+        }
+    }
+    // 慢间隔接起来的全默认单字串不学成整串；快速连打仍由这里收尾。
+    if (draftSlowGap_ && !anyExplicit) {
+        clearDraft();
+        return;
     }
     if (draftText_.empty() ||
         utf8CharCount(draftText_) > kAssemblyMaxChars) {
@@ -2827,7 +2886,7 @@ void SessionTracker::noteCommit(const std::string &text,
         run_.splitUsed = true;
     } else if (!text.empty() && !keys.empty()) {
         // 分段单打：相邻完整上屏拼进草稿，连续操作结束才学。
-        appendDraftSegment(keys, text, current);
+        appendDraftSegment(keys, text, current, info && info->index > 0);
     }
 
     emitSplit();

@@ -782,6 +782,8 @@ private:
         std::string text;
         std::chrono::steady_clock::time_point at{};
         bool confirmed = false;
+        /// 选的是非首选（index > 0），才算用户明确选过这一段。
+        bool explicitChoice = false;
     };
 
     /// 已提交、仍在 1 秒干净窗口里的整串信号。
@@ -808,9 +810,11 @@ private:
     /// 把草稿收尾成整串信号并清空；不足两段时保留草稿，未全部转正时不发。
     void finalizeDraft(std::chrono::steady_clock::time_point current);
     /// 分段草稿追加一段；超过字数上限按最近窗口裁剪。
-    /// 满两段后把草稿快照挂进待定整串，供慢速分打跨 1 秒空闲保留。
+    /// 慢间隔只接单汉字；满足条件时把草稿快照挂进待定整串，
+    /// 供慢速分打跨 1 秒空闲保留。
     void appendDraftSegment(const std::string &keys, const std::string &text,
-                            std::chrono::steady_clock::time_point current);
+                            std::chrono::steady_clock::time_point current,
+                            bool explicitChoice);
     /// 发布一条整串信号：会话层置顶 + 证据，并放进 assemblies_。
     void publishAssembly(const AssemblySignal &signal);
     void settlePendingAssembliesAt(std::chrono::steady_clock::time_point current,
@@ -891,6 +895,8 @@ private:
     std::vector<AssemblySignal> assemblies_;
     /// 分段单打的草稿：连续操作期里累积的已上屏段。
     std::vector<DraftSegment> draft_;
+    /// 草稿是否跨过 1 秒慢间隔接起来的。
+    bool draftSlowGap_ = false;
     std::string draftKeys_;
     std::string draftText_;
     /// 已提交但还在 1 秒干净窗口里的整串信号。
