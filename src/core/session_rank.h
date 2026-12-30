@@ -640,8 +640,11 @@ public:
     /// 上屏时调用。keys 是本次解码用的串，用来拼 run 的拼音。
     /// info 非空且候选数 ≥2、选中的不是第 1 条时挂一条待定选择；
     /// 1 秒内没被退格才转正，中途退格 / 删除就作废。
+    /// continuingAssembly 为真表示这是同一串分次选词的收尾，翻页再久
+    /// 也不按 kRunGap 切开 run。
     void noteCommit(const std::string &text, const std::string &keys,
-                    SourceKind kind, const SelectionInfo *info = nullptr);
+                    SourceKind kind, const SelectionInfo *info = nullptr,
+                    bool continuingAssembly = false);
     /// 只上屏了前缀、缓冲里还有拼音。和 commit 共用同一个 run：
     /// 同一段 run 里分几次拼出的完整文本最后按整串记一次。
     void notePartial(const std::string &text, const std::string &keys);

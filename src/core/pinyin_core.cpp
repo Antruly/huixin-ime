@@ -2954,6 +2954,44 @@ bool PinyinSession::decodeFuzzy(
             !Corrector::isValidPinyin(variant)) {
             continue;
         }
+        // 已学过的整串优先：这个模糊写法命中学习目标时直接给这一条，
+        // 不让 libime 的常见词把它挤掉。
+        if (globalTargets_) {
+            for (const auto &target : globalTargets_(variant)) {
+                if (target.empty() || textSeen.contains(target)) {
+                    continue;
+                }
+                const std::string key =
+                    target + "\x1f" +
+                    std::to_string(syllableCount(variant));
+                if (keySeen.contains(key)) {
+                    continue;
+                }
+                keySeen.insert(key);
+                textSeen.insert(target);
+                Candidate candidate;
+                candidate.correction = false;
+                candidate.sentence = syllableCount(variant) > 1;
+                candidate.rule = "fuzzy";
+                candidate.source = keys_;
+                candidate.badge = "模糊";
+                candidate.fuzzy = true;
+                if (annotate) {
+                    std::string shown =
+                        annotateFuzzy(target, decodeKeys, variant);
+                    if (shown != target) {
+                        candidate.plainText = target;
+                        candidate.text = std::move(shown);
+                    } else {
+                        candidate.text = target;
+                    }
+                } else {
+                    candidate.text = target;
+                }
+                out.push_back(std::move(candidate));
+                return true;
+            }
+        }
         scratch_->clear();
         if (!scratch_->type(variant)) {
             continue;
@@ -5414,7 +5452,7 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                                 classifySource(assemblyKeys_,
                                                utf8CharCount(assembled),
                                                corrected, sentence),
-                                nullptr);
+                                nullptr, true);
             assembledTargets_[assemblyKeys_] = assembled;
             assemblyKeys_.clear();
             assemblyText_.clear();
