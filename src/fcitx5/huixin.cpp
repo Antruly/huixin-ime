@@ -1246,6 +1246,7 @@ void Engine::commitHelpMenuItem(fcitx::InputContext *inputContext,
     if (loggable(inputContext)) {
         std::string before;
         std::string after;
+        bool haveSurrounding = false;
         if (inputContext->capabilityFlags().test(
                 fcitx::CapabilityFlag::SurroundingText)) {
             const fcitx::SurroundingText &surrounding =
@@ -1261,8 +1262,14 @@ void Engine::commitHelpMenuItem(fcitx::InputContext *inputContext,
                         static_cast<std::size_t>(mid - begin);
                     before = utf8Tail(all.substr(0, split), 40);
                     after = utf8Head(all.substr(split), 20);
+                    haveSurrounding = true;
                 }
             }
+        }
+        if (!haveSurrounding) {
+            // 客户端不给 surroundingText 时用本会话最近上屏的尾巴兜底。
+            before = utf8Tail(state->contextTail, 40);
+            after.clear();
         }
         feedback_.startMark(inputContext->program(), HUIXIN_VERSION, before,
                             after, platform::systemNow());

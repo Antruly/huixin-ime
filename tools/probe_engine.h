@@ -808,6 +808,7 @@ inline void ProbeEngine::commitHelpMenuItem(ProbeInputContext &context,
     if (loggable(context)) {
         std::string before;
         std::string after;
+        bool haveSurrounding = false;
         if (context.surroundingText) {
             const std::size_t cursor =
                 std::min(context.surroundingCursor,
@@ -815,6 +816,11 @@ inline void ProbeEngine::commitHelpMenuItem(ProbeInputContext &context,
             const std::string_view text(context.surrounding);
             before = huixin::utf8Tail(text.substr(0, cursor), 40);
             after = huixin::utf8Head(text.substr(cursor), 20);
+            haveSurrounding = true;
+        }
+        if (!haveSurrounding) {
+            before = huixin::utf8Tail(state.contextTail, 40);
+            after.clear();
         }
         feedback_.startMark(context.program, HUIXIN_VERSION, before, after,
                             huixin::platform::systemNow());
