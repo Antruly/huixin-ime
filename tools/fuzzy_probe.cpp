@@ -11,6 +11,7 @@
 #include "core/fuzzy.h"
 #include "core/global_learner.h"
 #include "core/pinyin_core.h"
+#include "core/session_rank.h"
 #include "core/typo_fix.h"
 #include "probe_engine.h"
 
@@ -96,15 +97,22 @@ void runMergeCase(huixin::PinyinSession &session, const MergeCase &testCase) {
     std::size_t fuzzy = 0;
     bool orderOk = true;
     bool badgeOk = true;
+    bool labelOk = true;
     bool seenFuzzy = false;
     std::vector<std::string> fuzzyTexts;
-    for (const auto &candidate : list) {
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        const auto &candidate = list[i];
         if (candidate.fuzzy) {
             ++fuzzy;
             seenFuzzy = true;
             fuzzyTexts.push_back(candidate.text);
             if (candidate.badge != "模糊") {
                 badgeOk = false;
+            }
+            // 显示层不拼「模」字，只留序号。
+            if (huixin::candidateLabel(i, candidate.badge).find("模") !=
+                std::string::npos) {
+                labelOk = false;
             }
         } else {
             ++exact;
@@ -113,7 +121,7 @@ void runMergeCase(huixin::PinyinSession &session, const MergeCase &testCase) {
             }
         }
     }
-    bool ok = orderOk && badgeOk;
+    bool ok = orderOk && badgeOk && labelOk;
     if (testCase.on) {
         ok = ok && fuzzy > 0 && contains(fuzzyTexts, testCase.expectFuzzy);
     } else {
@@ -179,6 +187,9 @@ makeDelaySession(huixin::PinyinCore &core,
         core.ime(), &core.corrector(), clockOf(clock));
     session->setLearningEnabled(true);
     session->setDualTrack(false);
+    session->setCharPinyin(&core.charPinyin());
+    session->setWordIndex(&core.wordIndex());
+    session->setAbbrevIndex(&core.abbrevIndex());
     session->setFuzzyDelay(true);
     huixin::FuzzyOptions zcs;
     zcs.zhiChiShi = true;
@@ -210,6 +221,31 @@ std::size_t countFuzzy(const huixin::PinyinSession &session) {
     return static_cast<std::size_t>(std::count_if(
         list.begin(), list.end(),
         [](const huixin::Candidate &candidate) { return candidate.fuzzy; }));
+}
+
+std::size_t countTypoFix(const huixin::PinyinSession &session) {
+    const auto &list = session.candidates();
+    return static_cast<std::size_t>(std::count_if(
+        list.begin(), list.end(),
+        [](const huixin::Candidate &candidate) { return candidate.typoFix; }));
+}
+
+/// 显示标签不含「模」，内部 badge 仍是「模糊」。
+bool fuzzyLabelOk(const huixin::PinyinSession &session) {
+    const auto &list = session.candidates();
+    for (std::size_t i = 0; i < list.size(); ++i) {
+        if (!list[i].fuzzy) {
+            continue;
+        }
+        if (list[i].badge != "模糊") {
+            return false;
+        }
+        if (huixin::candidateLabel(i, list[i].badge).find("模") !=
+            std::string::npos) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool textContains(const huixin::PinyinSession &session,
@@ -250,7 +286,8 @@ void runDelayChecks(huixin::PinyinCore &core) {
         }
     }
 
-    // 2. 停顿 1 秒后查：字体出现且带 (zi) 标注；首条仍严格候选。
+    // 2. 停顿 1 秒不出现；2 秒后只出现 1 条带 (zi) 标注的模糊候选，
+    //    位置在第 2 或第 3 位（index 1/2），首条仍严格候选。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDelaySession(core, clock);
@@ -258,24 +295,29 @@ void runDelayChecks(huixin::PinyinCore &core) {
         const auto &before = session->candidates();
         const std::string strictFirst =
             before.empty() ? std::string() : before.front().text;
-        clock->advance(kFuzzyDelayPause.count());
-        const long rank = findFuzzy(*session, "字体");
+        clock->advance(1000);
+        const bool early = countFuzzy(*session) == 0 &&
+                           !session->fuzzyDelayedRevealed();
+        clock->advance(kFuzzyDelayPause.count() - 1000);
         std::string shown;
-        findFuzzy(*session, "字体", &shown);
+        const long rank = findFuzzy(*session, "字体", &shown);
         const auto &list = session->candidates();
         const std::string first =
             list.empty() ? std::string("-") : list.front().text;
-        const bool ok = rank >= 0 && rank <= 2 && first == strictFirst &&
-                        shown == "字(zi)体" &&
+        const std::size_t added = countFuzzy(*session);
+        const bool ok = early && added == 1 && rank >= 1 && rank <= 2 &&
+                        first == strictFirst && shown == "字(zi)体" &&
+                        fuzzyLabelOk(*session) &&
                         session->fuzzyDelayedRevealed();
-        report(("delay: case=pause keys=zhiti first=" + first +
-                " fuzzy_rank=" + std::to_string(rank) + " shown=" +
+        report(("delay: case=pause keys=zhiti early=0 added=" +
+                std::to_string(added) + " fuzzy_rank=" +
+                std::to_string(rank) + " first=" + first + " shown=" +
                 (shown.empty() ? "-" : shown))
                    .c_str(),
                ok);
     }
 
-    // 3. 权重高时模糊候选可往前挪，但不能改首条。
+    // 3. 权重高时模糊候选可往前挪，仍不能改首条，也只出一条。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDelaySession(core, clock);
@@ -288,39 +330,50 @@ void runDelayChecks(huixin::PinyinCore &core) {
         clock->advance(kFuzzyDelayPause.count());
         const long rank = findFuzzy(*session, "字体");
         const std::string first = session->candidates().front().text;
-        const bool ok = rank >= 1 && rank <= 2 && first == strictFirst;
+        const std::size_t added = countFuzzy(*session);
+        const bool ok = added == 1 && rank >= 1 && rank <= 2 &&
+                        first == strictFirst && fuzzyLabelOk(*session);
         report(("delay: case=weight keys=zhiti first=" + first +
-                " fuzzy_rank=" + std::to_string(rank))
+                " added=" + std::to_string(added) + " fuzzy_rank=" +
+                std::to_string(rank))
                    .c_str(),
                ok);
     }
 
-    // 4. 翻页触发。
+    // 4. 翻页触发：同样只加 1 条，位置 index 1/2。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDelaySession(core, clock);
         session->type("zhiti");
         const bool before = countFuzzy(*session) == 0;
         const bool triggered = session->noteFuzzyPageTurn();
-        const bool after = findFuzzy(*session, "字体") >= 0 &&
-                           textContains(*session, "(zi)");
+        const long rank = findFuzzy(*session, "字体");
+        const std::size_t added = countFuzzy(*session);
+        const bool after = rank >= 1 && rank <= 2 && added == 1 &&
+                           textContains(*session, "(zi)") &&
+                           fuzzyLabelOk(*session);
         report(("delay: case=page keys=zhiti triggered=" +
                 std::to_string(triggered ? 1 : 0) +
+                " added=" + std::to_string(added) + " fuzzy_rank=" +
+                std::to_string(rank) +
                 " annotated=" + std::to_string(after ? 1 : 0))
                    .c_str(),
                before && triggered && after);
     }
 
-    // 5. 同串放弃后重打第 2 次触发；退格重打也触发。
+    // 5. 同串放弃后重打第 2 次触发；退格重打也触发。都只加 1 条。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDelaySession(core, clock);
         session->type("zhiti");
         session->clear();
         session->type("zhiti");
+        const std::size_t added = countFuzzy(*session);
         const bool retyped = findFuzzy(*session, "字体") >= 0 &&
-                             textContains(*session, "(zi)");
-        report(("delay: case=repeat_clear keys=zhiti annotated=" +
+                             textContains(*session, "(zi)") && added == 1 &&
+                             fuzzyLabelOk(*session);
+        report(("delay: case=repeat_clear keys=zhiti added=" +
+                std::to_string(added) + " annotated=" +
                 std::to_string(retyped ? 1 : 0))
                    .c_str(),
                retyped);
@@ -331,16 +384,89 @@ void runDelayChecks(huixin::PinyinCore &core) {
         session->type("zhiti");
         session->backspace();
         session->type("i");
+        const std::size_t added = countFuzzy(*session);
         const bool retyped = findFuzzy(*session, "字体") >= 0 &&
-                             textContains(*session, "(zi)");
-        report(("delay: case=repeat_backspace keys=zhiti annotated=" +
+                             textContains(*session, "(zi)") && added == 1 &&
+                             fuzzyLabelOk(*session);
+        report(("delay: case=repeat_backspace keys=zhiti added=" +
+                std::to_string(added) + " annotated=" +
                 std::to_string(retyped ? 1 : 0))
                    .c_str(),
                retyped);
     }
 
-    // 6. 开关关系：FuzzyDelay=false 回到旧的立即追加、纯文本；
-    // 模糊规则全关时，延迟开也不出任何模糊候选。
+    // 5.1 shiba：完整匹配优先（只吃 shi 的「是」不在第 1）+ 模糊只留
+    //     1 条最合适，落在 index 1/2，标注保留、标签不带「模」。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeDelaySession(core, clock);
+        session->type("shiba");
+        const auto &strict = session->candidates();
+        const std::string firstStrict =
+            strict.empty() ? std::string("-") : strict.front().text;
+        const bool strictOk =
+            countFuzzy(*session) == 0 && !strict.empty() &&
+            strict.front().text != "是" &&
+            textConsumesKeys(strict.front().plainText.empty()
+                                 ? strict.front().text
+                                 : strict.front().plainText,
+                             "shiba", core.charPinyin());
+        clock->advance(1000);
+        const bool early = countFuzzy(*session) == 0;
+        clock->advance(kFuzzyDelayPause.count() - 1000);
+        const auto &list = session->candidates();
+        const std::size_t added = countFuzzy(*session);
+        long fuzzyRank = -1;
+        std::string shown;
+        std::string fuzzyBadge;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            if (list[i].fuzzy) {
+                fuzzyRank = static_cast<long>(i);
+                shown = list[i].text;
+                fuzzyBadge = list[i].badge;
+                break;
+            }
+        }
+        const std::string first =
+            list.empty() ? std::string("-") : list.front().text;
+        const bool labelOk = fuzzyBadge == "模糊" && fuzzyLabelOk(*session);
+        // 普通解码候选里，部分消费的不得排在完整消费之前；
+        // 纠错补词、模糊与常错提示按各自落位规则，不参与这条。
+        bool fullBeforePartial = true;
+        bool seenPartial = false;
+        for (const auto &candidate : list) {
+            if (candidate.fuzzy || candidate.correction ||
+                candidate.typoFix) {
+                continue;
+            }
+            const std::string plain = candidate.plainText.empty()
+                                          ? candidate.text
+                                          : candidate.plainText;
+            const bool full =
+                textConsumesKeys(plain, "shiba", core.charPinyin());
+            if (!full) {
+                seenPartial = true;
+            } else if (seenPartial) {
+                fullBeforePartial = false;
+            }
+        }
+        const bool ok = strictOk && early && added == 1 && fuzzyRank >= 1 &&
+                        fuzzyRank <= 2 &&
+                        shown.find("(si)") != std::string::npos &&
+                        first != "是" && labelOk && fullBeforePartial;
+        report(("delay: case=shiba keys=shiba early=0 added=" +
+                std::to_string(added) + " fuzzy_rank=" +
+                std::to_string(fuzzyRank) + " first=" + first +
+                " strict_first=" + firstStrict + " shown=" +
+                (shown.empty() ? "-" : shown) + " full_order=" +
+                std::to_string(fullBeforePartial ? 1 : 0))
+                   .c_str(),
+               ok);
+    }
+
+    // 6. 开关关系：FuzzyDelay=false 回到旧的立即追加、纯文本，但同样只剩
+    //    1 条最合适的模糊候选，标签不带「模」。
+    //    模糊规则全关时，延迟开也不出任何模糊候选。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeDelaySession(core, clock);
@@ -348,15 +474,21 @@ void runDelayChecks(huixin::PinyinCore &core) {
         session->resetSession();
         session->type("zhiti");
         const long rank = findFuzzy(*session, "字体");
-        const bool plainOnly = rank >= 0 && !textContains(*session, "(zi)");
+        const std::size_t added = countFuzzy(*session);
+        const bool plainOnly = rank >= 0 && added == 1 &&
+                               !textContains(*session, "(zi)") &&
+                               fuzzyLabelOk(*session);
         // 停顿 / 翻页 / 重打都不改变旧口径，也不产生延迟标注。
         clock->advance(kFuzzyDelayPause.count());
         session->noteFuzzyPageTurn();
+        const std::size_t stillAdded = countFuzzy(*session);
         const bool stillPlain = !textContains(*session, "(zi)") &&
-                                findFuzzy(*session, "字体") >= 0;
-        report(("delay: case=switch_off keys=zhiti legacy_rank=" +
-                std::to_string(rank) +
-                " annotated=" + std::to_string(stillPlain ? 0 : 1))
+                                findFuzzy(*session, "字体") >= 0 &&
+                                stillAdded == 1 && fuzzyLabelOk(*session);
+        report(("delay: case=switch_off keys=zhiti added=" +
+                std::to_string(added) + " legacy_rank=" +
+                std::to_string(rank) + " annotated=" +
+                std::to_string(stillPlain ? 0 : 1))
                    .c_str(),
                plainOnly && stillPlain);
     }
@@ -475,7 +607,7 @@ void runDelayChecks(huixin::PinyinCore &core) {
 }
 
 
-/// B326 常错表：退格改对的纠正对、阈值 2、0.5 秒停顿提示、开关与选中。
+/// B326 常错表：退格改对的纠正对、阈值 2、2 秒停顿提示、开关与选中。
 std::unique_ptr<huixin::PinyinSession>
 makeTypoSession(huixin::PinyinCore &core,
                 const std::shared_ptr<VirtualClock> &clock) {
@@ -596,24 +728,28 @@ void runTypoFixChecks(huixin::PinyinCore &core,
                .c_str(),
            learned2 && count2 == 2 && count2 >= kTypoFixThreshold);
 
-    // 3. 下次打 pingyin：499 ms 不出现，0.5 s 后出现带 (pin) 标注的附加项，
-    //    原有首条不变、不抢首条。
+    // 3. 下次打 pingyin：1 秒不出现，2 秒后出现恰好 1 条带 (pin) 标注的
+    //    附加项，位置第 2/3 位（index 1/2），原有首条不变、不抢首条。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeTypoSession(core, clock);
         session->type("pingyin");
         const std::string strictFirst = session->candidates().front().text;
-        clock->advance(kTypoFixDelay.count() - 1);
-        const bool early = findTypoFix(*session) < 0;
-        clock->advance(1);
+        clock->advance(1000);
+        const bool early =
+            findTypoFix(*session) < 0 && countTypoFix(*session) == 0;
+        clock->advance(kTypoFixDelay.count() - 1000);
         std::string plain;
         std::string shown;
         const long rank = findTypoFix(*session, &plain, &shown);
+        const std::size_t added = countTypoFix(*session);
         const std::string firstAfter = session->candidates().front().text;
-        const bool ok = early && rank > 0 && plain == "拼音" &&
-                        shown == "拼(pin)音" && firstAfter == strictFirst &&
+        const bool ok = early && added == 1 && rank >= 1 && rank <= 2 &&
+                        plain == "拼音" && shown == "拼(pin)音" &&
+                        firstAfter == strictFirst &&
                         session->typoFixDelayedRevealed();
-        report(("typo_fix: case=prompt keys=pingyin first=" + strictFirst +
+        report(("typo_fix: case=prompt keys=pingyin early=0 added=" +
+                std::to_string(added) + " first=" + strictFirst +
                 " rank=" + std::to_string(rank) + " shown=" +
                 (shown.empty() ? "-" : shown) + " same_first=" +
                 std::to_string(firstAfter == strictFirst ? 1 : 0))
@@ -621,14 +757,14 @@ void runTypoFixChecks(huixin::PinyinCore &core,
                ok);
     }
 
-    // 4. 0.5 s 内继续打字或退格：提示立即取消，不出现。
+    // 4. 2 秒内继续打字或退格：提示立即取消，不出现。
     {
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeTypoSession(core, clock);
         session->type("pingyin");
-        clock->advance(300);
-        session->backspace();
         clock->advance(1000);
+        session->backspace();
+        clock->advance(kTypoFixDelay.count());
         const bool backspaceGone =
             findTypoFix(*session) < 0 && !session->typoFixDelayedRevealed();
         report("typo_fix: case=cancel_backspace shown=0",
@@ -638,9 +774,9 @@ void runTypoFixChecks(huixin::PinyinCore &core,
         auto clock = std::make_shared<VirtualClock>();
         auto session = makeTypoSession(core, clock);
         session->type("pingyin");
-        clock->advance(300);
-        session->type("g");
         clock->advance(1000);
+        session->type("g");
+        clock->advance(kTypoFixDelay.count());
         const bool typedGone = findTypoFix(*session) < 0;
         report("typo_fix: case=cancel_type keys=pingying shown=0",
                typedGone);
@@ -652,12 +788,12 @@ void runTypoFixChecks(huixin::PinyinCore &core,
         auto session = makeTypoSession(core, clock);
         session->setTypoFixThreshold(3);
         session->type("pingyin");
-        clock->advance(1000);
+        clock->advance(kTypoFixDelay.count());
         const bool thresholdBlocked = findTypoFix(*session) < 0;
         session->clear();
         session->setTypoFixThreshold(0);
         session->type("pingyin");
-        clock->advance(1000);
+        clock->advance(kTypoFixDelay.count());
         const bool disabledBlocked = findTypoFix(*session) < 0;
         report(("typo_fix: case=threshold_off threshold=3,0 shown=" +
                 std::to_string(disabledBlocked ? 0 : 1))
@@ -671,7 +807,7 @@ void runTypoFixChecks(huixin::PinyinCore &core,
         const std::size_t before =
             core.typoFix().countOf("pingyin", "pinyin", "拼音");
         session->type("pingyin");
-        clock->advance(1000);
+        clock->advance(kTypoFixDelay.count());
         const bool masterBlocked = findTypoFix(*session) < 0 &&
                                    !session->typoFixDelayPending();
         // 退回主开关后，同样的 pingyin → pinyin 也不再记纠正对。
@@ -789,6 +925,7 @@ void runTypoFixChecks(huixin::PinyinCore &core,
     for (const auto &[wrong, right, text] :
          std::vector<std::tuple<std::string, std::string, std::string>>{
              {"zongguo", "zhongguo", "中国"},
+             {"zongguo", "zhongguo", "中过"},
              {"jaing", "jiang", "江"}}) {
         core.typoFix().record(wrong, right, text);
         core.typoFix().record(wrong, right, text);
@@ -804,7 +941,9 @@ void runTypoFixChecks(huixin::PinyinCore &core,
         std::string plain;
         std::string shown;
         const long rank = findTypoFix(*session, &plain, &shown);
-        zcsOk = rank > 0 && plain == "中国" && shown == "中(zhong)国" &&
+        const std::size_t added = countTypoFix(*session);
+        zcsOk = added == 1 && rank >= 1 && rank <= 2 && plain == "中国" &&
+                shown == "中(zhong)国" &&
                 session->candidates().front().text == strictFirst;
     }
     {
@@ -1091,6 +1230,125 @@ void runTypoCommonChecks(huixin::PinyinCore &core,
     }
 }
 
+/// B340 完整匹配优先：整串吃完按键的候选在部分消费之前，
+/// 强信号置顶另行处理；这里验证冷启动的 shiba / nihao / shi。
+void runFullMatchChecks(huixin::PinyinCore &core) {
+    auto makeSession = [&core]() {
+        auto session = std::make_unique<huixin::PinyinSession>(
+            core.ime(), &core.corrector());
+        session->setLearningEnabled(true);
+        session->setDualTrack(false);
+        session->setCharPinyin(&core.charPinyin());
+        session->setWordIndex(&core.wordIndex());
+        session->setAbbrevIndex(&core.abbrevIndex());
+        return session;
+    };
+    {
+        auto session = makeSession();
+        session->type("shiba");
+        const auto &list = session->candidates();
+        bool fullBeforePartial = true;
+        bool seenPartial = false;
+        long shiRank = -1;
+        long shibaRank = -1;
+        bool shibaFull = false;
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            const std::string plain = list[i].plainText.empty()
+                                          ? list[i].text
+                                          : list[i].plainText;
+            const bool full =
+                huixin::textConsumesKeys(plain, "shiba", core.charPinyin());
+            if (list[i].text == "是") {
+                shiRank = static_cast<long>(i);
+            }
+            if (list[i].text == "是吧") {
+                shibaRank = static_cast<long>(i);
+                shibaFull = full;
+            }
+            // 纠错补词、模糊按各自的落位规则，不参与完整匹配次序断言。
+            if (list[i].correction || list[i].fuzzy || list[i].typoFix) {
+                continue;
+            }
+            if (!full) {
+                seenPartial = true;
+            } else if (seenPartial) {
+                fullBeforePartial = false;
+            }
+        }
+        const std::string first =
+            list.empty() ? std::string("-") : list.front().text;
+        const bool firstFull =
+            !list.empty() &&
+            huixin::textConsumesKeys(
+                list.front().plainText.empty() ? list.front().text
+                                               : list.front().plainText,
+                "shiba", core.charPinyin());
+        const bool ok = first != "是" && firstFull && fullBeforePartial &&
+                        shibaRank >= 0 && shibaFull && shiRank >= 0 &&
+                        shiRank > 0;
+        report(("full_match: case=shiba first=" + first + " first_full=" +
+                std::to_string(firstFull ? 1 : 0) + " shiba_rank=" +
+                std::to_string(shibaRank) + " shi_rank=" +
+                std::to_string(shiRank) + " full_order=" +
+                std::to_string(fullBeforePartial ? 1 : 0))
+                   .c_str(),
+               ok);
+    }
+    {
+        auto session = makeSession();
+        session->type("nihao");
+        const std::string first = session->candidates().empty()
+                                      ? std::string("-")
+                                      : session->candidates().front().text;
+        const bool full =
+            !session->candidates().empty() &&
+            huixin::textConsumesKeys(
+                session->candidates().front().plainText.empty()
+                    ? session->candidates().front().text
+                    : session->candidates().front().plainText,
+                "nihao", core.charPinyin());
+        report(("full_match: case=nihao first=" + first + " full=" +
+                std::to_string(full ? 1 : 0))
+                   .c_str(),
+               first == "你好" && full);
+    }
+    {
+        auto session = makeSession();
+        session->type("shi");
+        const std::string first = session->candidates().empty()
+                                      ? std::string("-")
+                                      : session->candidates().front().text;
+        const bool full =
+            !session->candidates().empty() &&
+            huixin::textConsumesKeys(
+                session->candidates().front().plainText.empty()
+                    ? session->candidates().front().text
+                    : session->candidates().front().plainText,
+                "shi", core.charPinyin());
+        report(("full_match: case=shi first=" + first + " full=" +
+                std::to_string(full ? 1 : 0))
+                   .c_str(),
+               first == "是" && full);
+    }
+    // 强信号置顶（重打 1●）仍是部分消费候选的例外：仍排第 1。
+    {
+        auto session = makeSession();
+        session->ranker().noteRetype("shiba", "是");
+        session->type("shiba");
+        const auto &list = session->candidates();
+        const bool ok = !list.empty() && list.front().text == "是" &&
+                        list.front().badge.find("●") != std::string::npos;
+        report(("full_match: case=retop_partial first=" +
+                (list.empty() ? std::string("-") : list.front().text) +
+                " badge=" +
+                (list.empty() || list.front().badge.empty()
+                     ? std::string("-")
+                     : list.front().badge))
+                   .c_str(),
+               ok);
+    }
+}
+
 void runPerf() {
     using Clock = std::chrono::steady_clock;
     huixin::FuzzyOptions options;
@@ -1334,7 +1592,7 @@ int main() {
     runMergeCase(session, MergeCase{off, false, "liang", {}});
     runMergeCase(session, MergeCase{nl, true, "liang", "娘"});
     runMergeCase(session, MergeCase{off, false, "xin", {}});
-    runMergeCase(session, MergeCase{nasal, true, "xin", "星"});
+    runMergeCase(session, MergeCase{nasal, true, "xin", "行"});
 
     // 3. 精确组与关时逐条一致。
     const bool prefixZcs = exactPrefixSame(session, off, zcs, "zongguo");
@@ -1345,6 +1603,22 @@ int main() {
                        std::to_string(prefixNl ? 1 : 0) +
                        std::to_string(prefixNasal ? 1 : 0);
     report(line.c_str(), prefixZcs && prefixNl && prefixNasal);
+
+    // B341：模糊候选显示标签只留序号，内部 badge 仍是「模糊」。
+    {
+        const bool compactOk =
+            huixin::compactBadge("模糊").empty() &&
+            huixin::candidateLabel(2, "模糊") == "3";
+        const bool othersOk =
+            huixin::candidateLabel(0, "常错") == "1错" &&
+            huixin::candidateLabel(0, "短语") == "1短";
+        report(("label: badge=模糊 compact_len=" +
+                std::to_string(huixin::compactBadge("模糊").size()) +
+                " label=" + huixin::candidateLabel(2, "模糊") +
+                " others=" + std::to_string(othersOk ? 1 : 0))
+                   .c_str(),
+               compactOk && othersOk);
+    }
 
     // 3.1 模糊候选可以选中上屏，学习记的是用户实际敲的串。
     session.setFuzzy(zcs);
@@ -1365,6 +1639,9 @@ int main() {
         session.select(pickIndex, picked, &pickedComplete) &&
         pickedComplete && picked == "中国";
     report("merge: select_fuzzy=中国", pickedOk);
+
+    // 3.2 B340 完整匹配优先 + B341 模糊标签。
+    runFullMatchChecks(core);
 
     // 4. 非 ASCII 原样返回。
     const auto nonAscii = huixin::expand("zhong国", zcs);

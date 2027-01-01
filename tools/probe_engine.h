@@ -9,6 +9,7 @@
 #include "core/config.h"
 #include "core/event_log.h"
 #include "core/expr_eval.h"
+#include "core/feedback.h"
 #include "core/fullwidth.h"
 #include "core/global_learner.h"
 #include "core/key.h"
@@ -34,9 +35,19 @@
 #include <utility>
 #include <vector>
 
+#ifndef HUIXIN_VERSION
+#define HUIXIN_VERSION "0.0.0"
+#endif
+
 namespace probe {
 
 using huixin::KeySym;
+
+struct HelpMenuState {
+    bool active = false;
+
+    void reset() { active = false; }
+};
 
 inline constexpr KeySym kKeyBackSpace = 0xff08;
 inline constexpr KeySym kKeyTab = 0xff09;
@@ -220,6 +231,8 @@ struct ProbeState {
     std::vector<std::string> calcResults;
 
     huixin::VMenuState vmenu;
+
+    HelpMenuState helpMenu;
 
     huixin::BacktrackState backtrack;
 
@@ -432,6 +445,7 @@ private:
                     std::size_t index);
     void commitVMenuItem(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
+    void commitHelpMenuItem(ProbeInputContext &context, ProbeState &state);
     void flushCalcRaw(ProbeInputContext &context, ProbeState &state);
     void commitCandidate(ProbeInputContext &context, ProbeState &state,
                          std::size_t index);
@@ -442,6 +456,13 @@ private:
                    const std::vector<std::string> &top, bool corrected,
                    bool sentence, std::string_view source);
     void pushPassthrough(const ProbeInputContext &context, KeySym sym);
+    void recordFeedback(const ProbeInputContext &context,
+                        const std::string &text, const std::string &source,
+                        const std::string &keys = std::string(),
+                        const std::string &pinyin = std::string(),
+                        std::int64_t index = -1, bool corrected = false,
+                        std::int64_t ms = 0,
+                        const std::vector<std::string> &top = {});
 
     ProbeLogGuard logGuard_;
     huixin::PinyinCore core_;
@@ -449,6 +470,7 @@ private:
     std::string configPath_;
     huixin::PhraseTable phrases_;
     huixin::EventLog eventLog_;
+    huixin::FeedbackRecorder feedback_;
     std::unique_ptr<huixin::GlobalLearner> learner_;
     bool envLearning_ = false;
     bool envLogging_ = false;
@@ -589,6 +611,14 @@ inline void ProbeEngine::updateUI(ProbeInputContext &context,
     auto *session = state.session();
     context.panel.reset();
 
+    if (state.helpMenu.active) {
+        context.panel.setPreedit("h/");
+        std::vector<ProbeCandidate> items;
+        items.push_back({"标记上下文", huixin::candidateLabel(0, ""), 0});
+        context.panel.setCandidates(std::move(items), 1);
+        return;
+    }
+
     if (state.vmenu.active) {
         context.panel.setPreedit("v/");
         std::vector<ProbeCandidate> items;
@@ -679,6 +709,9 @@ inline void ProbeEngine::commitMoney(ProbeInputContext &context,
     if (!text.empty()) {
         context.commitString(commitText(text));
         detail::appendContextTail(state, text);
+        recordFeedback(context, text, "money", std::string(),
+                       state.moneyJDigits,
+                       static_cast<std::int64_t>(index));
     }
     state.moneyJActive = false;
     state.moneyJDigits.clear();
@@ -722,6 +755,8 @@ inline void ProbeEngine::commitCalc(ProbeInputContext &context,
         context.commitString(commitText(result));
         detail::appendContextTail(state, result);
     }
+    recordFeedback(context, result, "calc", std::string(), expr,
+                   static_cast<std::int64_t>(index));
     updateUI(context, state);
 }
 
@@ -753,11 +788,43 @@ inline void ProbeEngine::commitVMenuItem(ProbeInputContext &context,
     if (!text.empty()) {
         context.commitString(commitText(text));
         detail::appendContextTail(state, text);
+        recordFeedback(context, text, "vmenu", std::string(),
+                       std::string(), static_cast<std::int64_t>(index));
     }
     state.vmenu.reset();
     state.composing = false;
     state.hasLastCommit = false;
     state.retractPending = false;
+    updateUI(context, state);
+}
+
+inline void ProbeEngine::commitHelpMenuItem(ProbeInputContext &context,
+                                            ProbeState &state) {
+    state.helpMenu.reset();
+    state.session()->clear();
+    state.composing = false;
+    state.hasLastCommit = false;
+    state.retractPending = false;
+    if (loggable(context)) {
+        std::string before;
+        std::string after;
+        bool haveSurrounding = false;
+        if (context.surroundingText) {
+            const std::size_t cursor =
+                std::min(context.surroundingCursor,
+                         context.surrounding.size());
+            const std::string_view text(context.surrounding);
+            before = huixin::utf8Tail(text.substr(0, cursor), 40);
+            after = huixin::utf8Head(text.substr(cursor), 20);
+            haveSurrounding = true;
+        }
+        if (!haveSurrounding) {
+            before = huixin::utf8Tail(state.contextTail, 40);
+            after.clear();
+        }
+        feedback_.startMark(context.program, HUIXIN_VERSION, before, after,
+                            huixin::platform::systemNow());
+    }
     updateUI(context, state);
 }
 
@@ -768,6 +835,7 @@ inline void ProbeEngine::flushCalcRaw(ProbeInputContext &context,
     }
     context.commitString("=");
     detail::appendContextTail(state, "=");
+    recordFeedback(context, "=", "calc", std::string(), state.calcKeys);
     state.calcKeys.clear();
     state.calcActive = false;
     state.calcResults.clear();
@@ -828,6 +896,32 @@ inline void ProbeEngine::pushPassthrough(const ProbeInputContext &context,
     eventLog_.push(std::move(event));
 }
 
+inline void ProbeEngine::recordFeedback(const ProbeInputContext &context,
+                                        const std::string &text,
+                                        const std::string &source,
+                                        const std::string &keys,
+                                        const std::string &pinyin,
+                                        std::int64_t index, bool corrected,
+                                        std::int64_t ms,
+                                        const std::vector<std::string> &top) {
+    if (!loggable(context) || text.empty()) {
+        return;
+    }
+    huixin::FeedbackEvent event;
+    event.ts = huixin::platform::formatLocalIso(huixin::platform::systemNow());
+    event.kind = "commit";
+    event.app = context.program;
+    event.keys = keys;
+    event.pinyin = pinyin;
+    event.text = text;
+    event.index = index;
+    event.corrected = corrected;
+    event.source = source;
+    event.ms = ms;
+    event.top = top;
+    feedback_.recordOutput(std::move(event));
+}
+
 inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
                                          ProbeState &state,
                                          std::size_t index) {
@@ -841,12 +935,13 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
         session->suppressNextRetract();
     }
     const bool loggingNow = eventLog_.enabled() && loggable(context);
+    const bool canLog = loggable(context);
     std::vector<std::string> top;
     bool corrected = false;
     bool sentence = false;
     bool phrase = false;
     bool emoji = false;
-    if (loggingNow) {
+    if (canLog) {
         const auto &candidates = session->candidates();
         for (std::size_t i = 0; i < candidates.size() && i < 9; ++i) {
             top.push_back(candidates[i].text);
@@ -878,13 +973,27 @@ inline void ProbeEngine::commitCandidate(ProbeInputContext &context,
         return;
     }
     session->clear();
-    if (loggingNow && !text.empty()) {
-        std::string_view origin;
-        if (phrase) {
-            origin = "phrase";
-        } else if (emoji) {
-            origin = "emoji";
+    std::string_view origin;
+    if (phrase) {
+        origin = "phrase";
+    } else if (emoji) {
+        origin = "emoji";
+    }
+    if (canLog && !text.empty()) {
+        std::int64_t ms = 0;
+        if (state.composing) {
+            ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                     Clock::now() - state.composeStart)
+                     .count();
         }
+        const std::string source =
+            origin.empty()
+                ? std::string(sentence ? "sentence" : "word")
+                : std::string(origin);
+        recordFeedback(context, text, source, keys, pinyin,
+                       static_cast<std::int64_t>(index), corrected, ms, top);
+    }
+    if (loggingNow && !text.empty()) {
         logCommit(context, state, static_cast<std::int64_t>(index), text,
                   keys, pinyin, top, corrected, sentence, origin);
     }
@@ -948,6 +1057,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
     if (!session->available()) {
         return false;
     }
+    feedback_.tick(huixin::platform::systemNow());
 
     session->setPageSize(config_.PageSize.value());
     session->setRetopSeconds(config_.RetopSeconds.value());
@@ -1071,6 +1181,38 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         state.punctPending = false;
     }
     const bool loggingNow = eventLog_.enabled() && loggable(context);
+
+    // ---- h/ 帮助菜单 ----
+    if (state.helpMenu.active) {
+        if (sym == kKeyEscape) {
+            state.helpMenu.reset();
+            session->clear();
+            state.composing = false;
+            updateUI(context, state);
+            return true;
+        }
+        if (sym == kKeyBackSpace) {
+            state.helpMenu.reset();
+            session->clear();
+            state.composing = false;
+            session->type("h");
+            updateUI(context, state);
+            return true;
+        }
+        if (detail::selectionIndex(sym) == 0) {
+            commitHelpMenuItem(context, state);
+        }
+        return true;
+    }
+    if (!session->empty() && session->keys() == "h" &&
+        (sym == kKeySlash || sym == 0xffaf)) {
+        state.helpMenu.reset();
+        state.helpMenu.active = true;
+        session->clear();
+        state.composing = false;
+        updateUI(context, state);
+        return true;
+    }
 
     // ---- v/ 快捷菜单 ----
     if (state.vmenu.active) {
@@ -1239,6 +1381,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             detail::appendContextTail(state, fw);
             state.backtrack.clear();
             state.session()->tracker().noteContext(fw);
+            recordFeedback(context, fw, "fullwidth");
             return true;
         }
     }
@@ -1382,6 +1525,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             if (hit) {
                 context.commitString(commitText(hit->text));
                 detail::appendContextTail(state, hit->text);
+                recordFeedback(context, hit->text, "punct");
                 state.backtrack.clear();
                 state.session()->tracker().noteContext(hit->text);
                 const bool halfwidth =
@@ -1434,6 +1578,8 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             if (const char digit = detail::digitOf(sym); digit != 0) {
                 detail::appendContextTail(state,
                                           std::string_view(&digit, 1));
+                recordFeedback(context, std::string(1, digit),
+                               "passthrough");
             }
             return false;
         }
@@ -1451,9 +1597,11 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             session->noteBoundary();
             detail::appendContextTail(state, " ");
             state.backtrack.clear();
+            recordFeedback(context, " ", "space");
             return false;
         }
         if (context.panel.empty()) {
+            recordFeedback(context, " ", "space");
             return false;
         }
         int cursor = context.panel.cursorIndex();
@@ -1472,6 +1620,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
             session->noteBoundary();
             detail::appendContextTail(state, "\n");
             state.backtrack.clear();
+            recordFeedback(context, "\n", "enter");
             return false;
         }
         if (session->keys().find(huixin::kKeySeparator) !=
@@ -1491,6 +1640,15 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         }
         session->clear();
         updateUI(context, state);
+        if (!text.empty()) {
+            std::int64_t ms = 0;
+            if (state.composing) {
+                ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         Clock::now() - state.composeStart)
+                         .count();
+            }
+            recordFeedback(context, text, "raw", raw, pinyin, -1, false, ms);
+        }
         if (loggingNow && !text.empty()) {
             logCommit(context, state, -1, text, raw, pinyin, {}, false,
                       false, "raw");
@@ -1505,6 +1663,7 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
         }
         const char upper = static_cast<char>(sym);
         detail::appendContextTail(state, std::string_view(&upper, 1));
+        recordFeedback(context, std::string(1, upper), "passthrough");
         return false;
     }
 
@@ -1523,8 +1682,13 @@ inline bool ProbeEngine::keyEvent(ProbeInputContext &context, KeySym sym) {
 
     if (const char digit = detail::digitOf(sym); digit != 0) {
         detail::appendContextTail(state, std::string_view(&digit, 1));
+        recordFeedback(context, std::string(1, digit), "passthrough");
     } else {
         huixin::appendTailKey(state.contextTail, coreKey);
+        if (sym >= 0x20 && sym <= 0x7e) {
+            recordFeedback(context, std::string(1, static_cast<char>(sym)),
+                           "passthrough");
+        }
     }
     if (loggingNow && !session->empty()) {
         pushPassthrough(context, sym);

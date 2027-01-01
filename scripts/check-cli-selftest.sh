@@ -67,6 +67,7 @@ tools=(
     huixin-import
     huixin-learn-report
     huixin-doctor
+    huixin-feedback
     huixin-replay
     huixin-probe
     huixin-custom
@@ -134,11 +135,11 @@ for tool in "${tools[@]}"; do
     last=$(awk 'NF { line = $0 } END { print line }' "$out_file")
     if [ "$rc" -ne 0 ]; then
         record_fail "$tool --selftest" "rc=$rc"
-    elif [[ ! "$last" =~ ^total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]]; then
+    elif [[ ! "$last" =~ ^(selftest: )?total=([0-9]+)\ pass=([0-9]+)\ fail=0$ ]]; then
         record_fail "$tool --selftest" "汇总行不符: ${last:-<空>}"
     else
-        t=${BASH_REMATCH[1]}
-        p=${BASH_REMATCH[2]}
+        t=${BASH_REMATCH[2]}
+        p=${BASH_REMATCH[3]}
         if [ "$t" -lt 1 ]; then
             record_fail "$tool --selftest" "total=$t 小于 1"
         elif [ "$t" -ne "$p" ]; then

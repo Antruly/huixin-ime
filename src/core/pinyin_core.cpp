@@ -59,6 +59,10 @@ std::string candidateFullPinyinAt(const libime::PinyinContext &context,
 /// 原始串的候选条数上限。合法串就出这么多，与旧行为一致。
 constexpr std::size_t kMaxCandidates = 20;
 
+/// 单音节合法全拼的原始串候选上限。单字候选远多于 20 条，
+/// 截在 20 会丢掉璟、轲这类生僻字；只放宽单音节，多音节与简拼不动。
+constexpr std::size_t kMaxSingleSyllableCandidates = 160;
+
 /// 修正串候选之外另给原始串 n-best 的名额。
 /// 修正串先占位；若总共只给 20 条，修键会把原始串的候选挤掉一半，
 /// 像 yongbul 这种本来能解出正确句子的串反而丢了目标。
@@ -3377,57 +3381,115 @@ PinyinSession::missingKeyTargets(const std::string &keys,
     return out;
 }
 
-void PinyinSession::decodeFuzzy(const std::string &variant,
-                                const std::string &decodeKeys,
-                                std::unordered_set<std::string> &textSeen,
-                                std::unordered_set<std::string> &keySeen,
-                                std::vector<Candidate> &out,
-                                bool annotate) const {
-    if (!scratch_ || out.size() >= kMaxFuzzyCandidates ||
-        !Corrector::isValidPinyin(variant)) {
-        return;
+bool PinyinSession::decodeFuzzy(
+    const std::vector<std::string> &variants, const std::string &decodeKeys,
+    std::unordered_set<std::string> &textSeen,
+    std::unordered_set<std::string> &keySeen, std::vector<Candidate> &out,
+    bool annotate) const {
+    if (!scratch_) {
+        return false;
     }
-    scratch_->clear();
-    if (!scratch_->type(variant)) {
-        return;
-    }
-    const auto &results = scratch_->candidates();
-    for (std::size_t i = 0; i < results.size(); ++i) {
-        if (i >= kPerVariantCandidates || out.size() >= kMaxFuzzyCandidates) {
-            break;
-        }
-        std::string text = results[i].toString();
-        // 去重键是「文本 + 音节位置」：同一段拼音上第一次出现的那条留下。
-        const std::string key =
-            text + "\x1f" + std::to_string(sentenceEnd(results[i]));
-        if (!keySeen.insert(key).second || !textSeen.insert(text).second) {
+    // 单音节精确候选放宽到 160 条后，模糊组也要能接在后面，
+    // 上限与总上限同口径取较大者；其余串仍按 kMaxFuzzyCandidates。
+    const bool singleSyllable =
+        decodeKeys.find(kKeySeparator) == std::string::npos &&
+        syllableCount(decodeKeys) == 1;
+    const std::size_t fuzzyCap =
+        singleSyllable
+            ? std::max(kMaxSingleSyllableCandidates, kMaxFuzzyCandidates)
+            : kMaxFuzzyCandidates;
+    // 写法按展开顺序（改动最少的最前），每个写法按 libime 排序取第一条
+    // 不与精确候选重复的；跨写法只留最先命中的这一条。
+    for (const auto &variant : variants) {
+        if (variant == decodeKeys || out.size() >= fuzzyCap ||
+            !Corrector::isValidPinyin(variant)) {
             continue;
         }
-        Candidate candidate;
-        candidate.correction = false;
-        candidate.sentence = results[i].size() > 1;
-        candidate.rule = "fuzzy";
-        candidate.source = keys_;
-        candidate.badge = "模糊";
-        candidate.fuzzy = true;
-        if (annotate) {
-            std::string shown = annotateFuzzy(text, decodeKeys, variant);
-            if (shown != text) {
-                candidate.plainText = text;
-                candidate.text = std::move(shown);
+        // 已学过的整串优先：这个模糊写法命中学习目标时直接给这一条，
+        // 不让 libime 的常见词把它挤掉。
+        if (globalTargets_) {
+            for (const auto &target : globalTargets_(variant)) {
+                if (target.empty() || textSeen.contains(target)) {
+                    continue;
+                }
+                const std::string key =
+                    target + "\x1f" +
+                    std::to_string(syllableCount(variant));
+                if (keySeen.contains(key)) {
+                    continue;
+                }
+                keySeen.insert(key);
+                textSeen.insert(target);
+                Candidate candidate;
+                candidate.correction = false;
+                candidate.sentence = syllableCount(variant) > 1;
+                candidate.rule = "fuzzy";
+                candidate.source = keys_;
+                candidate.badge = "模糊";
+                candidate.fuzzy = true;
+                if (annotate) {
+                    std::string shown =
+                        annotateFuzzy(target, decodeKeys, variant);
+                    if (shown != target) {
+                        candidate.plainText = target;
+                        candidate.text = std::move(shown);
+                    } else {
+                        candidate.text = target;
+                    }
+                } else {
+                    candidate.text = target;
+                }
+                out.push_back(std::move(candidate));
+                return true;
+            }
+        }
+        scratch_->clear();
+        if (!scratch_->type(variant)) {
+            continue;
+        }
+        const auto &results = scratch_->candidates();
+        for (std::size_t i = 0;
+             i < results.size() && i < kPerVariantCandidates; ++i) {
+            std::string text = results[i].toString();
+            if (text.empty()) {
+                continue;
+            }
+            // 去重键是「文本 + 音节位置」：同一段拼音上第一次出现的那条留下。
+            const std::string key =
+                text + "\x1f" + std::to_string(sentenceEnd(results[i]));
+            if (keySeen.contains(key) || textSeen.contains(text)) {
+                continue;
+            }
+            keySeen.insert(key);
+            textSeen.insert(text);
+            Candidate candidate;
+            candidate.correction = false;
+            candidate.sentence = results[i].size() > 1;
+            candidate.rule = "fuzzy";
+            candidate.source = keys_;
+            candidate.badge = "模糊";
+            candidate.fuzzy = true;
+            if (annotate) {
+                std::string shown = annotateFuzzy(text, decodeKeys, variant);
+                if (shown != text) {
+                    candidate.plainText = text;
+                    candidate.text = std::move(shown);
+                } else {
+                    candidate.text = std::move(text);
+                }
             } else {
                 candidate.text = std::move(text);
             }
-        } else {
-            candidate.text = std::move(text);
+            out.push_back(std::move(candidate));
+            return true;
         }
-        out.push_back(std::move(candidate));
     }
+    return false;
 }
 
 const std::vector<Candidate> &PinyinSession::candidates() const {
     if (context_) {
-        // 停顿满 1 秒放模糊候选；常错提示 0.5 秒，各按各的阈值。
+        // 停顿满 2 秒放模糊候选；常错提示同样 2 秒，各按各的阈值。
         maybeRevealFuzzyOnPause();
         maybeRevealTypoFixOnPause();
     }
@@ -3711,10 +3773,16 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             appendLooseCandidates(decodeKeys, true);
             ranked_.clear();
         }
-        // 原始串照旧占满 kMaxCandidates；修正串的名额是额外加的。
-        // 前置时已经占掉的位置算在同一份名额里，总量仍是 kMaxCandidates。
+        // 单音节合法全拼放宽原始串上限，其余串照旧。
+        const bool singleSyllable =
+            decodeKeys.find(kKeySeparator) == std::string::npos &&
+            syllableCount(decodeKeys) == 1;
+        const std::size_t originLimit =
+            singleSyllable ? kMaxSingleSyllableCandidates : kMaxCandidates;
+        // 原始串照旧占满 originLimit；修正串的名额是额外加的。
+        // 前置时已经占掉的位置算在同一份名额里，总量仍是 originLimit。
         const std::size_t room =
-            cache_.size() < kMaxCandidates ? kMaxCandidates - cache_.size() : 0;
+            cache_.size() < originLimit ? originLimit - cache_.size() : 0;
         std::size_t added = 0;
         const std::size_t originBegin = cache_.size();
         for (std::size_t i = 0; i < results.size() && added < room; ++i) {
@@ -3827,15 +3895,10 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         const bool fuzzyNow = fuzzyActiveNow();
         if (fuzzyNow) {
             const auto variants = expand(decodeKeys, fuzzy_);
-            for (const auto &variant : variants) {
-                if (variant == decodeKeys) {
-                    continue;
-                }
-                // 延迟模式触发的模糊候选带正确拼音标注；关掉延迟时保留
-                // 旧的立即追加写法（纯文本）。
-                decodeFuzzy(variant, decodeKeys, seen, positionSeen, cache_,
-                            fuzzyDelay_);
-            }
+            // 延迟模式触发的模糊候选带正确拼音标注；关掉延迟时保留
+            // 旧的立即追加写法（纯文本）。只留一条最合适的。
+            decodeFuzzy(variants, decodeKeys, seen, positionSeen, cache_,
+                        fuzzyDelay_);
             originIndex_.resize(cache_.size(), kCorrectionItem);
         }
 
@@ -3879,26 +3942,16 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
             }
         }
         // 修正候选加上原始串可能超过总上限，截断。模糊候选真的进来时
-        // 上限放宽 1.5 倍。
-        const std::size_t limit =
+        // 上限放宽 1.5 倍；单音节取放宽后的 160 与模糊上限的较大者。
+        const std::size_t baseLimit =
             fuzzyNow ? kMaxFuzzyCandidates : kMaxTotalCandidates;
+        const std::size_t limit =
+            singleSyllable
+                ? std::max(kMaxSingleSyllableCandidates, baseLimit)
+                : baseLimit;
         if (cache_.size() > limit) {
             cache_.resize(limit);
             originIndex_.resize(limit);
-        }
-        // 读音表没接上就判不了，全部按有资格处理，保持旧行为。
-        contextEligible_.clear();
-        if (charPinyin_ != nullptr) {
-            contextEligible_.assign(cache_.size(), false);
-            for (std::size_t i = 0; i < cache_.size(); ++i) {
-                const Candidate &candidate = cache_[i];
-                const std::string_view shown =
-                    candidate.plainText.empty()
-                        ? std::string_view(candidate.text)
-                        : std::string_view(candidate.plainText);
-                contextEligible_[i] =
-                    consumesKeysImpl(shown, decodeKeys, *charPinyin_);
-            }
         }
         // 解析类召回落到最前：无效串按原样解得的多是逐字碎片，
         // 切分与宽解给出的整句更可能是本意。两路各取前几名，
@@ -4804,6 +4857,46 @@ const std::vector<Candidate> &PinyinSession::candidates() const {
         // 常用打快错与学到的纠正对：命中就作为 correction=true 的附加候选。
         injectTypoCorrections();
         injectTypoFix();
+        // 延迟模糊候选固定留第 2 或第 3 位（index 1/2）；后面补进来的
+        // 常错 / 缺键候选可能把它挤到更后，这里再收一次。
+        if (fuzzyDelay_ && fuzzyDelayedRevealed() && cache_.size() > 1) {
+            std::size_t fuzzyIndex = cache_.size();
+            for (std::size_t i = 0; i < cache_.size(); ++i) {
+                if (cache_[i].fuzzy) {
+                    fuzzyIndex = i;
+                    break;
+                }
+            }
+            const std::size_t target = std::min<std::size_t>(
+                kFuzzyDelayExactLead, cache_.size() - 1);
+            if (fuzzyIndex < cache_.size() && fuzzyIndex > target &&
+                target >= 1) {
+                Candidate moved = std::move(cache_[fuzzyIndex]);
+                const std::size_t movedOrigin = originIndex_[fuzzyIndex];
+                cache_.erase(cache_.begin() +
+                             static_cast<std::ptrdiff_t>(fuzzyIndex));
+                originIndex_.erase(
+                    originIndex_.begin() +
+                    static_cast<std::ptrdiff_t>(fuzzyIndex));
+                cache_.insert(cache_.begin() +
+                                  static_cast<std::ptrdiff_t>(target),
+                              std::move(moved));
+                originIndex_.insert(
+                    originIndex_.begin() + static_cast<std::ptrdiff_t>(target),
+                    movedOrigin);
+                if (ranked_.size() == cache_.size()) {
+                    // 移动后长度没变，插入前 aligned 为真；上面先删后插，
+                    // 这里按原索引把得分行一起挪。
+                    RankedIndex row =
+                        std::move(ranked_[fuzzyIndex]);
+                    ranked_.erase(ranked_.begin() +
+                                  static_cast<std::ptrdiff_t>(fuzzyIndex));
+                    ranked_.insert(
+                        ranked_.begin() + static_cast<std::ptrdiff_t>(target),
+                        std::move(row));
+                }
+            }
+        }
     }
     return cache_;
 }
@@ -5262,6 +5355,22 @@ void PinyinSession::rerank() const {
     if (!learning_ || base_.empty()) {
         return;
     }
+    // 完整消费资格按当前 base_ 重算：后面的补词、召回会改列表，
+    // 旧位置上的资格位不再对齐。没接读音表就判不了，保持旧行为。
+    contextEligible_.clear();
+    const std::string decodeKeys = converts() ? converted_ : keys_;
+    if (charPinyin_ != nullptr) {
+        contextEligible_.assign(base_.size(), false);
+        for (std::size_t i = 0; i < base_.size(); ++i) {
+            const Candidate &candidate = base_[i];
+            const std::string_view shown =
+                candidate.plainText.empty()
+                    ? std::string_view(candidate.text)
+                    : std::string_view(candidate.plainText);
+            contextEligible_[i] =
+                consumesKeysImpl(shown, decodeKeys, *charPinyin_);
+        }
+    }
     std::vector<RankItem> items;
     items.reserve(base_.size());
     for (const auto &candidate : base_) {
@@ -5338,6 +5447,34 @@ void PinyinSession::rerank() const {
                 }
             }
         }
+    }
+
+    // 完整匹配优先：整串吃完按键的候选排在只吃一部分的候选之前。
+    // 重打置顶、删除短时记忆与拆字等强信号仍在最前；只在合法拼音串上
+    // 生效，简拼 / 纠错 / 混输的既有排序规则不动。
+    if (charPinyin_ != nullptr && contextEligible_.size() == base_.size() &&
+        Corrector::isValidPinyin(decodeKeys)) {
+        std::vector<std::size_t> strong;
+        std::vector<std::size_t> full;
+        std::vector<std::size_t> partial;
+        strong.reserve(order.size());
+        full.reserve(order.size());
+        partial.reserve(order.size());
+        for (const std::size_t index : order) {
+            const RankedIndex &row = scores[index];
+            if (row.retop || row.deleted || row.session > 0.0) {
+                strong.push_back(index);
+            } else if (contextEligible_[index]) {
+                full.push_back(index);
+            } else {
+                partial.push_back(index);
+            }
+        }
+        order.clear();
+        order.reserve(strong.size() + full.size() + partial.size());
+        order.insert(order.end(), strong.begin(), strong.end());
+        order.insert(order.end(), full.begin(), full.end());
+        order.insert(order.end(), partial.begin(), partial.end());
     }
 
     // 模糊组的位置。旧的立即追加模式整组排在精确组之后；延迟触发
@@ -5696,6 +5833,7 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
     // 分次选词要把原始整串留到拼完，后面的 keys_ 会被截掉。
     const std::string fullKeys = keys_;
     const bool corrected = cache_[idx].correction;
+    selectionInfo.corrected = corrected;
     const bool sentence = cache_[idx].sentence;
     const bool phrase = cache_[idx].phrase;
     const bool emoji = cache_[idx].emoji;
@@ -5771,7 +5909,7 @@ bool PinyinSession::select(std::size_t idx, std::string &text,
                                 classifySource(assemblyKeys_,
                                                utf8CharCount(assembled),
                                                corrected, sentence),
-                                nullptr);
+                                nullptr, true);
             assembledTargets_[assemblyKeys_] = assembled;
             assemblyKeys_.clear();
             assemblyText_.clear();

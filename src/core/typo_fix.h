@@ -24,15 +24,15 @@ struct TypoFixEntry {
 
 /// 常错表阈值：同一纠正对累计达到 2 次才触发提示。
 inline constexpr std::size_t kTypoFixThreshold = 2;
-/// 常错提示的停顿时间：无按键达到 0.5 秒后追加候选。
-inline constexpr std::chrono::milliseconds kTypoFixDelay{500};
+/// 常错提示的停顿时间：无按键达到 2 秒后追加候选。
+inline constexpr std::chrono::milliseconds kTypoFixDelay{2000};
 /// 常错候选默认落位（0 起）：前 2 条之后，即第 3 位。
 inline constexpr std::size_t kTypoFixLead = 2;
 /// 次数更高时允许前挪到第 2 位，绝不顶掉原首条。
 inline constexpr std::size_t kTypoFixStrongLead = 1;
 inline constexpr std::size_t kTypoFixStrongCount = 4;
-/// 同一错串一次最多追加几条常错候选。
-inline constexpr std::size_t kMaxTypoFixCandidates = 2;
+/// 同一错串一次最多追加 1 条常错候选。
+inline constexpr std::size_t kMaxTypoFixCandidates = 1;
 
 /// 常错表存储文件：<数据目录>/learning/typo-fix.tsv。
 /// 格式：wrongKeys<TAB>rightKeys<TAB>rightText<TAB>count。

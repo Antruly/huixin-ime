@@ -3,6 +3,7 @@
 #include "actions.h"
 #include "config.h"
 #include "core/config.h"
+#include "core/feedback.h"
 #include "core/global_learner.h"
 #include "core/event_log.h"
 #include "core/phrase_table.h"
@@ -30,6 +31,12 @@
 namespace huixin {
 
 class Engine;
+
+struct HelpMenuState {
+    bool active = false;
+
+    void reset() { active = false; }
+};
 
 /// 每个输入框独立的会话状态。M1 只保存拼音缓冲；
 /// M4 起在这里挂会话证据与排序权重。
@@ -121,6 +128,10 @@ public:
     /// 分类层 / 条目层 + 当前分类；独立于拼音缓冲，preedit 固定显示 v/。
     VMenuState vmenu;
 
+    // ---- h/ 帮助菜单 ----
+    /// 只有一层「1 标记上下文」，独立于拼音缓冲，preedit 固定显示 h/。
+    HelpMenuState helpMenu;
+
     // ---- 光标回溯纠正：退格删已上屏文本后重打 ----
     BacktrackState backtrack;
 
@@ -169,6 +180,10 @@ public:
     /// 不走拼音会话，不写学习权重，也不记事件日志。
     void commitVMenuItem(fcitx::InputContext *inputContext, State *state,
                          std::size_t index);
+
+    /// h/ 帮助菜单选「标记上下文」：抓现场并开始收集后续 10 个汉字。
+    /// 不上屏、不写学习权重、不写事件日志、不动上下文尾巴。
+    void commitHelpMenuItem(fcitx::InputContext *inputContext, State *state);
 
     /// 点选联想候选：追加到刚才上屏的文本后面，继续链式联想。
     void commitAssoc(fcitx::InputContext *inputContext, State *state,
@@ -278,6 +293,16 @@ private:
                    bool sentence,
                    std::string_view source = std::string_view());
 
+    /// 喂给反馈记录器的一条上屏事件。密码框直接忽略。
+    void recordFeedback(fcitx::InputContext *inputContext,
+                        const std::string &text,
+                        const std::string &source,
+                        const std::string &keys = std::string(),
+                        const std::string &pinyin = std::string(),
+                        std::int64_t index = -1, bool corrected = false,
+                        std::int64_t ms = 0,
+                        const std::vector<std::string> &top = {});
+
     PinyinCore core_;
     /// 配置文件路径，fcitx5 标准位置。
     std::string configPath_;
@@ -296,6 +321,8 @@ private:
     /// 每个输入框的面板状态工厂。必须在实例与短语表之后构造。
     fcitx::FactoryFor<State> factory_;
     EventLog eventLog_;
+    /// 反馈标记：最近事件缓存与后续 10 字收集，独立于 EventLog 开关。
+    FeedbackRecorder feedback_;
     std::unique_ptr<GlobalLearner> learner_;
     std::uint64_t nextCommitId_ = 1;
     /// 状态栏动作。析构前要从 userInterfaceManager 注销，所以自己拿着。

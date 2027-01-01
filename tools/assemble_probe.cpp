@@ -9,6 +9,8 @@
 //   nocontam: prev=<无上文> keys=ba first=<词> ok=<0|1>
 //   seg: keys=waijian target=外检 jianpin=wj assemble=<0|1> jianpin_learned=<0|1> same_first=<词> jp_first=<词> replay_full=<词> replay_jp=<词> ok=<0|1>
 //   seg: keys=wohuituigexuexi target=我会退格学习 jianpin=whtgxx ...
+//   slowreject: case=<名> keys=<串> target=<词> assemblies=<n> learned=<0|1> ok=<0|1>
+//   slowasm: keys=zongjian target=综检 gap_ms=20000 assemble_learned=<0|1> jianpin=<串> learned=<0|1> jianpin_learned=<0|1> same_first=<词> replay_first=<词> ok=<0|1>
 //   veto: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
 //   break: case=<名> assemble_learned=<0|1> jianpin_learned=<0|1> ok=<0|1>
 //   over10: segments=10 chars=10 pattern_len=20 jianpin=yyyyyyyyyy learned=<0|1> ok=<0|1>
@@ -450,6 +452,254 @@ void runSegmented(huixin::PinyinCore &core,
            ok);
 }
 
+/// 慢速分段单打：两段间隔 4 秒（超过 1 秒干净窗口）也要学成整串。
+void runSlowSegmented(huixin::PinyinCore &core,
+                      const std::filesystem::path &root) {
+    // xian 选「显」→ 等 4 秒 → shi 选「式」→ 等 4 秒。
+    {
+        const std::filesystem::path dir = root / "b344-xianshi";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slow: keys=xianshi target=显式 gap_ms=4000 "
+                   "assemble_learned=0 learned=0 first=(不可用)",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "xian", "显");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "shi", "式");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.pattern == "xianshi" && assembly.target == "显式") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("xianshi", "显式").has_value();
+        auto replay = makeSession(core, clock, core.bigram(), learner.get());
+        const bool typed = replay->available() && replay->type("xianshi");
+        const std::string first =
+            typed ? firstOf(*replay) : std::string("(无法输入)");
+        const bool ok = picked && assemblies.size() == 1 && emitted &&
+                        learned && first == "显式";
+        report("slow: keys=xianshi target=显式 gap_ms=4000 assemble_learned=" +
+                   std::to_string(emitted ? 1 : 0) + " learned=" +
+                   std::to_string(learned ? 1 : 0) + " first=" + first,
+               ok);
+    }
+    // wai 选「外」→ 等 4 秒 → jian 选「检」→ 等 4 秒。
+    {
+        const std::filesystem::path dir = root / "b344-waijian";
+        auto learner = freshLearner(dir);
+        seedJian(*learner);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slow: keys=waijian target=外检 gap_ms=4000 "
+                   "assemble_learned=0 learned=0 jianpin=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "wai", "外");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "jian", "检");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        bool jianpinOk = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.pattern == "waijian" && assembly.target == "外检") {
+                jianpinOk = assembly.jianpin == "wj";
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("waijian", "外检").has_value();
+        const bool jpLearned = learner->find("wj", "外检").has_value();
+        const bool ok = picked && assemblies.size() == 1 && emitted &&
+                        jianpinOk && learned && jpLearned;
+        report("slow: keys=waijian target=外检 gap_ms=4000 assemble_learned=" +
+                   std::to_string(emitted ? 1 : 0) + " learned=" +
+                   std::to_string(learned ? 1 : 0) + " jianpin=" +
+                   std::to_string(jpLearned ? 1 : 0),
+               ok);
+    }
+}
+
+/// B349：同一串分次选词，中间翻页 20 秒也拼成整串，不被 kRunGap 切开。
+void runSlowAssembly(huixin::PinyinCore &core,
+                     const std::filesystem::path &root) {
+    const std::filesystem::path dir = root / "b349-zongjian";
+    auto learner = freshLearner(dir);
+    seedJian(*learner);
+    auto clock = std::make_shared<VirtualClock>();
+    auto session = makeSession(core, clock, core.bigram(), learner.get());
+    if (!session->available() || !learner->enabled() ||
+        !session->type("zongjian")) {
+        report("slowasm: keys=zongjian target=综检 gap_ms=20000 "
+               "assemble_learned=0 jianpin=- learned=0 jianpin_learned=0 "
+               "same_first=(不可用) replay_first=(不可用)",
+               false);
+        return;
+    }
+    const long zongRank = rankOf(*session, "综");
+    std::string firstText;
+    bool firstComplete = true;
+    const bool firstOk =
+        zongRank >= 0 &&
+        session->select(static_cast<std::size_t>(zongRank), firstText,
+                        &firstComplete) &&
+        !firstComplete && firstText == "综";
+    const std::string remaining = session->keys();
+    clock->advance(20000);
+    const long jianRank = rankOf(*session, "检");
+    std::string secondText;
+    bool secondComplete = false;
+    const bool secondOk =
+        jianRank >= 0 &&
+        session->select(static_cast<std::size_t>(jianRank), secondText,
+                        &secondComplete) &&
+        secondComplete && secondText == "检";
+    session->clear();
+    clock->advance(1000);
+
+    const auto assemblies = session->tracker().takeAssemblies();
+    bool emitted = false;
+    std::string jianpin;
+    for (const auto &assembly : assemblies) {
+        if (assembly.pattern == "zongjian" && assembly.target == "综检") {
+            emitted = true;
+            jianpin = assembly.jianpin;
+            learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                  assembly.jianpin);
+        }
+    }
+    learner->flush();
+    const bool learned = learner->find("zongjian", "综检").has_value();
+    const bool jianpinLearned = learner->find("zj", "综检").has_value();
+
+    const bool sameTyped = session->type("zongjian");
+    const std::string sameFirst =
+        sameTyped ? firstOf(*session) : std::string("(无法输入)");
+    session->clear();
+    auto replay = makeSession(core, clock, core.bigram(), learner.get());
+    const bool replayTyped = replay->available() && replay->type("zongjian");
+    const std::string replayFirst =
+        replayTyped ? firstOf(*replay) : std::string("(无法输入)");
+    const bool ok = firstOk && remaining == "jian" && secondOk &&
+                    assemblies.size() == 1 && emitted && jianpin == "zj" &&
+                    learned && jianpinLearned && sameFirst == "综检" &&
+                    replayFirst == "综检";
+    report("slowasm: keys=zongjian target=综检 gap_ms=20000 "
+           "assemble_learned=" +
+               std::to_string(emitted ? 1 : 0) + " jianpin=" +
+               (jianpin.empty() ? "-" : jianpin) + " learned=" +
+               std::to_string(learned ? 1 : 0) + " jianpin_learned=" +
+               std::to_string(jianpinLearned ? 1 : 0) + " same_first=" +
+               sameFirst + " replay_first=" + replayFirst,
+           ok);
+}
+
+/// B346：慢速多字词与慢速全默认单字都不该学成整串。
+void runSlowReject(huixin::PinyinCore &core,
+                   const std::filesystem::path &root) {
+    // 慢速多字词：xieru 选「写入」→ 4 秒 → bxiao 选「报销」→ 4 秒。
+    {
+        const std::filesystem::path dir = root / "b346-xieru";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slowreject: case=multiword keys=xierubxiao target=写入报销 "
+                   "assemblies=0 learned=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "xieru", "写入");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "bxiao", "报销");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.target == "写入报销") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned =
+            learner->find("xierubxiao", "写入报销").has_value() ||
+            learner->find("xierubaoxiao", "写入报销").has_value();
+        const bool ok = picked && assemblies.empty() && !emitted && !learned;
+        report("slowreject: case=multiword keys=xierubxiao target=写入报销 "
+               "assemblies=" +
+                   std::to_string(assemblies.size()) + " learned=" +
+                   std::to_string(learned ? 1 : 0),
+               ok);
+    }
+    // 慢速全默认单字：yi 选「一」→ 4 秒 → de 选「的」→ 4 秒。
+    {
+        const std::filesystem::path dir = root / "b346-yide";
+        auto learner = freshLearner(dir);
+        auto clock = std::make_shared<VirtualClock>();
+        auto session = makeSession(core, clock, core.bigram(), learner.get());
+        if (!session->available() || !learner->enabled()) {
+            report("slowreject: case=default_single keys=yide target=一的 "
+                   "assemblies=0 learned=0",
+                   false);
+            return;
+        }
+        bool picked = pickExact(*session, "yi", "一");
+        clock->advance(4000);
+        picked = picked && pickExact(*session, "de", "的");
+        clock->advance(4000);
+        const auto assemblies = session->tracker().takeAssemblies();
+        bool emitted = false;
+        for (const auto &assembly : assemblies) {
+            if (assembly.target == "一的") {
+                learner->noteAssembly(assembly.pattern, assembly.target, {},
+                                      assembly.jianpin);
+                emitted = true;
+            }
+        }
+        learner->flush();
+        const bool learned = learner->find("yide", "一的").has_value();
+        const bool ok = picked && assemblies.empty() && !emitted && !learned;
+        report("slowreject: case=default_single keys=yide target=一的 "
+               "assemblies=" +
+                   std::to_string(assemblies.size()) + " learned=" +
+                   std::to_string(learned ? 1 : 0),
+               ok);
+    }
+    // B349 反例：不带 continuingAssembly 的普通上屏仍按 3 秒门槛切断，
+    // 久等后的最后一段不会被当成同一个 run。
+    {
+        auto clock = std::make_shared<VirtualClock>();
+        huixin::SessionRanker ranker(clockOf(clock));
+        huixin::SessionTracker tracker(ranker, clockOf(clock));
+        tracker.notePartial("综", "zongjian");
+        clock->advance(20000);
+        tracker.noteCommit("检", "zongjian", huixin::SourceKind::Full,
+                           nullptr);
+        clock->advance(1000);
+        const auto assemblies = tracker.takeAssemblies();
+        report("slowreject: case=partial_default_false keys=zongjian "
+               "target=综检 assemblies=" +
+                   std::to_string(assemblies.size()) + " learned=0",
+               assemblies.empty());
+    }
+}
+
 /// 分段单打 wo / hui / tuige / xuexi → 我会退格学习 + whtgxx。
 void runSegmentedLong(huixin::PinyinCore &core,
                       const std::filesystem::path &root) {
@@ -690,6 +940,9 @@ int main() {
     runAssemble(core, root);
     runContext(core);
     runSegmented(core, root);
+    runSlowSegmented(core, root);
+    runSlowAssembly(core, root);
+    runSlowReject(core, root);
     runSegmentedLong(core, root);
     runVeto(core, root);
     runBreak(core, root);
