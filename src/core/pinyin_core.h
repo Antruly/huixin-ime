@@ -27,6 +27,7 @@
 namespace libime {
 class PinyinContext;
 class PinyinIME;
+class SentenceResult;
 } // namespace libime
 
 namespace huixin {
@@ -632,7 +633,7 @@ private:
         bool hasMissing = false;
     };
     /// 缓存容量。超了整体清空，不做逐条淘汰。
-    static constexpr std::size_t kDecodeCacheCap = 32;
+    static constexpr std::size_t kDecodeCacheCap = 256;
     /// 取一项缓存；不存在时插入空项。缓存满时先整体清空。
     DecodeCache &decodeCacheEntry(const std::string &key) const;
     /// 宽解结果按 (串, n-best) 缓存：同一个串同一深度只解一次。
@@ -642,6 +643,40 @@ private:
     wideDecoded(const std::string &key, std::size_t nbest) const;
     /// 带撇号串的宽解暂存，只为让 wideDecoded 按引用返回。
     mutable std::vector<DecodedSentence> wideScratch_;
+    /// 长句增量解码的一条路径词：键串里的字节终点 + 词文本。
+    struct LongPathWord {
+        std::size_t end = 0;
+        std::string word;
+    };
+    /// 已解码前缀缓存项：键串 → 首条路径与候选。
+    struct LongPrefixEntry {
+        std::string keys;
+        std::string text;
+        double score = 0.0;
+        bool correction = false;
+        std::vector<LongPathWord> words;
+    };
+    /// 长句增量解码：纯小写全拼、未开模糊音、没有分隔符，且键数超过阈值。
+    bool longIncrementActive() const;
+    /// 键串本身是否适合走长句增量路径（只判字符与方案）。
+    bool longIncrementEligible(std::string_view keys) const;
+    /// 上一键到本键只解尾部窗口，复用已解码前缀；返回是否成功建表。
+    bool longIncrementRebuild() const;
+    /// 从整串解码结果取首条路径，记进前缀缓存。
+    void recordLongEntry(const std::string &keys,
+                         const libime::SentenceResult &top) const;
+    /// 按给定路径数据记一项前缀缓存；超上限丢最旧。
+    void storeLongEntry(LongPrefixEntry entry) const;
+    /// 取一项前缀缓存；没有就整串解一次补进去。
+    const LongPrefixEntry *ensureLongEntry(const std::string &keys) const;
+    /// 尾部窗口解码上下文；按需创建，只给长句增量用。
+    libime::PinyinContext *longTailContext() const;
+    /// 清掉与当前键串不再兼容的前缀缓存，并清空尾部上下文。
+    void pruneLongCache() const;
+    /// 清空长句增量状态；清空缓冲、切方案与重置会话时调。
+    void clearLongCache() const;
+    /// context_ 落后于 keys_ 时整串补灌一次（退格、离开长句路径时调）。
+    void resyncContext();
     /// 当前时刻；没有注入时钟时取 steady_clock。
     std::chrono::steady_clock::time_point now() const;
     /// 撤销防误触状态清零：上屏、会话结束各调一次。
@@ -659,6 +694,12 @@ private:
     const Corrector *corrector_ = nullptr;
     std::unique_ptr<libime::PinyinContext> context_;
     std::unique_ptr<libime::PinyinContext> scratch_;
+    /// 长句增量：已解码前缀缓存，条数有上限。
+    mutable std::vector<LongPrefixEntry> longPrefixCache_;
+    /// 长句增量：尾部窗口解码上下文，随会话释放。
+    mutable std::unique_ptr<libime::PinyinContext> longTailContext_;
+    /// 超过阈值后按键不再灌 context_，退格或离开长句路径时再补灌。
+    bool contextStale_ = false;
     std::string keys_;
     /// 用户敲的原样串：只在大写字母进来时与 keys_ 不同。
     /// 混输英文片段与整串英文都按它保留大小写。
